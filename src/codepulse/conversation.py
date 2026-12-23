@@ -25,8 +25,8 @@ from typing import Any, Callable
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
 
 # CJK 统一表意文字、扩展 A、日文假名、韩文谚文、CJK 标点与全角符号。
-_CJK_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]")
-_CJK_RUN_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]+")
+_CJK_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef\U00020000-\U0002fa1f\U00030000-\U0003347f]")
+_CJK_RUN_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef\U00020000-\U0002fa1f\U00030000-\U0003347f]+")
 _CONVERSATION_IDS = itertools.count(1)
 
 
@@ -55,7 +55,7 @@ def _block_breakdown(m: Message) -> tuple[int, int, int, int]:
     text = text_units(m.content)
     # 视觉模型按图片分辨率计费；沿用每图约 1500 token 的预留（旧口径 5250 字符 ÷ 3.5）。
     attach = text_units(m.attachment_context) + len(m.images) * 1_500
-    tool = sum(text_units(json.dumps(tu.input, ensure_ascii=False)) for tu in m.tool_uses)
+    tool = sum(text_units(tu.raw_arguments or json.dumps(tu.input, ensure_ascii=False)) for tu in m.tool_uses)
     tool += sum(text_units(result.content) + (1_500 if result.image else 0) for result in m.tool_results)
     thinking = sum(text_units(block.thinking) + text_units(block.signature) for block in m.thinking_blocks)
     return text, thinking, tool, attach
@@ -112,6 +112,19 @@ def _message_chars(m: Message) -> int:
     return max(items, _block_chars(m))
 
 
+@dataclass(frozen=True, slots=True)
+class UsageAnchor:
+    input_tokens: int | None = None
+    units: int = 0
+    overhead: int = 0
+    model: str = ""
+    provider: str = ""
+    window: int = 0
+    raw_units: int | None = None
+    replay_thinking: bool | None = None
+    breakdown: tuple[int, int, int, int] | None = None
+
+
 @dataclass
 class Conversation:
     history: list[Message] = field(default_factory=list)
@@ -127,6 +140,10 @@ class Conversation:
     _anchor_overhead_tokens: int = field(default=0, repr=False)
     _anchor_model: str = field(default="", repr=False)
     _anchor_provider: str = field(default="", repr=False)
+    _anchor_window_tokens: int = field(default=0, repr=False)
+    _anchor_raw_units: int | None = field(default=None, repr=False)
+    _anchor_replay_thinking: bool | None = field(default=None, repr=False)
+    _anchor_breakdown: tuple[int, int, int, int] | None = field(default=None, repr=False)
     # 估算单位总量的增量缓存。按「列表身份 + 已计入条数」校验：直接整体替换
     # history（加载旧档案、压缩）时自动失效重算，append 时只加新消息这一条。
     # 冷启动扫一遍长历史要 100~3000 ms，切换会话时这一次不能落在 GUI 线程上。
@@ -163,6 +180,10 @@ class Conversation:
                  turn_status: str = "", steering_id: str = "") -> None:
         self._append(Message(role="user", content=text, images=list(images or []),
                              attachment_context=attachment_context, turn_status=turn_status, steering_id=steering_id))
+
+    def add_team_notification(self, text: str) -> None:
+        """保存队员数据，正文留空以免作为用户原话参与约束和记忆提取。"""
+        self.add_user("", attachment_context=text, turn_status="team_notification")
 
     def _notify(self, callback, value) -> None:
         if callback is not None:
@@ -346,7 +367,8 @@ class Conversation:
             self._breakdown_cache = (id(history), len(history), self.version, result)
             return result
 
-    def _sum_units(self, messages: list[Message]) -> int:
+    def _sum_units(self, messages: list[Message], *, replay_thinking: bool | None = None,
+                   parts: list[int] | None = None) -> int:
         """按消息对象身份复用增量缓存，避免投影列表（大部分消息与历史共享）每轮全量重算。"""
         with self._lock:
             self.units()
@@ -356,18 +378,28 @@ class Conversation:
             for m in messages:
                 key = id(m)
                 entry = by_id.get(key)
-                if entry is not None and entry[0] is m:
+                if entry is None or entry[0] is not m:
+                    entry = extra.get(key)
+                if entry is None or entry[0] is not m:
+                    u, breakdown = _message_units_detailed(m)
+                    while len(extra) >= 1024:
+                        extra.pop(next(iter(extra)))
+                    entry = extra[key] = (m, u, breakdown)
+                text, thinking, tool, attach = entry[2]
+                if replay_thinking is None:
                     total += entry[1]
-                    continue
-                cached = extra.get(key)
-                if cached is not None and cached[0] is m:
-                    total += cached[1]
-                    continue
-                u, breakdown = _message_units_detailed(m)
-                while len(extra) >= 1024:
-                    extra.pop(next(iter(extra)))
-                extra[key] = (m, u, breakdown)
-                total += u
+                else:
+                    # Chat Completions sends neither Responses items nor signatures.
+                    if not replay_thinking or m.role != 'assistant':
+                        thinking = 0
+                    elif thinking:
+                        thinking -= sum(text_units(b.signature) for b in m.thinking_blocks if b.signature)
+                    total += text + tool + attach + thinking
+                if parts is not None:
+                    parts[0] += text
+                    parts[1] += thinking
+                    parts[2] += tool
+                    parts[3] += attach
             return total
 
     def add_assistant(
@@ -410,6 +442,32 @@ class Conversation:
         """同一 assistant 的所有工具结果放在一条内部消息，协议层负责转换。"""
         self._append(Message(role="user", content="", tool_results=list(results)))
 
+    def usage_anchor(self) -> UsageAnchor:
+        with self._lock:
+            return UsageAnchor(self._anchor_input_tokens, self._anchor_units, self._anchor_overhead_tokens,
+                               self._anchor_model, self._anchor_provider, self._anchor_window_tokens,
+                               self._anchor_raw_units, self._anchor_replay_thinking, self._anchor_breakdown)
+
+    def restore_usage_anchor(self, anchor: UsageAnchor) -> None:
+        with self._lock:
+            self._anchor_input_tokens = anchor.input_tokens
+            self._anchor_units = anchor.units
+            self._anchor_overhead_tokens = anchor.overhead
+            self._anchor_model = anchor.model
+            self._anchor_provider = anchor.provider
+            self._anchor_window_tokens = anchor.window
+            self._anchor_raw_units = anchor.raw_units
+            self._anchor_replay_thinking = anchor.replay_thinking
+            self._anchor_breakdown = anchor.breakdown
+
+    def seed_usage_window(self, window_tokens: int, model: str = "", provider: str = "") -> None:
+        """An estimate can seed an empty context but cannot replace measured usage."""
+        with self._lock:
+            if self._anchor_input_tokens is None:
+                self._anchor_model = str(model or "")
+                self._anchor_provider = str(provider or "")
+                self._anchor_window_tokens = max(0, int(window_tokens or 0))
+
     def update_usage(
         self,
         input_tokens: int,
@@ -422,23 +480,27 @@ class Conversation:
         request_overhead_tokens: int = 0,
         model: str = "",
         provider: str = "",
+        window_tokens: int = 0,
+        replay_thinking: bool | None = None,
     ) -> None:
         """保存上一轮完整 usage，作为下一轮估算锚点。
 
         input_includes_cache 用来去掉重复计数：Anthropic 的 input_tokens 不含缓存，
         OpenAI 的 prompt_tokens 已含 cached_tokens，两者相加的口径必须对齐。
         """
-        self._anchor_input_tokens = input_tokens + output_tokens + (0 if input_includes_cache else cache_read + cache_creation)
-        self._anchor_units = (self.units() if messages is None
-                              else self._sum_units(messages))
-        self._anchor_overhead_tokens = request_overhead_tokens
-        self._anchor_model = str(model or "").strip()
-        self._anchor_provider = str(provider or "").strip()
+        parts = [0, 0, 0, 0]
+        units = self._sum_units(self.history if messages is None else messages,
+                                replay_thinking=replay_thinking, parts=parts)
+        self.restore_usage_anchor(UsageAnchor(
+            input_tokens + output_tokens + (0 if input_includes_cache else cache_read + cache_creation),
+            units,
+            request_overhead_tokens, str(model or "").strip(), str(provider or "").strip(),
+            max(0, int(window_tokens or 0)), self.units(), replay_thinking,
+            (parts[0], parts[1], parts[2], parts[3]),
+        ))
 
     def anchor_matches(self, model: str = "", provider: str = "") -> bool:
-        """判断当前 usage 锚点是否来自目标模型；无锚点或未记录来源时视作匹配。"""
-        if self._anchor_input_tokens is None:
-            return True
+        """判断当前会话锚点（含磁盘恢复的会话模型）是否与目标模型一致。"""
         anchor_model = str(self._anchor_model or "").strip().lower()
         target_model = str(model or "").strip().lower()
         if not anchor_model or not target_model:
@@ -451,16 +513,35 @@ class Conversation:
             return False
         return True
 
-    def estimate_tokens(self, messages: list[Message] | None = None, *, overhead_tokens: int | None = None) -> int:
+    def estimate_tokens(self, messages: list[Message] | None = None, *, overhead_tokens: int | None = None,
+                        replay_thinking: bool | None = None,
+                        identity: tuple[str, str] | None = None) -> int:
         """按真实 usage 锚点和估算单位变化推算当前请求的上下文量。"""
         units = (self.units() if messages is None
-                 else self._sum_units(messages))
-        if self._anchor_input_tokens is None:
+                 else self._sum_units(messages, replay_thinking=replay_thinking))
+        # Do not add offloaded payloads back to an idle meter. Actual requests
+        # compare projected units and only reuse a matching protocol baseline.
+        baseline = self._anchor_units
+        if messages is None and self._anchor_raw_units is not None:
+            baseline = self._anchor_raw_units
+        # Both chat modes count exactly the reasoning they replay. When tools
+        # switch, the delta therefore adds/removes reasoning once while keeping
+        # the measured correction for shared text. Never borrow it across models.
+        mode_changed = identity is not None and self._anchor_replay_thinking != replay_thinking
+        incompatible = identity is not None and (
+            not self.anchor_matches(*identity)
+            or (mode_changed and (self._anchor_replay_thinking is None or replay_thinking is None))
+        )
+        if self._anchor_input_tokens is None or incompatible:
             estimate = units
             previous_overhead = 0
         else:
-            estimate = self._anchor_input_tokens + (units - self._anchor_units)
+            estimate = self._anchor_input_tokens + (units - baseline)
             previous_overhead = self._anchor_overhead_tokens
+            if mode_changed:
+                # A negative residual from a long thinking span must not erase
+                # the much shorter visible conversation on a closing request.
+                estimate = max(estimate, units + previous_overhead)
         if overhead_tokens is not None:
             estimate += overhead_tokens - previous_overhead
         return max(0, estimate)
@@ -492,6 +573,7 @@ class Conversation:
                 by_id[id(m)] = (m, u, breakdown)
             self._units = total
             self._unit_by_id = by_id
+            self._extra_unit_by_id.clear()
             self._units_list = id(self.history)
             self._units_count = len(self.history)
             self._anchor_input_tokens = None
@@ -499,6 +581,10 @@ class Conversation:
             self._anchor_overhead_tokens = 0
             self._anchor_model = ""
             self._anchor_provider = ""
+            self._anchor_window_tokens = 0
+            self._anchor_raw_units = None
+            self._anchor_replay_thinking = None
+            self._anchor_breakdown = None
             self.version += 1
             self._breakdown_cache = (id(self.history), len(self.history), self.version, (b0, b1, b2, b3))
             self._feature_cache = None

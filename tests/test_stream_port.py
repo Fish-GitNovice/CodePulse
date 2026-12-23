@@ -56,7 +56,7 @@ def settle(app):
 
 
 @pytest.mark.parametrize('code,status,title', [
-    ('nonzero_exit', 'uncertain', '结果不确定 · 运行'),
+    ('nonzero_exit', 'uncertain', '尝试运行'),
     ('file_not_found', 'failed', '未完成 · 运行'),
     ('automation_error', 'uncertain', '结果不确定 · 运行'),
     ('permission_denied', 'failed', '执行失败 · 运行'),
@@ -402,6 +402,16 @@ def test_failure_messages_are_concise_without_exposing_provider_payload(code, me
     assert error == {'code': code, 'message': message}
 
 
+def test_quota_diagnostics_show_request_once_without_payload():
+    from codepulse.desktop.chat.desktop_stream_widgets import failure_diagnostics
+
+    message = ("兼容接口错误（端点：api.scnet.cn）：Error code: 402 - "
+               "{'error': {'message': 'Insufficient Balance (request_id: abc-123)', "
+               "'param': None}, 'request_id': 'abc-123'}")
+    assert failure_diagnostics({'message': message}) == (
+        '服务地址：api.scnet.cn\n状态码：HTTP 402\n服务提示：Insufficient Balance\n请求编号：abc-123')
+
+
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_failure_card_renders_structured_surface_and_diagnostics(rows, app, mode):
     from PySide6.QtWidgets import QAbstractButton
@@ -421,23 +431,26 @@ def test_failure_card_renders_structured_surface_and_diagnostics(rows, app, mode
         assert notice.details.text() == '请求超时，请稍后重试。'
         assert notice.details.textFormat() == Qt.TextFormat.PlainText
         assert notice.details.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
-        assert notice.details.palette().color(QPalette.ColorRole.WindowText) == theme.token_color('ink')
-        assert notice.findChildren(QAbstractButton) == [notice.diagnostic_toggle]
+        assert notice.details.palette().color(QPalette.ColorRole.WindowText) == theme.token_color('danger')
+        assert notice.findChildren(QAbstractButton) == []
         assert notice.retryable
         assert notice.retry_label == '从中断处继续'
-        assert notice.diagnostic_toggle.isVisible()
-        assert notice.diagnostic_view.isHidden()
-        notice.diagnostic_toggle.click()
-        assert notice.diagnostic_view.isVisible()
-        assert 'network' in notice.diagnostic_view.text()
-        assert '连接失败 <server> & timeout' in notice.diagnostic_view.text()
-        assert not notice.layout().contentsMargins().isNull()
-        assert 'border-radius:10px' in notice.styleSheet()
+        assert 'network' in notice.copy_text and '连接失败 <server> & timeout' in notice.copy_text
         assert row.copy_text() == '已生成的正文。'
         row.show_failure({'code': 'quota', 'message': 'insufficient_quota'})
         assert row.failure_card is notice
         assert notice.details.text() == '模型额度不足，请充值或切换模型。'
         assert not notice.retryable
+        assert 'network' not in notice.copy_text
+        assert 'insufficient_quota' in notice.copy_text
+        # Pure failure turn without body text falls back to the footer copy button.
+        pure_error = rows(False)
+        pure_error.show_failure({'code': 'quota', 'message': 'insufficient_quota'})
+        pure_error.set_generating(False)
+        assert pure_error.copy_button.isEnabled()
+        pure_error.copy_button.click()
+        assert pure_error.copy_button.copied
+        assert 'insufficient_quota' in app.clipboard().text()
     finally:
         theme.set_theme(previous)
 

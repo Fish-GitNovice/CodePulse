@@ -228,11 +228,8 @@ def test_mid_turn_network_failure_keeps_timeline_change_summary_and_diagnostics(
     assert window.retry_notice.isVisible()
     assert window.retry_notice.retry_button.text() == '从中断处继续'
     assert '已完成 2 次操作' in window.retry_notice.subtitle_label.text()
-    assert card.diagnostic_toggle.isVisible() and card.diagnostic_view.isHidden()
-    card.diagnostic_toggle.click()
-    assert card.diagnostic_view.isVisible()
-    assert 'NetworkError' in card.diagnostic_view.text()
-    assert 'connection reset by peer' in card.diagnostic_view.text()
+    assert 'NetworkError' in card.diagnostics
+    assert 'connection reset by peer' in card.diagnostics
 
     # 4. 重载已保存的历史会话同样保留可见时间线与编辑摘要，不丢真实错误
     conv = Conversation()
@@ -275,8 +272,7 @@ def test_zero_progress_failure_stays_compact_without_progress_line(window, qapp)
     assert window.retry_notice.retry_button.text() == '继续尝试'
 
 
-def test_retry_notice_dismiss_and_non_retryable_isolation(window, qapp):
-    """重试弹窗支持关闭，且不可重试错误不弹出输入框上方重试提示。"""
+def test_retry_notice_dismiss_then_quota_opens_model_picker(window, qapp):
     window._set_chat_mode(True)
     row = window._start_message('assistant')
     row.show_failure({'code': 'NetworkError', 'message': '连接中断'})
@@ -293,6 +289,46 @@ def test_retry_notice_dismiss_and_non_retryable_isolation(window, qapp):
     qapp.processEvents()
     assert row2.failure_card.isVisible()
     assert not row2.failure_card.retryable
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.text() == '切换模型'
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+    assert window.provider_menu.popup.isVisible()
+    window.provider_menu.popup.close()
+    window.provider_menu.setCurrentIndex(1)
+    qapp.processEvents()
+    assert window.retry_notice.isHidden()
+    assert not window.busy
+
+
+def test_auth_notice_opens_model_settings(window, qapp, monkeypatch):
+    window._set_chat_mode(True)
+    row = window._start_message('assistant')
+    row.show_failure({'status_code': 401, 'message': 'invalid_api_key'})
+    qapp.processEvents()
+    assert not row.failure_card.retryable
+    assert window.retry_notice.isVisible()
+    assert window.retry_notice.retry_button.text() == '前往设置'
+    monkeypatch.setattr(window, '_retry_failed_reply', lambda *_: pytest.fail('unexpected retry'))
+    window.retry_notice.retry_button.click()
+    assert window._pending_settings_category == 'models'
+    qapp.processEvents()
+    assert window._settings_dialog.isVisible()
+    window._settings_dialog.close()
+
+
+def test_quota_without_alternative_opens_settings(window, qapp, monkeypatch):
+    window._set_chat_mode(True)
+    row = window._start_message('assistant')
+    row.show_failure({'status_code': 402, 'message': 'Payment Required'})
+    qapp.processEvents()
+    monkeypatch.setattr(window.provider_menu, 'items', window.provider_menu.items[:1])
+    opened = []
+    monkeypatch.setattr(window, 'open_settings', opened.append)
+    window.retry_notice.retry_button.click()
+    assert opened == ['models']
+    window.retry_notice.dismiss_button.click()
+    window._sync_retry_notice()
     assert window.retry_notice.isHidden()
 
 
@@ -511,5 +547,43 @@ def test_repeated_failure_on_continuation_segment_preserves_original_turn_head(w
     assert cont not in window.transcript.messages
     assert launched_heads == [head]
     assert window.transcript.current.turn_head is head
+
+
+def test_retry_notice_buttons_stay_compact_under_window_stylesheet(window, qapp):
+    """「忽略」与「切换模型」按钮字号不得被窗口 QWidget 全局样式表冲成 17px，应小一号于提示文案。"""
+    from codepulse.desktop.theme import desktop_theme as theme, desktop_typography as typography
+
+    window._set_chat_mode(True)
+    row = window._start_message('assistant')
+    row.show_failure({'code': 'quota', 'message': 'insufficient_quota'})
+    qapp.processEvents()
+
+    notice = window.retry_notice
+    assert notice.isVisible()
+    assert notice.retry_button.text() == '切换模型'
+
+    original_theme = theme.current()
+    try:
+        for mode in (theme.DARK, theme.LIGHT):
+            window.apply_theme(mode)
+            qapp.processEvents()
+            title_px = notice.title_label.font().pixelSize()
+            dismiss_px = notice.dismiss_button.font().pixelSize()
+            retry_px = notice.retry_button.font().pixelSize()
+            expected_btn_px = typography.ui_px(notice.retry_button.FONT_SIZE)
+            assert title_px == typography.ui_px(13)
+            assert dismiss_px == expected_btn_px
+            assert retry_px == expected_btn_px
+            assert dismiss_px < title_px and retry_px < title_px
+            assert notice.dismiss_button.font().weight() == notice.dismiss_button.FONT_WEIGHT
+            assert notice.retry_button.font().weight() == notice.retry_button.FONT_WEIGHT
+            assert notice.dismiss_button._label_font().pixelSize() == expected_btn_px
+            assert notice.retry_button._label_font().pixelSize() == expected_btn_px
+            assert notice.retry_button.height() == typography.ui_px(notice.retry_button.HEIGHT)
+            assert notice.dismiss_button.height() == typography.ui_px(notice.dismiss_button.HEIGHT)
+    finally:
+        window.apply_theme(original_theme)
+        qapp.processEvents()
+
 
 

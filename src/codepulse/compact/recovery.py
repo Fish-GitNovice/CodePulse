@@ -4,9 +4,25 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from .const import CHARS_PER_TOKEN, FILE_SNAPSHOT_TOKEN_LIMIT, RECENT_FILE_LIMIT
+from .const import FILE_SNAPSHOT_TOKEN_LIMIT, RECENT_FILE_LIMIT
+from ..conversation import text_units
 from .state import RecoveryState
 from ..secret_guard import redact
+
+
+def _snapshot_text(content: str) -> str:
+    text, _ = redact(content)
+    if text_units(text) <= FILE_SNAPSHOT_TOKEN_LIMIT:
+        return text
+    marker = "\n(content truncated)"
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if text_units(text[:mid] + marker) <= FILE_SNAPSHOT_TOKEN_LIMIT:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + marker
 
 
 def build_recovery_attachment(state: RecoveryState, tool_defs: list[dict[str, object]]) -> str:
@@ -14,11 +30,8 @@ def build_recovery_attachment(state: RecoveryState, tool_defs: list[dict[str, ob
     files = state.recent_files(RECENT_FILE_LIMIT)
     if files:
         rendered = ["## 最近读取的文件"]
-        char_limit = int(FILE_SNAPSHOT_TOKEN_LIMIT * CHARS_PER_TOKEN)
         for item in files:
-            content, _ = redact(item.content)
-            if len(content) > char_limit:
-                content = content[:char_limit].rstrip() + "\n(content truncated)"
+            content = _snapshot_text(item.content)
             stamp = datetime.fromtimestamp(item.read_at, timezone.utc).astimezone().isoformat(timespec="seconds")
             rendered.append(f"### {item.path}（{stamp}）\n```text\n{content}\n```")
         sections.append("\n".join(rendered))

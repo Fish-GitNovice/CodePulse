@@ -133,6 +133,8 @@ def _match_nested_fence_opener(line: str) -> tuple[int, str, str] | None:
 
 
 def _is_nested_fence_closer(line: str, quote_depth: int, marker: str) -> bool:
+    if marker not in line:
+        return False
     stripped = line
     for _ in range(quote_depth):
         m = re.match(r'^[ \t]*>', stripped)

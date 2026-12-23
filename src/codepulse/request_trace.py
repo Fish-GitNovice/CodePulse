@@ -11,6 +11,7 @@ from uuid import uuid4
 from .llm.errors import LLMError
 from .llm.serialization import image_payload_counts
 from .metrics import TurnMetrics, categories
+from .mutations import win_long_path
 
 
 def digest(value):
@@ -81,7 +82,7 @@ def record_transport(request, kwargs, protocol):
 class TurnTrace:
     def __init__(self, directory: Path, *, turn_id='', provider='', model='', origin='main', context=None,
                  metrics_directory: Path | None = None):
-        self.path = directory / 'requests.jsonl'
+        self.path = win_long_path(directory / 'requests.jsonl')
         self.turn_id = turn_id or uuid4().hex
         self.provider, self.model, self.origin = provider, model, origin
         self.context = context or {}

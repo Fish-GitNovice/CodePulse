@@ -6,14 +6,14 @@ import json
 import logging
 import os
 import re
-import secrets
-from contextlib import ExitStack
+import stat
+from contextlib import ExitStack, contextmanager
 import threading
 import time
 from pathlib import Path
 
 from .llm import Message
-from .mutations import atomic_write, atomic_write_bytes, file_lock, path_lock, win_long_path
+from .mutations import atomic_write, atomic_write_bytes, file_lock, win_long_path
 from .permission.rule import secret_file_name
 from .sessions import _message_from_dict, _message_to_dict, get_session_file_path
 from .checkpoint_store import MessageStore
@@ -49,6 +49,8 @@ class FileHistory:
         self._lock = threading.RLock()
         self.store = MessageStore(self.directory)
         self._resolved_dir = self.directory.resolve()
+        self._handle_dir = win_long_path(self._resolved_dir, force=True)
+        self._dir_checked = 0
         self._index_error = False
         self.snapshots: list[Snapshot] = []
         self.tracked: dict[str, str | None] = {}
@@ -58,8 +60,49 @@ class FileHistory:
         self._indexed = False
         # A built-in write holds this same lock from staging to commit. Do
         # not run startup cleanup in the middle of another view's write.
-        with path_lock(self.root):
+        with file_lock(self.root):
+            self._stamp = self._index_stamp()
             self._load_index()
+
+    def _index_stamp(self):
+        try:
+            stat = win_long_path(self.directory / "checkpoints.json").stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    @contextmanager
+    def _transaction(self, *, rewind=False):
+        # 与内置写入共用锁顺序，备份、发布、更新索引和清理期间不可交错。
+        with file_lock(self.root), self._lock:
+            stamp = self._index_stamp()
+            if stamp != self._stamp or self._index_error:
+                if self._indexed and stamp is None:
+                    raise ValueError("检查点索引已丢失，已停止更新")
+                self._stamp = stamp
+                self._index_error = False
+                self._chain_prefix = ([], [])
+                self._ref_counts.clear()
+                self.store = MessageStore(self.directory)
+                self._load_index()
+                self._require_index()
+                # 旧序号在裁剪后可能指向完全不同的快照，不能直接重放。
+                if rewind:
+                    raise ValueError("检查点已被其他窗口更新，请重新选择后再还原")
+            self._require_index()
+            if self._dir_checked == 0:
+                try:
+                    self.directory.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if self.directory.resolve() != self._resolved_dir:
+                        raise ValueError("备份目录越界")
+            self._dir_checked += 1
+            try:
+                yield
+            finally:
+                self._dir_checked -= 1
 
     def _load_index(self) -> None:
         checkpoints_path = self.directory / "checkpoints.json"
@@ -192,29 +235,59 @@ class FileHistory:
         return resolved
 
     def _backup(self, path: Path) -> str | None:
+        return self._stage_backup(path)
+
+    def _stage_backup(self, path: Path, *, created: set[str] | None = None) -> str | None:
         io_path = win_long_path(path)
         try:
             st = io_path.stat()
         except FileNotFoundError:
             return None
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("检查点只支持普通文件")
         # 同长度写入可以保留 mtime，备份必须以实际内容为准。
         if st.st_size > MAX_EDIT_BYTES:
             raise ValueError("检查点文件超过 16 MiB 上限")
         with io_path.open("rb") as handle:
-            content = handle.read(MAX_EDIT_BYTES + 1)
+            # Avoid allocating the entire 16 MiB limit for each small file.
+            # A concurrent growth still gets the full bounded read.
+            content = handle.read(st.st_size + 1)
+            if st.st_size < len(content) <= MAX_EDIT_BYTES:
+                content += handle.read(MAX_EDIT_BYTES + 1 - len(content))
         if len(content) > MAX_EDIT_BYTES:
             raise ValueError("检查点文件超过 16 MiB 上限")
         name = hashlib.sha256(content).hexdigest() + ".bak"
-        win_long_path(self.directory).mkdir(parents=True, exist_ok=True)
-        backup = self.directory / name
-        if not backup.resolve().is_relative_to(self._resolved_dir):
-            raise ValueError("备份路径越界")
-        io_backup = win_long_path(backup)
-        try:
-            if io_backup.stat().st_size == len(content) and io_backup.read_bytes() == content:
-                return name
-        except FileNotFoundError:
-            pass
+        if self._dir_checked > 0:
+            io_backup = self._handle_dir / name
+            backup = io_backup
+            try:
+                binfo = io_backup.lstat()
+            except FileNotFoundError:
+                win_long_path(self.directory).mkdir(parents=True, exist_ok=True)
+                if created is not None:
+                    created.add(name)
+            else:
+                reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                if not stat.S_ISREG(binfo.st_mode) or (reparse and (getattr(binfo, "st_file_attributes", 0) & reparse)):
+                    raise ValueError("备份路径越界")
+                with io_backup.open("rb") as handle:
+                    existing = handle.read(len(content) + 1)
+                if existing == content:
+                    return name
+        else:
+            backup = self.directory / name
+            if not backup.resolve().is_relative_to(self._resolved_dir):
+                raise ValueError("备份路径越界")
+            io_backup = win_long_path(backup)
+            try:
+                with io_backup.open("rb") as handle:
+                    existing = handle.read(len(content) + 1)
+                if existing == content:
+                    return name
+            except FileNotFoundError:
+                win_long_path(self.directory).mkdir(parents=True, exist_ok=True)
+                if created is not None:
+                    created.add(name)
         # On the very first staged edit, cancellation after the backup must
         # not leave a .bak with no index and block every subsequent edit.
         if not self._indexed:
@@ -223,7 +296,7 @@ class FileHistory:
         return name
 
     def make_snapshot(self, messages: list[Message], user_text: str) -> None:
-        with path_lock(self.root), self._lock:
+        with self._transaction():
             self._make_snapshot(messages, user_text)
 
     def _make_snapshot(self, messages, user_text):
@@ -238,13 +311,14 @@ class FileHistory:
         # earlier snapshot with bytes from a different point in time.
         retry = self.snapshots[-1].skipped if self.snapshots else set()
         for name in dict.fromkeys((*self.tracked, *sorted(retry))):
-            if self._is_secret_name(name):
-                # 凭据文件从此不进检查点：明文备份等于把密钥复制到会话目录。
-                # 从 tracked 摘除（见下方 tracked 赋值），撤销动作不会碰它。
-                skipped.append(name)
-                continue
             try:
-                backups[name] = self._backup(self._path(name))
+                resolved = self._path(name)
+                if secret_file_name(str(resolved)) is not None:
+                    # 凭据文件从此不进检查点：明文备份等于把密钥复制到会话目录。
+                    # 从 tracked 摘除（见下方 tracked 赋值），撤销动作不会碰它。
+                    skipped.append(name)
+                    continue
+                backups[name] = self._backup(resolved)
             except (OSError, ValueError):
                 logging.getLogger(__name__).warning("检查点跳过文件 %s", name, exc_info=True)
                 skipped.append(name)
@@ -292,23 +366,25 @@ class FileHistory:
         """增量构建检查点消息哈希链：共享前缀跳过 `_message_to_dict` 与 SHA-256。"""
         prev_msgs, prev_chain = getattr(self, "_chain_prefix", ([], []))
         common = 0
-        while common < min(len(prev_msgs), len(messages)) - 1 and prev_msgs[common] is messages[common]:
+        shared_limit = min(len(prev_msgs), len(messages)) - 1
+        while common < shared_limit and prev_msgs[common] is messages[common]:
             common += 1
         while common > 0 and prev_chain[common - 1][1] not in self.store.known:
             common -= 1
         chain = list(prev_chain[:common])
         parent = chain[-1][1] if chain else None
-        for message in messages[common:]:
-            msg_key = self.store._put(_message_to_dict(message))
-            parent = self.store._put({"parent": parent, "message": msg_key})
-            chain.append((msg_key, parent))
+        with self.store.checked_dir():
+            for message in messages[common:]:
+                msg_key = self.store._put(_message_to_dict(message))
+                parent = self.store._put({"parent": parent, "message": msg_key})
+                chain.append((msg_key, parent))
         self._chain_prefix = (list(messages), chain)
         self.store._last_chain = chain
         return parent
 
     def prepare_edit(self, value: str) -> tuple[str, str | None, bool]:
         """Stage file backup without mutating snapshots/tracked until publish succeeds."""
-        with path_lock(self.root), self._lock:
+        with self._transaction():
             self._require_index()
             path = self._path(value)
             name = str(path.relative_to(self.root))
@@ -319,7 +395,7 @@ class FileHistory:
     def commit_edit(self, prepared: tuple[str, str | None, bool]) -> None:
         """Record a staged edit in snapshots/tracked after file modification commits."""
         name, backup_name, is_secret = prepared
-        with path_lock(self.root), self._lock:
+        with self._transaction():
             if is_secret:
                 # 凭据文件不做检查点（2026-11-17 审计 H-4）：备份是原文件全量
                 # 明文副本，落在项目内、无 ACL；撤销时不恢复它也比复制一份安全。
@@ -341,7 +417,7 @@ class FileHistory:
                     pass
 
     def track_edit(self, value: str) -> None:
-        with path_lock(self.root), self._lock:
+        with self._transaction():
             self._track_edit(value)
 
     def _track_edit(self, value):
@@ -368,14 +444,18 @@ class FileHistory:
 
     def mark_compacted(self) -> None:
         """Mark existing snapshots as pre-compaction so post-compaction edit/recall indices don't collide."""
-        with self._lock:
-            changed = False
-            for snapshot in self.snapshots:
-                if not snapshot.compacted:
+        with self._transaction():
+            changed = [snapshot for snapshot in self.snapshots if not snapshot.compacted]
+            if not changed:
+                return
+            try:
+                for snapshot in changed:
                     snapshot.compacted = True
-                    changed = True
-            if changed:
                 self.save()
+            except BaseException:
+                for snapshot in changed:
+                    snapshot.compacted = False
+                raise
 
     def snapshot_for_history_index(self, index: int) -> int | None:
         """定位“第 index 条历史消息发出前”的那个检查点，找不到返回 None。
@@ -467,7 +547,7 @@ class FileHistory:
         return changed
 
     def rewind(self, index: int, *, restore_files: bool = True) -> tuple[list[str], list[Message]]:
-        with path_lock(self.root), self._lock, ExitStack() as locks:
+        with self._transaction(rewind=True), ExitStack() as locks:
             self._require_index()
             if restore_files:
                 if self.snapshots[index].skipped:
@@ -476,18 +556,67 @@ class FileHistory:
                     locks.enter_context(file_lock(self._path(name)))
             return self._rewind(index, restore_files=restore_files)
 
+    def _read_backup(self, name: str) -> bytes:
+        if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", name):
+            raise ValueError("检查点备份无效")
+        backup = self.directory / name
+        if not backup.resolve().is_relative_to(self._resolved_dir):
+            raise ValueError("备份路径越界")
+        with win_long_path(backup).open("rb") as source:
+            content = source.read(MAX_EDIT_BYTES + 1)
+        if len(content) > MAX_EDIT_BYTES or hashlib.sha256(content).hexdigest() + ".bak" != name:
+            raise ValueError("检查点文件备份校验失败")
+        return content
+
+    def _restore_backup(self, path: Path, name: str | None) -> None:
+        if name is None:
+            win_long_path(path).unlink(missing_ok=True)
+        else:
+            atomic_write_bytes(path, self._read_backup(name))
+
+    @contextmanager
+    def _restore_files(self, targets):
+        """Stage all preimages before publication and retain them through index commit."""
+        created: set[str] = set()
+        applied = []
+        failed = []
+        try:
+            prepared = []
+            for path, target in targets:
+                before = self._stage_backup(path, created=created)
+                if before != target:
+                    prepared.append((path, before, target))
+            for path, before, target in prepared:
+                self._restore_backup(path, target)
+                applied.append((path, before))
+            yield [str(path.relative_to(self.root)) for path, _ in applied]
+        except BaseException as exc:
+            for path, before in reversed(applied):
+                try:
+                    self._restore_backup(path, before)
+                except Exception:
+                    failed.append(f"{path} ({before or '原文件不存在'})")
+                    logging.getLogger(__name__).exception("无法撤回检查点恢复操作 %s", path)
+            if failed:
+                raise OSError(f"部分文件回滚失败，已保留备份目录 {self.directory}，请核对 " + "、".join(failed)) from exc
+            raise
+        finally:
+            if created and not failed:
+                self._collect_orphan_backups(created)
+
     def _rewind(self, index, *, restore_files):
         snapshot = self.snapshots[index]
         messages = [_message_from_dict(d) for d in snapshot.messages]
         if snapshot.message_count is not None and len(messages) != snapshot.message_count:
             raise ValueError("检查点消息数量不一致，未恢复任何文件")
-        changes = []
-        prepared: list[tuple[Path, bytes | None]] = []
+        targets: dict[Path, str | None] = {}
         if restore_files:
             # Validate every path and backup before making changes.
             from .artifacts import find_foreign_file_owner
             for name, backup_name in snapshot.backups.items():
                 path = self._path(name)
+                if path in targets or secret_file_name(str(path)) is not None:
+                    raise ValueError("检查点包含重复路径或凭据文件，已取消还原")
                 if self.session_id and win_long_path(path).exists():
                     foreign = find_foreign_file_owner(self.root, path, self.session_id)
                     if foreign is not None:
@@ -495,48 +624,32 @@ class FileHistory:
                         raise ValueError(
                             f"文件 {name} 已被其他会话（{owner}）修改或交付，已取消还原以避免覆盖或删除其他会话的成果"
                         )
-                content = None
                 if backup_name is not None:
-                    if not isinstance(backup_name, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", backup_name):
-                        raise ValueError("检查点备份无效")
-                    backup = self.directory / backup_name
-                    if not backup.resolve().is_relative_to(self._resolved_dir):
-                        raise ValueError("备份路径越界")
-                    with win_long_path(backup).open("rb") as source:
-                        content = source.read(MAX_EDIT_BYTES + 1)
-                    if hashlib.sha256(content).hexdigest() + ".bak" != backup_name:
-                        raise ValueError("检查点文件备份校验失败，未恢复任何文件")
-                prepared.append((path, content))
-            for path, content in prepared:
-                io_path = win_long_path(path)
-                if content is None:
-                    if io_path.exists():
-                        io_path.unlink()
-                        changes.append(str(path.relative_to(self.root)))
-                elif not io_path.exists() or io_path.read_bytes() != content:
-                    io_path.parent.mkdir(parents=True, exist_ok=True)
-                    temp = win_long_path(path.with_name(f".codepulse-rewind-{secrets.token_hex(4)}"))
-                    try:
-                        temp.write_bytes(content)
-                        temp.replace(io_path)
-                    finally:
-                        temp.unlink(missing_ok=True)
-                    changes.append(str(path.relative_to(self.root)))
+                    self._read_backup(backup_name)
+                targets[path] = backup_name
         if index < 0:
             index += len(self.snapshots)
         retired = {bak for item in self.snapshots[index + 1:] for bak in item.backups.values() if bak}
         retired.update(bak for bak in self.tracked.values() if bak)
-        self.snapshots = self.snapshots[:index + 1]
-        self.tracked = dict(snapshot.backups)
+        with self._restore_files(targets.items()) as changes:
+            previous = self.snapshots, self.tracked
+            try:
+                self.snapshots = self.snapshots[:index + 1]
+                self.tracked = dict(snapshot.backups)
+                self.save()
+            except BaseException:
+                self.snapshots, self.tracked = previous
+                raise
         self._chain_prefix = ([], [])
-        self.save()
         self.store.collect(s.message_ref for s in self.snapshots)
         self._collect_orphan_backups(retired)
         return changes, messages
 
     def save(self) -> None:
-        with self._lock:
+        with file_lock(self.root), self._lock:
             self._require_index()
+            if self._stamp != self._index_stamp():
+                raise ValueError("检查点索引已更改，拒绝用旧快照覆盖")
             records = []
             for snapshot in self.snapshots:
                 # Migrate legacy inline histories on the next successful save.
@@ -553,3 +666,10 @@ class FileHistory:
             atomic_write(self.directory / "checkpoints.json", json.dumps(
                 {"version": 2, "tracked": self.tracked, "snapshots": records}, ensure_ascii=False))
             self._indexed = True
+            try:
+                self._stamp = self._index_stamp()
+            except OSError:
+                # The atomic replacement is already committed. Force a reload
+                # on the next transaction instead of undoing published files.
+                self._index_error = True
+                logging.getLogger(__name__).warning("检查点已保存，暂时无法读取索引状态", exc_info=True)

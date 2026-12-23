@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
 from functools import lru_cache
 import hashlib
+import os
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +15,7 @@ from typing import Any, Callable
 from ..config import Config, load, user_config_path
 from ..conversation import Conversation
 from ..model_scope import same_path
+from ..mutations import win_long_path
 
 
 # 项目路径的解析结果缓存。侧栏每刷一次会为**每一行**问一次项目名与置顶键，
@@ -56,29 +60,142 @@ class ProjectView:
     telemetry: Any = None
 
 
+def _read_path_entries(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
+    if isinstance(raw, (list, tuple)):
+        return [item for item in raw if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _path_key(project: str | Path) -> str:
+    return os.path.normpath(str(project).strip()).casefold()
+
+
+def _is_definitely_missing_dir(path: Path) -> bool:
+    """Return True only when ``path`` is confirmed gone or no longer a directory.
+
+    Transient OS errors (permission denied, unreachable network share, device not
+    ready) preserve the registered space instead of silently dropping it from config.
+    """
+    try:
+        st = os.stat(win_long_path(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return not stat.S_ISDIR(st.st_mode)
+
+
 class ProjectRegistry:
     def __init__(self, settings: Any, initial: Path, *, general_project: Path | None = None) -> None:
         self.settings = settings
         self.general_project = general_project.resolve() if general_project is not None else None
         self.paths: list[Path] = []
         self.views: dict[Path, ProjectView] = {}
-        removed = settings.value("projects/removed", [])
-        removed = removed if isinstance(removed, (list, tuple)) else [removed] if removed else []
-        self.removed = {item for item in removed if isinstance(item, str) and item.strip()}
-        saved = settings.value("projects/paths", [])
-        if isinstance(saved, str):
-            saved = [saved]
-        for item in saved if isinstance(saved, (list, tuple)) else []:
-            if not isinstance(item, str) or not item.strip():
-                continue
+        self._disk_stamp: tuple[int, int] | None = None
+        self._disk_paths: set[str] | None = None
+        self._disk_removed: set[str] | None = None
+        self._dirty_paths = False
+        removed = _read_path_entries(settings.value("projects/removed", []))
+        self.removed = set(removed)
+        dropped_on_init = False
+        for item in _read_path_entries(settings.value("projects/paths", [])):
             try:
                 path = resolved_path(Path(item).expanduser())
             except (OSError, ValueError, RuntimeError):
+                dropped_on_init = True
                 continue
             if path.is_dir() and path != self.general_project and path not in self.paths and not self.is_removed(path):
                 self.paths.append(path)
+            elif not path.is_dir():
+                dropped_on_init = True
+        self._dirty_paths = dropped_on_init
+        self._last_written_paths = [str(path) for path in self.paths]
+        self._capture_disk_snapshot()
         if not self.is_removed(initial):
             self.add(initial)
+
+    def _settings_ini_path(self) -> Path | None:
+        cls = type(self.settings)
+        ini_format = getattr(getattr(cls, "Format", None), "IniFormat", None)
+        fmt = getattr(self.settings, "format", None)
+        fname = getattr(self.settings, "fileName", None)
+        if ini_format is None or not callable(fmt) or not callable(fname):
+            return None
+        try:
+            if fmt() != ini_format:
+                return None
+            raw_name = fname()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not raw_name or not isinstance(raw_name, str):
+            return None
+        return Path(raw_name)
+
+    def _read_disk_snapshot(self) -> tuple[tuple[int, int], set[str], list[str]] | None:
+        ini_path = self._settings_ini_path()
+        if ini_path is None:
+            return None
+        try:
+            st = ini_path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        if self._disk_stamp == stamp:
+            return None
+        cls = type(self.settings)
+        try:
+            reader = cls(str(ini_path), cls.Format.IniFormat)
+            if callable(getattr(reader, "setFallbacksEnabled", None)):
+                reader.setFallbacksEnabled(False)
+            disk_paths = _read_path_entries(reader.value("projects/paths", []))
+            disk_removed = _read_path_entries(reader.value("projects/removed", []))
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return stamp, {_path_key(item) for item in disk_paths}, disk_removed
+
+    def _capture_disk_snapshot(self) -> None:
+        self._disk_stamp = None
+        snapshot = self._read_disk_snapshot()
+        if snapshot is None:
+            self._disk_paths = None
+            self._disk_removed = None
+            return
+        stamp, disk_paths, disk_removed = snapshot
+        self._disk_stamp = stamp
+        self._disk_paths = disk_paths
+        self._disk_removed = {_path_key(item) for item in disk_removed}
+
+    def _sync_external_removals(self) -> tuple[set[str], set[str]]:
+        """Detect entries deleted from ``projects/paths`` or added to ``projects/removed`` on disk.
+
+        Returns ``(removed_from_disk_keys, newly_blacklisted_keys)``. Only diffs
+        against the previous on-disk snapshot so unsynced in-memory ``add()`` calls
+        in this window are never undone.
+        """
+        snapshot = self._read_disk_snapshot()
+        if snapshot is None:
+            return set(), set()
+        stamp, new_paths, new_removed_raw = snapshot
+        new_removed = {_path_key(item) for item in new_removed_raw}
+        prev_paths = self._disk_paths
+        prev_removed = self._disk_removed
+        self._disk_stamp = stamp
+        self._disk_paths = new_paths
+        self._disk_removed = new_removed
+        if prev_paths is None or prev_removed is None:
+            return set(), set()
+        removed_from_disk = prev_paths - new_paths
+        newly_blacklisted = new_removed - prev_removed
+        if newly_blacklisted:
+            existing_keys = {_path_key(item) for item in self.removed}
+            for item in new_removed_raw:
+                key = _path_key(item)
+                if key in newly_blacklisted and key not in existing_keys:
+                    self.removed.add(item)
+                    existing_keys.add(key)
+        return removed_from_disk, newly_blacklisted
 
     def add(self, project: str | Path) -> None:
         project = resolved_path(project)
@@ -87,10 +204,58 @@ class ProjectRegistry:
             self.settings.setValue("projects/removed", sorted(self.removed))
         if project != self.general_project and project not in self.paths:
             self.paths.append(project)
+            self._dirty_paths = True
 
     def is_removed(self, project: str | Path) -> bool:
         name = str(resolved_path(project)).casefold()
         return any(item.casefold() == name for item in self.removed)
+
+    def prune_missing(
+        self,
+        *,
+        keep: Iterable[str | Path] = (),
+        sync_external: bool = True,
+    ) -> list[Path]:
+        """Remove vanished directories and externally removed spaces from ``self.paths`` in place.
+
+        Confirmed missing directories are dropped from ``self.paths`` without adding
+        them to ``self.removed`` so recreating or restoring the folder works cleanly.
+        Paths in ``keep`` (e.g., spaces with active runs) are never pruned.
+        """
+        protected = {_path_key(item) for item in keep if item}
+        removed_from_disk: set[str] = set()
+        newly_blacklisted: set[str] = set()
+        if sync_external:
+            removed_from_disk, newly_blacklisted = self._sync_external_removals()
+        kept: list[Path] = []
+        pruned: list[Path] = []
+        locally_missing = False
+        for path in self.paths:
+            key = _path_key(path)
+            if key in protected:
+                kept.append(path)
+                continue
+            if key in removed_from_disk or key in newly_blacklisted:
+                pruned.append(path)
+                continue
+            if _is_definitely_missing_dir(path):
+                pruned.append(path)
+                locally_missing = True
+                continue
+            kept.append(path)
+        if not pruned:
+            return []
+        self.paths[:] = kept
+        for path in pruned:
+            self.views.pop(path, None)
+        if locally_missing:
+            self._dirty_paths = True
+        else:
+            # Pure external removal: match the updated baseline without marking
+            # local state dirty so refresh_projects() will not overwrite another
+            # window's concurrent additions to ``projects/paths``.
+            self._last_written_paths = [str(path) for path in self.paths]
+        return pruned
 
     def remove(self, project: str | Path) -> None:
         project = resolved_path(project)
@@ -106,6 +271,7 @@ class ProjectRegistry:
         self.settings.remove(key)
         self.settings.remove("activity/" + key)
         self.settings.remove("recent/" + key)
+        self._dirty_paths = True
         self.persist()
 
     @staticmethod
@@ -144,11 +310,18 @@ class ProjectRegistry:
 
     def persist(self, *, sync: bool = True) -> bool:
         paths = [str(path) for path in self.paths]
-        if self.settings.value("projects/paths", []) == paths:
+        if not self._dirty_paths and paths == self._last_written_paths:
+            return False
+        if _read_path_entries(self.settings.value("projects/paths", [])) == paths:
+            self._dirty_paths = False
+            self._last_written_paths = paths
             return False
         self.settings.setValue("projects/paths", paths)
+        self._dirty_paths = False
+        self._last_written_paths = paths
         if sync:
             self.settings.sync()
+            self._capture_disk_snapshot()
         return True
 
     @staticmethod

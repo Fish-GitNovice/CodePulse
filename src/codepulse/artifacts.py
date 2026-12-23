@@ -17,7 +17,7 @@ import re
 import time
 from typing import Any
 
-from .mutations import atomic_write, atomic_write_bytes, path_lock, win_long_path
+from .mutations import atomic_write, atomic_write_bytes, file_lock, win_long_path
 from .permission.rule import secret_file_name
 from .toolnames import canonical_tool_name
 
@@ -244,7 +244,7 @@ def record_workspace_deliverable(root: Path, path: Path, session_id: str, *, sha
     key, rel_posix = key_pair
     index_path = _deliverables_index_path(root)
     try:
-        with path_lock(index_path):
+        with file_lock(index_path):
             files = _read_deliverables_index(index_path)
             files[key] = {
                 'path': rel_posix,
@@ -273,7 +273,7 @@ def find_foreign_deliverable(root: Path, path: Path, session_id: str) -> dict[st
     key, _rel_posix = key_pair
     index_path = _deliverables_index_path(root)
     try:
-        with path_lock(index_path):
+        with file_lock(index_path):
             entry = _read_deliverables_index(index_path).get(key)
     except OSError:
         return None
@@ -289,7 +289,7 @@ def _purge_session_index(index_path: Path, sid: str) -> int:
     if not win_long_path(index_path).is_file():
         return 0
     try:
-        with path_lock(index_path):
+        with file_lock(index_path):
             files = _read_deliverables_index(index_path)
             removed = 0
             kept: dict[str, dict[str, Any]] = {}
@@ -335,7 +335,7 @@ def record_workspace_file_owner(root: Path, path: Path, session_id: str) -> None
     key, rel_posix = key_pair
     index_path = _file_owners_index_path(root)
     try:
-        with path_lock(index_path):
+        with file_lock(index_path):
             files = _read_deliverables_index(index_path)
             existing = files.get(key)
             if isinstance(existing, dict) and str(existing.get('session_id') or '').strip() == sid:
@@ -371,7 +371,7 @@ def find_foreign_file_owner(root: Path, path: Path, session_id: str) -> dict[str
     if not win_long_path(index_path).is_file():
         return None
     try:
-        with path_lock(index_path):
+        with file_lock(index_path):
             entry = _read_deliverables_index(index_path).get(key)
     except OSError:
         return None
@@ -552,7 +552,7 @@ def snapshot_protected_deliverables(
     deliv_index = _deliverables_index_path(resolved_root)
     if win_long_path(deliv_index).is_file():
         try:
-            with path_lock(deliv_index):
+            with file_lock(deliv_index):
                 entries = _read_deliverables_index(deliv_index)
         except OSError:
             entries = {}
@@ -569,7 +569,7 @@ def snapshot_protected_deliverables(
     owners_index = _file_owners_index_path(resolved_root)
     if win_long_path(owners_index).is_file():
         try:
-            with path_lock(owners_index):
+            with file_lock(owners_index):
                 entries = _read_deliverables_index(owners_index)
         except OSError:
             entries = {}
@@ -627,7 +627,6 @@ def restore_violated_deliverables(guarded: dict[Path, tuple[int, int, str, bytes
     """Verify guarded deliverables after a shell command; restore any modified or deleted file."""
     if not guarded:
         return []
-    from .mutations import file_lock
 
     violated: list[str] = []
     for path, (orig_mtime_ns, orig_size, orig_sha256, orig_bytes) in guarded.items():

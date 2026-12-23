@@ -202,7 +202,12 @@ def test_task_manager_adopt_running_promotes_inline_object_in_place(tmp_path):
     asyncio.run(run())
 
 
-def test_playwright_guard_route_blocks_nested_iframe_and_3xx_ssrf(tmp_path):
+def test_playwright_guard_route_blocks_nested_iframe_and_3xx_ssrf(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from codepulse import public_http
+    monkeypatch.setattr(public_http.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("8.8.8.8", 443))])
+    response = SimpleNamespace(status_code=302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
+    monkeypatch.setattr(public_http, "open_public_stream", lambda *a, **kw: nullcontext(response))
     from codepulse.automation.browser import BrowserWorker
 
     captured = []
@@ -213,6 +218,7 @@ def test_playwright_guard_route_blocks_nested_iframe_and_3xx_ssrf(tmp_path):
         def set_default_navigation_timeout(self, ms): pass
         def on(self, ev, cb): pass
         def route(self, pattern, cb): captured.append((pattern, cb))
+        def route_web_socket(self, pattern, cb): pass
         def close(self): pass
 
     exe = tmp_path / "chrome.exe"
@@ -247,9 +253,8 @@ def test_playwright_guard_route_blocks_nested_iframe_and_3xx_ssrf(tmp_path):
         actions2 = []
 
         class RedirectRoute:
-            request = SimpleNamespace(url="https://example.com/jump", frame=top, headers={}, resource_type="document")
-            def fetch(self, max_redirects=0):
-                return SimpleNamespace(status=302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
+            request = SimpleNamespace(url="https://example.com/jump", frame=top, headers={}, resource_type="document",
+                                      all_headers=dict, method="GET", post_data_buffer=None)
             def fulfill(self, response=None): actions2.append(("fulfill", ""))
             def abort(self, reason=""): actions2.append(("abort", reason))
             def continue_(self): actions2.append(("continue", ""))
@@ -325,6 +330,7 @@ def test_frozen_worker_allowlist_covers_internal_module_spawns():
 
     for mod in (
         "codepulse.desktop.shell.desktop_splash",
+        "codepulse.account.server",
         "codepulse.ui_test",
         "codepulse.media.game_assets",
         "mcp_server_fetch",
@@ -445,3 +451,16 @@ def test_background_config_strips_residual_effort_and_thinking_and_prose_ui_qual
     uq = UIQuality(tmp_path)
     uq.request("写一篇关于前端网页设计的调研报告")
     assert not uq.active
+
+
+def test_frozen_command_python_does_not_execute_desktop(tmp_path, monkeypatch):
+    from codepulse import python_runtime as runtime
+
+    monkeypatch.setattr(runtime.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(runtime.sys, "executable", str(tmp_path / "CodePulse.exe"))
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: None)
+    assert runtime.command_python(tmp_path) is None
+    assert runtime.command_environment(tmp_path, {"PATH": "old"}) == {"PATH": "old"}
+    python = tmp_path / "python.exe"
+    monkeypatch.setattr(runtime.shutil, "which", lambda name: str(python))
+    assert runtime.command_python(tmp_path) == python

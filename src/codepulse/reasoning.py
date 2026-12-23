@@ -180,10 +180,8 @@ def _controls(config):
 
 
 def _canonical_deepseek_slug(model: object) -> str:
-    """剥离网关路径与渠道前缀（如 raccoon/sn-deepseek-v4-1-flash），返回规范化 deepseek-* 名称。"""
-    lower = str(model or "").lower().split("/")[-1]
-    match = re.search(r'(?:^|[-_])(deepseek-(?:v\d|pro|flash|reasoner|r\d)\S*)$', lower)
-    return match.group(1) if match else ""
+    from .llm.validator import canonical_deepseek_slug
+    return canonical_deepseek_slug(model)
 
 
 def _forced_effort_reasoning(config) -> str:
@@ -614,7 +612,7 @@ def with_reasoning_level(config, requested=""):
         return replace(config, params=params)
     effort = dict(options)[level]
     protocol = config.protocol
-    deepseek = config.model.lower().split("/")[-1].startswith("deepseek")
+    deepseek = _is_deepseek(config.model)
     thinking = config.thinking
     if protocol == "openai":
         params["reasoning"] = {**_mapping(extra.pop("reasoning", None)),

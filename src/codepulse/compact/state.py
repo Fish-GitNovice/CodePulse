@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import asyncio
 from pathlib import Path
 import threading
@@ -116,10 +116,29 @@ class SessionRuntime:
     single_result_chars: int = SINGLE_RESULT_CHARS
     message_result_chars: int = MESSAGE_RESULT_CHARS
 
+    preview_only: bool = False
+
+    def projection_preview(self) -> SessionRuntime:
+        """Isolate candidate preparation from the live per-session ledger."""
+        ledger = self.replacements
+        with ledger.lock:
+            snapshot = ReplacementState(
+                seen_ids=ledger.seen_ids.copy(),
+                replacements=ledger.replacements.copy(),
+                replacement_meta=ledger.replacement_meta.copy(),
+                archive_hashes=ledger.archive_hashes.copy(),
+                archive_reads=ledger.archive_reads.copy(),
+                mutations_elided=ledger.mutations_elided,
+            )
+        return replace(self, replacements=snapshot, preview_only=True)
+
     @property
     def tool_results_dir(self) -> Path:
         path = self.session_dir / "tool-results"
-        win_long_path(path).mkdir(parents=True, exist_ok=True)
+        if not self.preview_only:
+            directory = win_long_path(path)
+            if not directory.is_dir():
+                directory.mkdir(parents=True, exist_ok=True)
         return path
 
     @property

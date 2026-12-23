@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .git_safety import inspection_environment
+from .git_safety import git_executable, inspection_environment
 
 PATTERN = ".codepulse/"
 GIT_TIMEOUT = 15.0
@@ -24,7 +24,7 @@ def _run(root: str | Path, *args: str) -> subprocess.CompletedProcess[str] | Non
     env = inspection_environment()
     try:
         return subprocess.run(
-            ["git", "-C", str(root), *args],
+            [git_executable(), "-C", str(root), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

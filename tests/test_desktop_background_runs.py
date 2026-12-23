@@ -61,6 +61,57 @@ def begin(window, agents, prompt):
     return window.session_id, window.session_controller, window.transcript
 
 
+@pytest.mark.parametrize("action", ["submit", "cancel", "switch"])
+def test_contended_archive_keeps_gui_free_and_preserves_submission(window, agents, action):
+    from codepulse.mutations import file_lock
+
+    session_id, controller, _ = begin(window, agents, "first")
+    agents.releases["first"].set()
+    pump(window, lambda: not window.busy)
+    held, unblock = threading.Event(), threading.Event()
+
+    def hold():
+        with file_lock(controller.writer.path):
+            held.set()
+            unblock.wait(5)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    assert held.wait(3)
+    try:
+        window._attached_files["note.txt"] = "kept"
+        assert window._submit("second", "second")
+        assert window.busy and window._pending_prompt is not None
+        assert "second" not in agents.started
+        assert not any(m.content == "second" for m in controller.conversation.history)
+        if action == "cancel":
+            window.stop()
+        elif action == "switch":
+            window.sidebar_navigation.new_chat()
+            window.input.setPlainText("separate draft")
+    finally:
+        unblock.set()
+        worker.join()
+    if action == "cancel":
+        pump(window, lambda: not window.busy)
+        assert "second" not in agents.started
+        assert not any(m.content == "second" for m in controller.conversation.history)
+        assert window.input.toPlainText() == "second"
+        assert window._attached_files["note.txt"] == "kept"
+    else:
+        pump(window, lambda: "second" in agents.started)
+        agents.releases["second"].set()
+        if action == "switch":
+            pump(window, lambda: not window.session_runs.find(window.project, session_id).running)
+            assert window.input.toPlainText() == "separate draft"
+            assert not window.conversation.history
+        else:
+            pump(window, lambda: not window.busy)
+        _, saved = load_session(str(window.project), session_id)
+        messages = [m for m in saved.history if m.content == "second"]
+        assert len(messages) == 1 and "note.txt" in messages[0].attachment_context
+
+
 def test_switch_and_finish_in_background_preserves_page_and_draft(window, agents):
     session_id, controller, page = begin(window, agents, "会话甲")
     window.input.setPlainText("甲的草稿")
@@ -83,6 +134,22 @@ def test_switch_and_finish_in_background_preserves_page_and_draft(window, agents
     assert window.input.toPlainText() == "甲的草稿"
     assert not window.busy
     assert not page.activity().running
+
+
+def test_compaction_and_steering_follow_detached_session(window, agents):
+    first, _, _ = begin(window, agents, "压缩前")
+    window._compacting = True
+    window._steering_segments.add("first")
+    window.sidebar_navigation.new_chat()
+    assert not window._compacting
+    assert window._steering_segments == set()
+    window._steering_segments.add("second")
+    window._open_session_by_id(first)
+    assert window._compacting
+    assert window._steering_segments == {"first"}
+    window._compacting = False
+    agents.releases["压缩前"].set()
+    pump(window, lambda: not window.busy)
 
 
 def test_two_turns_and_stop_are_independent(window, agents):

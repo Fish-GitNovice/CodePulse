@@ -127,7 +127,7 @@ def test_agent_uses_available_window_without_premature_compaction(tmp_path, wind
 
 
 def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
-    """512K 在桌面端弹窗（191.1k / 512.0k）、TurnStateSync 同步与 TUI 状态栏均保持同一口径。"""
+    """512K 在桌面端弹窗（191.1K / 512K）、TurnStateSync 同步与 TUI 状态栏均保持同一口径。"""
     from types import SimpleNamespace
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
@@ -137,8 +137,7 @@ def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
     from codepulse.desktop.shell import desktop_panels
     from codepulse.tui.view import context_meter
 
-    assert desktop_panels._format_compact_tokens(512_000) == '512.0k'
-    assert desktop_panels.tokens_text(512_000) == '512k'
+    assert desktop_panels.tokens_text(512_000) == '512K'
     assert context_meter(191_100, 512_000, compaction_threshold(512_000)).plain == 'ctx 37% (191.1K/512K)'
 
     app = QApplication.instance() or QApplication([])
@@ -158,13 +157,13 @@ def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
         win.conversation.update_usage(191_100)
         win.context_ring.show_popup()
         assert win.context_ring.popup.usage.text() == '已使用 37.3%'
-        assert win.context_ring.popup._fraction.text() == '191.1k / 512.0k'
+        assert win.context_ring.popup._fraction.text() == '191.1K / 512K'
         win.context_ring.hide_popup()
 
         win.conversation.update_usage(476_904)
         win.context_ring.show_popup()
-        assert '已达压缩阈值' in win.context_ring.popup.usage.text()
-        assert win.context_ring.popup._fraction.text() == '476.9k / 512.0k'
+        assert '已达压缩阈值' in win.context_ring.popup._headroom.text()
+        assert win.context_ring.popup._fraction.text() == '476.9K / 512K'
         win.context_ring.hide_popup()
 
         # Worker 线程先写入 context_window 后发出 TurnStateSync 时，GUI 线程仍会刷新圆环。
@@ -186,3 +185,16 @@ def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
         win.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+@pytest.mark.parametrize(("tokens", "label"), [
+    (999, "999"), (1_000, "1K"), (65_536, "65.5K"), (128_000, "128K"), (131_072, "131.1K"),
+    (512_000, "512K"), (999_999, "1M"), (1_000_000, "1M"), (1_048_576, "1.049M"),
+])
+def test_token_labels_are_consistent_across_settings_picker_and_meter(tokens, label):
+    from codepulse.desktop.settings.desktop_provider_editor import preset_label
+    from codepulse.desktop.shell.desktop_panels import tokens_text
+    from codepulse.tui.view import context_meter
+
+    assert preset_label(tokens) == tokens_text(tokens) == label
+    assert context_meter(1, tokens).plain.endswith(f"/{label})")

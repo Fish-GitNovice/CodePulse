@@ -352,8 +352,25 @@ def test_delete_and_cleanup_drop_cache_entries(tmp_path):
     stale = time.time() - 40 * 86400
     os.utime(old_archive, (stale, stale))
 
+    assert sessions_module.clean_expired_sessions(tmp_path) == []
+    assert sessions_module.clean_expired_sessions(tmp_path, max_age_days=30, preview=True) == [old_id]
+    assert old_archive.exists()
+    checkpoint = old_archive.with_name("checkpoints.json")
+    checkpoint.write_text("[]")
+    assert sessions_module.clean_expired_sessions(tmp_path, max_age_days=30) == []
+    checkpoint.unlink()
     removed = sessions_module.clean_expired_sessions(tmp_path, max_age_days=30)
     assert old_id in removed and not old_entry.exists()
+    legacy = old_archive.parent.with_suffix(".json")
+    legacy.write_text("{}")
+    assert not sessions_module.restore_expired_session(tmp_path, old_id)
+    legacy.unlink()
+    assert sessions_module.restore_expired_session(tmp_path, old_id)
+    assert old_archive.exists()
+    assert sessions_module.clean_expired_sessions(tmp_path, max_age_days=30) == []
+    old_archive.with_name(".last-opened").unlink()
+    legacy.write_text("{}")
+    assert sessions_module.clean_expired_sessions(tmp_path, max_age_days=30) == []
     assert fresh_entry.is_dir()
 
     assert delete_session(str(tmp_path), "fresh") is True

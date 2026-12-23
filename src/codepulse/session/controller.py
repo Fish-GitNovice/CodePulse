@@ -45,9 +45,11 @@ class SessionController:
         self.persistence_error: Exception | None = None
         self._file_history_lock = threading.Lock()
         self._writer_lock = threading.RLock()
+        self._discarded = False
         self._journals: dict[str, ExecutionJournal] = {}
         self._file_history: FileHistory | None = None
         self.auto_checkpoints_enabled: bool = True
+        self.checkpoint_error: str | None = None
         self.permission_grants: set[tuple[str, str]] = set()
         self.mcp_session_grants: set[Any] = set()
         self._pending_checkpoints: list[tuple[list[Message], str]] = []
@@ -69,6 +71,10 @@ class SessionController:
         conversation.on_append = self.append
         conversation.on_replace = self.replace
         conversation.on_patch = self.patch
+
+    @property
+    def discarded(self) -> bool:
+        return self._discarded
 
     @property
     def identity(self) -> SessionIdentity:
@@ -102,6 +108,8 @@ class SessionController:
         if self.running:
             raise RuntimeError("不能在回复生成期间切换项目或会话")
         self.close()
+        with self._writer_lock:
+            self._discarded = False
         with self._file_history_lock:
             self.project = Path(project).resolve()
             self.session_id = session_id
@@ -113,6 +121,7 @@ class SessionController:
             self._turn_prepared = False
             self._synced_with_archive = bool(synced)
             self._pending_checkpoints = []
+            self.checkpoint_error = None
             self.runtime = SessionRuntime(self.project, session_id or sessions.new_session_id())
             self.runtime.active_skills = active_skills
             self.runtime.hook_engine = hook_engine
@@ -154,9 +163,14 @@ class SessionController:
             return self.writer
 
     def append(self, message: Message) -> None:
+        if self._discarded:
+            return
         try:
-            writer = self.ensure_writer()
-            writer.append(message)
+            with self._writer_lock:
+                if self._discarded:
+                    return
+                writer = self.ensure_writer()
+                writer.append(message)
             if (
                 not writer.had_records
                 and self.session_id
@@ -181,6 +195,8 @@ class SessionController:
 
     def create_empty(self) -> str:
         """Materialize an explicit new chat using this binding's unique identity."""
+        if self._discarded:
+            raise RuntimeError("会话已删除")
         if self.running or self.conversation.history:
             raise RuntimeError("只能为未开始的新任务创建空会话")
         if self.session_id is None:
@@ -197,27 +213,42 @@ class SessionController:
         return self.session_id
 
     def patch(self, update: tuple[int, int, str, dict[str, Any]]) -> None:
+        if self._discarded:
+            return
         try:
-            self.ensure_writer().patch(update)
+            with self._writer_lock:
+                if self._discarded:
+                    return
+                self.ensure_writer().patch(update)
         except Exception as exc:
             self.persistence_error = exc
             raise
 
     def replace(self, messages: list[Message]) -> None:
+        if self._discarded:
+            return
         try:
-            self.ensure_writer().replace_all(messages)
+            with self._writer_lock:
+                if self._discarded:
+                    return
+                self.ensure_writer().replace_all(messages)
         except Exception as exc:
             self.persistence_error = exc
             raise
 
     def save(self, *, model: str = "", provider: str = "", title: str | None = None) -> None:
-        if not self.conversation.history and self.session_id is None:
+        if self._discarded or (not self.conversation.history and self.session_id is None):
             return
-        writer = self.ensure_writer(model=model, provider=provider)
-        if self.persistence_error is not None or title is not None:
-            writer.snapshot(self.conversation.messages(), title or sessions.title_from_messages(self.conversation.messages()))
-            self.persistence_error = None
-        writer.flush()
+        with self._writer_lock:
+            if self._discarded:
+                return
+            writer = self.ensure_writer(model=model, provider=provider)
+            if self.persistence_error is not None or title is not None:
+                writer.snapshot(self.conversation.messages(), title or sessions.title_from_messages(self.conversation.messages()))
+                self.persistence_error = None
+            writer.flush()
+        if not self._discarded and self.conversation._anchor_input_tokens is not None:
+            self.save_stats()
 
     def save_usage(self, usage: Any) -> None:
         """记下本会话累计用量；失败不升级为持久化错误。
@@ -226,6 +257,8 @@ class SessionController:
         （那会在建档/重载档案上白花一次 IO）。写失败也只是少一行读数，不该让
         一次对话在「无法保存会话」的报错里结束。
         """
+        if self._discarded:
+            return
         writer = self.writer
         if writer is None or self.session_id is None:
             return
@@ -240,6 +273,8 @@ class SessionController:
         压缩发生在轮次中间，那时 writer 通常已经存在。真没有 writer 时，
         桌面端的 `_persist_usage` 会先把会话存一次再调回来。
         """
+        if self._discarded:
+            return
         writer = self.writer
         if writer is None or self.session_id is None:
             return
@@ -256,11 +291,14 @@ class SessionController:
         last_input: int | None = None,
     ) -> None:
         """合并落盘用量、单步非缓存输入与压缩次数，避免同一时刻写两次 usage.json。"""
+        if self._discarded:
+            return
         writer = self.writer
         if writer is None or self.session_id is None:
             return
         try:
-            writer.save_stats(usage=usage, compactions=compactions, last_input=last_input)
+            writer.save_stats(usage=usage, compactions=compactions, last_input=last_input,
+                              conversation=self.conversation)
         except Exception:
             logging.getLogger(__name__).debug("会话统计写入失败", exc_info=True)
 
@@ -283,11 +321,12 @@ class SessionController:
         self.conversation.add_user(text, images=images, attachment_context=attachment_context)
 
     def _make_checkpoint(self, messages: list[Message], label: str) -> None:
-        if not getattr(self, "auto_checkpoints_enabled", True):
+        if self._discarded or not getattr(self, "auto_checkpoints_enabled", True):
             return
         try:
             self.file_history.make_snapshot(messages, label)
         except (OSError, ValueError):
+            self.checkpoint_error = "本轮检查点保存失败，无法保证回滚。请检查磁盘空间及目录写入权限。"
             logging.getLogger(__name__).warning("无法保存检查点", exc_info=True)
 
     async def flush_checkpoints(self) -> None:
@@ -308,10 +347,12 @@ class SessionController:
         if cancelled:
             raise asyncio.CancelledError()
 
-    async def checkpoint(self, label: str) -> None:
+    async def checkpoint(self, label: str) -> str | None:
         """Capture command-driven work before a Skill can change project files."""
         self._pending_checkpoints.append((self.conversation.messages(), label))
         await self.flush_checkpoints()
+        warning, self.checkpoint_error = self.checkpoint_error, None
+        return warning
 
     async def run(self, agent: Any, *, mode: Any = None, service: Any = None) -> AsyncIterator[Any]:
         """Both clients consume this stream; persistence is always finalized."""
@@ -322,14 +363,23 @@ class SessionController:
         self._turn_prepared = False
         self.running = True
         events = None
+        warning = None
+        previous_reply = None
         try:
             await self.flush_checkpoints()
+            if self.checkpoint_error:
+                from ..agent import Event
+                warning, self.checkpoint_error = self.checkpoint_error, None
+                previous_reply = next((m for m in reversed(self.conversation.history) if m.role == "assistant"), None)
+                yield Event(notice=warning, notice_kind="checkpoint")
             provider = getattr(agent, "provider", None)
-            await asyncio.to_thread(
-                self.ensure_writer,
-                model=getattr(provider, "model", ""),
-                provider=getattr(provider, "name", ""),
-            )
+            if not self._discarded:
+                existing_model = str(getattr(self.writer, "model", "") or "")
+                await asyncio.to_thread(
+                    self.ensure_writer,
+                    model="" if existing_model else getattr(provider, "model", ""),
+                    provider="" if existing_model else getattr(provider, "name", ""),
+                )
             if service is None:
                 from ..agent.headless_runtime import CoreSessionService
 
@@ -346,7 +396,25 @@ class SessionController:
                 provider = getattr(agent, "provider", None)
                 model_name = getattr(provider, "model", "")
                 provider_name = getattr(provider, "name", "")
-                save_work = asyncio.create_task(asyncio.to_thread(self.save, model=model_name, provider=provider_name))
+                def finalize_save() -> None:
+                    # Use the existing shielded save so cancellation cannot
+                    # interrupt the history update or leave the session busy.
+                    if self._discarded:
+                        return
+                    try:
+                        if warning:
+                            self._record_checkpoint_warning(previous_reply, warning)
+                    finally:
+                        # 运行中用户可能已经为下一轮切换了模型并写入 writer；
+                        # 回合收尾只在 writer 尚未记录模型时才用本轮实际模型补齐，
+                        # 绝不把用户的新选择覆盖回旧模型。
+                        existing_model = str(getattr(self.writer, "model", "") or "")
+                        if existing_model:
+                            self.save()
+                        else:
+                            self.save(model=model_name, provider=provider_name)
+
+                save_work = asyncio.create_task(asyncio.to_thread(finalize_save))
                 cancelled = False
                 try:
                     while not save_work.done():
@@ -359,6 +427,17 @@ class SessionController:
                     self.running = False
                 if cancelled:
                     raise asyncio.CancelledError()
+
+    def _record_checkpoint_warning(self, previous_reply: Message | None, warning: str) -> None:
+        # Compaction can shorten the history while this turn is running.
+        for index in range(len(self.conversation.history) - 1, -1, -1):
+            message = self.conversation.history[index]
+            if message is previous_reply or (message.role == "user" and not message.tool_results):
+                break
+            if message.role == "assistant":
+                report = {**message.completion_report, "checkpoint_error": warning}
+                self.conversation.patch_message(index, completion_report=report)
+                break
 
     def prepare_turn(self) -> None:
         if self.running:
@@ -407,6 +486,30 @@ class SessionController:
             self._journals[journal_root] = journal
         agent.execution_journal = journal
         return agent
+
+    def release_finished(self) -> None:
+        """Keep the inbox identity without owning a finished session's working set."""
+        if self.running:
+            raise RuntimeError("不能在回复生成期间释放会话")
+        self.close()
+        # A child may still own a journal. Its finalizer closes the connections
+        # when the last borrower releases it, including active transactions.
+        self._journals.clear()
+        self.file_history = None
+        self._pending_checkpoints.clear()
+        self.conversation = Conversation()
+        self.runtime = SessionRuntime(self.project, self.runtime.session_id)
+
+    def discard(self) -> None:
+        """Permanently stop persistence for a deleted session and release file handles."""
+        with self._writer_lock:
+            self._discarded = True
+            if self.writer is not None:
+                self.writer.close()
+                self.writer = None
+        with self._file_history_lock:
+            self._pending_checkpoints.clear()
+            self._file_history = None
 
     def close(self, *, close_journals: bool = False) -> None:
         with self._writer_lock:

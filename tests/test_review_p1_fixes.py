@@ -152,12 +152,8 @@ def test_compact_aborts_when_summary_is_larger_than_what_it_replaces(tmp_path, m
     assert not archives.exists()
 
 
-def test_compact_guard_is_bypassed_on_the_emergency_path(tmp_path, monkeypatch):
-    """紧急压缩时请求本来就放不下：不缩小也比直接失败好，且 Agent 会复核预算。
-
-    收缩守卫（after >= before）只对 manual / auto 生效；样本带可总结的旧
-    前缀（start > 0），摘要即使虚胖，emergency 也必须照样替换。
-    """
+def test_emergency_compaction_preserves_history_when_summary_grows(tmp_path, monkeypatch):
+    """紧急压缩也要在提交前确认确实缩小了上下文，失败后仍能重试。"""
     runtime = new_session_runtime(tmp_path)
     manager = ContextManager(_UnreachableProvider(), runtime)
     conv = Conversation([Message("user", f"旧输入 {i}：" + "u" * 14000) if i % 2 == 0
@@ -172,7 +168,17 @@ def test_compact_guard_is_bypassed_on_the_emergency_path(tmp_path, monkeypatch):
 
     changed = asyncio.run(manager.acompact(conv, [], reason="emergency"))
 
-    assert changed is True
+    assert changed is False
+    assert conv.history == before and conv.compactions == 0
+    assert "不小于原上下文" in manager.last_error
+    assert not (runtime.session_dir / "compactions").exists()
+
+    async def short_summary(messages):
+        return "旧输入的简短摘要。"
+
+    monkeypatch.setattr(manager, "request_summary", short_summary)
+    assert asyncio.run(manager.acompact(conv, [], reason="emergency"))
+    assert conv.compactions == 1
     assert conv.history[0].content.startswith("<context-summary>")
     assert conv.history[-1].content == "latest request"
 

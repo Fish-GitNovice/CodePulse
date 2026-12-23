@@ -6,13 +6,16 @@ recovery, not a claim that arbitrary external services support exactly-once.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from uuid import uuid4
 import weakref
 
@@ -36,7 +39,7 @@ def mutation_uncertain(result, read_only=False):
             'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
             'file_exists', 'shell_unavailable', 'shell_start_error', 'process_protected', 'video_generation_not_configured',
             'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required',
-            'automation_precondition', 'local_state_changed', 'user_steering_pending',
+            'automation_precondition', 'local_state_changed', 'user_steering_pending', 'already_executed',
             'git_unavailable', 'not_a_repository', 'git_nothing_staged', 'git_conflict',
             'git_dirty_worktree', 'git_remote_missing'}
     return result.is_error and not read_only and result.code not in safe
@@ -50,16 +53,42 @@ def result_status(result, read_only=False):
             'failed' if result.is_error else 'completed')
 
 
+@dataclass(eq=False)
+class _StepWrite:
+    write: Callable[[sqlite3.Connection], None]
+    small: bool = False
+    started: bool = False
+    done: bool = False
+    error: BaseException | None = None
+
+
 class ExecutionJournal:
+    # MessageStore already gives unreachable blobs a 24-hour grace period.
+    # Share the sweep clock across all sessions using this database.
+    _SWEEP_INTERVAL = 3600
+    _KEEP_COMPLETED = 100
+
     def __init__(self, project, directory=None):
         self.project = str(Path(project).resolve())
         self.path = Path(directory or Path(project) / '.codepulse') / 'executions.sqlite3'
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        from filelock import FileLock
         from .checkpoint_store import MessageStore
+        from .mutations import path_lock
+        lock_path = self.path.parent / 'journal.gc.lock'
+        self._local_gc_lock = path_lock(lock_path)
+        # Concurrent tools compete for SQLite's single writer. Wake the next
+        # local statement at commit instead of relying on busy-handler polling.
+        self._step_lock = path_lock(self.path)
+        self._step_ready = threading.Condition()
+        self._pending_steps: list[_StepWrite] = []
+        self._process_gc_lock = FileLock(str(lock_path))
         self.messages = MessageStore(self.path.parent / 'execution-history')
         self._messages_lock = threading.Lock()
         self._prefixes = {}
         self._last_prefix = ([], [])
+        self._message_generation = 0
+        self._collection = None
         self._processed_steering: set[str] = set()
         self._local = threading.local()
         self._connections: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = []
@@ -76,6 +105,7 @@ class ExecutionJournal:
             self._active,
             self._closing,
         )
+        new_store = not self.path.exists() and not self.messages.directory.exists()
         with self.connect() as db:
             db.executescript('''
                 PRAGMA journal_mode=WAL;
@@ -96,8 +126,19 @@ class ExecutionJournal:
                     content TEXT NOT NULL, status TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS steering_input_run ON steering_inputs(run_id);
+                CREATE TABLE IF NOT EXISTS journal_maintenance (
+                    name TEXT PRIMARY KEY, completed_at REAL NOT NULL, generation INTEGER NOT NULL
+                );
             ''')
             db.execute('BEGIN IMMEDIATE')
+            if 'generation' not in {column['name'] for column in db.execute('PRAGMA table_info(journal_maintenance)')}:
+                db.execute('ALTER TABLE journal_maintenance ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
+            # A newly created store cannot yet have any day-old orphans.
+            db.execute(
+                "INSERT OR IGNORE INTO journal_maintenance (name, completed_at, generation) "
+                "VALUES ('messages', ?, 0)",
+                (time.time() if new_store else 0.,),
+            )
             if 'arguments' not in {column['name'] for column in db.execute('PRAGMA table_info(steps)')}:
                 db.execute("ALTER TABLE steps ADD COLUMN arguments TEXT NOT NULL DEFAULT '{}'")
             if 'payload' not in {column['name'] for column in db.execute('PRAGMA table_info(steering_inputs)')}:
@@ -128,7 +169,6 @@ class ExecutionJournal:
                 pass
 
     def close(self) -> None:
-        self._local = threading.local()
         self._close_connections(
             self._connections,
             self._conn_lock,
@@ -137,214 +177,297 @@ class ExecutionJournal:
             self._closing,
         )
 
-    def _acquire_and_activate(self, timeout: float, local: threading.local) -> sqlite3.Connection:
+    def _borrow_db(self, timeout: float) -> sqlite3.Connection:
+        # asyncio.to_thread may switch workers on every tool boundary. Keep
+        # using the most recently committed WAL connection when it is idle.
+        # A simultaneous borrower never waits for or shares an active handle.
+        with self._conn_lock:
+            db = next((conn for _, conn in reversed(self._connections)
+                       if conn not in self._active), None)
+            if db is not None:
+                self._active[db] = 1
+        if db is not None:
+            try:
+                db.execute(f"PRAGMA busy_timeout = {max(0, int(float(timeout) * 1000))}")
+                return db
+            except sqlite3.ProgrammingError:
+                # A caller may have explicitly closed the borrowed connection.
+                self._release_db(db, discard=True)
+            except BaseException:
+                self._release_db(db, discard=True)
+                raise
+
         db = sqlite3.connect(self.path, timeout=timeout, check_same_thread=False)
         db.row_factory = sqlite3.Row
-        local.db = db
-        dead_conns: list[sqlite3.Connection] = []
-        current_ref = weakref.ref(threading.current_thread())
         with self._conn_lock:
-            alive = []
-            for tref, old_db in self._connections:
-                thread = tref()
-                if thread is None or not thread.is_alive():
-                    self._live_dbs.discard(old_db)
-                    if self._active.get(old_db, 0) > 0:
-                        self._closing.add(old_db)
-                    else:
-                        dead_conns.append(old_db)
-                else:
-                    alive.append((tref, old_db))
-            alive.append((current_ref, db))
-            self._connections[:] = alive
+            self._connections.append((weakref.ref(threading.current_thread()), db))
             self._live_dbs.add(db)
-            self._active[db] = self._active.get(db, 0) + 1
-        for old_db in dead_conns:
-            try:
-                old_db.close()
-            except sqlite3.Error:
-                pass
+            self._active[db] = 1
         return db
 
-    def _release_db(self, db: sqlite3.Connection, local: threading.local) -> None:
-        should_close = False
+    def _release_db(self, db: sqlite3.Connection, *, discard: bool = False) -> None:
+        to_close = []
         with self._conn_lock:
-            rem = self._active.get(db, 1) - 1
-            if rem <= 0:
-                self._active.pop(db, None)
-                if db in self._closing:
-                    self._closing.discard(db)
-                    self._live_dbs.discard(db)
-                    should_close = True
+            self._active.pop(db, None)
+            # Retire idle handles left by workers that have since exited.
+            retained = []
+            for ref, other in self._connections:
+                if other is db:
+                    continue
+                owner = ref()
+                if other not in self._active and (owner is None or not owner.is_alive()):
+                    self._live_dbs.discard(other)
+                    to_close.append(other)
+                else:
+                    retained.append((ref, other))
+            if discard or db in self._closing:
+                self._closing.discard(db)
+                self._live_dbs.discard(db)
+                to_close.append(db)
             else:
-                self._active[db] = rem
-        if should_close:
-            if getattr(local, 'db', None) is db:
-                local.db = None
+                retained.append((weakref.ref(threading.current_thread()), db))
+            self._connections[:] = retained
+        for conn in to_close:
             try:
-                db.close()
+                conn.close()
             except sqlite3.Error:
                 pass
 
     @contextmanager
     def connect(self, *, timeout=10):
         local = self._local
-        depth = getattr(local, 'depth', 0)
         db = getattr(local, 'db', None)
         if db is not None:
-            with self._conn_lock:
-                if db in self._live_dbs:
-                    self._active[db] = self._active.get(db, 0) + 1
-                else:
-                    db = None
-                    local.db = None
-        if db is None:
-            try:
-                db = self._acquire_and_activate(timeout, local)
-            except sqlite3.ProgrammingError:
-                local.db = None
-                db = self._acquire_and_activate(timeout, local)
-        else:
-            try:
-                db.execute(f"PRAGMA busy_timeout = {max(0, int(float(timeout) * 1000))}")
-            except sqlite3.ProgrammingError:
-                self._release_db(db, local)
-                local.db = None
-                db = self._acquire_and_activate(timeout, local)
-        local.depth = depth + 1
+            # Nested operations participate in the caller's transaction.
+            yield db
+            return
+        db = self._borrow_db(timeout)
+        local.db = db
+        discard = False
         try:
-            if depth == 0:
-                with db:
-                    yield db
-            else:
+            with db:
                 yield db
-        except sqlite3.ProgrammingError:
-            local.db = None
+        except sqlite3.Error:
+            discard = True
             raise
         finally:
-            local.depth = depth
-            self._release_db(db, local)
+            local.db = None
+            self._release_db(db, discard=discard)
 
+    @contextmanager
     def _gc_lock(self):
-        from filelock import FileLock
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        return FileLock(str(self.path.parent / 'journal.gc.lock'), thread_local=False)
+        directory = self.path.parent
+        if not directory.is_dir():
+            directory.mkdir(parents=True, exist_ok=True)
+        # Local sessions can wake on release instead of polling the OS lock.
+        # Reuse the lock object, acquiring and releasing the OS lock each time.
+        with self._local_gc_lock, self._process_gc_lock:
+            yield
 
     def begin(self, messages, policy, run_id=None):
         run_id = run_id or uuid4().hex
         with self._gc_lock():
             with self.connect() as db:
                 db.execute('INSERT INTO executions VALUES (?,?,?,?,?,?,?)',
-                           (run_id, self.project, 'running', self._messages(run_id, messages), encoded(policy), '{}', stamp()))
+                           (run_id, self.project, 'running', self._messages(db, run_id, messages), encoded(policy), '{}', stamp()))
                 if policy.get('resumed_from'):
                     db.execute("UPDATE executions SET status='continued',report=?,updated=? WHERE id=? AND project=?",
                                (encoded({'resumed_by': run_id}), stamp(), policy['resumed_from'], self.project))
         return run_id
 
-    def _messages(self, run_id, messages):
+    def _sync_generation(self, db):
+        # Another journal may have swept a completed conversation. Its hashes
+        # must not be treated as evidence of files on disk.
+        generation = db.execute("SELECT generation FROM journal_maintenance WHERE name='messages'").fetchone()[0]
+        if generation != self._message_generation:
+            self.messages.known.clear()
+            self._prefixes.clear()
+            self._last_prefix = ([], [])
+            self._collection = None
+            self._message_generation = generation
+
+    def _messages(self, db, run_id, messages):
         from .sessions import _message_to_dict
         with self._messages_lock:
+            self._sync_generation(db)
             previous, tails = self._prefixes.get(run_id, self._last_prefix)
             common = 0
             # Conversation messages are immutable after append; recheck the final
             # shared entry in case a caller amended the most recent message.
-            while common < min(len(previous), len(messages)) - 1 and previous[common] is messages[common]:
+            shared_limit = min(len(previous), len(messages)) - 1
+            while common < shared_limit and previous[common] is messages[common]:
                 common += 1
             while common > 0 and tails[common - 1] not in self.messages.known:
                 common -= 1
             tails = tails[:common]
             parent = tails[-1] if tails else None
-            for message in messages[common:]:
-                parent = self.messages._put({'parent': parent, 'message': self.messages._put(_message_to_dict(message))})
-                tails.append(parent)
+            with self.messages.checked_dir():
+                for message in messages[common:]:
+                    parent = self.messages.put_journal_node(parent, _message_to_dict(message))
+                    tails.append(parent)
             snapshot = (list(messages), tails)
             self._prefixes[run_id] = snapshot
             self._last_prefix = snapshot
             return encoded({'tail': parent})
 
-    def prune_completed(self, *, keep: int = 100) -> int:
+    def prune_completed(self, *, keep: int = _KEEP_COMPLETED, automatic: bool = False) -> int:
         """Retain active/resumable runs plus recent finished executions, then GC orphan message blobs."""
         from filelock import FileLock, Timeout
 
         keep = max(1, int(keep))
         lock = FileLock(str(self.path.parent / 'journal.gc.lock'), thread_local=False)
-        try:
-            lock.acquire(timeout=0)
-        except Timeout:
+        if not self._local_gc_lock.acquire(blocking=False):
             return 0
         try:
+            try:
+                lock.acquire(timeout=0)
+            except Timeout:
+                return 0
             with self._messages_lock:
                 with self.connect() as db:
-                    candidates = [
-                        row['id'] for row in db.execute(
-                            "SELECT id FROM executions WHERE project=? AND status NOT IN ('running','interrupted') "
-                            "ORDER BY updated DESC, rowid DESC LIMIT -1 OFFSET ?",
-                            (self.project, keep),
-                        ).fetchall()
-                    ]
-                    if not candidates:
-                        return 0
-                    cand_set = set(candidates)
-                    survivors = db.execute(
-                        'SELECT id,policy FROM executions WHERE project=?', (self.project,),
-                    ).fetchall()
-                    protected: set[str] = set()
-                    for row in survivors:
-                        if row['id'] not in cand_set:
-                            try:
-                                parent = json.loads(row['policy']).get('resumed_from')
-                            except (TypeError, ValueError, AttributeError):
-                                parent = None
-                            if isinstance(parent, str) and parent:
-                                protected.add(parent)
-                    stale = [rid for rid in candidates if rid not in protected]
-                    if not stale:
-                        return 0
-                    marks = ','.join('?' for _ in stale)
-                    db.execute(f'DELETE FROM steps WHERE run_id IN ({marks})', stale)
-                    db.execute(f'DELETE FROM steering_inputs WHERE run_id IN ({marks})', stale)
-                    db.execute(f'DELETE FROM executions WHERE project=? AND id IN ({marks})', [self.project, *stale])
-                    rows = db.execute('SELECT messages FROM executions').fetchall()
-                tails: list[str] = []
-                for row in rows:
-                    try:
-                        saved = json.loads(row['messages'])
-                    except (TypeError, ValueError):
-                        continue
-                    if isinstance(saved, dict) and isinstance(saved.get('tail'), str) and saved['tail']:
-                        tails.append(saved['tail'])
-                self.messages.collect(tails)
-                known = self.messages.known
-                for rid in list(self._prefixes):
-                    _, cached_tails = self._prefixes[rid]
-                    if cached_tails and cached_tails[-1] not in known:
-                        self._prefixes.pop(rid, None)
-                if self._last_prefix[1] and self._last_prefix[1][-1] not in known:
-                    self._last_prefix = ([], [])
-            return len(stale)
+                    count, rows = self._prune_rows(db, keep, automatic=automatic)
+                if rows is not None:
+                    self._sweep_messages(rows, automatic=automatic)
+                return count
         finally:
-            lock.release()
+            try:
+                lock.release()
+            finally:
+                self._local_gc_lock.release()
+
+    def _prune_rows(self, db, keep, *, automatic):
+        """Select retained roots under the writer locks. Never unlink before commit."""
+        candidates = [
+            row['id'] for row in db.execute(
+                "SELECT id FROM executions WHERE project=? AND status NOT IN ('running','interrupted') "
+                "ORDER BY updated DESC, rowid DESC LIMIT -1 OFFSET ?",
+                (self.project, keep),
+            ).fetchall()
+        ]
+        if not candidates:
+            return 0, None
+        cand_set = set(candidates)
+        survivors = db.execute(
+            'SELECT id,policy FROM executions WHERE project=?', (self.project,),
+        ).fetchall()
+        protected: set[str] = set()
+        policies = {row['policy'] for row in survivors if row['id'] not in cand_set}
+        for policy in policies:
+            try:
+                parent = json.loads(policy).get('resumed_from')
+            except (TypeError, ValueError, AttributeError):
+                parent = None
+            if isinstance(parent, str) and parent:
+                protected.add(parent)
+        stale = [rid for rid in candidates if rid not in protected]
+        if not stale:
+            return 0, None
+        marks = ','.join('?' for _ in stale)
+        db.execute(f'DELETE FROM steps WHERE run_id IN ({marks})', stale)
+        db.execute(f'DELETE FROM steering_inputs WHERE run_id IN ({marks})', stale)
+        db.execute(f'DELETE FROM executions WHERE project=? AND id IN ({marks})', [self.project, *stale])
+        if automatic:
+            last = db.execute(
+                "SELECT completed_at FROM journal_maintenance WHERE name='messages'"
+            ).fetchone()
+            if last and 0 <= time.time() - last[0] < self._SWEEP_INTERVAL:
+                return len(stale), None
+        self._sync_generation(db)
+        rows = db.execute('SELECT DISTINCT messages FROM executions').fetchall()
+        return len(stale), rows
+
+    def _sweep_messages(self, rows, *, automatic):
+        from .checkpoint_store import CollectionProgress
+
+        # Always re-read the full set of roots while holding BOTH writer locks.
+        # Manual maintenance ignores pending work and checks everything afresh.
+        progress = self._collection if automatic else None
+        self._collection = None
+        if automatic and progress is None:
+            progress = CollectionProgress()
+        tails = []
+        for row in rows:
+            try:
+                saved = json.loads(row['messages'])
+            except (TypeError, ValueError):
+                return
+            if isinstance(saved, list):  # Legacy inline messages have no blobs.
+                continue
+            if not isinstance(saved, dict) or 'tail' not in saved:
+                return
+            tail = saved['tail']
+            if tail is not None:
+                if not isinstance(tail, str) or not tail:
+                    return
+                tails.append(tail)
+
+        def publish():
+            with self.connect() as db:
+                db.execute("UPDATE journal_maintenance SET generation=generation+1, completed_at=0 "
+                           "WHERE name='messages'")
+            # Even a young cached tail may refer to an expired parent. Keep
+            # prefixes only when their whole chain was marked in this pass.
+            live = set(tails)
+            for rid, (_, cached) in list(self._prefixes.items()):
+                if cached and cached[-1] not in live:
+                    self._prefixes.pop(rid)
+            if self._last_prefix[1] and self._last_prefix[1][-1] not in live:
+                self._last_prefix = ([], [])
+            self._message_generation += 1
+
+        done = self.messages.collect(tails, progress=progress, before_delete=publish)
+        if done is None:
+            self._collection = progress
+        elif done:
+            with self.connect() as db:
+                db.execute("UPDATE journal_maintenance SET completed_at=? WHERE name='messages'", (time.time(),))
 
     def checkpoint(self, run_id, messages, *, status='running', report=None):
         newly_processed: list[str] = []
+        sweep_rows = None
+        prune_error = None
+        nested = getattr(self._local, 'db', None) is not None
         with self._gc_lock():
             with self.connect() as db:
                 db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=? WHERE id=? AND project=?',
-                           (self._messages(run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
+                           (self._messages(db, run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
                 for message in messages:
                     sid = message.steering_id
                     if sid and message.turn_status != 'steering_pending' and sid not in self._processed_steering:
                         db.execute("UPDATE steering_inputs SET status='processed' WHERE id=? AND status='pending'",
                                    (sid,))
                         newly_processed.append(sid)
-        if newly_processed:
-            with self._messages_lock:
-                self._processed_steering.update(newly_processed)
-        if status != 'running':
-            with self._messages_lock:
-                self._prefixes.pop(run_id, None)
-            self.prune_completed()
+                if status != 'running' and not nested and db.execute(
+                        "SELECT 1 FROM executions WHERE project=? AND status NOT IN ('running','interrupted') "
+                        "LIMIT 1 OFFSET ?", (self.project, self._KEEP_COMPLETED),
+                ).fetchone() is not None:
+                    # Keep the frequent retention DELETEs in the final checkpoint
+                    # commit. An optional collection failure must not undo that
+                    # checkpoint or publish an uncommitted set of roots.
+                    db.execute('SAVEPOINT journal_retention')
+                    try:
+                        with self._messages_lock:
+                            _, sweep_rows = self._prune_rows(db, self._KEEP_COMPLETED, automatic=True)
+                    except Exception as exc:
+                        if not db.in_transaction:
+                            raise
+                        db.execute('ROLLBACK TO journal_retention')
+                        prune_error = exc
+                    db.execute('RELEASE journal_retention')
+            if newly_processed:
+                with self._messages_lock:
+                    # SQLite records the durable state. Only remember a bounded
+                    # working set here to avoid redundant conditional updates.
+                    if len(self._processed_steering) + len(newly_processed) > 4096:
+                        self._processed_steering.clear()
+                    self._processed_steering.update(newly_processed[-4096:])
+            if status != 'running':
+                with self._messages_lock:
+                    self._prefixes.pop(run_id, None)
+                    if prune_error is not None:
+                        raise prune_error
+                    if sweep_rows is not None:
+                        self._sweep_messages(sweep_rows, automatic=True)
 
     def accept_steering(self, run_id: str, text: str, *, images=(), attachment_context='') -> str:
         from .llm import Message
@@ -380,24 +503,122 @@ class ExecutionJournal:
         finally:
             lock.release()
 
+    @staticmethod
+    def _commit_steps(db, batch):
+        if len(batch) == 1:
+            batch[0].write(db)
+            return
+        # RELEASE must never commit an individual savepoint. A validation or
+        # constraint failure rolls back just that step (including browser edits).
+        db.execute('BEGIN IMMEDIATE')
+        for request in batch:
+            db.execute('SAVEPOINT journal_step')
+            try:
+                request.write(db)
+            except Exception as exc:
+                if not db.in_transaction:
+                    raise  # e.g. a disk error rolled back the entire transaction
+                db.execute('ROLLBACK TO journal_step')
+                request.error = exc
+            db.execute('RELEASE journal_step')
+
+    def _write_step(self, write, *, small=False):
+        db = getattr(self._local, 'db', None)
+        if db is not None:
+            # The caller owns the surrounding transaction and its rollback.
+            write(db)
+            return
+
+        request = _StepWrite(write, small=small)
+        deadline = time.perf_counter() + 10
+        queue = self._pending_steps
+        with self._step_ready:
+            queue.append(request)
+            try:
+                while not request.done and queue[0] is not request:
+                    # Once selected, the transaction owns the outcome. Never
+                    # report a timeout on a write that could still commit.
+                    remaining = deadline - time.perf_counter()
+                    if not request.started and remaining <= 0:
+                        raise sqlite3.OperationalError('database is locked')
+                    self._step_ready.wait(None if request.started else remaining)
+            except BaseException:
+                if not request.started and not request.done:
+                    queue.remove(request)
+                    self._step_ready.notify_all()
+                raise
+            if request.done:
+                if request.error is not None:
+                    raise request.error
+                return
+
+        # Only the head borrows a connection. Drain already waiting callers
+        # of this journal in FIFO order, without a timer or a worker thread.
+        batch = [request]
+        try:
+            if not self._step_lock.acquire(timeout=max(0, deadline - time.perf_counter())):
+                raise sqlite3.OperationalError('database is locked')
+            try:
+                with self.connect(timeout=max(0, deadline - time.perf_counter())) as db:
+                    with self._step_ready:
+                        batch = queue[:8]
+                        # Drain a burst of small, already queued statements
+                        # without making large receipts hold the writer longer.
+                        if len(queue) > 8 and all(item.small for item in batch):
+                            for item in queue[8:24]:
+                                if not item.small:
+                                    break
+                                batch.append(item)
+                        for item in batch:
+                            item.started = True
+                    self._commit_steps(db, batch)
+            finally:
+                self._step_lock.release()
+        except BaseException as exc:
+            for item in batch:
+                item.error = exc
+            raise
+        finally:
+            # Neither intent nor completion is acknowledged until the outer
+            # FULL commit has returned. A commit failure fails the whole group.
+            with self._step_ready:
+                del queue[:len(batch)]
+                for item in batch:
+                    item.done = True
+                self._step_ready.notify_all()
+        if request.error is not None:
+            raise request.error
+
     def intent(self, run_id, call, read_only):
         fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
-        with self.connect() as db:
+        arguments = encoded(call.arguments)
+
+        def write(db):
             db.execute('INSERT INTO steps (run_id,tool_id,name,fingerprint,read_only,status,result,updated,arguments) '
                        'VALUES (?,?,?,?,?,?,?,?,?)',
                        (run_id, call.tool_id, call.tool_name, fingerprint, bool(read_only), 'running', None, stamp(),
-                        encoded(call.arguments)))
+                        arguments))
+
+        self._write_step(write, small=read_only and len(arguments) <= 8192)
 
     def complete(self, run_id, call, result):
         # A timeout or arbitrary execution failure may follow a remote commit.
         value = {'content': result.content, 'is_error': result.is_error, 'code': result.code,
                  'verification': result.verification}
-        with self.connect() as db:
-            step = db.execute('SELECT read_only,name,arguments FROM steps WHERE run_id=? AND tool_id=?',
-                              (run_id, call.tool_id)).fetchone()
+        payload = encoded(value)
+
+        simple = not result.is_error and not result.verification
+
+        def write(db):
+            # Successful receipts without verification have the same status
+            # for reads and writes and cannot reconcile a browser close.
+            step = None
+            if not simple:
+                step = db.execute('SELECT read_only,name,arguments FROM steps WHERE run_id=? AND tool_id=?',
+                                  (run_id, call.tool_id)).fetchone()
             db.execute('UPDATE steps SET status=?,result=?,updated=? WHERE run_id=? AND tool_id=?',
                        (result_status(result, bool(step['read_only']) if step else False),
-                        encoded(value), stamp(), run_id, call.tool_id))
+                        payload, stamp(), run_id, call.tool_id))
             if (step and step['name'] == 'browser' and not result.is_error
                     and (result.verification or {}).get('scope') == 'browser_closed'):
                 arguments = json.loads(step['arguments'])
@@ -410,6 +631,8 @@ class ExecutionJournal:
                         if args.get('action') == 'open' or (args.get('action') == 'close' and not args.get('page_id')):
                             db.execute("UPDATE steps SET status='superseded',updated=? WHERE run_id=? AND tool_id=?",
                                        (stamp(), run_id, prior['tool_id']))
+
+        self._write_step(write, small=simple and len(payload) <= 8192)
 
     def get(self, run_id):
         with self.connect() as db:

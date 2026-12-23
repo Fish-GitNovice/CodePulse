@@ -86,7 +86,10 @@ def estimate_request(
     tokenizer: Callable[[str], int] | None = None,
 ) -> int:
     overhead = request_overhead(request, tokenizer=tokenizer) if overhead_tokens is None else overhead_tokens
-    return int(conversation.estimate_tokens(request.messages, overhead_tokens=overhead))
+    return int(conversation.estimate_tokens(
+        request.messages, overhead_tokens=overhead, replay_thinking=request.replay_thinking,
+        identity=request.context_identity,
+    ))
 
 
 def _allocate(total: int, weights: dict[str, float]) -> dict[str, int]:
@@ -103,35 +106,49 @@ def _allocate(total: int, weights: dict[str, float]) -> dict[str, int]:
     return result
 
 
-def usage_categories(request: Request, conversation: Conversation, *, skill_message: bool = False,
+def usage_categories(request: Request, conversation: Conversation, *, skill_message: bool = False, skill_text: str = "",
                      estimated_total: int | None = None,
-                     history_units: int | None = None) -> dict[str, int]:
+                     history_units: int | None = None,
+                     tokenizer: Callable[[str], int] | None = None) -> dict[str, int]:
     """Break down our context estimate, never claim these are billed tokens.
 
-    The same UTF-8 overhead and provider usage anchor as estimate_request are
+    The same overhead and provider usage anchor as estimate_request are
     used. Application wrappers and separators belong to environment/reminder;
     an injected skill message is removed from history to avoid double counting.
     """
     context = request_context(request)
     environment = request_context(replace(request, reminder='')) if request.reminder else context
-    stable_bytes = len(request.system.stable.encode('utf-8'))
-    context_bytes = len(context.encode('utf-8'))
-    env_bytes = context_bytes if environment is context else len(environment.encode('utf-8'))
-    tools_bytes = _tools_utf8_bytes(request)
-    tool_count_overhead = 16 * len(request.tools)
+    def measure(text: str) -> float:
+        if tokenizer is not None:
+            return count_tokens_with_fallback(text, tokenizer)
+        return len(text.encode("utf-8")) / 3
+
+    stable = measure(request.system.stable)
+    context_size = measure(context)
+    env = context_size if environment is context else min(context_size, measure(environment))
+    skill = min(env, measure(skill_text)) if skill_text and request.system.environment.endswith(skill_text) else 0
+    tools = (measure(json.dumps(request.tools, ensure_ascii=False)) if tokenizer is not None and request.tools
+             else _tools_utf8_bytes(request) / 3)
     components = {
-        'system': stable_bytes / 3,
-        'environment': env_bytes / 3,
-        'tools': (tools_bytes / 3 + tool_count_overhead) if request.tools else 0,
-        'reminder': (context_bytes - env_bytes) / 3,
+        'system': stable,
+        'environment': env - skill,
+        'skill_block': skill,
+        'tools': tools + 16 * len(request.tools),
+        'reminder': context_size - env,
     }
-    raw_overhead = math.ceil((stable_bytes + context_bytes + tools_bytes) / 3) + tool_count_overhead
-    total = max(0, int(conversation.estimate_tokens(request.messages, overhead_tokens=raw_overhead))
+    if tokenizer is None:
+        raw_overhead = request_overhead(request)
+    else:
+        raw_overhead = int(stable + context_size + tools) + 16 * len(request.tools)
+    total = max(0, estimate_request(request, conversation, overhead_tokens=raw_overhead)
                 if estimated_total is None else estimated_total)
     overhead = min(total, raw_overhead)
     result = _allocate(overhead, components)
     history_total = max(0, total - overhead)
-    skill_units = message_units(request.messages[0]) if skill_message and request.messages else 0
+    if not skill_message or skill_text or not request.messages:
+        result['history'] = history_total
+        return result
+    skill_units = message_units(request.messages[0])
     if history_units is not None:
         all_units = history_units
     else:

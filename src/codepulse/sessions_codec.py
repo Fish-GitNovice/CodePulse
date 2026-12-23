@@ -19,7 +19,7 @@ from typing import Any, BinaryIO, TypeVar, cast
 from . import session_cache
 from .conversation import Conversation
 from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
-from .mutations import atomic_write, win_long_path
+from .mutations import atomic_write, file_lock, win_long_path
 from .secret_guard import redact
 
 _LOG = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ class SessionMeta:
 
 def _preview_text(content: str) -> str:
     """Flatten assistant markdown into a quiet one-paragraph card preview."""
-    text = content or ""
+    text = redact(content or "")[0]
     text = re.sub(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)", " ", text)
     text = re.sub(r"```.*?```|~~~.*?~~~", " ", text, flags=re.S)
     code_spans: list[str] = []
@@ -868,22 +868,26 @@ def _write_stats(
     usage: tuple[int, ...] | list[int] | None = None,
     compactions: int | None = None,
     last_input: int | None = None,
+    context_anchor: dict[str, Any] | None = None,
 ) -> None:
     """合并写：只改调用方给的字段，其余保留。
 
     用量与压缩次数落在同一个旁挂文件里，各自独立更新。直接覆盖写会让「记用量」
     顺手把「压缩次数」抹成 0（反之亦然），所以先读旧内容再合。
     """
-    # atomic_write imported at module level
-    payload = _read_stats(directory)
-    if usage is not None:
-        payload["usage"] = list(usage)
-    if compactions is not None:
-        payload["compactions"] = compactions
-    if last_input is not None:
-        payload["last_input"] = last_input
-    atomic_write(Path(directory) / USAGE_FILE_NAME,
-                 json.dumps(payload, ensure_ascii=False) + "\n")
+    path = Path(directory) / USAGE_FILE_NAME
+    with file_lock(path):
+        payload = _read_stats(directory)
+        if usage is not None:
+            payload["usage"] = list(usage)
+        if compactions is not None:
+            payload["compactions"] = compactions
+        if last_input is not None:
+            payload["last_input"] = last_input
+        if context_anchor is not None:
+            payload["context_anchor"] = context_anchor
+        atomic_write(path,
+                     json.dumps(payload, ensure_ascii=False) + "\n")
 
 def _message_to_dict(m: Message, *, include_tool_calls: bool = True) -> dict[str, Any]:
     tool_uses = [
@@ -1005,7 +1009,18 @@ def _title_candidate(message: Message) -> str | None:
 def _stat_fingerprint(path: str | Path) -> tuple[int, int, int] | None:
     """Path-string fast path matching `_file_fingerprint` without extra Path construction."""
     try:
-        stat_result = os.stat(win_long_path(path))
+        # Listing supplies two absolute strings per session. Avoid constructing
+        # Path and calling abspath twice per row. Fall back for relative, long
+        # and potentially long UTF-16 paths (non-BMP characters use two units).
+        if isinstance(path, str) and (
+            os.name != "nt" or (
+                len(path) < 240 and path[1:3] == ":\\" and
+                (path.isascii() or len(path.encode("utf-16-le", "surrogatepass")) < 480)
+            )
+        ):
+            stat_result = os.stat(path)
+        else:
+            stat_result = os.stat(win_long_path(path))
     except FileNotFoundError:
         return None
     return stat_result.st_mtime_ns, stat_result.st_ctime_ns, stat_result.st_size

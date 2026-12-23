@@ -9,6 +9,7 @@ import pytest
 from codepulse.agent import Agent
 from codepulse.compact import ContextCompactionError, ContextManager, new_session_runtime
 from codepulse.compact import manager as compact_module
+from codepulse.compact.images import ImageArchive
 from codepulse.compact.manager import keep_start
 from codepulse.conversation import Conversation
 from codepulse.llm import Message, StreamEnd, TextDelta, ToolCallComplete
@@ -102,7 +103,9 @@ def test_input_reductions_have_a_limit_even_with_many_turns(tmp_path, monkeypatc
 @pytest.mark.parametrize("operation", ["spill", "archive"])
 def test_local_disk_work_does_not_block_worker_loop(tmp_path, monkeypatch, operation):
     entered, release = threading.Event(), threading.Event()
-    original = compact_module.offload_and_snip if operation == "spill" else compact_module.asdict
+    owner, name = ((compact_module, "offload_and_snip") if operation == "spill"
+                   else (ImageArchive, "serialize_history"))
+    original = getattr(owner, name)
     owner_thread = threading.get_ident()
     threads = []
 
@@ -113,7 +116,7 @@ def test_local_disk_work_does_not_block_worker_loop(tmp_path, monkeypatch, opera
             raise AssertionError("local I/O blocked the event loop")
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(compact_module, "offload_and_snip" if operation == "spill" else "asdict", held)
+    monkeypatch.setattr(owner, name, held)
 
     async def run():
         manager = ContextManager(ScriptProvider([SUMMARY]), new_session_runtime(tmp_path))
@@ -242,6 +245,37 @@ def test_transient_auto_compaction_failure_does_not_permanently_block_later_emer
     assert [event.compact.phase for event in events if event.compact] == ["before", "failed", "before", "after"]
 
 
+def test_transient_failure_allows_auto_compaction_after_tool_round(tmp_path, monkeypatch):
+    (tmp_path / "note.txt").write_text("ok", encoding="utf-8")
+    provider = ScriptProvider([
+        [ToolCallComplete("c1", "read", {"path": "note.txt"}), StreamEnd(stop_reason="tool_calls")],
+        SUMMARY,
+        [TextDelta("done"), StreamEnd()],
+    ])
+    runtime = new_session_runtime(tmp_path)
+    conv = long_conversation()
+    original = ContextManager.acompact
+    attempts = []
+
+    async def fail_once(manager, *args, **kwargs):
+        attempts.append(kwargs["reason"])
+        if len(attempts) == 1:
+            raise ContextCompactionError("temporary") from NetworkError("temporary")
+        return await original(manager, *args, **kwargs)
+
+    monkeypatch.setattr(ContextManager, "should_auto_compact", lambda *args: True)
+    monkeypatch.setattr(ContextManager, "acompact", fail_once)
+
+    async def run():
+        agent = Agent(provider, new_default_registry(tmp_path), context_runtime=runtime)
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(run())
+    assert not any(event.err for event in events)
+    assert attempts == ["auto", "auto"]
+    assert conv.compactions == 1 and conv.history[-1].content == "done"
+
+
 def test_replace_messages_oserror_during_auto_compaction_preserves_conversation_and_continues(tmp_path, monkeypatch):
     provider = ScriptProvider([SUMMARY, [TextDelta("保留原对话继续完成。"), StreamEnd()]])
     conversation = long_conversation()
@@ -264,3 +298,71 @@ def test_replace_messages_oserror_during_auto_compaction_preserves_conversation_
     assert runtime.auto_compact.consecutive_failures == 1
     assert conversation.history[:len(raw)] == raw
     assert conversation.history[-1].content == "保留原对话继续完成。"
+
+
+def test_large_downshift_bounds_parallel_summaries_and_keeps_order(tmp_path):
+    class BusyProvider:
+        context_window = 200_000
+        active = peak = calls = 0
+
+        async def stream(self, request):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            self.calls += 1
+            try:
+                await asyncio.sleep(0)
+                text = request.messages[0].content
+                marker, = [f"turn-{i}" for i in range(8) if f"turn-{i}" in text]
+                yield TextDelta(f"<summary>{marker}</summary>")
+                yield StreamEnd()
+            finally:
+                self.active -= 1
+
+    provider = BusyProvider()
+    messages = [Message("user", f"turn-{i} " + "x" * 360_000) for i in range(8)]
+    manager = ContextManager(provider, new_session_runtime(tmp_path))
+    result = asyncio.run(manager.request_summary(messages))
+    assert provider.peak == 2 and provider.calls == 8 and provider.active == 0
+    assert [word for word in result.split() if word.startswith("turn-")] == [f"turn-{i}" for i in range(8)]
+
+
+def test_failed_downshift_closes_sibling_before_returning(tmp_path):
+    async def run():
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        class LimitedProvider:
+            context_window = 200_000
+
+            async def stream(self, request):
+                if "first" in request.messages[0].content:
+                    await started.wait()
+                    raise RateLimitError("limited", retry_after=3600)
+                started.set()
+                try:
+                    yield TextDelta("in progress")
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+        manager = ContextManager(LimitedProvider(), new_session_runtime(tmp_path))
+        history = [Message("user", prefix + "x" * 360_000) for prefix in ("first", "last")]
+        with pytest.raises(ContextCompactionError, match="限流"):
+            await asyncio.wait_for(manager.request_summary(history), timeout=3)
+        assert closed.is_set()
+
+    asyncio.run(run())
+
+
+def test_missing_summary_end_tag_retries_without_committing_partial_text(tmp_path):
+    provider = ScriptProvider([
+        [TextDelta("<summary>partial response"), StreamEnd(stop_reason="stop")],
+        [TextDelta("<summary>early constraint</summary>"), StreamEnd()],
+        [TextDelta("<summary>latest correction</summary>"), StreamEnd()],
+    ])
+    history = [Message("user", f"turn-{i}") for i in range(4)]
+    manager = ContextManager(provider, new_session_runtime(tmp_path))
+    result = asyncio.run(manager.request_summary(history))
+    assert "partial response" not in result
+    assert result.index("early constraint") < result.index("latest correction")
+    assert [req.messages[0].content.count("turn-") for req in provider.requests] == [4, 2, 2]

@@ -31,7 +31,8 @@ from typing import Callable, Iterator
 
 from . import background_registry
 from .child_env import runtime_environment
-from .permission.os_sandbox import create_run_job
+from .secret_guard import redact
+from .permission.os_sandbox import create_run_job, sandbox_enabled, spawn_restricted_windows
 from .process_runtime import kill_process_tree_sync
 
 # 单个任务保留的输出上限（字节）。与 WorkBuddy 的 clampOutputBytes 一致。
@@ -58,6 +59,47 @@ failed = "failed"
 killed = "killed"
 
 _SCOPE: ContextVar[tuple[str, str] | None] = ContextVar("codepulse_background_scope", default=None)
+
+
+class _RestrictedProcess:
+    """Expose the suspended Windows launcher to the synchronous task monitor."""
+
+    def __init__(self):
+        reader, writer = os.pipe()
+        self.stdout = os.fdopen(reader, "rb")
+        self._output = os.fdopen(writer, "wb", buffering=0)
+        self._lock = threading.Lock()
+        self._streams = 2
+        self._done = threading.Event()
+
+    def connection_made(self, transport):
+        self._transport = transport
+        self.pid = transport.get_pid()
+
+    def pipe_data_received(self, fd, data):
+        with self._lock:
+            self._output.write(data)
+
+    def pipe_connection_lost(self, fd, exc):
+        with self._lock:
+            self._streams -= 1
+            if not self._streams:
+                self._output.close()
+
+    def process_exited(self):
+        self._transport.close()
+        self._done.set()
+
+    def poll(self):
+        return self._transport.get_returncode()
+
+    def wait(self, timeout=None):
+        if not self._done.wait(timeout):
+            raise subprocess.TimeoutExpired("background", timeout)
+        return self.poll()
+
+    def kill(self):
+        self._transport.kill()
 
 
 def scope_key(project, session_id) -> tuple[str, str]:
@@ -320,16 +362,34 @@ class BackgroundTasks:
             options["creationflags"] = subprocess.CREATE_NO_WINDOW
         else:
             options["start_new_session"] = True
-        process = (subprocess.Popen(command, shell=True, executable=executable, **options)
-                   if argv is None else subprocess.Popen(argv, **options))
+        require_job = os.name == "nt" and sandbox_enabled()
+        job = create_run_job(kill_on_close=True) if require_job else None
+        if require_job and job is None:
+            raise PermissionError("无法创建 Windows 作业对象，后台命令未启动")
+        try:
+            if job is not None:
+                process = _RestrictedProcess()
+                try:
+                    launched = spawn_restricted_windows(
+                        None, lambda: process, command=command if argv is None else None,
+                        argv=argv, executable=executable, cwd=work_dir, env=env, run_job=job,
+                    )
+                    if launched is None:
+                        raise PermissionError("无法创建受限令牌，后台命令未启动")
+                except BaseException:
+                    process.stdout.close()
+                    process._output.close()
+                    raise
+            else:
+                process = (subprocess.Popen(command, shell=True, executable=executable, **options)
+                           if argv is None else subprocess.Popen(argv, **options))
+        except BaseException:
+            if job is not None:
+                job.close()
+            raise
         task = _Task(self._next_id(), command, work_dir, description, scope)
         task.process = process
-        job = create_run_job(kill_on_close=True)
-        if job is not None:
-            if job.assign_handle(getattr(process, "_handle", None)) or job.assign_pid(process.pid):
-                task.job = job
-            else:
-                job.close()
+        task.job = job
         # 落盘登记：主进程崩溃后内存表就没了，只有磁盘上的 pid 还能被下次
         # 启动对账找到。失败只记日志，不影响任务本身。
         background_registry.record(
@@ -474,13 +534,18 @@ class BackgroundTasks:
             offset = max(0, offset)
             if offset >= len(task.output):
                 return "", len(task.output)
-            data = bytes(memoryview(task.output)[offset:])
+            data = bytes(task.output)
             final = task.truncated or task.drained.is_set()
-        if final:
-            # An incomplete UTF-8 suffix cannot acquire more bytes at EOF.
-            return data.decode("utf-8", "replace"), offset + len(data)
-        text, consumed = decode_prefix(data)
-        return text, offset + consumed
+        # Offsets refer to original bytes. Mask in full context, including the
+        # assignment or credential prefix before a caller-supplied offset.
+        text, consumed = (data.decode("utf-8", "replace"), len(data)) if final else decode_prefix(data)
+        masked, hits = redact(text)
+        if not offset:
+            return masked, consumed
+        if not hits:
+            return data[offset:consumed].decode("utf-8", "replace"), consumed
+        prefix = redact(data[:offset].decode("utf-8", "replace"))[0]
+        return masked[len(os.path.commonprefix([prefix, masked])):], consumed
 
     def full_output(self, terminal_id: str) -> str:
         with self._lock:
@@ -490,7 +555,8 @@ class BackgroundTasks:
         with task.lock:
             data = bytes(task.output)
             final = task.truncated or task.drained.is_set()
-        return data.decode("utf-8", "replace") if final else decode_prefix(data)[0]
+        text = data.decode("utf-8", "replace") if final else decode_prefix(data)[0]
+        return redact(text)[0]
 
     # ── 取消与清理 ────────────────────────────────────────────────
     def cancel(self, terminal_id: str) -> str:

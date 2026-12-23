@@ -9,15 +9,20 @@ from pathlib import Path
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from ..llm import Message, ToolResultBlock, ToolUseBlock
 from ..mutations import atomic_write_bytes, win_long_path
 from .const import MESSAGE_RESULT_CHARS, PREVIEW_HEAD_CHARS, PREVIEW_TAIL_CHARS, PREVIEW_LINE_LIMIT, SINGLE_RESULT_CHARS
 from .state import SessionRuntime
 
+if TYPE_CHECKING:
+    from ..conversation import Conversation
 
-REPEAT_MIN_CHARS = 8_192
+
+# Medium reads can recur in every subsequent model request. Keep short
+# results verbatim and never replace a body with a larger reference.
+REPEAT_MIN_CHARS = 1_024
 REPEAT_READ_TOOLS = frozenset({'read', 'search', 'find', 'web_fetch', 'browser_snapshot'})
 _SAFE_READ_ONLY_TOOLS = REPEAT_READ_TOOLS | frozenset({
     'read_image', 'read_document_image', 'validate_file',
@@ -71,7 +76,7 @@ def _archive_target(call: ToolUseBlock | None, root: Path, project: Path) -> Pat
             candidate = project / candidate
         candidate = candidate.resolve()
         candidate.relative_to(Path(root).resolve())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     return candidate
 
@@ -177,6 +182,8 @@ def _repeat_references(messages: list[Message], *, runtime: SessionRuntime | Non
     by_id = {call.tool_use_id: call for call in calls}
     seen: dict[bytes, tuple[str, ToolResultBlock]] = {}
     references: dict[str, str] = {}
+    archived: dict[str, tuple[Path, str]] = {}
+    sources: dict[str, str] = {}
     global_epoch = 0
     path_epochs: Counter[str] = Counter()
     default_env = str(runtime.root) if runtime is not None else ''
@@ -230,13 +237,25 @@ def _repeat_references(messages: list[Message], *, runtime: SessionRuntime | Non
                     expected = previous_block.raw_hash
                     if not expected and runtime is not None:
                         expected = runtime.replacements.archive_hashes.get(str(arch_path), '')
-                    if not _verify_archive_file(arch_path, expected):
-                        continue
-                references[block.tool_use_id] = (
+                    archived[previous_id] = (arch_path, expected)
+                    sources[block.tool_use_id] = previous_id
+                reference = (
                     '[重复工具结果] 本次调用成功，内容与前面的工具调用 '
                     + json.dumps(previous_id, ensure_ascii=False)
                     + ' 完全相同。请参考前面的结果；若该结果已落盘，可读取其中的完整内容路径。'
                 )
+                # Character count bounds the original UTF-8 size from below,
+                # avoiding a second encoding of potentially huge results.
+                if len(reference.encode('utf-8')) < len(block.content):
+                    references[block.tool_use_id] = reference
+    # Decide the entire group against one verified source at the end of this
+    # projection. Nothing survives into the next request, even for equal mtimes.
+    if archived:
+        invalid = {source for source, (path, expected) in archived.items()
+                   if not _verify_archive_file(path, expected)}
+        for tool_id, source in sources.items():
+            if source in invalid:
+                references.pop(tool_id, None)
     return references
 
 
@@ -279,8 +298,27 @@ def _preview_head_tail(content: str) -> str:
 
 def _result_path(directory: Path, tool_use_id: str) -> Path:
     name = re.sub(r"[^A-Za-z0-9_.-]", "_", tool_use_id).strip("._") or "tool-result"
-    # A digest prevents collisions between IDs such as a/b and a_b.
-    return directory / (name if name == tool_use_id else f"{name}-{hashlib.sha256(tool_use_id.encode()).hexdigest()[:12]}")
+    # Bound the component and distinguish IDs on case-insensitive filesystems.
+    reserved = re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", name.split(".")[0], re.I)
+    if name != tool_use_id or len(name) > 120 or name != name.lower() or reserved:
+        digest = hashlib.sha256(tool_use_id.encode()).hexdigest()[:16]
+        name = f"~{name[:100]}-{digest}"
+    return directory / name
+
+
+def _existing_archive_digest(path: Path | None, root: Path | None, expected: str) -> str:
+    if not path or not root:
+        return ""
+    try:
+        if not path.resolve().is_relative_to(root.resolve()):
+            return ""
+        raw = win_long_path(path).read_bytes()
+        if not raw:
+            return ""
+        digest = hashlib.sha256(raw).hexdigest()
+        return digest if not expected or expected == digest else ""
+    except (OSError, ValueError, RuntimeError):
+        return ""
 
 
 def _extract_middle_error_excerpt(content: str, preview: str) -> str:
@@ -320,7 +358,7 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | Non
             # A resumed process must not point a new preview at different bytes.
             if target.read_bytes() != encoded:
                 return None
-        else:
+        elif not runtime.preview_only:
             atomic_write_bytes(path, encoded)
             verified = target.read_bytes()
             if hashlib.sha256(verified).hexdigest() != digest or verified != encoded:
@@ -377,6 +415,12 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                 candidates.append((size, block_index, block))
             candidates.sort(key=lambda item: item[0], reverse=True)
             for size, block_index, block in candidates:
+                # Below all three limits ordinary, targeted and full archive
+                # reads take the same path. Avoid resolving both paths while
+                # holding the ledger lock when that decision cannot change.
+                if size <= single_limit and total <= message_limit and size <= ARCHIVE_REREAD_CHARS:
+                    ledger.seen_ids.add(block.tool_use_id)
+                    continue
                 call = by_id.get(block.tool_use_id)
                 archive = _archive_target(call, archive_root, runtime.root) if archive_root else None
                 spilled_path = ''
@@ -400,12 +444,8 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                     continue
                 else:
                     existing_archive = Path(block.archive_path) if block.archive_path else None
-                    if (
-                        existing_archive is not None
-                        and archive_root is not None
-                        and existing_archive.resolve().is_relative_to(archive_root.resolve())
-                        and _verify_archive_file(existing_archive)
-                    ):
+                    digest = _existing_archive_digest(existing_archive, archive_root, block.raw_hash)
+                    if digest:
                         preview = _preview_head_tail(block.content)
                         middle_errors = _extract_middle_error_excerpt(block.content, preview)
                         replacement = (
@@ -414,9 +454,7 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                             f"{preview}{middle_errors}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>"
                         )
                         spilled_path = str(existing_archive)
-                        ledger.archive_hashes[spilled_path] = hashlib.sha256(
-                            win_long_path(existing_archive).read_bytes()
-                        ).hexdigest()
+                        ledger.archive_hashes[spilled_path] = digest
                     else:
                         replacement = _spill(block.content, block.tool_use_id, runtime)
                         if replacement is not None and archive_root is not None:
@@ -441,6 +479,43 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
             result = _elide_edit_payloads(result, cache=ledger.elided_messages)
         result = _elide_stale_tool_images(result)
     return result, spilled
+
+
+def meter_history(conversation: Conversation, runtime: SessionRuntime | None, *, threshold: int = 0) -> list[Message] | None:
+    """Read-only estimate for clients. Never write archives or verify files on the UI thread."""
+    if runtime is None or not conversation.history:
+        return None
+    ledger = runtime.replacements
+    with ledger.lock:
+        previews = dict(ledger.replacements)
+        elide = ledger.mutations_elided
+    if threshold and conversation.estimate_tokens() >= threshold // 2:
+        elide = True
+    single_limit = getattr(runtime, 'single_result_chars', SINGLE_RESULT_CHARS)
+    message_limit = getattr(runtime, 'message_result_chars', MESSAGE_RESULT_CHARS)
+    projected = conversation.messages()
+    for idx, msg in enumerate(projected):
+        if not msg.tool_results:
+            continue
+        blocks = list(msg.tool_results)
+        total = sum(len(b.content) for b in blocks)
+        for pos, block in sorted(enumerate(blocks), key=lambda pair: -len(pair[1].content)):
+            preview = previews.get(block.tool_use_id)
+            if preview is None and (len(block.content) > single_limit or total > message_limit):
+                # A legacy archive may not have an in-memory replacement ledger.
+                # Estimate the bounded text only, without marking a spill successful.
+                preview = _preview_head_tail(block.content)
+            if preview is not None and preview != block.content:
+                blocks[pos] = replace(block, content=preview)
+                total += len(preview) - len(block.content)
+        if any(a is not b for a, b in zip(blocks, msg.tool_results)):
+            projected[idx] = replace(msg, tool_results=blocks)
+    if elide:
+        projected = _elide_edit_payloads(_elide_write_payloads(projected))
+    projected = _elide_stale_tool_images(projected)
+    if all(a is b for a, b in zip(projected, conversation.history)):
+        return None
+    return projected
 
 
 def _write_placeholder(call: ToolUseBlock, size: int) -> str:

@@ -62,6 +62,50 @@ def open_chat(window, name, project=None):
     assert window.session_id == name
 
 
+def test_unchanged_session_listing_skips_item_construction_and_tracks_edits(window, monkeypatch):
+    from codepulse.desktop.shell.desktop_navigation import TIP_ROLE
+
+    window._refresh_sessions()
+    nav = window.sidebar_navigation
+    row = session_item(window, "alpha")
+    original = nav.item
+    built = []
+
+    def tracked(session, project):
+        built.append(session.session_id)
+        return original(session, project)
+
+    monkeypatch.setattr(nav, "item", tracked)
+    window._refresh_sessions()
+    assert not built
+    session_store.rename_session(str(window.project), "alpha", "External edit")
+    window._refresh_sessions()
+    assert session_item(window, "alpha") is row
+    assert row.text() == row.data(TIP_ROLE)[0] == "External edit"
+    nav.toggle_pin("alpha", window.project)
+    assert window.sessions_box.item(0) is row
+
+
+def test_dense_sidebar_page_stops_when_two_turns_fill_viewport(window):
+    conv = Conversation()
+    for index in range(20):
+        conv.add_user(f"question {index}")
+        conv.add_assistant(f"answer {index}\n" + "long line\n" * 60)
+    save_session(str(window.project), "dense", conv)
+    window._refresh_sessions()
+    window.sessions_box.itemClicked.emit(session_item(window, "dense"))
+    assert wait_for(lambda: window.session_id == "dense")
+    view = window.conversation_view
+    assert len(window.conversation.history) == 40
+    assert view._history_start == 36
+    assert len(window.transcript.messages) == 4
+    assert window.transcript.verticalScrollBar().maximum() > 0
+    last = window.transcript.messages[-1]
+    view._load_earlier_messages()
+    assert wait_for(lambda: view._history_start < 36)
+    assert window.transcript.messages[-1] is last
+
+
 def test_short_sidebar_session_paints_after_parent_stage_resumes(window, qapp):
     from PySide6.QtCore import QObject
 
@@ -506,12 +550,12 @@ def test_failure_visibility_and_uncertain_status_survive_cold_session_reload(win
     from codepulse.llm import ToolUseBlock, ToolResultBlock
     from codepulse.tool import Result
     cases = [
-        ('run', {'command': 'pytest'}, 'nonzero_exit', 'uncertain', 'uncertain', '结果不确定'),
+        ('run', {'command': 'pytest'}, 'nonzero_exit', 'uncertain', 'uncertain', '尝试运行'),
         ('read', {'path': 'missing'}, 'file_not_found', '', 'notice', '未完成'),
         ('browser', {'action': 'click'}, 'automation_error', 'uncertain', 'uncertain', '结果不确定'),
         ('browser', {'action': 'close'}, 'automation_error', '', 'uncertain', '结果不确定'),
         ('run', {'command': 'blocked'}, 'permission_denied', 'failed', 'failed', '执行失败'),
-        ('run', {'command': 'large output'}, 'nonzero_exit', '', 'uncertain', '结果不确定'),
+        ('run', {'command': 'large output'}, 'nonzero_exit', '', 'uncertain', '尝试运行'),
     ]
     conversation = Conversation()
     conversation.add_user('检查工具结果')
@@ -602,6 +646,7 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
     conversation = Conversation()
     conversation.add_user('检查并修改项目')
     live = ChatMessage('assistant', '')
+    live.apply_appearance(window.preferences)
     live.set_generating(True)
     for index, (name, arguments) in enumerate(operations):
         key = f'style-{index}'
@@ -1125,6 +1170,38 @@ def test_the_acceptance_record_lands_in_the_process_area_after_reload(window):
     assert layout.itemAt(layout.count() - 1).widget() is activity._notices_label
 
 
+def test_live_verification_and_multiple_repair_notices_stay_in_process_area(window, monkeypatch):
+    """实时路径的验收记录也必须进过程区而非正文；多次 repair_retry 不能互相覆盖。"""
+    from codepulse.agent import Event
+    from codepulse.desktop.desktop_events import Finished
+
+    monkeypatch.setattr(window, '_run_turn', lambda: None)
+    window._begin_turn('修一个页面')
+    window.busy = True
+    row = window.transcript.current
+    view = window.conversation_view
+    view._handle_model_event(Event(iteration=1))
+    view._handle_model_event(Event(notice='正在继续完成剩余步骤。', notice_kind='repair_retry'))
+    view._handle_model_event(Event(notice='正在补充交互成品验收：截图缺失。', notice_kind='repair_retry'))
+    view._handle_model_event(Event(text='已修复完成。'))
+    view._handle_model_event(Event(notice='验收记录\n· 尚未完成验收：截图缺失。', notice_kind='verification'))
+    view._handle_model_event(Event(done=True, outcome='answered', task_status='partial', stop_reason='stop'))
+    window.messages.put(Finished())
+    QApplication.processEvents()
+
+    body = row.body.toPlainText()
+    assert '已修复完成。' in body
+    assert '验收记录' not in body
+    assert '正在继续完成剩余步骤' not in body
+    assert '正在补充交互成品验收' not in body
+    notice_values = list(row.activity.notices.values())
+    assert any('正在继续完成剩余步骤' in t for t in notice_values)
+    assert any('正在补充交互成品验收' in t for t in notice_values)
+    assert any(t.startswith('验收记录') for t in notice_values)
+    assert row.activity._outcome == '部分完成'
+
+
+
 def test_sidebar_staged_switch_and_new_chat_isolate_composer_draft_and_attachments(window):
     """切到其他会话或新建任务时，共用输入框的草稿与图片/文件附件必须按会话隔离，不得串台。"""
     from PySide6.QtGui import QColor, QImage
@@ -1161,3 +1238,85 @@ def test_sidebar_staged_switch_and_new_chat_isolate_composer_draft_and_attachmen
     assert not window._attached_files
     assert not window._attached_images
     assert not window.attachment_strip.isVisible()
+
+
+def test_unsent_draft_survives_logical_and_page_eviction(window):
+    view = window.conversation_view
+    view._max_session_states = 1
+    view.session_cache.max_pages = 0
+    open_chat(window, "alpha")
+    window.input.setPlainText("unsent draft")
+    window._attached_files["draft.txt"] = "unsent attachment"
+    for name in ("beta", "gamma"):
+        open_chat(window, name)
+        assert not window.input.toPlainText() and not window._attached_files
+    open_chat(window, "alpha")
+    assert window.input.toPlainText() == "unsent draft"
+    assert window._attached_files == {"draft.txt": "unsent attachment"}
+
+
+def test_usage_anchor_includes_request_overhead_after_rebuild(window):
+    window.conversation_view.session_cache.max_pages = 0
+    open_chat(window, "alpha")
+    original = window.conversation
+    original.update_usage(13000, request_overhead_tokens=4000, model="offline",
+                          provider="local", window_tokens=128000)
+    open_chat(window, "beta")
+    open_chat(window, "alpha")
+    assert window.conversation is not original
+    assert window.conversation.estimate_tokens(overhead_tokens=4000) == 13000
+
+
+def test_large_request_log_moves_short_chat_to_worker(window):
+    from codepulse.sessions import get_session_file_path
+
+    open_chat(window, "alpha")
+    path = get_session_file_path(str(window.project), "alpha")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.with_name("requests.jsonl").write_bytes(b"{}\n" * 100000)
+    assert window.conversation_view._requires_background_load(window.project, "alpha")
+
+
+def test_image_only_draft_and_attachment_budget(window, monkeypatch):
+    from PySide6.QtGui import QImage
+    from codepulse.desktop.chat import desktop_session_cache as cache
+    from codepulse.desktop.chat.desktop_attachments import encode_image
+
+    view = window.conversation_view
+    view.session_cache.max_pages = 0
+    view._max_session_states = 1
+    open_chat(window, "alpha")
+    image = QImage(8, 8, QImage.Format.Format_RGB32)
+    image.fill(0)
+    block = encode_image(image, "draft.png")
+    window._attached_images["image"] = block
+    open_chat(window, "beta")
+    open_chat(window, "gamma")
+    assert not window._attached_images
+    monkeypatch.setattr(cache, "DRAFT_ATTACHMENT_BUDGET", 192_000)
+    path = window.project / "new.txt"
+    path.write_text("another attachment")
+    outcome = window._add_files([path])
+    assert not outcome["added"] and "草稿附件" in outcome["errors"][0]
+    monkeypatch.setattr(cache, "DRAFT_ATTACHMENT_BUDGET", len(block.data))
+    window.file_workspace._attach_text("selection", "text")
+    assert not window._attached_files
+    open_chat(window, "alpha")
+    assert window._attached_images["image"].data == block.data
+
+
+def test_completed_image_encoding_updates_only_its_own_inactive_draft(window):
+    from codepulse.desktop.chat.desktop_session_cache import ComposerDraft, session_key
+    from codepulse.llm import ImageBlock
+
+    view = window.conversation_view
+    pending = object()
+    finished = ImageBlock("image/png", "YWJj", "image")
+    draft = ComposerDraft("", {}, {"same": pending}, (0, 0))
+    view._evicted_drafts[session_key(window.project, "alpha")] = draft
+    other = ImageBlock("image/png", "ZGVm", "image")
+    window._attached_images["same"] = other
+    window._on_image_encoded("same", pending, finished, None)
+    assert draft.images["same"] is finished
+    assert window._attached_images["same"] is other
+    window._attached_images.clear()

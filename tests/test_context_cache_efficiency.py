@@ -126,15 +126,15 @@ def test_memory_reminder_reuses_snapshot_until_file_changes(tmp_path):
     index.write_text("- 第一版", encoding="utf-8")
     manager = MemoryManager(tmp_path, user_dir=tmp_path / "user-memory")
 
-    first = manager.build_system_reminder()
+    first = manager.build_system_reminder(preview=True)
     assert "第一版" in first
-    assert manager.build_system_reminder() is first  # 未变化：复用同一份字符串
+    assert manager.build_system_reminder(preview=True) is first  # 未变化：复用同一份字符串
 
     index.write_text("- 第二版", encoding="utf-8")
     stat = index.stat()
     # 显式推进 mtime：不依赖文件系统时间戳精度。
     os.utime(index, ns=(stat.st_mtime_ns + 1_000_000_000,) * 2)
-    second = manager.build_system_reminder()
+    second = manager.build_system_reminder(preview=True)
     assert "第二版" in second
     assert second != first
 

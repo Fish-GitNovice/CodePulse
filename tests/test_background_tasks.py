@@ -225,6 +225,7 @@ def test_kill_all_is_concurrent_and_budgeted(tmp_path, monkeypatch):
     budget 截断而不是叠加。
     """
     # 模拟没有 Windows Job 的进程，确保进程树终止和兜底都能被替身接管。
+    monkeypatch.setenv("CODEPULSE_OS_SANDBOX", "0")
     monkeypatch.setattr(background, "create_run_job", lambda **_kwargs: None)
     hub = BackgroundTasks()
     views = []

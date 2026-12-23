@@ -386,6 +386,10 @@ def test_other_branch_is_collected_after_eviction(tmp_path, monkeypatch):
     hist.make_snapshot([Message(role="user", content="old")], "before")
     old_path = hist.store._path(hist.snapshots[-1].message_ref)
     hist.make_snapshot([Message(role="user", content="new")], "after")
+    assert old_path.exists()  # 新写入的对象可能仍有其他读者。
+    yesterday = time.time() - 90_000
+    os.utime(old_path, (yesterday, yesterday))
+    hist.store.collect([hist.snapshots[-1].message_ref])
     assert not old_path.exists()
     assert hist.snapshots[-1].messages[0]["content"] == "new"
 

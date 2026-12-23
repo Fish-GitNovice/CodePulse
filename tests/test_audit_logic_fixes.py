@@ -251,7 +251,7 @@ def test_team_manager_duplicate_long_name_reloads_and_task_observe_guard(tmp_pat
         tm = TaskManager()
         bt = BackgroundTask("task_1", "n", None, Conversation(), "do", status=Status.COMPLETED, finalized=False)
         tm._tasks[bt.id] = bt
-        tm._by_name[bt.name] = bt.id
+        assert tm.by_name(bt.name) is bt
         with pytest.raises(TaskBusy):
             await tm.send_message("n", "next")
 

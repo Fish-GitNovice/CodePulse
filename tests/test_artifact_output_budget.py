@@ -143,7 +143,7 @@ def test_repeated_thinking_truncation_adapts_strategy_and_breaks_early(tmp_path)
     ], SCENE_TASK, budget=1024)
 
     assert provider.budgets == [8192, 65_536]
-    assert provider._max_output_tokens == 65_536
+    assert provider._max_output_tokens == 1024  # Only the retry owns the increased budget.
     assert '主要额度消耗在思考阶段' in provider.reminders[1]
     assert any('思考过程耗尽单轮上限' in event.notice and '提到 65,536' in event.notice for event in events)
     err = events[-1].err
@@ -195,3 +195,87 @@ def test_classify_truncation_keeps_thinking_exhausted_with_tiny_tool_fragment():
         tool_arg_units=12_000,
         has_pending_tools=True,
     ) == 'tool_args_truncated'
+
+
+def test_budget_above_ceiling_gets_one_same_budget_strategy_retry(tmp_path):
+    """默认预算已达 65,536（高于 32,768 天花板）时，首轮截断仍应做 1 次同预算策略纠偏重试。"""
+    conv, provider, events = run(tmp_path, [
+        [ToolCallStart('t1', 'write'), ToolCallDelta('{"path":"app.html"', 't1'),
+         ResponseIncompleteError('响应不完整：length')],
+        [ToolCallComplete('t2', 'write', {'path': 'app.html', 'content': 'ok'}),
+         StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('完成'), StreamEnd()],
+        [TextDelta('已说明未验收项'), StreamEnd()],
+    ], SCENE_TASK, budget=65_536)
+
+    assert provider.budgets[:2] == [None, 65_536]
+    assert 'edit' in provider.reminders[1]
+    assert any('保持上限 65,536' in event.notice for event in events)
+    assert (tmp_path / 'app.html').read_text(encoding='utf-8') == 'ok'
+    assert events[-1].done
+
+
+def test_elevated_output_floor_persists_within_turn_without_mutating_provider(tmp_path):
+    """同轮第 1 次迭代从 8,192 放大到 16,384 后，后续迭代不再退回 8,192 反复截断。"""
+    _conv, provider, events = run(tmp_path, [
+        [ToolCallStart('t1', 'write'), ToolCallDelta('{"path":"a.html"', 't1'),
+         ResponseIncompleteError('响应不完整：max_tokens')],
+        [ToolCallComplete('t2', 'write', {'path': 'a.html', 'content': '<div>a</div>'}),
+         StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('收尾完成'), StreamEnd()],
+        [TextDelta('已说明未验收项'), StreamEnd()],
+    ], SCENE_TASK, budget=1024)
+
+    assert provider.budgets[:3] == [8192, 16384, 16384]
+    assert all(budget == 16384 for budget in provider.budgets[1:])
+    assert provider._max_output_tokens == 1024
+    assert events[-1].done
+
+
+def test_near_window_limit_clamps_output_budget_instead_of_failing(tmp_path):
+    """长对话输入贴近窗口上限但仍留有足够输出空间时，临时收窄输出上限而不是中断整轮。"""
+    conv = Conversation()
+    conv.add_user('x' * 150_000)
+    provider = BudgetProvider([[TextDelta('正常完成'), StreamEnd()]], budget=65_536)
+    provider.context_window = 100_000
+
+    events = collect(provider, conv, tmp_path)
+    assert events[-1].done
+    assert not any(event.err for event in events)
+    sent = provider.requests[0].max_output_tokens
+    assert sent is not None and 2048 <= sent < 65_536
+    assert any(event.notice_kind == 'context' for event in events)
+
+
+def test_compaction_accepts_smaller_history_when_headroom_still_allows_output(tmp_path):
+    """默认输出预留达 64,000（如 128K 默认窗口）时，压缩后只要仍留有 ≥2,048 输出空间就应提交而不是放弃。"""
+    from codepulse.compact import ContextManager, SessionRuntime
+    from codepulse.llm import Request, System
+
+    class _SummaryProvider:
+        model = 'summary'
+        context_window = 128_000
+        _max_output_tokens = 64_000
+
+        async def stream(self, request):
+            yield TextDelta('<summary>精简后的历史摘要</summary>')
+            yield StreamEnd(stop_reason='end_turn')
+
+    conv = Conversation()
+    conv.add_user('x' * 120_000)
+    conv.add_assistant('a' * 120_000)
+    for idx in range(6):
+        conv.add_user(f'follow up {idx} ' + ('y' * 1000))
+        conv.add_assistant(f'reply {idx} ' + ('z' * 1000))
+    runtime = SessionRuntime(tmp_path, 's-compact-clamp')
+    mgr = ContextManager(_SummaryProvider(), runtime, context_window=128_000)
+    # 约 60K 系统开销 + ~5K 压缩后历史 + 64K 输出预留 + 3K 安全余量 > 128K，
+    # 但仍剩 ~60K 输出空间，修复前会被误拒并计入自动压缩熔断。
+    req = Request(
+        messages=conv.messages(),
+        system=System(stable='s' * 180_000),
+        max_output_tokens=64_000,
+    )
+    changed = asyncio.run(mgr.acompact(conv, [], reason='auto', request=req))
+    assert changed is True
+    assert conv.compactions == 1

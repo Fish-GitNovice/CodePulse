@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 import math
+import hashlib
 from pathlib import Path
 import json
 import threading
@@ -15,7 +16,16 @@ from codepulse.usage_stats import estimate_event_cost_usd
 
 
 _MAX_ARCHIVE_CACHE = 64
-_ARCHIVE_CACHE: OrderedDict[str, tuple[tuple[int, int], "SessionTelemetry"]] = OrderedDict()
+@dataclass(frozen=True)
+class _ArchiveSummary:
+    stamp: tuple[int, int]
+    telemetry: SessionTelemetry
+    digest: bytes
+    pending: dict[str, float]
+    complete_line: bool
+
+
+_ARCHIVE_CACHE: OrderedDict[str, _ArchiveSummary] = OrderedDict()
 _ARCHIVE_LOCK = threading.Lock()
 
 
@@ -129,12 +139,15 @@ class SessionTelemetry:
     def __init__(self) -> None:
         self.steps: list[StepSample] = []
         self.actual_model: str = ""
+        self.last_request_model: str = ""
+        self.last_request_provider: str = ""
         self.model_ms: float = 0.0
         self.tool_ms: float = 0.0
         self.counted_tool_ids: set[str] = set()
         self.total_fresh_input: int = 0
         self.total_output: int = 0
         self.total_cached: int = 0
+        self.total_cache_read: int = 0
         self.total_cost_usd: float = 0.0
         self.priced_requests: int = 0
         self.request_count: int = 0
@@ -153,12 +166,15 @@ class SessionTelemetry:
         copy = SessionTelemetry()
         copy.steps = list(self.steps)
         copy.actual_model = self.actual_model
+        copy.last_request_model = self.last_request_model
+        copy.last_request_provider = self.last_request_provider
         copy.model_ms = self.model_ms
         copy.tool_ms = self.tool_ms
         copy.counted_tool_ids = set(self.counted_tool_ids)
         copy.total_fresh_input = self.total_fresh_input
         copy.total_output = self.total_output
         copy.total_cached = self.total_cached
+        copy.total_cache_read = self.total_cache_read
         copy.total_cost_usd = self.total_cost_usd
         copy.priced_requests = self.priced_requests
         copy.request_count = self.request_count
@@ -299,7 +315,7 @@ class SessionTelemetry:
             elif eff_elapsed >= 80.0:
                 tps = out / (eff_elapsed / 1000.0)
         in_pool = fresh_in + cached
-        hit_rate = (cached / in_pool) if in_pool > 0 else 0.0
+        hit_rate = (c_read / in_pool) if in_pool > 0 else 0.0
         cost = estimate_event_cost_usd(eff_model, fresh_in, out, cached) if eff_model else None
 
         self.steps.append(
@@ -327,6 +343,7 @@ class SessionTelemetry:
         self.total_fresh_input += fresh_in
         self.total_output += out
         self.total_cached += cached
+        self.total_cache_read += c_read
         if cost is not None:
             self.total_cost_usd += cost
             self.priced_requests += 1
@@ -380,6 +397,7 @@ class SessionTelemetry:
         self.total_fresh_input = fresh_in
         self.total_output = out_tok
         self.total_cached = cached
+        self.total_cache_read = c_read
         clean_model = (model or "").strip()
         if clean_model and not self.actual_model:
             self.actual_model = clean_model
@@ -490,7 +508,7 @@ class SessionTelemetry:
         live_out = self.active_stream_tokens if self.in_flight else 0
         total_tokens = self.total_fresh_input + self.total_output + self.total_cached + live_out
         in_pool = self.total_fresh_input + self.total_cached
-        cache_hit = (self.total_cached / in_pool) if in_pool > 0 else None
+        cache_hit = (self.total_cache_read / in_pool) if in_pool > 0 else None
 
         live_model_ms = (
             max(0.0, (now - self.active_started_mono) * 1000.0)
@@ -546,10 +564,10 @@ def load_session_telemetry(
     if stamp is not None:
         with _ARCHIVE_LOCK:
             cached = _ARCHIVE_CACHE.get(cache_key)
-            if cached is not None and cached[0] == stamp:
+            if cached is not None and cached.stamp == stamp:
                 _ARCHIVE_CACHE.move_to_end(cache_key)
-        if cached is not None and cached[0] == stamp:
-            telemetry = cached[1].clone()
+        if cached is not None and cached.stamp == stamp:
+            telemetry = cached.telemetry.clone()
             if fallback_usage is not None:
                 telemetry.seed_legacy_usage(fallback_usage, model=fallback_model)
             return telemetry
@@ -558,8 +576,29 @@ def load_session_telemetry(
     if stamp is not None:
         first_output_by_req: dict[str, float] = {}
         try:
-            with req_path.open("r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
+            with req_path.open("rb") as fh:
+                digest = hashlib.blake2b()
+                complete_line = True
+                # Validate the old prefix before reusing totals. A replacement
+                # file may also be longer than its predecessor.
+                if cached and cached.complete_line and stamp[1] > cached.stamp[1]:
+                    remaining = cached.stamp[1]
+                    while remaining:
+                        chunk = fh.read(min(remaining, 256 * 1024))
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+                    if not remaining and digest.digest() == cached.digest:
+                        telemetry = cached.telemetry.clone()
+                        first_output_by_req = cached.pending.copy()
+                    else:
+                        fh.seek(0)
+                        digest = hashlib.blake2b()
+                for raw in fh:
+                    digest.update(raw)
+                    complete_line = raw.endswith(b"\n")
+                    line = raw.decode("utf-8", errors="ignore")
                     if not line.lstrip().startswith("{"):
                         continue
                     try:
@@ -584,11 +623,17 @@ def load_session_telemetry(
                     elif ev_type == "response":
                         req_id = str(rec.get("request_id") or "")
                         ttft = first_output_by_req.pop(req_id, 0.0) if req_id else 0.0
-                        model = str(rec.get("response_model") or rec.get("model") or "").strip()
+                        req_model = str(rec.get("model") or "").strip()
+                        req_provider = str(rec.get("provider") or "").strip()
+                        model = str(rec.get("response_model") or req_model or "").strip()
                         elapsed = _safe_float(rec.get("elapsed_ms"))
                         if rec.get("purpose") == "reply_review":
                             telemetry.model_ms += elapsed
                             continue
+                        if req_model or model:
+                            telemetry.last_request_model = req_model or model
+                        if req_provider:
+                            telemetry.last_request_provider = req_provider
                         if rec.get("usage_available") is False:
                             telemetry.request_count += 1
                             telemetry.model_ms += elapsed
@@ -613,7 +658,8 @@ def load_session_telemetry(
     if stamp is not None and requests_file_stamp(session_dir) == stamp:
         snapshot = telemetry.clone()
         with _ARCHIVE_LOCK:
-            _ARCHIVE_CACHE[cache_key] = (stamp, snapshot)
+            _ARCHIVE_CACHE[cache_key] = _ArchiveSummary(
+                stamp, snapshot, digest.digest(), first_output_by_req, complete_line)
             _ARCHIVE_CACHE.move_to_end(cache_key)
             while len(_ARCHIVE_CACHE) > _MAX_ARCHIVE_CACHE:
                 _ARCHIVE_CACHE.popitem(last=False)

@@ -332,3 +332,85 @@ def test_nonfinite_record_timestamp_does_not_poison_future_saves(tmp_path):
     metadata, restored = load_session(str(tmp_path), "timestamps")
     assert metadata.updated_at < float("inf")
     assert [message.content for message in restored.history] == ["old", "new"]
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_failed_checkpoint_is_reported_before_work_starts(tmp_path, monkeypatch, compact):
+    controller = SessionController(tmp_path)
+
+    def full(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(controller.file_history, "make_snapshot", full)
+    controller.conversation.add_user("prior")
+    controller.conversation.add_assistant("old reply")
+    controller.submit_user("hello", defer_checkpoint=True)
+    seen = []
+
+    async def run_turn(**kwargs):
+        assert seen == ["checkpoint"]
+        if compact:
+            controller.conversation.replace_messages(controller.conversation.history[-1:])
+        controller.conversation.add_assistant("answer")
+        yield SimpleNamespace(notice_kind="answer")
+
+    async def consume():
+        async for event in controller.run(SimpleNamespace(), service=SimpleNamespace(run_turn=run_turn)):
+            seen.append(event.notice_kind)
+
+    asyncio.run(consume())
+    assert seen == ["checkpoint", "answer"]
+    assert controller.checkpoint_error is None
+    from codepulse.verification import completion_notice
+    assert "检查点保存失败" in completion_notice(controller.conversation.history[-1].completion_report)
+    _, restored = load_session(str(tmp_path), controller.session_id)
+    assert "检查点保存失败" in completion_notice(restored.history[-1].completion_report)
+
+
+def test_discard_prevents_resurrecting_deleted_session_during_cancelled_run(tmp_path):
+    from codepulse.sessions import delete_session
+
+    controller = SessionController(tmp_path)
+    controller.submit_user("准备删除的运行中会话")
+    controller.save()
+    session_id = controller.session_id
+    archive = get_session_file_path(tmp_path, session_id)
+    assert archive.exists()
+
+    entered = asyncio.Event()
+
+    async def slow_run_turn(**kwargs):
+        entered.set()
+        await asyncio.sleep(30)
+        yield SimpleNamespace(notice_kind="never")
+
+    async def scenario():
+        async def consume():
+            async for _event in controller.run(SimpleNamespace(), service=SimpleNamespace(run_turn=slow_run_turn)):
+                pass
+
+        task = asyncio.create_task(consume())
+        await entered.wait()
+        controller.discard()
+        assert controller.discarded is True
+        assert controller.writer is None
+        assert delete_session(str(tmp_path), session_id) is True
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # 废弃后各种写操作均不得重建目录或抛出持久化错误。
+        controller.conversation.add_assistant("取消后的迟到回复")
+        controller.save(model="demo", provider="demo")
+        controller.save_stats(usage=(1, 2, 0, 0), compactions=1, last_input=1)
+
+    asyncio.run(scenario())
+    assert controller.running is False
+    assert not archive.exists() and not archive.parent.exists()
+
+    # 重新 bind 复用 controller 时应清除 discarded 标志。
+    controller.bind(tmp_path)
+    assert controller.discarded is False
+    controller.submit_user("新会话")
+    controller.save()
+    assert get_session_file_path(tmp_path, controller.session_id).exists()
+    controller.close()

@@ -100,7 +100,7 @@ def test_complete_breakdown_covers_all_prompt_tool_and_history_layers(window, tm
     window.context_ring.show_popup()
     popup = window.context_ring.popup
     assert popup.isVisible()
-    assert not hasattr(popup, "_cache_title")
+    assert not popup._cache_title.isVisible()
     # 默认仅显示 6 条精简分组，不再一次铺开 10 行。
     assert len(popup._row_widgets) == 6
     assert all(not sub.isVisible() for sub in popup._sub_containers)
@@ -181,7 +181,7 @@ def test_anchored_session_separates_overhead_without_double_counting(window):
     assert by_name["MCP 工具"] == 0
 
 
-def test_cache_block_renders_clean_without_title_and_hides_without_stats(window):
+def test_cache_block_has_its_own_input_total_and_hides_without_stats(window):
     window.conversation.add_user("请检查缓存显示状态" * 10)
     window.context_window = 200_000
     window.cache_read_tokens = 40_000
@@ -190,7 +190,9 @@ def test_cache_block_renders_clean_without_title_and_hides_without_stats(window)
     ring = window.context_ring
     ring.hide_popup()
     ring.show_popup()
-    assert not hasattr(ring.popup, "_cache_title")
+    assert ring.popup._cache_title.text() == "上次请求输入"
+    assert ring.popup._cache_total.text() == "50K"
+    assert ring.popup._cache_title.isVisible()
     assert ring.popup._cache_divider.isVisible()
     assert ring.popup._cache_bar.isVisible()
     assert len(ring.popup._cache_widgets) == 2
@@ -203,10 +205,44 @@ def test_cache_block_renders_clean_without_title_and_hides_without_stats(window)
     window.last_input_tokens = None
     window.total_input_tokens = 0
     ring.show_popup()
+    assert not ring.popup._cache_title.isVisible()
+    assert not ring.popup._cache_total.isVisible()
     assert not ring.popup._cache_divider.isVisible()
     assert not ring.popup._cache_bar.isVisible()
     assert ring.popup._cache_widgets == []
     ring.hide_popup()
+
+
+def test_context_popup_distinguishes_window_headroom_and_cached_input(window):
+    popup = window.context_ring.popup
+    cache = [("已复用缓存", 23_320, "#5B8DEF"), ("未复用缓存", 21_380, "#E69B5C")]
+    popup.set_values(75_000, 1_000_000, 903_464, 52, cache_stats=cache,
+                     basis="实测校准", window_source="known")
+    assert popup._fraction.text() == "75K / 1M"
+    assert popup.usage.text() == "已使用 7.5%"
+    assert popup._title.text() == "上下文窗口"
+    assert "实测校准 · 内置规则" in popup._title.toolTip()
+    assert popup._threshold.isHidden() and popup._headroom.isHidden()
+    assert popup._main_bar.marker == 0.903464
+    assert popup._threshold.text() == "压缩阈值 903.5K"
+    assert popup._headroom.text() == "距阈值还有 828.5K"
+    assert "828,464" in popup._headroom.toolTip()
+    assert popup._cache_total.text() == "44.7K"
+    assert [row.findChildren(type(popup.usage))[-1].text() for row in popup._cache_widgets] == ["52.2%", "47.8%"]
+
+    popup.set_values(75_000, 1_000_000, 903_464, 52, cache_stats=cache, cache_estimated=True,
+                     auto_compact=False, window_source="default")
+    assert popup._headroom.text() == "自动压缩已关闭"
+    assert "默认回退" in popup._title.toolTip()
+    assert "估算" in popup._cache_title.text()
+    popup.set_values(75_000, 1_000_000, 903_464, 52, cache_stats=cache, show_usage=False)
+    assert not popup._fraction.text() and "tokens" not in popup._fraction.toolTip()
+    assert popup._threshold.text() == "压缩阈值 90.3%"
+    assert "tokens" not in popup._headroom.toolTip() and "tokens" not in popup._threshold.toolTip()
+    popup.set_values(850_000, 1_000_000, 903_464, 0)
+    assert not popup._threshold.isHidden() and not popup._headroom.isHidden()
+    assert popup._headroom.text() == "距阈值还有 53.5K"
+    assert not popup._cache_total.text() and not popup._cache_widgets
 
 
 def test_refresh_caches_overhead_and_avoids_history_walk(window, monkeypatch):

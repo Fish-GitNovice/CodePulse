@@ -1,5 +1,7 @@
 """ReadFile 会话级读取缓存：重复读取不重复灌上下文。"""
+import asyncio
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -33,6 +35,67 @@ async def test_repeat_read_is_intercepted(tool, tmp_path):
     assert repeat.code == "already_read"
     assert not repeat.is_error
     assert "无需重复读取" in repeat.content
+
+
+@pytest.mark.asyncio
+async def test_parallel_identical_reads_share_one_full_snapshot(tool, tmp_path, monkeypatch):
+    file = _write(tmp_path, 700)
+    original = Path.open
+    opened = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def paused_open(path, *args, **kwargs):
+        if path.name == file.name:
+            calls.append(path)
+            opened.set()
+            assert release.wait(5)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", paused_open)
+    first = asyncio.create_task(tool.execute({"path": file.name}))
+    assert await asyncio.to_thread(opened.wait, 3)
+    second = asyncio.create_task(tool.execute({"path": str(file), "offset": 1}))
+    try:
+        # A different file must still be readable while demo.py is blocked.
+        other = tmp_path / "other.txt"
+        other.write_text("other", encoding="utf8")
+        independent = await asyncio.wait_for(tool.execute({"path": other.name}), 3)
+        assert "other" in independent.content
+        await asyncio.wait({second}, timeout=0.1)
+    finally:
+        release.set()
+    a, b = await asyncio.gather(first, second)
+    assert len(calls) == 1
+    assert a.code == "ok" and b.code == "already_read"
+    assert a.file_snapshot == b.file_snapshot and a.data_version == b.data_version
+    assert "line 700" not in b.content
+
+
+@pytest.mark.asyncio
+async def test_cache_clear_during_a_read_cannot_repopulate_old_context(tool, tmp_path, monkeypatch):
+    file = _write(tmp_path, 30)
+    original = Path.open
+
+    def clearing_open(path, *args, **kwargs):
+        if path.name == file.name:
+            tool.clear_read_cache()
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", clearing_open)
+        assert (await tool.execute({"path": file.name})).code == "ok"
+    after_clear = await tool.execute({"path": file.name})
+    assert after_clear.code == "ok" and "line 30" in after_clear.content
+    assert (await tool.execute({"path": file.name})).code == "already_read"
+
+
+@pytest.mark.asyncio
+async def test_parallel_partial_or_forced_reads_still_supply_content(tool, tmp_path):
+    file = _write(tmp_path, 30)
+    for extra in ({"limit": 5}, {"force": True}):
+        result = await asyncio.gather(*(tool.execute({"path": file.name, **extra}) for _ in range(3)))
+        assert all(r.code == "ok" and "line 1" in r.content for r in result)
 
 
 @pytest.mark.asyncio

@@ -182,7 +182,7 @@ def adapt(notification: dict[str, Any], state: Any = None, *, decoded_output: st
             phase_val: DisplayPhase = phase_map.get(raw_phase, 'preparing')
             return [PhaseEvent(t='phase', phase=phase_val)]
         if thread_status == 'systemError':
-            return [ErrorEvent(t='error', message='Codex 会话发生系统错误'), TurnEnd(t='turn.end', reason='error')]
+            return [ErrorEvent(t='error', message='会话发生系统错误'), TurnEnd(t='turn.end', reason='error')]
         return [PhaseEvent(t='phase', phase='idle')]
     if method == 'thread/tokenUsage/updated':
         usage = p.get('tokenUsage') or {}

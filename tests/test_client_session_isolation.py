@@ -22,13 +22,13 @@ from codepulse.conversation import Conversation
 from codepulse.llm import Message
 
 
-def _write(cwd: Path, client: str, session_id: str, text: str) -> Path:
+def _write(cwd: Path, client: str, session_id: str, text: str, *, named: bool = True) -> Path:
     """以某个客户端的身份写一个会话，返回档案路径。"""
     previous = sessions.set_client(client)
     try:
         conversation = Conversation()
         conversation.history = [Message(role="user", content=text)]
-        sessions.save_session(str(cwd), session_id, conversation, title=text)
+        sessions.save_session(str(cwd), session_id, conversation, title=text if named else None)
         return sessions.get_session_file_path(cwd, session_id)
     finally:
         sessions.set_client(previous)
@@ -128,8 +128,8 @@ def test_cleanup_only_touches_the_current_client(tmp_path):
     old_stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() - 90 * 86400))
     terminal_id = f"{old_stamp}-aaaabbbb"
     desktop_id = f"{old_stamp}-ccccdddd"
-    terminal_archive = _write(tmp_path, sessions.CLIENT_TERMINAL, terminal_id, "终端旧会话")
-    desktop_archive = _write(tmp_path, sessions.CLIENT_DESKTOP, desktop_id, "桌面旧会话")
+    terminal_archive = _write(tmp_path, sessions.CLIENT_TERMINAL, terminal_id, "终端旧会话", named=False)
+    desktop_archive = _write(tmp_path, sessions.CLIENT_DESKTOP, desktop_id, "桌面旧会话", named=False)
 
     # 两个档案都改老：不这么做的话「刚写过」的 mtime 会让它们免于过期清理。
     stale = time.time() - 90 * 86400
@@ -224,3 +224,29 @@ def test_teammate_panes_carry_the_current_scope(monkeypatch):
     assert "--client" in argv
     assert argv[argv.index("--client") + 1] == sessions.CLIENT_DESKTOP
     assert "--teammate" in argv
+
+
+def test_terminal_archive_command_previews_protects_recent_and_restores(tmp_path, monkeypatch, capsys):
+    from codepulse.cli import _maintain_sessions
+
+    monkeypatch.chdir(tmp_path)
+    sid = "20200101-010101-aabbccdd"
+    active = "20200101-010101-bbccddee"
+    previous = sessions.set_client(sessions.CLIENT_TERMINAL)
+    try:
+        old = _write(tmp_path, sessions.CLIENT_TERMINAL, sid, "old", named=False)
+        recent = _write(tmp_path, sessions.CLIENT_TERMINAL, active, "active", named=False)
+        named = _write(tmp_path, sessions.CLIENT_TERMINAL, "20200101-010101-1234abcd", "my title")
+        for path in (old, recent, named):
+            stale = time.time() - 120 * 86400
+            os.utime(path, (stale, stale))
+        sessions.mark_session_opened(tmp_path, active)
+        assert _maintain_sessions(["archive", "--days", "90"]) == 0
+        output = capsys.readouterr().out
+        assert old.is_file() and sid in output and active not in output
+        assert _maintain_sessions(["archive", "--days", "90", "--apply"]) == 0
+        assert not old.exists() and recent.is_file() and named.is_file()
+        assert _maintain_sessions(["restore", sid]) == 0
+        assert old.is_file()
+    finally:
+        sessions.set_client(previous)

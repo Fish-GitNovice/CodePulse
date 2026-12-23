@@ -1,6 +1,7 @@
 """Structured Git operations shared by Agent tools and the desktop controls."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,13 @@ import stat
 import time
 from typing import Any
 
-from .git_safety import config_environment, inspection_environment
-from .git_specs import validate_git
+from .git_safety import config_environment, git_executable, inspection_environment
+from .git_specs import remote_target, validate_git
 from .permission.sandbox import PathSandbox, SandboxViolation
 from .process_runtime import run_process
-from .shell_runtime import which_without_cwd
+from .public_http import public_target_async
+from .safe_paths import is_link, plain_child
+from .secret_guard import redact
 
 class GitError(Exception):
     def __init__(self, code: str, message: str):
@@ -27,7 +30,9 @@ def _decode(data: bytes) -> str:
 
 
 def _redact(text: str) -> str:
-    return re.sub(r'(https?://)[^/@\s]+@', r'\1***@', text)
+    text = re.sub(r'(?i)((?:https?|ssh|git)://)[^/\s]+@', r'\1***@', text)
+    text = re.sub(r'(?i)((?:https?|ssh|git)://[^\s?#]+)[?#]\S+', r'\1?***', text)
+    return redact(text)[0]
 
 
 def _remove_tree(path: Path) -> None:
@@ -55,7 +60,10 @@ _git_executable_cache = None
 def _git_executable() -> str | None:
     global _git_executable_cache
     if _git_executable_cache is None:
-        _git_executable_cache = which_without_cwd('git') or ''
+        try:
+            _git_executable_cache = git_executable()
+        except FileNotFoundError:
+            _git_executable_cache = ''
     return _git_executable_cache or None
 
 
@@ -68,7 +76,13 @@ class GitRepository:
                    stdin: bytes | None = None, timeout: float = 30, limit: int = 120000):
         if not self.executable:
             raise GitError('git_unavailable', '未找到 Git，请先安装 Git 并加入 PATH。')
-        env = inspection_environment() if read_only else config_environment()
+        if read_only and arguments and arguments[0] in {'status', 'diff', 'log', 'show'}:
+            try:
+                env = await asyncio.to_thread(inspection_environment, work_dir=root, git=self.executable)
+            except OSError as exc:
+                raise GitError('git_filter_error', str(exc)) from exc
+        else:
+            env = inspection_environment() if read_only else config_environment()
         # Config file routing is legitimate user configuration (and is how
         # isolated tests avoid the machine's identity); only command injections
         # such as GIT_CONFIG_COUNT/PARAMETERS are stripped for mutations.
@@ -76,12 +90,10 @@ class GitRepository:
             for key in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM'):
                 if key in os.environ:
                     env[key] = os.environ[key]
-        for key in list(env):
-            if key.upper() in {'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
-                               'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE',
-                               'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'}:
-                env.pop(key)
         env.update(GCM_INTERACTIVE='Never', GIT_OPTIONAL_LOCKS='0' if read_only else '1')
+        # An inherited protocol allowlist can override command-line file restrictions.
+        if arguments[:2] == ('-c', 'protocol.file.allow=never'):
+            env.pop('GIT_ALLOW_PROTOCOL', None)
         env.setdefault('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes')
         return await run_process(
             argv=[self.executable, '--no-pager', '--literal-pathspecs', '-c', 'color.ui=false',
@@ -224,9 +236,15 @@ class GitRepository:
         no history, stash or remote-tracking data to lose, so only the `.git`
         skeleton created by init disappears. Anything with history is refused.
         """
+        if self.sandbox.root_only:
+            raise GitError('worktree_boundary', '隔离 Worktree 不允许删除 Git 元数据。')
         requested = self.target(value)
         if not requested.is_dir():
             raise GitError('not_a_repository', '目录不存在。')
+        git_dir = requested / '.git'
+        if is_link(git_dir):
+            raise GitError('git_unsafe_metadata', '.git 是链接或重解析点，未删除任何内容。')
+        original = git_dir.lstat() if git_dir.is_dir() else None
         probe = await self.call(requested, 'rev-parse', '--show-toplevel')
         if probe.exit_code != 0:
             raise GitError('not_a_repository', '当前目录不是 Git 工作仓库。')
@@ -248,13 +266,16 @@ class GitRepository:
                 raise GitError('git_error', '无法核实仓库引用状态，未删除任何内容。')
             if _decode(check.stdout).strip():
                 raise GitError('git_has_refs', '仓库里还有引用，未删除任何内容。')
-        git_dir = root / '.git'
-        if not git_dir.is_dir():
+        if original is None or not git_dir.is_dir():
             raise GitError('not_a_repository', '未找到 .git 目录。')
+        if is_link(git_dir) or not os.path.samestat(original, git_dir.lstat()):
+            raise GitError('git_unsafe_metadata', '检查期间 .git 发生变化，未删除任何内容。')
         # 先改名再删：改名是原子的，删除中途失败还能原样改回来。
         retired = root / f'.git.codepulse-undo-{int(time.time())}'
         git_dir.rename(retired)
         try:
+            if is_link(retired) or not os.path.samestat(original, retired.lstat()):
+                raise OSError('检查期间 .git 发生变化')
             _remove_tree(retired)
         except OSError as exc:
             try:
@@ -265,7 +286,56 @@ class GitRepository:
         return {'operation': 'git_discard', 'exit_code': 0, 'timed_out': False, 'stderr': '',
                 'stdout': f'已删除 {git_dir}', 'removed': str(git_dir)}
 
+    async def _remote_options(self, root: Path, url: str) -> list[str]:
+        """Validate the destination Git will use, before allowing any transport."""
+        effective = await self.text(root, 'ls-remote', '--get-url', '--', url, limit=8192)
+        if effective.rstrip('\r\n') != url:
+            raise GitError('git_unsafe_remote', 'Git 配置改写了远端地址，请使用实际的公网地址。')
+        return await self._network_options([url])
+
+    async def _network_options(self, urls: list[str]) -> list[str]:
+        options = ['-c', 'protocol.file.allow=never', '-c', 'protocol.allow=never',
+                   '-c', 'http.followRedirects=false', '-c', 'http.proxy=', '-c', 'http.curloptResolve=']
+        try:
+            targets = dict.fromkeys(remote_target(url) for url in urls)
+            if not targets:
+                raise ValueError('远端地址为空')
+            for scheme, host, port in targets:
+                authority = f'[{host}]' if ':' in host else host
+                _, address = await asyncio.wait_for(
+                    public_target_async(f'https://{authority}:{port}/', allow_custom_ports=True), 8,
+                )
+                options += ['-c', f'protocol.{scheme}.allow=always']
+                if scheme in {'https', 'http'} and host != address and ':' not in host:
+                    target = f'[{address}]' if ':' in address else address
+                    options += ['-c', f'http.curloptResolve={host}:{port}:{target}']
+        except (ValueError, OSError, asyncio.TimeoutError) as exc:
+            raise GitError('git_unsafe_remote', '无法确认 Git 远端为公网地址，已取消操作。') from exc
+        return options
+
+    async def _configured_remote_options(self, root: Path, remote: str, *, push: bool) -> list[str]:
+        # Push URLs may be distinct from the fetch URL and may have multiple targets.
+        flags = ['--push', '--all'] if push else []
+        raw = await self.text(root, 'remote', 'get-url', *flags, '--', remote, limit=8192)
+        urls = raw.splitlines()
+        # Keep existing project-local bare remotes usable without enabling local
+        # paths for clone / remote add or mixing file and network destinations.
+        if len(urls) == 1 and not urls[0].replace('\\', '/').startswith('//'):
+            path = Path(urls[0])
+            if path.is_absolute() and path.is_relative_to(self.sandbox.root):
+                try:
+                    repo = plain_child(self.sandbox.root, path.relative_to(self.sandbox.root))
+                    if (plain_child(repo, Path('HEAD')).is_file() and plain_child(repo, Path('objects')).is_dir()
+                            and not plain_child(repo, Path('objects/info/alternates')).exists()):
+                        return ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=user']
+                except (ValueError, OSError, RuntimeError):
+                    pass
+        return await self._network_options(urls)
+
     async def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        boundary = self.sandbox.worktree_execution_error(name)
+        if boundary:
+            raise GitError('worktree_boundary', boundary)
         validate_git(name, args)
         if name in {'git_init', 'git_clone'}:
             target = self.target(args.get('path', '.'))
@@ -273,10 +343,11 @@ class GitRepository:
                 if target.exists() and (not target.is_dir() or any(target.iterdir())):
                     raise GitError('file_exists', '克隆目标非空，命令尚未执行。')
                 target.parent.mkdir(parents=True, exist_ok=True)
+                options = await self._remote_options(target.parent, args['url'])
                 command = ['clone', '--', args['url'], str(target)]
                 if args.get('branch'):
                     command[1:1] = ['--branch', args['branch']]
-                output = await self.text(target.parent, *command, read_only=False, timeout=180)
+                output = await self.text(target.parent, *options, *command, read_only=False, timeout=180)
             else:
                 target.mkdir(parents=True, exist_ok=True)
                 if (target / '.git').exists():
@@ -359,6 +430,7 @@ class GitRepository:
                 raise ValueError('远端名称只能包含字母、数字、下划线、点和连字符')
             command = ['remote', args['action'], args['name']]
             if args['action'] == 'add':
+                await self._remote_options(root, args['url'])
                 command.append(args['url'])
         else:
             remote = args.get('remote', 'origin')
@@ -385,6 +457,8 @@ class GitRepository:
                     if args.get('set_upstream'):
                         command.append('--set-upstream')
                     command += ['--', remote, f'refs/heads/{branch}:refs/heads/{destination}']
+            options = await self._configured_remote_options(root, remote, push=name == 'git_push')
+            command = [*options, '-c', 'fetch.recurseSubmodules=false', *command]
         result = await self.call(root, *command, read_only=False, stdin=stdin, timeout=180 if name in {'git_fetch', 'git_pull', 'git_push'} else 60,
                                  limit=20000)
         payload = self.output(result, operation=name)
@@ -398,6 +472,8 @@ class GitRepository:
 
     async def amend_commit(self, root: Path, message: str) -> dict[str, Any]:
         """Amend the current HEAD commit with optional already-staged changes."""
+        if self.sandbox.root_only:
+            raise GitError('worktree_boundary', '隔离 Worktree 不允许改写提交。')
         if not isinstance(message, str) or not message.strip() or '\0' in message:
             raise ValueError('提交说明必须为非空字符串且不包含空字符')
         state = await self.status(root)
@@ -422,7 +498,9 @@ class GitRepository:
             payload['commit'] = (payload.get('status') or {}).get('head', '')
         return payload
 
-    async def inspect_commit_actions(self) -> dict[str, Any]:
+    async def inspect_commit_actions(
+        self, *, snapshot: tuple[Path, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Inspect repository HEAD, upstream ahead count, and remotes for amend/push availability."""
         empty = {
             'is_repo': False,
@@ -437,11 +515,14 @@ class GitRepository:
             'push_subtitle': '没有可推送的提交',
             'set_upstream': False,
         }
-        try:
-            repo = await self.root('.')
-        except (GitError, SandboxViolation):
-            return empty
-        state = await self.status(repo, untracked=False)
+        if snapshot is None:
+            try:
+                repo = await self.root('.')
+            except (GitError, SandboxViolation):
+                return empty
+            state = await self.status(repo, untracked=False)
+        else:
+            repo, state = snapshot
         has_head = bool(state.get('head'))
         branch = str(state.get('branch') or '')
         upstream = str(state.get('upstream') or '')

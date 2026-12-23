@@ -44,12 +44,17 @@ def test_nested_repo_and_worktree_refresh_every_turn(tmp_path, monkeypatch, git_
         marker.mkdir()
     child = tmp_path / 'project' / 'src'
     child.mkdir(parents=True)
-    probe = Mock(side_effect=[subprocess.CompletedProcess([], 0, '', ''),
-                              subprocess.CompletedProcess([], 0, '?? new.txt\n', '')])
+    # subprocess.run also serves the mandatory binary filter-config probe.
+    no_filters = subprocess.CompletedProcess([], 1, b'', b'')
+    probe = Mock(side_effect=[no_filters, subprocess.CompletedProcess([], 0, b'', b''),
+                              no_filters, subprocess.CompletedProcess([], 0, b'?? new.txt\n', b'')])
     monkeypatch.setattr(environment.subprocess, 'run', probe)
     assert environment.gather_environment('v5', 'test', child).git_status == '工作区干净'
     assert environment.gather_environment('v5', 'test', child).git_status == '1 个文件有改动'
-    assert probe.call_count == 2
+    assert [call.args[0][1] for call in probe.call_args_list] == ['config', 'status'] * 2
+    for call in probe.call_args_list[1::2]:
+        assert call.kwargs['env']['GIT_OPTIONAL_LOCKS'] == '0'
+        assert 0 < call.kwargs['timeout'] <= 2
 
 
 def test_explicit_git_environment_is_not_mistaken_for_non_repository(tmp_path, monkeypatch):

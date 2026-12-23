@@ -405,3 +405,21 @@ def test_new_reader_does_not_collect_staged_backup(tmp_path):
     history.commit_edit(staged)
     history.rewind(0)
     assert path.read_bytes() == b"before"
+
+
+def test_telemetry_only_decodes_new_rows_and_detects_replacement(tmp_path, monkeypatch):
+    from codepulse import session_telemetry as telemetry
+
+    path = tmp_path / "requests.jsonl"
+    row = '{"event":"request_error","elapsed_ms":10}\n'
+    path.write_text(row * 50)
+    assert telemetry.load_session_telemetry(tmp_path).request_count == 50
+    decoded = []
+    load = json.loads
+    monkeypatch.setattr(telemetry.json, "loads", lambda line: decoded.append(line) or load(line))
+    with path.open("a") as stream:
+        stream.write(row)
+    assert telemetry.load_session_telemetry(tmp_path).request_count == 51
+    assert len(decoded) == 1
+    path.write_text("{}\n" * 1500 + row)
+    assert telemetry.load_session_telemetry(tmp_path).request_count == 1

@@ -719,3 +719,186 @@ def test_tool_stream_progress_and_silent_text_pause_show_live_indicator(window, 
     drain(window)
 
 
+def test_long_pre_tool_prose_preserves_full_text_on_history_restore(window):
+    """普通工具轮超过预览上限的正文在历史恢复封存时不能丢尾，必须保留完整原文与展开按钮。"""
+    from codepulse.conversation import Conversation
+    from codepulse.history_window import ASSISTANT_PREVIEW_CHARS
+    from codepulse.llm import ToolResultBlock, ToolUseBlock
+    from codepulse.sessions import save_session
+
+    long_prose = '长分析开头。\n\n' + ('- 分析条目 detail item\n' * 700) + '\n长分析结尾标识。'
+    assert len(long_prose) > ASSISTANT_PREVIEW_CHARS
+    conv = Conversation()
+    conv.add_user('帮我做长分析并执行')
+    conv.add_assistant(long_prose, tool_uses=[ToolUseBlock('r1', 'run', {'command': 'echo ok'})])
+    conv.add_tool_results([ToolResultBlock('r1', '{"stdout":"ok","exit_code":0}', False)])
+    conv.add_assistant('执行完成。')
+
+    sid = 'long-pre-tool-prose'
+    save_session(str(window.project), sid, conv)
+    window.new_chat()
+    window._open_session_by_id(sid)
+    QApplication.processEvents()
+
+    row = window.transcript.messages[-1]
+    assert row.activity is not None
+    assert '长分析开头' in row.activity.sealed_text()
+    assert '长分析结尾标识' in row.activity.sealed_text()
+    assert '执行完成' in row.body.toPlainText()
+    row.activity.ensure_history_details()
+    QApplication.processEvents()
+    assert '长分析开头' in row.activity.sealed_text()
+    assert '长分析结尾标识' in row.activity.sealed_text()
+    assert any(run['button'] is not None for run in row.activity._runs)
+    assert '执行完成' in row.body.toPlainText()
+
+
+def test_hydrating_blocked_cold_history_preserves_incomplete_outcome(window):
+    """展开冷历史里「未完成」回合的过程区后，状态抬头必须继续保持「未完成」。"""
+    from codepulse.conversation import Conversation
+    from codepulse.llm import ToolResultBlock, ToolUseBlock
+    from codepulse.sessions import save_session
+
+    conv = Conversation()
+    conv.add_user('先做第一步')
+    conv.add_assistant('尝试执行。', tool_uses=[ToolUseBlock('b0', 'run', {'command': 'echo fail'})])
+    conv.add_tool_results([ToolResultBlock('b0', '{"stdout":"","exit_code":1}', True)])
+    conv.add_assistant('任务受阻，未完成。', turn_status='blocked')
+    # 追加足够多后续轮次，确保第一轮落入 defer_before 冷历史区。
+    for idx in range(10):
+        conv.add_user(f'后续问题 {idx}')
+        conv.add_assistant(f'后续回复 {idx}', tool_uses=[ToolUseBlock(f's-{idx}', 'run', {'command': 'echo ok'})])
+        conv.add_tool_results([ToolResultBlock(f's-{idx}', '{"stdout":"ok","exit_code":0}', False)])
+        conv.add_assistant(f'已完成 {idx}。')
+
+    sid = 'blocked-cold-hydration'
+    save_session(str(window.project), sid, conv)
+    window.new_chat()
+    window._open_session_by_id(sid)
+    QApplication.processEvents()
+
+    first_assistant = next(m for m in window.transcript.messages if m.role == 'assistant')
+    assert first_assistant.activity is not None
+    assert first_assistant.activity._deferred_stream is not None
+    assert first_assistant.activity._outcome == '未完成'
+
+    first_assistant.activity.ensure_history_details()
+    QApplication.processEvents()
+    assert first_assistant.activity._outcome == '未完成'
+    assert first_assistant.activity.summary_toggle.text().startswith('未完成')
+
+
+def test_quiet_tools_keep_final_prose_visible_in_body(window, monkeypatch):
+    """deliver / open_preview / browser(close) 不得把前置正文封进过程区；browser(open) 仍照常封存。"""
+    from codepulse.desktop.chat.desktop_stream import is_non_sealing_tool
+    from codepulse.tool import Result
+
+    assert is_non_sealing_tool('deliver', {'path': 'a.html'})
+    assert is_non_sealing_tool('open_preview', {'path': 'a.html'})
+    assert is_non_sealing_tool('browser', {'action': 'close'})
+    assert not is_non_sealing_tool('browser', {'action': 'open', 'url': 'https://example.com'})
+
+    for name, args, text in (
+        ('deliver', {'path': 'index.html'}, '网页已完成交付，主要功能如下。'),
+        ('open_preview', {'path': 'index.html'}, '已生成页面，可在右侧预览。'),
+        ('browser', {'action': 'close'}, '浏览器核验已完成，结果正常。'),
+    ):
+        start_turn(window, monkeypatch, f'测试 {name}')
+        window.busy = True
+        row = window.transcript.current
+        window.messages.put(ModelEvent(Event(text=text)))
+        window.messages.put(ModelEvent(Event(tool=ToolEvent(f'{name}-1', name, args, ToolPhase.REQUESTED))))
+        window.messages.put(ModelEvent(Event(tool=ToolEvent(f'{name}-1', name, args, ToolPhase.END, Result('ok', False, 'ok')))))
+        window.messages.put(ModelEvent(Event(done=True, outcome='answered', stop_reason='end_turn')))
+        window.messages.put(Finished())
+        drain(window)
+        assert row.body.isVisible(), f'{name} 不应隐藏前置正文'
+        assert text in row.body.toPlainText(), f'{name} 前置正文应保留在正文区'
+        assert text not in row.activity.sealed_text(), f'{name} 前置正文不应封进过程区'
+
+
+def test_mid_turn_reset_text_preserves_earlier_tool_stream_state(window, monkeypatch):
+    """工具已执行后收到 reset_text 重试时，只丢弃未封存的新正文，不清空既有工具流状态。"""
+    from codepulse.tool import Result
+
+    start_turn(window, monkeypatch, '跑命令并重试')
+    window.busy = True
+    row = window.transcript.current
+    window.messages.put(ModelEvent(Event(iteration=1)))
+    window.messages.put(ModelEvent(Event(text='先查一下环境。')))
+    window.messages.put(ModelEvent(Event(tool=ToolEvent('cmd-1', 'run', {'command': 'echo ok'}, ToolPhase.REQUESTED))))
+    window.messages.put(ModelEvent(Event(tool=ToolEvent('cmd-1', 'run', {'command': 'echo ok'}, ToolPhase.END, Result('ok', False, 'ok')))))
+    window.messages.put(ModelEvent(Event(iteration=2)))
+    window.messages.put(ModelEvent(Event(text='<tool_call>broken</tool_call>')))
+    drain(window)
+    window.messages.put(ModelEvent(Event(reset_text=True)))
+    window.messages.put(ModelEvent(Event(text='重试后的正式回复。')))
+    window.messages.put(ModelEvent(Event(done=True, outcome='answered', stop_reason='end_turn')))
+    window.messages.put(Finished())
+    drain(window)
+
+    assert 'cmd-1' in row.stream.native_tools
+    assert any(b.kind == 'tool' and b.id == 'cmd-1' for b in row.stream.state.blocks)
+    assert '先查一下环境' in row.activity.sealed_text()
+    assert 'broken' not in row.body.toPlainText()
+    assert not any('broken' in b.buf for b in row.stream.state.blocks if b.kind == 'text')
+    assert '重试后的正式回复' in row.body.toPlainText()
+
+
+def test_is_blank_treats_sealed_prose_as_non_blank(window, monkeypatch):
+    """仅包含过程封存正文、无工具记录的消息行不应被 is_blank() 判成空壳。"""
+    start_turn(window, monkeypatch, '测试空壳判断')
+    row = window.transcript.current
+    row.add_activity().seal_run('这段封存说明必须保留。')
+    assert row.activity.has_sealed_text()
+    assert not row.is_blank()
+    window.messages.put(Finished())
+    drain(window)
+
+
+def test_partial_outcome_and_repair_retry_notice_stay_separate_from_body(window, monkeypatch):
+    """partial 应显示「部分完成」，补验收提示应进入过程区旁注而非粘连在正式正文里（含旧会话兼容）。"""
+    from codepulse.conversation import Conversation
+    from codepulse.sessions import save_session
+
+    start_turn(window, monkeypatch, '修一个交互问题')
+    window.busy = True
+    row = window.transcript.current
+    window.messages.put(ModelEvent(Event(iteration=1)))
+    window.messages.put(ModelEvent(Event(reset_text=True)))
+    window.messages.put(ModelEvent(Event(notice='正在补充交互成品验收：测试截图缺失。', notice_kind='repair_retry')))
+    window.messages.put(ModelEvent(Event(commit=True)))
+    window.messages.put(ModelEvent(Event(text='已经修了。')))
+    window.messages.put(ModelEvent(Event(done=True, outcome='answered', task_status='partial', stop_reason='stop')))
+    window.messages.put(Finished())
+    drain(window)
+
+    assert row.activity._outcome == '部分完成'
+    assert '已经修了。' in row.body.toPlainText()
+    assert '正在补充交互成品验收' not in row.body.toPlainText()
+    assert any('正在补充交互成品验收' in text for text in row.activity.notices.values())
+
+    # 旧会话回放兼容：无 repair_retry 标记的历史占位语也不得拼进正式正文。
+    conv = Conversation()
+    conv.add_user('帮我修复了吗？')
+    conv.add_assistant('正在补充交互成品验收：本次测试截图已改变或缺失，需要重新运行测试并查看最新截图。')
+    conv.add_assistant(
+        '已经修了。',
+        turn_status='answered',
+        completion_report={'status': 'partial', 'ui_quality': {'status': 'partial', 'missing': ['截图缺失']}},
+    )
+    sid = 'partial-repair-compat'
+    save_session(str(window.project), sid, conv)
+    window.new_chat()
+    window._open_session_by_id(sid)
+    QApplication.processEvents()
+
+    restored = next(m for m in window.transcript.messages if m.role == 'assistant')
+    assert restored.activity._outcome == '部分完成'
+    assert '已经修了。' in restored.body.toPlainText()
+    assert '正在补充交互成品验收' not in restored.body.toPlainText()
+    assert any('正在补充交互成品验收' in text for text in restored.activity.notices.values())
+
+
+
+

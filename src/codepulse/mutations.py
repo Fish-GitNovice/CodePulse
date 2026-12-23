@@ -26,14 +26,17 @@ _thread_file_locks = threading.local()
 _history = ContextVar("codepulse_mutation_history", default=None)
 
 
-def path_lock(path):
-    key = os.path.normcase(str(Path(path).resolve()))
+def _path_lock_for_key(key: str) -> threading.RLock:
     with _guard:
         lock = _locks.get(key)
         if lock is None:
             lock = threading.RLock()
             _locks[key] = lock
         return lock
+
+
+def path_lock(path):
+    return _path_lock_for_key(os.path.normcase(str(Path(path).resolve())))
 
 
 @contextmanager
@@ -73,6 +76,9 @@ def win_long_path(path: Path | str, *, force: bool = False) -> Path:
     """
     p = Path(path)
     if os.name != "nt":
+        return p
+    raw_text = str(p)
+    if raw_text.startswith("\\\\?\\"):
         return p
     text = os.path.abspath(p)
     if (force or len(text) >= 240) and not text.startswith("\\\\?\\"):
@@ -132,8 +138,13 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, dura
     仅限属主访问的权限位（如 `0o600`）时，Windows 上会在替换后同步收紧 ACL。
     """
     target = win_long_path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".codepulse-", dir=target.parent)
+    directory = target.parent
+    # Creating a directory that already exists is a costly failed write on
+    # Windows. Keep the same exclusive temporary-file creation and durability.
+    if not directory.is_dir():
+        directory.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".codepulse-", dir=directory)
+    published = False
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -149,6 +160,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, dura
         for attempt in range(_WRITE_RETRIES):
             try:
                 os.replace(temporary, target)
+                published = True
                 if mode is not None and os.name == "nt" and (mode & 0o077) == 0:
                     restrict_windows_acl(path)
                 return
@@ -158,7 +170,10 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, dura
         assert last is not None  # 只有 replace 反复失败才会走到这里
         raise last
     finally:
-        win_long_path(Path(temporary)).unlink(missing_ok=True)
+        # replace consumed the temporary name. Only failures leave a file to
+        # clean up, and we must not remove a new file reusing that name.
+        if not published:
+            win_long_path(Path(temporary)).unlink(missing_ok=True)
 
 
 def atomic_write(path: Path, text: str, *, mode: int | None = None, durable: bool = True) -> None:
@@ -198,8 +213,9 @@ def commit_backup(history, token) -> None:
 @contextmanager
 def file_lock(path, operation=None, *, timeout: float = 30.0):
     """The lock file stays in place: unlinking it would race other processes."""
-    with path_lock(path):
-        key = hashlib.sha256(os.path.normcase(str(Path(path).resolve())).encode()).hexdigest()
+    norm_key = os.path.normcase(str(Path(path).resolve()))
+    with _path_lock_for_key(norm_key):
+        key = hashlib.sha256(norm_key.encode()).hexdigest()
         held = getattr(_thread_file_locks, "held", None)
         if held is None:
             held = set()
@@ -208,7 +224,8 @@ def file_lock(path, operation=None, *, timeout: float = 30.0):
             yield
             return
         directory = Path(tempfile.gettempdir()) / "codepulse-file-locks"
-        directory.mkdir(exist_ok=True)
+        if not directory.is_dir():
+            directory.mkdir(exist_ok=True)
         deadline = time.monotonic() + timeout
         with (directory / key).open("a+b") as handle:
             handle.seek(0, os.SEEK_END)
@@ -309,7 +326,7 @@ async def run_mutation(root: Path | str, path: Path,
 
     def work():
         # All checkpoints and restores use this same project transaction lock.
-        with path_lock(root), file_lock(path, operation):
+        with file_lock(root, operation), file_lock(path, operation):
             operation.check()
             return action(operation, history)
 

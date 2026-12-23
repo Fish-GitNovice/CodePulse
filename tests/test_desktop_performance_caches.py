@@ -155,7 +155,21 @@ def test_startup_warms_chromium_after_handoff_only(app, monkeypatch, tmp_path, a
             splash.window.close()
 
 
-def test_tool_record_caches_arguments_run_json_and_throttles_card_rebuild(app, monkeypatch):
+@pytest.fixture
+def record_parent(app):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QWidget
+
+    # Destroy these cards on the GUI thread, even when an assertion fails.
+    # A later asyncio worker can otherwise collect their Python reference cycles
+    # while the GUI thread is waiting for the worker without pumping Qt events.
+    host = QWidget()
+    yield host
+    host.deleteLater()
+    app.sendPostedEvents(host, QEvent.Type.DeferredDelete)
+
+
+def test_tool_record_caches_arguments_run_json_and_throttles_card_rebuild(record_parent, monkeypatch):
     import json as _json
     from codepulse.agent.contracts import ToolEvent, ToolPhase
     from codepulse.desktop.chat import desktop_activity_records as dar
@@ -163,7 +177,7 @@ def test_tool_record_caches_arguments_run_json_and_throttles_card_rebuild(app, m
 
     # 1. _format_arguments caches serialization when arguments object is unchanged.
     args = {'path': 'a.txt', 'content': 'x' * 500}
-    record = ToolRecord(ToolEvent('t1', 'write', args, ToolPhase.START), None)
+    record = ToolRecord(ToolEvent('t1', 'write', args, ToolPhase.START), record_parent)
     dumps_calls = []
     orig_dumps = dar.json.dumps
     monkeypatch.setattr(dar.json, 'dumps', lambda *a, **kw: (dumps_calls.append(1), orig_dumps(*a, **kw))[1])
@@ -174,7 +188,7 @@ def test_tool_record_caches_arguments_run_json_and_throttles_card_rebuild(app, m
     assert len(dumps_calls) == 1
 
     # 2. Expanded running ToolRecord skips redundant rebuilds and throttles streaming rebuilds.
-    run_record = ToolRecord(ToolEvent('r1', 'run', {'command': 'echo hi'}, ToolPhase.START), None)
+    run_record = ToolRecord(ToolEvent('r1', 'run', {'command': 'echo hi'}, ToolPhase.START), record_parent)
     builds = []
     orig_build = run_record._build_card
     monkeypatch.setattr(run_record, '_build_card', lambda output: (builds.append(output), orig_build(output))[1])

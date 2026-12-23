@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 import re
+from urllib.parse import urlsplit
 
 GIT_READ_TOOLS = frozenset({'git_status', 'git_diff', 'git_log', 'git_branches', 'git_remotes'})
 GIT_TOOL_NAMES = (
@@ -82,21 +83,48 @@ def validate_git(name: str, args: dict[str, Any]) -> None:
     if name == 'git_branch' and args['action'] == 'delete' and 'start_point' in args:
         raise ValueError('删除分支不接受 start_point')
     if name in {'git_clone', 'git_remote'} and args.get('url'):
-        url = args['url']
-        if url.startswith('-') or re.match(r'^[A-Za-z][A-Za-z0-9+.-]*::', url) or any(ord(char) < 32 for char in url):
-            raise ValueError('远端地址无效，不允许选项、外部命令协议或控制字符')
-        # 本地来源一并拒绝（2026-11-17 审计 P2-7）：`file:///C:/secret-repo`、
-        # `C:/Users/x/repo`、UNC 与裸绝对路径都会把沙箱之外的仓库复制进项目
-        # 再被读出，是真实的越沙箱读取通道。clone/remote-add 只收网络 URL
-        # （https/ssh/git 协议或 git@host:path 的 scp 形式）。
-        if (re.match(r'^[A-Za-z]:', url)
-                or url.startswith('/')
-                or url.startswith('\\')
-                or re.match(r'^(?:file|ftp|ftps|ws|wss|data|local|disk|ext):', url, re.I)):
-            raise ValueError('远端地址必须是网络 URL（https://、ssh:// 或 git@host:path 形式）；'
-                             '本地路径克隆会读取项目之外的文件，被拒绝')
-        is_network_url = bool(re.match(r'^(?:https?|ssh|git)://\S+', url, re.I))
-        is_scp_url = bool(re.match(r'^[^\s@:/\\]+@[^\s@:/\\]+:[^\s]+$', url))
-        if not (is_network_url or is_scp_url):
-            raise ValueError('远端地址必须是网络 URL（https://、ssh://、git:// 或 git@host:path 形式）；'
-                             '相对路径或本地路径被拒绝')
+        remote_target(args['url'])
+
+
+def remote_target(url: str) -> tuple[str, str, int]:
+    """Parse a Git network URL without using DNS during permission checks."""
+    import ipaddress
+    import socket
+    from .public_http import is_public_address
+
+    if (not url or url.startswith('-') or '\\' in url
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)):
+        raise ValueError('远端地址无效，不允许本地路径、选项、空白或控制字符')
+    scp = re.fullmatch(r'([a-zA-Z0-9_][a-zA-Z0-9_.-]*)@([a-zA-Z0-9.-]+):(.+)', url)
+    if scp:
+        scheme, host, port = 'ssh', scp[2].lower(), 22
+    else:
+        parsed = urlsplit(url)
+        ports = {'https': 443, 'http': 80, 'ssh': 22, 'git': 9418}
+        scheme, host = parsed.scheme, parsed.hostname or ''
+        if scheme not in ports or not host or not url.startswith(scheme + '://'):
+            raise ValueError('远端地址必须是网络 URL，不支持本地路径或外部命令协议')
+        if (parsed.password is not None or parsed.netloc.endswith(':') or parsed.port == 0
+                or (parsed.username is not None and (scheme != 'ssh' or not re.fullmatch(
+                    r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*', parsed.username)))):
+            raise ValueError('远端地址包含凭据或无效端口，请使用凭据管理器')
+        port = parsed.port or ports[scheme]
+        authority = parsed.netloc.rsplit('@', 1)[-1].lower()
+        if authority != (f'[{host}]' if ':' in host else host) + (f':{port}' if parsed.port else ''):
+            raise ValueError('远端主机或端口格式无效')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split('.')
+        if (len(host) > 253 or len(labels) < 2 or labels[-1] in {'localhost', 'local', 'lan', 'internal', 'home', 'corp', 'arpa'}
+                or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)):
+            raise ValueError('请使用完整的公网主机名')
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            if not labels[-1].isdigit():
+                return scheme, host, port
+        raise ValueError('不支持非标准 IP 地址')
+    if '%' in host or not is_public_address(str(address)):
+        raise ValueError('远端只能使用公网地址')
+    return scheme, host, port

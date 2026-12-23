@@ -100,12 +100,16 @@ def test_clean_relative_rejects_dots_and_accepts_plain(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
 def test_clean_relative_rejects_junction_directories(tmp_path):
-    import ctypes
+    import _winapi
+
     target = tmp_path / "real"
     target.mkdir()
     junction = tmp_path / "link"
-    if not ctypes.windll.kernel32.CreateJunction(str(target), str(junction)) if hasattr(ctypes.windll.kernel32, "CreateJunction") else True:
-        pytest.skip("junction creation unavailable")
+    try:
+        _winapi.CreateJunction(str(target), str(junction))
+    except OSError as exc:
+        pytest.skip(f"junction creation unavailable: {exc}")
+    assert junction.is_junction()
     inside = junction / "file.txt"
     inside.write_text("x", encoding="utf-8")
     # 链接成分不可走快路：False 让调用方落回完整沙箱判定。

@@ -34,7 +34,7 @@ import shutil
 import stat
 import threading
 from collections import deque
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -42,10 +42,10 @@ from typing import Any
 _LOG = logging.getLogger(__name__)
 
 from . import session_cache
-from .conversation import Conversation
+from .conversation import Conversation, UsageAnchor
 from .history_window import HISTORY_PAGE_CHARS, record_display_chars, record_render_overhead
 from .llm import Message
-from .mutations import win_long_path
+from .mutations import file_lock, path_lock, win_long_path
 from .secret_guard import redact
 from .sessions_codec import (
     TITLE_MAX_CHARS as TITLE_MAX_CHARS,
@@ -332,6 +332,11 @@ class Writer:
         else:
             self.path = get_session_file_path(cwd, session_id)
             self.session_id = session_id
+        # Serialize migration and tail repair with appenders in other windows.
+        with file_lock(self.path):
+            self._open_archive(cwd, session_id, model, provider)
+
+    def _open_archive(self, cwd: str | Path, session_id: str | None, model: str, provider: str) -> None:
         # Migration happens before opening the writer. Keep the legacy file as
         # a backup, but seed the log from it if it contains the newest history.
         legacy = None
@@ -387,6 +392,7 @@ class Writer:
         self._recorded_usage = _valid_usage(stats.get("usage"))
         self._recorded_compactions = _valid_count(stats.get("compactions")) or 0
         self._recorded_last_input = _valid_count(stats.get("last_input"))
+        self._recorded_context = stats.get("context_anchor")
         self._timestamp_floor = stored.updated_at if stored is not None else 0.0
         self._recorded_model = stored.model if stored is not None else ""
         self._recorded_provider = stored.provider if stored is not None else ""
@@ -405,30 +411,34 @@ class Writer:
                     os.fsync(self._file.fileno())
 
     def _write(self, record: dict[str, Any], *, timestamp: float | None = None, sync: bool = True) -> bytes | None:
-        with self._lock:
-            if self._file.closed:
-                return None
-            stamp = max(time.time() if timestamp is None else timestamp, self._timestamp_floor + .000001)
-            record = {"model": self.model, "provider": self.provider, **record, "ts": stamp}
-            encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-            self._file.write(encoded)
-            # Flush Python/stdio buffer to OS cache immediately so concurrent
-            # readers see every appended record; defer costly NTFS fsync on hot
-            # streaming appends until flush()/replace_all()/save()/close().
-            self._file.flush()
-            self._dirty_sync = True
-            if sync:
-                os.fsync(self._file.fileno())
-                self._dirty_sync = False
-            self._timestamp_floor = stamp
-            self._recorded_model = record.get("model", "") or self._recorded_model
-            self._recorded_provider = record.get("provider", "") or self._recorded_provider
-            return encoded
+        with self._lock, file_lock(self.path):
+            return self._write_locked(record, timestamp=timestamp, sync=sync)
+
+    def _write_locked(self, record: dict[str, Any], *, timestamp: float | None = None, sync: bool = True) -> bytes | None:
+        """Write while the caller holds both the writer and archive file locks."""
+        if self._file.closed:
+            return None
+        stamp = max(time.time() if timestamp is None else timestamp, self._timestamp_floor + .000001)
+        record = {"model": self.model, "provider": self.provider, **record, "ts": stamp}
+        encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        self._file.write(encoded)
+        # Flush Python/stdio buffer to OS cache immediately so concurrent
+        # readers see every appended record; defer costly NTFS fsync on hot
+        # streaming appends until flush()/replace_all()/save()/close().
+        self._file.flush()
+        self._dirty_sync = True
+        if sync:
+            os.fsync(self._file.fileno())
+            self._dirty_sync = False
+        self._timestamp_floor = stamp
+        self._recorded_model = record.get("model", "") or self._recorded_model
+        self._recorded_provider = record.get("provider", "") or self._recorded_provider
+        return encoded
 
     def append(self, message: Message, model: str | None = None, is_first: bool = False, *, sync: bool = False) -> None:
-        if model is not None:
-            self.model = model
-        with self._lock:
+        with self._lock, file_lock(self.path):
+            if model is not None:
+                self.model = model
             if (self._needs_recovery or self._chain.pending or self._chain.stopped) and not message.tool_results:
                 # A partial set of tool results may still leave an incomplete chain.
                 # Keep the raw log intact and commit a clean boundary on resume.
@@ -439,7 +449,7 @@ class Writer:
                 if meta.needs_recovery:
                     self.replace_all(recovered.messages())
                 self._needs_recovery = False
-            self._write(_message_to_dict(message), sync=sync)
+            self._write_locked(_message_to_dict(message), sync=sync)
             if message.tool_uses or message.tool_results:
                 self._chain._accept(message)
 
@@ -465,9 +475,10 @@ class Writer:
 
     def snapshot(self, messages: list[Message], title: str, *, replay: _ArchiveReplay | None = None) -> None:
         """One durable record replaces the view without truncating the log."""
-        with self._lock:
-            start = self._file.tell() if replay is not None else 0
-            encoded = self._write({"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title})
+        with self._lock, file_lock(self.path):
+            # Another writer can append after this handle was opened.
+            start = self._file.seek(0, os.SEEK_END) if replay is not None else 0
+            encoded = self._write_locked({"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title})
             self._reset_chain(messages)
             if replay is not None and encoded is not None:
                 # Validate the exact serialized bytes without re-opening a large archive.
@@ -488,13 +499,14 @@ class Writer:
         旁挂文件而不是档案里，避免每次统计更新都改变档案指纹。值没变就不写。
         """
         clean = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None)
-        if clean is None or clean == self._recorded_usage:
-            return
-        try:
-            write_usage(self.path.parent, clean)
-        except OSError:
-            return  # 统计写不进去不该影响对话本身。
-        self._recorded_usage = clean
+        with self._lock:
+            if self._file.closed or clean is None or clean == self._recorded_usage:
+                return
+            try:
+                write_usage(self.path.parent, clean)
+            except OSError:
+                return  # 统计写不进去不该影响对话本身。
+            self._recorded_usage = clean
 
     def save_compactions(self, count: object) -> None:
         """记下本会话的压缩次数，跨重启还原卡片标题右侧的「已压缩 N 次」。
@@ -503,15 +515,17 @@ class Writer:
         落盘。和用量共用一个旁挂文件、按字段合并写，值没变就不写。
         """
         clean = _valid_count(count)
-        if clean is None or clean == self._recorded_compactions:
-            return
-        try:
-            write_compactions(self.path.parent, clean)
-        except OSError:
-            return  # 统计写不进去不该影响对话本身。
-        self._recorded_compactions = clean
+        with self._lock:
+            if self._file.closed or clean is None or clean == self._recorded_compactions:
+                return
+            try:
+                write_compactions(self.path.parent, clean)
+            except OSError:
+                return  # 统计写不进去不该影响对话本身。
+            self._recorded_compactions = clean
 
-    def save_stats(self, *, usage: object = None, compactions: object = None, last_input: object = None) -> None:
+    def save_stats(self, *, usage: object = None, compactions: object = None, last_input: object = None,
+                   conversation: Conversation | None = None) -> None:
         """一次原子写同时更新用量、最近单步非缓存输入与压缩次数，避免多次读盘与 fsync。"""
         clean_usage = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None) if usage is not None else None
         clean_comp = _valid_count(compactions) if compactions is not None else None
@@ -519,18 +533,53 @@ class Writer:
         write_u = clean_usage if (clean_usage is not None and clean_usage != self._recorded_usage) else None
         write_c = clean_comp if (clean_comp is not None and clean_comp != self._recorded_compactions) else None
         write_l = clean_last if (clean_last is not None and clean_last != getattr(self, "_recorded_last_input", None)) else None
-        if write_u is None and write_c is None and write_l is None:
-            return
-        try:
-            _write_stats(self.path.parent, usage=write_u, compactions=write_c, last_input=write_l)
-        except OSError:
-            return
-        if write_u is not None:
-            self._recorded_usage = write_u
-        if write_c is not None:
-            self._recorded_compactions = write_c
-        if write_l is not None:
-            self._recorded_last_input = write_l
+        context = None
+        with self._lock:
+            if self._file.closed:
+                return
+            if conversation is not None:
+                anchor = conversation.usage_anchor()
+                if anchor.input_tokens is not None and anchor.raw_units is not None:
+                    fingerprint = _stat_fingerprint(self.path)
+                    if fingerprint is not None:
+                        context = dict(asdict(anchor), fingerprint=list(fingerprint), count=len(conversation.history))
+                        if context == self._recorded_context:
+                            context = None
+            if write_u is None and write_c is None and write_l is None and context is None:
+                return
+            try:
+                _write_stats(self.path.parent, usage=write_u, compactions=write_c, last_input=write_l,
+                             context_anchor=context)
+            except OSError:
+                return
+            if context is not None:
+                self._recorded_context = context
+            if write_u is not None:
+                self._recorded_usage = write_u
+            if write_c is not None:
+                self._recorded_compactions = write_c
+            if write_l is not None:
+                self._recorded_last_input = write_l
+
+    def local_write_busy(self) -> bool:
+        """Advisory only. Actual appends always take both locks again."""
+        lock = path_lock(self.path)
+        if not lock.acquire(blocking=False):
+            return True
+        lock.release()
+        return False
+
+    def wait_for_local_write(self, cancelled: threading.Event) -> bool:
+        lock = path_lock(self.path)
+        deadline = time.monotonic() + 30.
+        while not cancelled.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if lock.acquire(timeout=min(.1, remaining)):
+                lock.release()
+                return not cancelled.is_set()
+        return False
 
     def mark_created(self) -> None:
         """Keep a deliberately created empty chat visible without fake messages."""
@@ -632,8 +681,42 @@ def _load_jsonl(path: Path, session_id: str, *, cache_write: bool = True) -> tup
 
 
 
-def clean_expired_sessions(cwd: str | Path, *, max_age_days: int = 30, current_session: str | None = None) -> list[str]:
-    """Clean inactive generated sessions; retain legacy IDs and recently resumed sessions."""
+def mark_session_opened(cwd: str | Path, session_id: str) -> None:
+    """Protect a resumed terminal transcript even when no new text is sent."""
+    try:
+        archive = get_session_file_path(cwd, session_id)
+        if win_long_path(archive).is_file():
+            win_long_path(archive.with_name(".last-opened")).touch()
+    except (OSError, ValueError):
+        pass  # Read-only archives must remain usable.
+
+
+def restore_expired_session(cwd: str | Path, session_id: str) -> bool:
+    """Restore an explicitly archived session without replacing a newer one."""
+    if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4,32}", session_id):
+        return False
+    root = sessions_dir(cwd)
+    entry = root / ".expired" / session_id
+    archive = entry / "conversation.jsonl"
+    target = root / session_id
+    try:
+        if (_is_reparse_or_symlink(entry.parent) or _is_reparse_or_symlink(entry)
+                or _is_reparse_or_symlink(archive) or not win_long_path(archive).is_file()
+                or win_long_path(target).exists() or _is_reparse_or_symlink(target)
+                or win_long_path(_session_json_path(cwd, session_id)).exists()):
+            return False
+        win_long_path(entry, force=True).rename(win_long_path(target, force=True))
+        mark_session_opened(cwd, session_id)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def clean_expired_sessions(cwd: str | Path, *, max_age_days: int | None = None,
+                           current_session: str | None = None, preview: bool = False) -> list[str]:
+    """Explicit maintenance only. Never expire recovery data or active archives."""
+    if max_age_days is None or max_age_days <= 0:
+        return []
     directory = sessions_dir(str(cwd))
     resolved_dir = directory.resolve()
     io_dir = win_long_path(directory)
@@ -658,13 +741,28 @@ def clean_expired_sessions(cwd: str | Path, *, max_age_days: int = 30, current_s
                 continue
             if not entry.resolve().is_relative_to(resolved_dir):
                 continue
-            shutil.rmtree(win_long_path(entry, force=True))
+            if (_is_reparse_or_symlink(entry) or not archive.is_file()
+                    or _is_reparse_or_symlink(entry / "conversation.jsonl")
+                    or win_long_path(_session_json_path(cwd, name)).exists()):
+                continue
+            # Do not silently discard user material stored beside the transcript.
+            if any(child.is_dir() or child.name in {'checkpoints.json', 'metadata.json', '.pinned'}
+                   or (child.name != 'conversation.jsonl'
+                       and time.time() - child.stat().st_mtime <= max_age_days * 86400)
+                   for child in io_entry.iterdir()):
+                continue
+            # Keep recovery material in this client domain, outside the session
+            # listing. Renaming on the same volume keeps the archive intact.
+            trash = win_long_path(directory / ".expired", force=True)
+            target = trash / name
+            if target.exists() or _is_reparse_or_symlink(directory / ".expired"):
+                continue
+            if preview:
+                removed.append(name)
+                continue
+            trash.mkdir(exist_ok=True)
+            io_entry.rename(target)
             session_cache.forget(str(directory), name)
-            try:
-                from .artifacts import release_session_deliverables
-                release_session_deliverables(Path(cwd), name)
-            except Exception:
-                pass
             removed.append(name)
         except (OSError, ValueError):
             continue
@@ -714,13 +812,14 @@ def save_session(
             pass
     override = title if title is not None else saved_title
     snapshot_title = override if override is not None else title_from_messages(messages)
-    with Writer(cwd, session_id, model=model, provider=provider) as writer:
+    with file_lock(jsonl_path), Writer(cwd, session_id, model=model, provider=provider) as writer:
         if override is not None:
             _write_json_atomic(_title_metadata_path(cwd, session_id), {"title": override})
         replay = _ArchiveReplay()
         replay.model, replay.provider = writer._recorded_model, writer._recorded_provider
         replay.explicitly_created = writer._explicitly_created
         writer.snapshot(messages, snapshot_title, replay=replay)
+        writer.save_stats(conversation=conversation)
     before = session_cache.fingerprint(jsonl_path)
     if before is None or replay.offset != before[2] or not replay.updated:
         return _load_jsonl(jsonl_path, session_id)[0]
@@ -783,6 +882,14 @@ def record_session_model(cwd: str | Path, session_id: str, *, model: str, provid
         path = get_session_file_path(cwd, session_id)
     except ValueError:
         return False
+    try:
+        with file_lock(path):
+            return _record_session_model_locked(path, model, provider)
+    except OSError:
+        return False
+
+
+def _record_session_model_locked(path: Path, model: str, provider: str) -> bool:
     io_path = win_long_path(path)
     if not io_path.is_file():
         return False
@@ -900,8 +1007,28 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
 
 
 
+def _restore_context_anchor(conversation: Conversation, record: object, fingerprint: tuple[int, int, int]) -> None:
+    """Only trust measured units for the exact JSONL revision that produced them."""
+    if not isinstance(record, dict) or record.get("fingerprint") != list(fingerprint):
+        return
+    if record.get("count") != len(conversation.history):
+        return
+    fields = ("input_tokens", "units", "overhead", "window", "raw_units")
+    if any(_valid_count(record.get(key)) is None for key in fields):
+        return
+    if not all(isinstance(record.get(key), str) for key in ("model", "provider")):
+        return
+    replay = record.get("replay_thinking")
+    if replay is not None and not isinstance(replay, bool):
+        return
+    conversation.restore_usage_anchor(UsageAnchor(
+        record["input_tokens"], record["units"], record["overhead"], record["model"],
+        record["provider"], record["window"], record["raw_units"], replay, _valid_usage(record.get("breakdown")),
+    ))
+
+
 def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
-    """按 id 恢复会话。消息体完整还原，token 锚点置空（首轮估算稍偏，之后自校准）。"""
+    """恢复历史和匹配该版本的实测锚点。旧档案无锚点时按本地估算。"""
     jsonl_path = get_session_file_path(cwd, session_id)
     path = _session_json_path(cwd, session_id)
     archive_fp = _stat_fingerprint(jsonl_path)
@@ -919,6 +1046,8 @@ def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
     conversation.compactions = compactions if compactions is not None else 0
     conversation.last_input_tokens = _valid_count(stats.get("last_input"))
     if archive_fp is not None:
+        if legacy_fp is None and not meta.needs_recovery:
+            _restore_context_anchor(conversation, stats.get("context_anchor"), archive_fp)
         mem_fp = (str(session_cache.cache_root() or ""), (archive_fp, meta_fp, legacy_fp))
         _remember_meta(cwd, session_id, replace(meta), mem_fp)
     return meta, conversation
@@ -1327,7 +1456,7 @@ def _fast_jsonl_meta_preview(archive: Path, session_id: str, size: int) -> Sessi
                     # Single giant line (> 256 KiB): extract title without full parse.
                     match = re.search(rb'"content"\s*:\s*"([^"\\]{1,120})"', first_line)
                     if match:
-                        replay.fallback_title = match.group(1).decode("utf-8", errors="replace")
+                        replay.fallback_title = redact(match.group(1).decode("utf-8", errors="replace"))[0]
                 if pos < head_bytes and not replay.original_seen:
                     rest = handle.read(head_bytes - pos)
                     for raw in rest.splitlines():
@@ -1356,7 +1485,7 @@ def _fast_jsonl_meta_preview(archive: Path, session_id: str, size: int) -> Sessi
              or "未命名会话")
     return SessionMeta(
         session_id,
-        title,
+        redact(title)[0],
         replay.updated or stat.st_mtime,
         max(1, replay.last_valid) if size > 0 else 0,
         replay.model,
@@ -1427,6 +1556,7 @@ def list_sessions(
         scanner = os.scandir(win_long_path(directory))
     except (FileNotFoundError, NotADirectoryError, OSError):
         return []
+    dir_prefix = os.path.join(str(directory), "")
     session_dirs: list[tuple[str, str]] = []
     legacy_files: dict[str, tuple[str, tuple[int, int, int] | None]] = {}
     with scanner:
@@ -1436,9 +1566,9 @@ def list_sessions(
                 if _scanned_entry_is_link(entry):
                     # 链接与 junction 一律不跟：它们可能把会话目录指到项目之外。
                     continue
-                entry_path = directory / name
+                entry_path = dir_prefix + name
                 if entry.is_dir(follow_symlinks=False) and re.fullmatch(r"[A-Za-z0-9_-]+", name):
-                    session_dirs.append((name, str(entry_path)))
+                    session_dirs.append((name, entry_path))
                 elif name.endswith(".json") and entry.is_file(follow_symlinks=False):
                     stem = name[:-5]
                     try:
@@ -1446,7 +1576,7 @@ def list_sessions(
                         fp: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
                     except OSError:
                         fp = None
-                    legacy_files[stem] = (str(entry_path), fp)
+                    legacy_files[stem] = (entry_path, fp)
             except OSError:
                 continue
     if not session_dirs and not legacy_files:

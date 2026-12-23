@@ -330,3 +330,31 @@ def test_desktop_preserves_explicit_transport_settings(timeout, retries):
         assert provider._client._client is original_transport
     finally:
         asyncio.run(wrapped.close())
+
+
+@pytest.mark.parametrize('has_thinking,has_reasoning_item,expected_anchor', [
+    (False, False, 45052),
+    (True, False, 79991),
+    (False, True, 79991),
+])
+def test_context_anchor_omits_unreturned_reasoning_tokens(has_thinking, has_reasoning_item, expected_anchor):
+    from codepulse.agent.runner_helpers import record_turn_usage
+    from codepulse.agent.types import _Response
+    from codepulse.llm import ThinkingBlock
+
+    conv = Conversation()
+    conv.add_user('hello')
+    conv.add_assistant('', thinking_blocks=[ThinkingBlock('t')] if has_thinking else [])
+    end = StreamEnd(
+        input_tokens=44963,
+        output_tokens=35028,
+        input_includes_cache=True,
+        usage_available=True,
+        reasoning_tokens=34939,
+        reasoning_tokens_available=True,
+        response_items=[{'type': 'reasoning', 'encrypted_content': 'opaque'}] if has_reasoning_item else [],
+    )
+    req = Request(messages=[conv.history[0]], tools=[{'name': 'read', 'description': 'r', 'input_schema': {}}])
+    resp = _Response(end=end, thinking=[ThinkingBlock('t')] if has_thinking else [], usage_request=req)
+    record_turn_usage(conv, resp, req, model='deepseek-v4.1-flash', provider='api.megaseek.dev', window_tokens=1_000_000)
+    assert conv.usage_anchor().input_tokens == expected_anchor

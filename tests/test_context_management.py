@@ -234,7 +234,7 @@ def test_emergency_summary_precheck_preserves_oversized_single_turn(tmp_path, mo
     assert isinstance(events[-1].err, ContextCompactionError)
 
 
-def test_emergency_guard_checks_size_after_successful_summary(tmp_path, monkeypatch):
+def test_emergency_guard_rejects_oversized_summary_before_committing(tmp_path, monkeypatch):
     provider = ScriptProvider([[PromptTooLongError("too long")], SUMMARY])
     from codepulse import agent as agent_module
     estimate = agent_module.estimate_request
@@ -244,13 +244,16 @@ def test_emergency_guard_checks_size_after_successful_summary(tmp_path, monkeypa
     # 预算）+ 巨大的最近窗口（替换后仍然撞安全预算，守卫路径才触发）。
     conv = Conversation([Message("user", "old " + "o" * 50_000)]
                         + [Message("user", f"turn {i}:" + "x" * 70_000) for i in range(5)])
+    original = deepcopy(conv.history)
     runtime = new_session_runtime(tmp_path)
     runtime.auto_compact.consecutive_failures = 3
     async def run():
         return [event async for event in Agent(provider, new_default_registry(tmp_path), context_runtime=runtime).run(conv)]
     events = asyncio.run(run())
     assert len(provider.requests) == 2  # Main request + successful summary, no retry.
-    assert any(event.compact and event.compact.phase == "after" for event in events)
+    assert [event.compact.phase for event in events if event.compact] == ["before", "failed"]
+    assert conv.history[:-1] == original and conv.compactions == 0
+    assert conv.history[-1].role == "assistant" and "安全预算" in conv.history[-1].turn_error
     assert isinstance(events[-1].err, ContextCompactionError)
     assert "安全预算" in str(events[-1].err)
 
@@ -343,8 +346,8 @@ def test_agent_usage_anchor_saved_after_reply(tmp_path):
 
 
 def test_protocol_defaults_and_command_registry():
-    assert resolve_context_window(None, "unknown", "anthropic") == 512_000
-    assert resolve_context_window(None, "unknown", "openai") == 512_000
+    assert resolve_context_window(None, "unknown", "anthropic") == 128_000
+    assert resolve_context_window(None, "unknown", "openai") == 128_000
     assert resolve_context_window(100_000, "unknown", "openai") == 100_000
     # 断言真实 registry 索引：别名归一化与"是否接受参数"由它决定，
     # normalize_command 包装层无生产调用者，已删除。

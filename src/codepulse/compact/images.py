@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path
 import re
+from typing import Any
 
 from ..llm import ImageBlock, Message
-from ..mutations import atomic_write, win_long_path
+from ..mutations import atomic_write, atomic_write_bytes, file_lock, win_long_path
+from ..safe_paths import is_link, plain_child
 from .state import SessionRuntime
 
 
@@ -21,6 +26,9 @@ _SUFFIXES = {
 }
 _RECENT_IMAGES = 8
 _FILENAME_HASH_LEN = 24
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_HISTORY_FILES = 256
+MAX_IMAGE_FILES = 8192
 
 
 def _magic_suffix(data: bytes) -> str | None:
@@ -35,7 +43,10 @@ def _magic_suffix(data: bytes) -> str | None:
     return None
 
 
-def _write_image_file(directory: Path, image: ImageBlock, *, require_magic: bool = False) -> tuple[str, Path] | None:
+def _write_image_file(
+    directory: Path, image: ImageBlock, *, require_magic: bool = False, transaction: ImageArchive | None = None,
+    canonical_only: bool = False,
+) -> tuple[str, Path] | None:
     media_type = image.media_type.lower().split(';', 1)[0].strip()
     suffix = _SUFFIXES.get(media_type)
     if suffix is None:
@@ -48,6 +59,8 @@ def _write_image_file(directory: Path, image: ImageBlock, *, require_magic: bool
         if require_magic:
             return None
         raise
+    if canonical_only and base64.b64encode(raw).decode('ascii') != image.data:
+        return None
     detected = _magic_suffix(raw)
     if require_magic:
         if detected is None:
@@ -60,9 +73,12 @@ def _write_image_file(directory: Path, image: ImageBlock, *, require_magic: bool
     target = win_long_path(path)
     try:
         with target.open('xb') as handle:
+            if transaction is not None:
+                transaction.created.append(target)
+                transaction.reserve(len(raw), image=True)
             handle.write(raw)
     except FileExistsError:
-        if target.read_bytes() != raw:
+        if is_link(target) or target.stat().st_size != len(raw) or target.read_bytes() != raw:
             raise ValueError('已归档的图片内容不一致，已保留原始会话') from None
     return identity, path
 
@@ -115,28 +131,153 @@ def render_user_images_block(records: list[dict[str, str]]) -> str:
     return '\n'.join(lines)
 
 
-def archive_images(messages: list[Message], runtime: SessionRuntime, history_path: Path) -> str:
+@dataclass
+class ImageArchive:
+    index: Path
+    original: bytes | None
+    used: int = 0
+    images: int = 0
+    histories: int = 0
+    created: list[Path] = field(default_factory=list)
+    pending: str | None = None
+    published: bool = False
+
+    def reserve(self, size: int, *, image: bool = False) -> None:
+        self.used += size
+        self.images += int(image)
+        if self.used > MAX_ARCHIVE_BYTES or self.images > MAX_IMAGE_FILES:
+            raise ValueError('会话压缩归档已达容量上限，请新建会话，现有历史与归档已保留')
+
+    def publish(self) -> None:
+        if self.pending is not None:
+            self.reserve(len(self.pending.encode('utf-8')) - len(self.original or b''))
+            atomic_write(self.index, self.pending)
+        self.published = True
+
+    def serialize_history(self, messages: list[Message]) -> str:
+        if self.histories >= MAX_HISTORY_FILES:
+            raise ValueError('会话压缩归档已达数量上限，请新建会话，现有历史与归档已保留')
+        rows = []
+        for message in messages:
+            row = asdict(message)
+            for item in _image_fields(row):
+                image = ImageBlock(**item)
+                written = _write_image_file(self.index.parent, image, require_magic=True,
+                                            transaction=self, canonical_only=True)
+                if written is not None:
+                    digest, path = written
+                    item.update(data='', archive_image=path.name, sha256=digest)
+            rows.append(row)
+        data = json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
+        self.reserve(len(data.encode('utf-8')))
+        return data
+
+
+def _image_fields(row: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield from row.get('images', [])
+    for result in row.get('tool_results', []):
+        if result.get('image') is not None:
+            yield result['image']
+
+
+def load_compaction_history(path: Path) -> list[dict[str, Any]]:
+    """Reconstruct image payloads in new histories and accept legacy inline images."""
+    target = win_long_path(path)
+    if is_link(target) or target.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise ValueError('历史归档不可用或超过上限')
+    rows = json.loads(target.read_bytes())
+    if not isinstance(rows, list):
+        raise ValueError('历史归档不是消息列表')
+    restored: dict[tuple[str, str], str] = {}
+    remaining = MAX_ARCHIVE_BYTES
+    for row in rows:
+        for item in _image_fields(row):
+            if 'archive_image' not in item:
+                continue
+            name, digest = item.pop('archive_image'), item.pop('sha256')
+            if (not re.fullmatch(r'[0-9a-f]{64}', digest) or item.get('data') != ''
+                    or name not in {digest[:_FILENAME_HASH_LEN] + suffix for suffix in _SUFFIXES.values()}):
+                raise ValueError('历史归档图片引用无效')
+            key = (name, digest)
+            if key not in restored:
+                source = plain_child(target.parent, Path('images') / name)
+                remaining -= source.stat().st_size
+                if remaining < 0:
+                    raise ValueError('历史归档图片超出容量上限')
+                raw = source.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != digest:
+                    raise ValueError('历史归档图片校验失败')
+                restored[key] = base64.b64encode(raw).decode('ascii')
+            item['data'] = restored[key]
+    return rows
+
+
+@contextmanager
+def image_archive_transaction(runtime: SessionRuntime) -> Iterator[ImageArchive]:
+    """Serialize writers through history replacement. Undo only our own writes."""
+    index = runtime.session_dir / "compactions" / "images" / "index.json"
+    with file_lock(index):
+        target = plain_child(win_long_path(runtime.session_dir, force=True), Path('compactions/images/index.json'))
+        archive = ImageArchive(index, None)
+        for directory in (target.parent.parent, target.parent):
+            if not directory.exists():
+                continue
+            for path in directory.iterdir():
+                if path == target.parent:
+                    continue
+                if is_link(path) or not path.is_file():
+                    raise ValueError('压缩归档中含有不安全的路径，已保留原始会话')
+                if directory == target.parent.parent:
+                    archive.histories += 1
+                    if archive.histories > MAX_HISTORY_FILES:
+                        raise ValueError('会话压缩归档已达数量上限，请新建会话，现有历史与归档已保留')
+                archive.reserve(path.stat().st_size, image=directory == target.parent and path != target)
+        archive.original = target.read_bytes() if target.exists() else None
+        try:
+            yield archive
+        except BaseException:
+            if archive.published and archive.pending is not None:
+                if archive.original is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(index, archive.original)
+            archive.published = False
+            raise
+        finally:
+            if not archive.published:
+                for path in archive.created:
+                    path.unlink(missing_ok=True)
+
+
+def archive_images(
+    messages: list[Message], runtime: SessionRuntime, history_path: Path,
+    transaction: ImageArchive | None = None, numbers: list[int] | None = None,
+) -> str:
     """Archive only summarized images; retain a cumulative, restart-safe index.
 
-    The full JSON history still owns exact original records. These native files
-    let the model actually reopen older pixels, rather than reading base64 as
-    text. Names are metadata only; they never select a filesystem destination.
+    The JSON history and the recovery index share content-addressed images.
+    Names are metadata only; they never select a filesystem destination.
     Called under the session compaction lock, off the event-loop thread.
     """
-    directory = runtime.session_dir / 'compactions' / 'images'
-    index = directory / 'index.json'
-    index_io = win_long_path(index)
-    records = json.loads(index_io.read_text(encoding='utf-8')) if index_io.exists() else []
+    if transaction is None:
+        with image_archive_transaction(runtime) as archive:
+            recovery = archive_images(messages, runtime, history_path, archive, numbers)
+            archive.publish()
+            return recovery
+    index = transaction.index
+    directory = index.parent
+    records = json.loads(transaction.original) if transaction.original is not None else []
     if not isinstance(records, list) or any(not isinstance(item, dict) for item in records):
         raise ValueError('图片恢复索引损坏，已保留原始会话')
     known = {(item['id'], item['name'], item['source']) for item in records}
     changed = False
-    for number, message in enumerate(messages, 1):
+    positions = numbers if numbers is not None else list(range(1, len(messages) + 1))
+    for number, message in zip(positions, messages, strict=True):
         images = [(image, 'user_attachment', '') for image in message.images]
         images.extend((result.image, 'tool_result', result.tool_use_id)
                       for result in message.tool_results if result.image is not None)
         for image, source, call_id in images:
-            written = _write_image_file(directory, image, require_magic=True)
+            written = _write_image_file(directory, image, require_magic=True, transaction=transaction)
             if written is None:
                 continue
             identity, path = written
@@ -149,7 +290,7 @@ def archive_images(messages: list[Message], runtime: SessionRuntime, history_pat
             known.add(key)
             changed = True
     if changed:
-        atomic_write(index, json.dumps(records, ensure_ascii=False, indent=2))
+        transaction.pending = json.dumps(records, ensure_ascii=False, indent=2)
     if not records:
         return ''
     visible = [{'name': item['name'], 'source': item['source'], 'path': item['path']}
