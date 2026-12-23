@@ -5,6 +5,30 @@ from dataclasses import replace
 import sys
 import time
 from typing import Any
+from weakref import WeakValueDictionary
+
+
+class _Dialogs(dict):
+    """One browser profile and refresh timer per connection across windows."""
+
+
+_profiles: WeakValueDictionary[str, _Dialogs] = WeakValueDictionary()
+
+
+def quota_dialogs(window):
+    from codepulse import userdirs
+
+    key = str(userdirs.path("quota_browser_profiles"))
+    dialogs = _profiles.get(key)
+    if dialogs is None:
+        dialogs = _Dialogs()
+        _profiles[key] = dialogs
+    existing = getattr(window, "_open_quota_dialogs", None)
+    if isinstance(existing, dict) and not isinstance(existing, _Dialogs):
+        for pid, dialog in existing.items():
+            dialogs.setdefault(pid, dialog)
+    window._open_quota_dialogs = dialogs
+    return dialogs
 
 
 class ProviderQuotaPlugin:
@@ -45,11 +69,81 @@ def set_provider_quota_enabled(window: Any, enabled: bool) -> bool:
     return True
 
 
+def resume_scnet_sync(window: Any) -> None:
+    if not getattr(window.preferences, "provider_quota_enabled", False):
+        return
+    from codepulse.desktop.chat.desktop_model_selection import load_disabled_provider_ids, provider_group_id
+    from codepulse.provider_quota_cookie import console_profile_for, scnet_page_snapshot
+
+    dialogs = quota_dialogs(window)
+    disabled = load_disabled_provider_ids(getattr(window, "_settings", None))
+    for cfg in getattr(window, "providers", ()):
+        url = str(getattr(cfg, "base_url", "")).rstrip("/")
+        if url != "https://api.scnet.cn/api/llm/v1" or getattr(cfg, "untrusted", False):
+            continue
+        pid = provider_group_id(cfg)
+        if not pid or pid in disabled:
+            continue
+        if pid in dialogs and not getattr(dialogs[pid], "_closing", False):
+            continue
+        dlg = None
+        try:
+            saved = scnet_page_snapshot(pid)
+            if (not saved.get("pageSync") or not saved.get("resumeSync", True)
+                    or saved.get("syncIssue") == "reselect"):
+                continue
+            from codepulse.desktop.settings.desktop_quota_login import QuotaLoginDialog
+
+            dlg = QuotaLoginDialog(window, provider_id=pid, provider_name=cfg.display_name or cfg.name,
+                                   profile_cfg=console_profile_for("", url), model=cfg.model)
+            dialogs[pid] = dlg
+            dlg.destroyed.connect(lambda *_, key=pid, owner=dlg:
+                                  dialogs.pop(key, None) if dialogs.get(key) is owner else None)
+
+            def notify(done_pid: str) -> None:
+                bridge = getattr(getattr(window, "_settings_dialog", None), "web_bridge", None)
+                if bridge is None or not getattr(bridge, "_alive", True):
+                    return
+                try:
+                    from shiboken6 import isValid
+                    if not isValid(bridge):
+                        return
+                except ImportError:
+                    pass
+                if bridge._quota_enabled():
+                    group = bridge._provider_group_by_id(done_pid)
+                    if group:
+                        bridge._spawn_quota_query(group, force=True, req_id=f"qlogin_{int(time.time() * 1000)}")
+
+            dlg.completed.connect(notify)
+            dlg.resume_scnet()
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("SCNet 后台同步启动失败", exc_info=True)
+            if dlg is not None and dialogs.get(pid) is dlg:
+                dialogs.pop(pid)
+                _close_dialog(dlg)
+
+
+def _close_dialog(dlg):
+    try:
+        dlg._finalize_close()
+        dlg.close()
+    except RuntimeError:
+        pass  # Qt may already have destroyed the parent window.
+
+
 def sync_provider_quota_runtime(window: Any, enabled: bool) -> None:
     """Synchronize process flag, in-memory quota caches, and any open Web settings dialog."""
     from codepulse.quota_feature import set_enabled as set_flag
 
     set_flag(bool(enabled))
+    if not enabled:
+        dialogs = quota_dialogs(window)
+        for pid in list(dialogs):
+            dlg = dialogs.pop(pid, None)
+            if dlg is not None:
+                _close_dialog(dlg)
     # Only import provider_quota when enabling or when it was already loaded;
     # disabling clears in-memory caches/generation without touching disk assets.
     if enabled or "codepulse.provider_quota" in sys.modules:
@@ -64,6 +158,8 @@ def sync_provider_quota_runtime(window: Any, enabled: bool) -> None:
     bridge = getattr(dialog, "web_bridge", None) if dialog is not None else None
     if bridge is not None and hasattr(bridge, "on_provider_quota_toggled"):
         bridge.on_provider_quota_toggled(bool(enabled))
+    if enabled:
+        resume_scnet_sync(window)
 
 
 def clear_all_quota_logins(window: Any) -> int:
@@ -78,20 +174,24 @@ def clear_all_quota_logins(window: Any) -> int:
 
     dialog = getattr(window, "_settings_dialog", None)
     bridge = getattr(dialog, "web_bridge", None) if dialog is not None else None
-    if bridge is not None:
-        open_dialogs = getattr(bridge, "_open_quota_dialogs", None)
-        if isinstance(open_dialogs, dict):
-            for open_pid in list(open_dialogs.keys()):
-                if hasattr(bridge, "_close_quota_login_dialog"):
-                    bridge._close_quota_login_dialog(open_pid, clear_profile=True)
-                else:
-                    dlg = open_dialogs.pop(open_pid, None)
-                    if dlg is not None:
-                        try:
-                            dlg._clear_profile_on_close = True
-                            dlg.close()
-                        except Exception:
-                            pass
+    # Startup can create hidden dialogs before the first settings bridge exists.
+    quota_dialogs(window)
+    for owner in (bridge, window):
+        open_dialogs = getattr(owner, "_open_quota_dialogs", None)
+        if not isinstance(open_dialogs, dict):
+            continue
+        for open_pid in list(open_dialogs):
+            if owner is bridge and hasattr(bridge, "_close_quota_login_dialog"):
+                bridge._close_quota_login_dialog(open_pid, clear_profile=True)
+                continue
+            dlg = open_dialogs.pop(open_pid, None)
+            if dlg is not None:
+                try:
+                    dlg._clear_profile_on_close = True
+                    dlg._finalize_close()
+                    dlg.close()
+                except RuntimeError:
+                    pass  # Already destroyed.
 
     metas = list_cookie_meta()
     count = 0
@@ -197,7 +297,7 @@ def build_provider_quota_page(builder: Any) -> Any:
         info_label(
             "• 先核对账号、币种和时间。密钥限额、套餐余量和速率窗口各自独立，代金券可能限制适用模型。\n"
             "• 本地预算只统计已收集的项目记录。Token 估算按所示模型参考价计算，实际费用请在控制台核对。\n"
-            "• 仅在开启并查看/刷新时访问各提供商余额接口或控制台，不做后台定时轮询。\n"
+            "• 默认仅在开启并查看/刷新时访问各提供商余额接口或控制台，不做通用后台定时轮询；显式开启「页面同步」的提供商（如 SCNet）会在插件开启期间按分钟（调用后 12 秒）低频刷新对应控制台页面，可随时点击「停止」或关闭插件取消。\n"
             "• 控制台登录 Cookie 使用本机密钥环（DPAPI + AES-256-GCM）加密存储，永不暴露给前端脚本。\n"
             "• 关闭插件会立即清空进程内额度缓存与限流快照，但保留磁盘上的预算、自定义接口、Cookie 与浏览器 profile，重新开启后可直接复用。"
         )

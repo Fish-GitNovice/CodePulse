@@ -37,6 +37,7 @@ def qapp():
 
 @pytest.fixture
 def window(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access", lambda *_: True)
     monkeypatch.setattr(desktop_glass, "load", lambda _: SimpleNamespace(providers=[
         SimpleNamespace(name="local", model="m")]))
     project = tmp_path / "proj"
@@ -131,6 +132,55 @@ def test_tools_page_groups_servers_by_origin_with_badges(window):
     page.reject()
 
 
+def test_native_refusal_preserves_mcp_permissions_and_snapshot(window, monkeypatch, tmp_path):
+    from codepulse.mcp.trust import load_trust
+
+    page, bridge = open_mcp_bridge(window)
+    prompts = []
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access",
+                        lambda parent, title, detail: prompts.append(detail) or False)
+    before = window.user_config_path.read_bytes()
+    assert not json.loads(bridge.trustMcp("echo"))["ok"]
+    assert not json.loads(bridge.upsertMcp(json.dumps({
+        "name": "new", "kind": "http", "endpoint": "https://example.invalid/mcp",
+        "kv": "Authorization=private-test-value",
+    })))["ok"]
+    assert not json.loads(bridge.addTrustDir(str(tmp_path)))["ok"]
+    assert not json.loads(bridge.importConfigSnapshot(json.dumps({
+        "trustDirs": [str(tmp_path)], "mcp": [{"name": "new", "cmd": "echo hello"}],
+    })))["ok"]
+    assert len(prompts) == 4 and "private-test-value" not in "".join(prompts)
+    assert window.user_config_path.read_bytes() == before and not load_trust(window.mcp_trust_path)
+    assert not bridge._build_trust_dirs()
+    page.reject()
+
+
+def test_import_changed_http_endpoint_stays_disabled_until_confirmation(window, monkeypatch):
+    page, bridge = open_mcp_bridge(window)
+    result = json.loads(bridge.importConfigSnapshot(json.dumps({
+        "mcp": [{"name": "shared", "origin": "user", "type": "http", "cmd": "https://other.invalid/mcp"}],
+    })))
+    assert result["ok"] and result["warnings"]
+    assert not next(row for row in result["state"]["mcp"] if row["name"] == "shared")["enabled"]
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access", lambda *_: False)
+    assert not json.loads(bridge.toggleMcp("shared", "user", True))["ok"]
+    assert not next(row for row in bridge._build_mcp_state() if row["name"] == "shared")["enabled"]
+
+    def replace_during_prompt(*args):
+        import os
+        path = window.user_config_path
+        before = path.stat()
+        path.write_bytes(path.read_bytes().replace(b"other.invalid", b"third.invalid"))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return True
+
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access", replace_during_prompt)
+    assert not json.loads(bridge.toggleMcp("shared", "user", True))["ok"]
+    item = next(row for row in bridge._build_mcp_state() if row["name"] == "shared")
+    assert not item["enabled"] and "third.invalid" in item["cmd"]
+    page.reject()
+
+
 def test_trust_button_flips_badge_and_persists_trust(window):
     from codepulse.mcp.trust import load_trust
 
@@ -162,6 +212,21 @@ def test_user_layer_removal_targets_user_config(window):
     assert "shared" not in user_servers
     assert "shared" not in project_servers(window.project)
     page.reject()
+
+
+def test_saving_changed_project_command_does_not_grant_trust(window):
+    page, bridge = open_mcp_bridge(window)
+    try:
+        assert json.loads(bridge.trustMcp("echo"))["ok"]
+        result = json.loads(bridge.upsertMcp(json.dumps({
+            "oldName": "echo", "oldOrigin": "project", "name": "echo",
+            "kind": "stdio", "endpoint": "different-server", "kv": "",
+        })))
+        assert result["ok"], result
+        row = next(item for item in result["mcp"] if item["name"] == "echo")
+        assert not row["trusted"] and row["cmd"] == "different-server"
+    finally:
+        page.reject()
 
 
 def test_add_form_writes_user_global_layer(window):

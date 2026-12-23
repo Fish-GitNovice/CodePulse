@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from typing import Any
 
 _LOCK = threading.Lock()
 _ENABLED = False
+_SCNET_CALLS: dict[str, float] = {}
 
 # Literal filenames matching provider_quota._QUOTA_CONFIG_FILE and
 # provider_quota_cookie._VAULT_DIR_NAME / _COOKIES_FILE_NAME /
@@ -32,6 +34,20 @@ def set_enabled(enabled: bool) -> None:
     global _ENABLED
     with _LOCK:
         _ENABLED = bool(enabled)
+        if not _ENABLED:
+            _SCNET_CALLS.clear()
+
+
+def note_scnet_call(provider_id: str) -> None:
+    """Coalesce calls by connection. Never do I/O or touch Qt on the inference thread."""
+    with _LOCK:
+        if _ENABLED and provider_id:
+            _SCNET_CALLS[provider_id] = time.monotonic()
+
+
+def take_scnet_call(provider_id: str) -> float | None:
+    with _LOCK:
+        return _SCNET_CALLS.pop(provider_id, None)
 
 
 def reset_for_tests(enabled: bool = False) -> None:

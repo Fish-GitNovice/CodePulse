@@ -85,7 +85,7 @@ def category(candidate: dict[str, Any]) -> str:
 def quick_choices(records: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
     """One representative per scope. Aggregates remain available in the full list."""
     if records and all(c.get("sourceKind") == "scnet_table" for c in records):
-        return records[:3]
+        return records[:4]
     choices: list[dict[str, Any]] = []
     seen: set[str] = set()
     for candidate in records:
@@ -157,6 +157,12 @@ def _row_content(c: dict[str, Any], model: str) -> tuple[str, str, str, str]:
     title = str(meta.get("scope") or label)
     kind = category(c)
     icon = {"密钥": "key", "套餐与券": "voucher"}.get(kind, "wallet")
+    if c.get("sourceKind") == "scnet_table":
+        record = c["quotaRecords"][c["selectedRecord"]]
+        desc = f"共 {record['total']:,}"
+        if record["expiry"]:
+            desc += f" · {record['expiry']} 到期"
+        return title, desc, "模型匹配" if matches_model(c, model) else "快照", "voucher"
     if c.get("mode") == "sum":
         return label, "请核对适用范围", "合计", "stack"
     if kind == "密钥" and title in {"余额", "额度"}:
@@ -256,16 +262,18 @@ class QuotaPicker(QWidget):
             "border-radius:8px;padding:8px 10px;font-size:13px;selection-background-color:#315580;}"
             "QLineEdit:focus{border-color:#779fe6;}"
             "QListWidget {background:transparent;border:none;outline:none;}"
-            "QScrollBar:vertical {background:transparent;width:7px;}"
-            "QScrollBar::handle:vertical {background:#414a5b;border-radius:3px;min-height:26px;}"
-            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}"
+            "QScrollBar:vertical {background:transparent;width:8px;margin:2px 0;padding:0;border:none;}"
+            "QScrollBar::handle:vertical {background:#414a5b;border-radius:3px;min-height:26px;margin:0 1px;border:none;}"
+            "QScrollBar::handle:vertical:hover {background:#59647a;}"
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;border:none;}"
+            "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}"
         )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 19, 20, 18)
         layout.setSpacing(10)
         heading = QHBoxLayout()
         title = _label("选择额度")
-        title.setStyleSheet("font-size:18px;font-weight:600;color:#f1f4fa;")
+        title.setStyleSheet("font-size:16px;font-weight:600;color:#f1f4fa;")
         heading.addWidget(title, 1)
         self.cancel = quota_button("", role="tab")
         self.cancel.setFixedWidth(34)

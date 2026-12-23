@@ -26,7 +26,7 @@ def _health_state(server_url: str, timeout: float = 0.8) -> str:
         data = resp.json()
     except ValueError:
         return "conflict"
-    if resp.status_code == 200 and isinstance(data, dict) and data.get("ok") is True:
+    if resp.status_code == 200 and isinstance(data, dict) and data.get("ok") is True and data.get("service") == "codepulse-auth-sqlite":
         return "ok"
     return "conflict"
 

@@ -916,21 +916,17 @@ def test_empty_catalogue_shows_the_placeholder_copy(qapp, tmp_path):
 
 
 def test_token_preset_row_offers_the_plain_300k_slot(qapp):
-    """300K / 512K 是中转站按整千报的档位：按钮写 300K / 512K，点下去必须填 300000 / 512000。
-
-    2 的幂档位（262144）按 1024 换算成 256K；300K / 512K 若也按 1024 换算会写成
-    292K / 500K，跟圆环弹窗上的 300.0k / 512.0k 分母对不上，所以文字走 `preset_label` 分流。
-    """
+    """档位使用十进制标签，点击后写入精确值。"""
     picked = []
     row = editor_module.TokenPresets(editor_module.TOKEN_PRESETS_INPUT, picked.append)
     chips = row.findChildren(QPushButton)
-    assert [chip.text() for chip in chips] == ['32K', '64K', '128K', '256K', '300K', '512K']
-    assert editor_module.preset_label(262_144) == '256K'
+    assert [chip.text() for chip in chips] == ['32.8K', '65.5K', '131.1K', '262.1K', '300K', '512K', '1M']
+    assert editor_module.preset_label(262_144) == '262.1K'
     assert editor_module.preset_label(512_000) == '512K'
-    assert editor_module.preset_label(524_288) == '512K'
-    chips[-2].click()
-    chips[-1].click()
-    assert picked == [300_000, 512_000]
+    assert editor_module.preset_label(524_288) == '524.3K'
+    for chip in chips:
+        chip.click()
+    assert picked == [32_768, 65_536, 131_072, 262_144, 300_000, 512_000, 1_000_000]
 
 
 def test_capacity_keeps_the_300k_window_through_save(qapp, tmp_path):
@@ -948,7 +944,7 @@ def test_capacity_keeps_the_300k_window_through_save(qapp, tmp_path):
 
 
 def test_capacity_keeps_the_512k_window_through_save(qapp, tmp_path):
-    """窗口填 512000 再保存，即使模型目录默认 1M 也落盘为 512000；6 档按钮不挤占输入框。"""
+    """窗口填 512000 再保存，即使模型目录默认 1M 也落盘为 512000；7 档按钮不挤占输入框。"""
     from codepulse.desktop.settings.desktop_settings_style import finish_surface
 
     page = build_page(tmp_path, [provider(
@@ -974,7 +970,7 @@ def test_capacity_keeps_the_512k_window_through_save(qapp, tmp_path):
     presets = editor.panel.findChild(editor_module.TokenPresets, 'providerTokenPresets')
     assert presets is not None
     chips = presets.findChildren(QPushButton)
-    assert [chip.text() for chip in chips] == ['32K', '64K', '128K', '256K', '300K', '512K']
+    assert [chip.text() for chip in chips] == ['32.8K', '65.5K', '131.1K', '262.1K', '300K', '512K', '1M']
     assert field.width() >= 100
     assert presets.x() + presets.width() <= field.parentWidget().width()
     assert all(chip.x() + chip.width() <= presets.width() for chip in chips)

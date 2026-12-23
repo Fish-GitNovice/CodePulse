@@ -48,12 +48,22 @@ def test_cookie_scope_never_falls_back_cross_domain_when_entries_nonempty(tmp_pa
         "https://platform.deepseek.com/api/balance",
         fallback_header="sid=secret-deepseek",
     ) == "sid=secret-deepseek"
-    # Legacy record with empty entries still uses fallback_header
+    # A legacy record must carry a matching saved domain.
     assert pqc.build_cookie_header_for_url(
         [],
         "https://legacy.example/api/balance",
         fallback_header="legacy=1",
+    ) == ""
+    assert pqc.build_cookie_header_for_url(
+        [], "https://legacy.example/api", "legacy=1", fallback_domain="legacy.example",
     ) == "legacy=1"
+    assert pqc.build_cookie_header_for_url(
+        [], "https://other.example/api", "legacy=1", fallback_domain="legacy.example",
+    ) == ""
+    assert pqc.build_cookie_header_for_url(
+        [], "http://legacy.example/api", "legacy=1", fallback_domain="legacy.example",
+    ) == ""
+    assert not pqc.build_cookie_header_for_url(entries, "http://platform.deepseek.com/api")
 
     # End-to-end: custom endpoint on a different domain must NOT receive saved console cookies
     vault = tmp_path / "vault"
@@ -394,7 +404,7 @@ def test_http_json_handles_truncated_gzip_and_incomplete_read(monkeypatch):
     truncated_gz = valid_gz[:-6]
 
     class _TruncatedGzipResp:
-        status = 200
+        status_code = 200
         url = "https://api.example.com/balance"
         headers = {"Content-Encoding": "gzip"}
 
@@ -404,11 +414,11 @@ def test_http_json_handles_truncated_gzip_and_incomplete_read(monkeypatch):
         def __exit__(self, *_a):
             return False
 
-        def read(self, _n=-1):
-            return truncated_gz
+        def iter_raw(self, _n=-1):
+            yield truncated_gz
 
     class _IncompleteResp:
-        status = 200
+        status_code = 200
         url = "https://api.example.com/balance"
         headers = {}
 
@@ -418,18 +428,18 @@ def test_http_json_handles_truncated_gzip_and_incomplete_read(monkeypatch):
         def __exit__(self, *_a):
             return False
 
-        def read(self, _n=-1):
+        def iter_raw(self, _n=-1):
             raise http.client.IncompleteRead(b'{"partial":')
 
     # Truncated gzip -> returns clean error tuple instead of raising EOFError
-    monkeypatch.setattr(pq, "build_opener", lambda *_h: SimpleNamespace(open=lambda *_a, **_kw: _TruncatedGzipResp()))
+    monkeypatch.setattr(pq, "open_public_stream", lambda *_a, **_kw: _TruncatedGzipResp())
     st_g, body_g, _hdr_g, err_g = pq._http_get_json("https://api.example.com/balance", {})
     assert st_g == 200 and body_g is None and "gzip" in err_g
     st_p, body_p, _hdr_p, err_p = pq._http_post_json("https://api.example.com/balance", {}, {})
     assert st_p == 200 and body_p is None and "gzip" in err_p
 
     # IncompleteRead -> returns clean (0, None, {}, err) instead of raising HTTPException
-    monkeypatch.setattr(pq, "build_opener", lambda *_h: SimpleNamespace(open=lambda *_a, **_kw: _IncompleteResp()))
+    monkeypatch.setattr(pq, "open_public_stream", lambda *_a, **_kw: _IncompleteResp())
     st_g2, body_g2, _hdr_g2, err_g2 = pq._http_get_json("https://api.example.com/balance", {})
     assert st_g2 == 0 and body_g2 is None and err_g2
     st_p2, body_p2, _hdr_p2, err_p2 = pq._http_post_json("https://api.example.com/balance", {}, {})
@@ -756,6 +766,7 @@ def test_auto_recipes_top_level_unit_matches_primary_bucket():
             {"url": "https://console.example.com/api/bal", "jsonPath": "data.cash", "kind": "cash", "label": "现金", "unit": "currency", "currency": "CNY"},
             {"url": "https://console.example.com/api/bal", "jsonPath": "data.points", "kind": "balance", "label": "积分", "unit": "points", "currency": ""},
         ],
+        fallback_domain="console.example.com",
         http_get=fake_get,
     )
     assert res is not None
@@ -908,6 +919,7 @@ const code = [
   extractFn("syncProviderQuotasAfterMutation"),
   extractFn("quotaDisplayFor"),
   extractFn("quotaSummaryText"),
+  extractFn("quotaRefreshLabel"),
   extractFn("buildProviderQuotaRowHtml"),
   extractFn("markQuotaPending"),
   extractFn("triggerQuotaRefreshOne"),
@@ -1101,6 +1113,9 @@ def test_bridge_crud_invalidates_cache_cleans_assets_and_is_atomic(monkeypatch, 
         _build_provider_groups=_build_groups,
         _build_provider_quotas_state=lambda rows: pq.build_cached_quota_overview(rows),
     )
+    bridge._save_provider = SettingsWebBridge._save_provider.__get__(bridge)
+    bridge._validate_url_text = SettingsWebBridge._validate_url_text
+    bridge._resolve_draft_key = SettingsWebBridge._resolve_draft_key.__get__(bridge)
     bridge._close_quota_login_dialog = lambda pid, *, clear_profile=False: SettingsWebBridge._close_quota_login_dialog(
         bridge, pid, clear_profile=clear_profile
     )
@@ -1202,6 +1217,7 @@ def test_round2_routing_headers_and_auto_recipes_reject_crlf():
                 "headers": {"x-tenant-id": "bad\r\nX: 1", "x-org-id\nY": "2", "x-subject-id": "subj-ok"},
             }
         ],
+        fallback_domain="console.example.com",
         http_get=fake_get,
     )
     assert res is not None and res["status"] == "ok"
@@ -1445,6 +1461,10 @@ def test_round2_clear_quota_login_closes_dialog_and_reject_finalizes(monkeypatch
     class FakeDlg:
         def __init__(self):
             self._clear_profile_on_close = False
+            self.finalized = False
+
+        def _finalize_close(self):
+            self.finalized = True
 
         def close(self):
             closed.append(self._clear_profile_on_close)
@@ -1463,6 +1483,7 @@ def test_round2_clear_quota_login_closes_dialog_and_reject_finalizes(monkeypatch
     res = json.loads(SettingsWebBridge.clearQuotaLogin(bridge, "p_dlg"))
     assert res["ok"] is True
     assert closed == [True]
+    assert fake_dlg.finalized
     assert "p_dlg" not in bridge._open_quota_dialogs
 
     # QuotaLoginDialog.done()/reject() triggers _finalize_close

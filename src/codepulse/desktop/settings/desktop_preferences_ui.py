@@ -1078,7 +1078,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     os_sandbox_switch.setObjectName("settingsOsSandbox")
     os_sandbox_switch.setChecked(current.os_sandbox_enabled)
     sandbox_row = option(auth_section, "系统命令沙箱", os_sandbox_switch,
-                         "隔离命令权限与系统资源范围")
+                         "Windows 限制进程权限、资源和剪贴板，仍可访问用户文件和网络。Linux 和 macOS 限制目录和网络访问。")
     sandbox_row.search_text += " 沙箱 sandbox 隔离 系统安全 命令"
     general_switches["os_sandbox_enabled"] = os_sandbox_switch
 
@@ -1114,7 +1114,12 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             if run_perm is not None and run_perm is not live_perm and hasattr(run_perm, "reload_rules"):
                 loop = getattr(runner, "loop", None)
                 if loop is not None and loop.is_running() and not loop.is_closed():
-                    loop.call_soon_threadsafe(run_perm.reload_rules)
+                    try:
+                        loop.call_soon_threadsafe(run_perm.reload_rules)
+                    except RuntimeError:
+                        # The run can finish between the checks and dispatch.
+                        if not loop.is_closed():
+                            raise
                 else:
                     try:
                         run_perm.reload_rules()

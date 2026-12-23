@@ -141,6 +141,7 @@ def test_runtime_preferences_save_for_later_turn_without_replacing_active_agent(
         "models": [{"id": m} for m in first["models"]],
     })))
     assert res["ok"] is True
+    monkeypatch.setattr("codepulse.desktop.chat.desktop_full_access.confirm_access_change", lambda *_a, **_kw: True)
     enabled_tools = sorted(set(window.enabled_tools) | {"run"})
     ack = json.loads(bridge.savePreferencesWithAck(json.dumps({
         "perm": "bypassPermissions",

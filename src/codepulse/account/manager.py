@@ -70,42 +70,49 @@ class AuthManager:
         return session
 
     def set_session(self, session: AuthSession) -> AuthSession:
-        self.storage.save(session)
-        with self._lock:
-            self._session = session
-            self._loaded = True
-            if self._auto_refresh:
-                self._schedule_refresh_locked(session)
-            listeners = list(self._listeners)
-        self._emit(listeners, session)
+        self._commit_session(session)
         return session
 
     def clear_session(self, *, notify_expired: bool = False) -> None:
-        self.storage.clear()
+        self._commit_session(None, notify_expired=notify_expired)
+
+    def _commit_session(
+        self, session: AuthSession | None, *, expected: AuthSession | None = None,
+        notify_expired: bool = False, forget: bool = False,
+    ) -> AuthSession | None:
         with self._lock:
-            self._session = None
+            if expected is not None:
+                if self._closed or self._session != expected:
+                    return self._session
+                applied, session = self.storage.replace_if_current(expected, session, forget=forget)
+                notify_expired = notify_expired and applied
+            elif session is None:
+                self.storage.clear()
+            else:
+                self.storage.save(session)
+            self._session = session
             self._loaded = True
-            self._cancel_timer_locked()
+            if session is not None and self._auto_refresh:
+                self._schedule_refresh_locked(session)
+            else:
+                self._cancel_timer_locked()
             listeners = list(self._listeners)
             expired_listeners = list(self._expired_listeners) if notify_expired else []
-        self._emit(listeners, None)
+        self._emit(listeners, session)
         for cb in expired_listeners:
             try:
                 cb()
             except Exception:
                 pass
+        return session
 
     def logout(self) -> None:
         with self._lock:
             self._ensure_loaded()
             current = self._session
         if current is not None:
+            self._commit_session(None, expected=current, forget=True)
             self.client.logout(current.tokens.access_token, current.tokens.refresh_token)
-            try:
-                self.storage.remove_account(current.account.uid)
-            except Exception:
-                pass
-        self.clear_session(notify_expired=False)
 
     def refresh_now(self) -> AuthSession | None:
         with self._lock:
@@ -116,11 +123,10 @@ class AuthManager:
         try:
             refreshed = self.client.refresh(current.tokens.refresh_token)
         except UnauthorizedError:
-            self.clear_session(notify_expired=True)
-            return None
+            return self._commit_session(None, expected=current, notify_expired=True)
         except UnreachableError:
             return current
-        return self.set_session(refreshed)
+        return self._commit_session(refreshed, expected=current)
 
     def update_profile(
         self,
@@ -139,7 +145,7 @@ class AuthManager:
             )
         except UnauthorizedError:
             refreshed = self.refresh_now()
-            if refreshed is None:
+            if refreshed is None or refreshed.account.uid != current.account.uid or refreshed.server_url != current.server_url:
                 raise
             updated = self.client.update_profile(
                 refreshed.tokens.access_token,
@@ -147,7 +153,7 @@ class AuthManager:
                 avatar_url=avatar_url,
             )
             current = refreshed
-        self.set_session(current.with_account(updated))
+        self._commit_session(current.with_account(updated), expected=current)
         return updated
 
     def sync_profile(self) -> AuthAccount | None:
@@ -162,7 +168,7 @@ class AuthManager:
         except UnreachableError:
             return current.account
         if fresh != current.account:
-            self.set_session(current.with_account(fresh))
+            self._commit_session(current.with_account(fresh), expected=current)
         return fresh
 
     def add_listener(self, callback: Callable[[AuthSession | None], None]) -> Callable[[], None]:

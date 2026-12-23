@@ -8,6 +8,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
+from codepulse import config_trust
 from codepulse.desktop import desktop_glass
 from codepulse.config import project_config_path
 from codepulse.desktop.chat.desktop_model_selection import model_key
@@ -21,6 +22,11 @@ def row(name='local', model='gpt-4o', **extra):
 def write(path, providers):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump({'providers': providers}), encoding='utf-8')
+
+
+def write_reviewed(path, providers):
+    config_trust.remember_sections(None, path.parent.parent, {}, {"providers": providers}, {"providers"})
+    write(path, providers)
 
 
 def wait_for(condition):
@@ -41,7 +47,7 @@ def qapp():
 @pytest.fixture
 def client(qapp, tmp_path):
     project = tmp_path/'project'
-    write(project_config_path(project), [row()])
+    write_reviewed(project_config_path(project), [row()])
     window = desktop_glass.SilverDesktopApp(project)
     window.user_config_path = tmp_path/'global.yaml'
     window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -54,6 +60,42 @@ def client(qapp, tmp_path):
     qapp.processEvents()
 
 
+def test_change_to_unreviewed_host_removes_active_connection(client):
+    updated = row()
+    updated["base_url"] = "https://other.invalid/v1"
+    write(project_config_path(client.project), [updated])
+    wait_for(lambda: not client.providers)
+    assert client.config.providers[0].untrusted
+    assert not client.config.providers[0].api_key
+    assert client.skill_executor.config is None
+
+
+def test_default_trust_file_revocation_and_review_refresh_live_catalogue(client):
+    path = project_config_path(client.project)
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert client.providers
+    config_trust.forget_project(None, client.project)
+    client._model_config_watch.check_now()
+    assert not client.providers and client.skill_executor.config is None
+    config_trust.remember_sections(None, client.project, {}, data, {"providers"})
+    client._model_config_watch.check_now()
+    assert client.providers[0].model == "gpt-4o"
+    assert client.skill_executor.config.api_key == "test-key"
+
+
+def test_atomic_replacement_same_size_and_timestamp_invalidates_model_cache(client):
+    import os
+
+    path = project_config_path(client.project)
+    original = path.stat()
+    temp = path.with_suffix(".new")
+    temp.write_bytes(path.read_bytes().replace(b"gpt-4o", b"test-2"))
+    os.utime(temp, ns=(original.st_atime_ns, original.st_mtime_ns))
+    temp.replace(path)
+    client._model_config_watch.check_now()
+    assert client.providers[0].model == "test-2"
+
+
 def test_external_edit_updates_runtime_and_ring_without_resetting_chat(client):
     assert client.context_window == 128_000
     client.conversation.add_user('保留这段对话')
@@ -63,7 +105,7 @@ def test_external_edit_updates_runtime_and_ring_without_resetting_chat(client):
     client.context_ring.refresh()
     used = client.context_ring.used
     client.context_ring.show_popup()
-    assert '128.0k' in client.context_ring.popup._fraction.text()
+    assert '128K' in client.context_ring.popup._fraction.text()
     updated = row(context_window=200_000, max_output_tokens=8192)
     updated['api_key'] = 'rotated-key'
     write(project_config_path(client.project), [updated])
@@ -74,7 +116,7 @@ def test_external_edit_updates_runtime_and_ring_without_resetting_chat(client):
     assert client.skill_executor.config.max_output_tokens == 8192
     assert client.provider_menu.currentIndex() == client.provider_index
     assert client.context_ring.used == used
-    assert '200.0k' in client.context_ring.popup._fraction.text()
+    assert '200K' in client.context_ring.popup._fraction.text()
     assert client.conversation is conversation and len(conversation.history) == 1
     assert client.input.toPlainText() == '尚未发送的草稿'
     assert client.total_input_tokens == 9000
@@ -150,7 +192,7 @@ def test_project_switch_rebinds_the_watch(client, tmp_path):
     old = project_config_path(client.project)
     project = tmp_path/'other'
     path = project_config_path(project)
-    write(path, [row(model='other-model', context_window=64_000)])
+    write_reviewed(path, [row(model='other-model', context_window=64_000)])
     client._set_project(project, opened=False, silent=True)
     assert client.context_window == 64_000
     write(old, [row(context_window=300_000)])
@@ -172,20 +214,20 @@ def test_borrowed_catalogue_still_reloads_in_the_general_workspace(client):
 def test_model_reordering_and_temporary_removal_preserve_the_remembered_choice(client):
     path = project_config_path(client.project)
     first, second = row(), row('second', 'qwen3.6-flash')
-    write(path, [first, second])
+    write_reviewed(path, [first, second])
     wait_for(lambda: len(client.providers) == 2)
     client.provider_menu.setCurrentIndex(1)
     remembered = client.preferences.provider_key
     assert client.context_window == 1_000_000
     second['context_window'] = 200_000
-    write(path, [second, first])
+    write_reviewed(path, [second, first])
     wait_for(lambda: client.provider_index == 0 and client.context_window == 200_000)
     assert client.providers[0].name == 'second'
     assert client.preferences.provider_key == remembered
-    write(path, [first])
+    write_reviewed(path, [first])
     wait_for(lambda: len(client.providers) == 1)
     assert client.context_window == 128_000
-    write(path, [first, second])
+    write_reviewed(path, [first, second])
     wait_for(lambda: client.provider_index == 1 and client.context_window == 200_000)
     assert client.preferences.provider_key == remembered
 
@@ -193,7 +235,7 @@ def test_model_reordering_and_temporary_removal_preserve_the_remembered_choice(c
 def test_editing_selected_connection_keeps_it_selected_and_remembered(client):
     path = project_config_path(client.project)
     first, second = row(), row('second', 'old-model')
-    write(path, [first, second])
+    write_reviewed(path, [first, second])
     wait_for(lambda: len(client.providers) == 2)
     client.provider_menu.setCurrentIndex(1)
     second.update(model='new-model', context_window=240_000)

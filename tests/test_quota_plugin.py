@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QEventLoop, QSettings, QTimer
+from PySide6.QtCore import QEventLoop, QSettings, QTimer, QUrl
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from codepulse import quota_feature
@@ -101,6 +101,8 @@ def _wait_until(predicate, *, timeout_ms: int = 5000) -> bool:
 
 def test_quota_feature_flag_round_trip():
     assert quota_feature.is_enabled() is False
+    quota_feature.note_scnet_call("off")
+    assert quota_feature.take_scnet_call("off") is None
     quota_feature.set_enabled(True)
     assert quota_feature.is_enabled() is True
     quota_feature.reset_for_tests()
@@ -842,7 +844,485 @@ def test_quota_picker_never_preselects_incomplete_or_ambiguous_matches(qapp):
     picker.close()
 
 
+def test_scnet_plan_checks_credits_and_keeps_free_tokens_separate():
+    from codepulse.desktop.settings.desktop_quota_login import _scnet_plan_snapshot
+    from codepulse.provider_quota import _format_cookie_snapshot
+
+    raw = "100,000.00 Credits 99,978.51 Credits 99,978.51 Credits 21.49 Credits"
+    plan = _scnet_plan_snapshot(raw)
+    assert plan and plan["amount"] == 99978.51
+    assert _scnet_plan_snapshot(raw.replace("21.49", "21.34")) is None
+    assert _scnet_plan_snapshot(raw.replace("99,978.51", "99,978.66", 1)) is None
+    plan["quotaRecords"] = [{"model": "GLM-5.3-Flash", "remaining": 10000000}]
+    result = _format_cookie_snapshot("event", plan, "")
+    assert result["headline"] == "99,978.51 Credits"
+    assert result["remaining"] == 99978.51 and result["unit"] == "credits"
+    assert result["quotaRecords"] == plan["quotaRecords"]
+    assert _scnet_plan_snapshot("summary 0.00 0.00") is None
+    assert _scnet_plan_snapshot("summary 100,000.00 100,000.01") is None
+    assert _scnet_plan_snapshot("summary 100,000.00 0.00")["used"] == 100000
+
+
+def _allow_fixture_html(monkeypatch):
+    # setHtml uses a data URL. Scope that exception to local DOM rendering tests.
+    from codepulse.desktop.settings import desktop_quota_login as login
+    original = login._console_url_allowed
+    monkeypatch.setattr(login, "_console_url_allowed",
+                        lambda url, domains: url.startswith("data:text/html") or original(url, domains))
+
+
+def test_scnet_plan_animated_credits_and_background_refresh(qapp, tmp_path, monkeypatch):
+    _allow_fixture_html(monkeypatch)
+    from codepulse.desktop.settings import desktop_quota_login as login
+    from codepulse.provider_quota_cookie import ConsoleProfile
+
+    saved = dict(syncPlan=True, pageSync=True, quotaRecords=[{"remaining": 10000000}], capturedAt=101)
+    monkeypatch.setattr(login.userdirs, "path", lambda *args: tmp_path)
+    monkeypatch.setattr(login, "scnet_page_snapshot", lambda pid: saved.copy())
+    monkeypatch.setattr(login, "update_scnet_page_snapshot", lambda pid, old, page: saved.update(page) is None)
+    dlg = login.QuotaLoginDialog(
+        None, provider_id="plan", provider_name="活动",
+        profile_cfg=ConsoleProfile(login_url="about:blank", cookie_domains=("scnet.cn",), adapter="scnet_cookie"),
+    )
+    dlg._poll_timer.stop()
+    try:
+        _wait_for_initial_page(dlg)
+        dlg._web_view.setHtml("""
+            <p>GLM-5.3-Flash精品1亿 生效中</p>
+            <div><div>套餐 Credits 用量</div>
+              套餐总额 <span aria-label="100,000.00">0 1 2 3 4 5 6 7 8 9</span> Credits
+              <span aria-label="99,978.51">0 1 2 3 4 5 6 7 8 9</span> Credits 剩余
+              <div aria-valuenow="0" title="99%">剩余 0 1 2 3 4 5 6 7 8 9 Credits</div>
+              <div>已用 0 1 2 3 4 5 6 7 8 9 Credits</div>
+            </div><div>消耗统计</div>
+        """)
+        _wait_for_initial_page(dlg)
+        dlg.resume_scnet()
+        dlg._restore_ready(True)
+        assert _wait_until(lambda: dlg._sync_timer.isActive())
+        assert saved["headline"] == "99,978.51 Credits" and saved["used"] == 21.49
+        assert saved["freeCapturedAt"] == 101 and saved["quotaRecords"] == [{"remaining": 10000000}]
+        quota_feature.set_enabled(True)
+        quota_feature.note_scnet_call("regular")
+        dlg._poll_captures()
+        assert dlg._sync_timer.isActive() and quota_feature.take_scnet_call("regular") is not None
+        quota_feature.note_scnet_call("plan")
+        quota_feature.note_scnet_call("plan")
+        # The outgoing document may still return a valid, outdated balance.
+        monkeypatch.setattr(dlg._web_view, "reload", lambda: None)
+        dlg._poll_captures()
+        assert quota_feature.take_scnet_call("plan") is None
+        assert dlg._sync_loading
+        dlg._poll_captures()
+        dlg._sync_scnet("summary 100,000.00 99,999.99")
+        assert not dlg._sync_timer.isActive() and saved["used"] == 21.49
+        dlg._sync_load_finished(True)
+        dlg._sync_scnet("summary 100,000.00 99,978.51")
+        assert saved["checkingAfterCall"] and dlg._sync_timer.interval() == login._SCNET_RECHECK_MS
+        dlg._sync_timer.stop()
+        dlg._sync_scnet("summary 100,000.00 99,978.48")
+        assert dlg._sync_timer.isActive() and saved["used"] == 21.52
+        assert not saved["checkingAfterCall"] and dlg._sync_timer.interval() == login._SCNET_NORMAL_MS
+        # A delayed or zero-cost call must not cause perpetual rapid polling.
+        dlg._sync_timer.stop()
+        dlg._check_until = time.monotonic() - 1
+        dlg._sync_scnet("summary 100,000.00 99,978.48")
+        assert not saved["checkingAfterCall"] and dlg._sync_timer.interval() == login._SCNET_NORMAL_MS
+        dlg.show()
+        dlg._toggle_scnet()
+        assert not saved["resumeSync"]
+        dlg._sync_scnet("summary 100,000.00 99,978.50", once=True)
+        assert saved["used"] == 21.50 and saved["freeCapturedAt"] == 101
+        assert not saved["resumeSync"] and not dlg._sync_timer.isActive()
+    finally:
+        dlg._finalize_close()
+        dlg.close()
+        QApplication.processEvents()
+
+
+def test_scnet_resume_only_enabled_saved_groups(monkeypatch):
+    from types import SimpleNamespace
+
+    from codepulse import provider_quota_cookie as store
+    from codepulse.desktop.plugins.builtin_quota import resume_scnet_sync
+    from codepulse.desktop.settings import desktop_quota_login as login
+
+    restored = []
+    signal = SimpleNamespace(connect=lambda cb: None)
+    monkeypatch.setattr(login, "QuotaLoginDialog", lambda parent, provider_id, **kw: SimpleNamespace(
+        completed=signal, destroyed=signal, resume_scnet=lambda: restored.append(provider_id)))
+    saved = {"regular": {"pageSync": True}, "event": {"pageSync": True, "resumeSync": True},
+             "stopped": {"pageSync": True, "resumeSync": False}, "manual": {}}
+    monkeypatch.setattr(store, "scnet_page_snapshot", saved.get)
+    window = SimpleNamespace(preferences=SimpleNamespace(provider_quota_enabled=False), providers=[
+        SimpleNamespace(base_url="https://api.scnet.cn/api/llm/v1", connection_id=name, display_name=name,
+                        model="GLM-5.3-Flash") for name in [*saved, "regular"]
+    ])
+    resume_scnet_sync(window)
+    assert not restored
+    window.preferences.provider_quota_enabled = True
+    resume_scnet_sync(window)
+    resume_scnet_sync(window)
+    other = SimpleNamespace(preferences=window.preferences, providers=window.providers)
+    resume_scnet_sync(other)
+    assert other._open_quota_dialogs is window._open_quota_dialogs
+    assert restored == ["regular", "event"]
+
+
+def test_shared_sync_can_be_retried_and_disabled_from_a_new_window(tmp_path, monkeypatch):
+    from codepulse import provider_quota_cookie as store, userdirs
+    from codepulse.desktop.settings import desktop_quota_login as login
+
+    monkeypatch.setattr(userdirs, "path", lambda *parts: tmp_path.joinpath(*parts))
+    monkeypatch.setattr(store, "scnet_page_snapshot", lambda pid: {"pageSync": True})
+    closed = []
+    signal = SimpleNamespace(connect=lambda cb: None)
+
+    def resume():
+        if not closed:
+            raise RuntimeError("startup interrupted")
+
+    def dialog(*args, **kwargs):
+        return SimpleNamespace(completed=signal, destroyed=signal, resume_scnet=resume,
+                               _finalize_close=lambda: None, close=lambda: closed.append(True))
+
+    monkeypatch.setattr(login, "QuotaLoginDialog", dialog)
+    cfg = SimpleNamespace(base_url="https://api.scnet.cn/api/llm/v1", connection_id="test",
+                          display_name="test", model="sample")
+    first = SimpleNamespace(preferences=SimpleNamespace(provider_quota_enabled=True), providers=[cfg])
+    builtin_quota.resume_scnet_sync(first)
+    assert not first._open_quota_dialogs and len(closed) == 1
+    builtin_quota.resume_scnet_sync(first)
+    assert "test" in first._open_quota_dialogs
+    builtin_quota.sync_provider_quota_runtime(SimpleNamespace(), False)
+    assert not first._open_quota_dialogs and len(closed) == 2
+
+
+@pytest.fixture
+def scnet_background(qapp, tmp_path, monkeypatch):
+    """Real Qt timers with a controlled web view and a disposable snapshot."""
+    from codepulse.desktop.settings import desktop_quota_login as login
+    from codepulse.provider_quota_cookie import ConsoleProfile
+
+    saved = dict(login._scnet_plan_snapshot("summary 100,000.00 99,978.51"),
+                 pageSync=True, resumeSync=True, quotaRecords=[{"remaining": 10000000}])
+    writes, loads = [], []
+
+    def commit(pid, old, new):
+        assert old == saved
+        saved.clear()
+        saved.update(new)
+        writes.append(new)
+        return True
+
+    monkeypatch.setattr(login.userdirs, "path", lambda *args: tmp_path)
+    monkeypatch.setattr(login, "scnet_page_snapshot", lambda pid: saved.copy())
+    monkeypatch.setattr(login, "update_scnet_page_snapshot", commit)
+    dlg = login.QuotaLoginDialog(
+        None, provider_id="offline-fixture", provider_name="测试",
+        profile_cfg=ConsoleProfile(login_url="about:blank", cookie_domains=("scnet.cn",), adapter="scnet_cookie"),
+    )
+    dlg._poll_timer.stop()
+    try:
+        _wait_for_initial_page(dlg)
+        monkeypatch.setattr(dlg._web_view, "url", lambda: QUrl("https://www.scnet.cn/ui/mall/"))
+        monkeypatch.setattr(dlg._web_view, "load", loads.append)
+        monkeypatch.setattr(dlg._web_view, "reload", lambda: loads.append("reload"))
+        dlg.resume_scnet()
+        yield dlg, saved, writes, loads
+    finally:
+        if not dlg._closing:
+            dlg._finalize_close()
+            dlg.close()
+        QApplication.processEvents()
+
+
+def test_quota_login_limits_navigation_and_discards_scnet_request_data(scnet_background, monkeypatch):
+    from PySide6.QtWebEngineCore import QWebEngineSettings
+    from codepulse.desktop.settings import desktop_quota_login as login
+
+    dlg, _, _, _ = scnet_background
+    page = dlg._web_page
+    assert page.acceptNavigationRequest(QUrl("https://www.scnet.cn/ui/mall/"), None, True)
+    for url in ("file:///tmp/sample", "javascript:void(0)", "data:text/html,x", "https://www.scnet.cn.other.test/",
+                "https://admin@www.scnet.cn/", "https://www.scnet.cn:444/", "http://www.scnet.cn/"):
+        assert not page.acceptNavigationRequest(QUrl(url), None, True)
+        assert not page.acceptNavigationRequest(QUrl(url), None, False)
+    for name in ("JavascriptCanOpenWindows", "JavascriptCanAccessClipboard", "LocalContentCanAccessFileUrls"):
+        assert not page.settings().testAttribute(getattr(QWebEngineSettings.WebAttribute, name))
+    assert all(field not in login._OBSERVER_JS for field in ("reqBody", "init.body", "__cpBody", "SCNET_SKIP_HDRS"))
+    stats = "/acx/charge/account/llmapi/resource/list/statistics"
+    parsed = []
+
+    def parse(data):
+        parsed.append(data)
+        return None
+
+    monkeypatch.setattr(login, "parse_scnet_free_quota", parse)
+    entry = {"method": "POST", "status": 200, "body": '{"remaining":13}',
+             "headers": {"Authorization": "forbidden", "x-subject-id": "test"}, "reqBody": '{"private":true}'}
+    for base in ("https://elsewhere.test", "https://other.scnet.cn", "https://www.scnet.cn/unrelated"):
+        dlg._ingest_captures(json.dumps([dict(entry, url=base + stats)]))
+    assert not parsed and not dlg._extra and not dlg._raw_captures
+    dlg._ingest_captures(json.dumps([dict(entry, url="https://www.scnet.cn" + stats)]))
+    assert parsed == [{"remaining": 13}]
+    assert "scnetHeaders" not in dlg._extra and "scnetBody" not in dlg._extra
+    assert "forbidden" not in str(dlg._raw_captures)
+
+
+def test_scnet_outage_backoff_then_recovery(scnet_background, monkeypatch):
+    from codepulse.provider_quota import _format_cookie_snapshot
+
+    dlg, saved, writes, loads = scnet_background
+    original = saved["capturedAt"]
+    for seconds in (15, 30, 60, 120, 240, 300, 300, 300):
+        dlg._sync_load_finished(False)
+        assert not dlg.isVisible() and dlg._keep_syncing()
+        assert dlg._sync_timer.isActive() and dlg._sync_timer.interval() == seconds * 1000
+        dlg._poll_captures()
+        assert saved["capturedAt"] == original and saved["amount"] == 99978.51
+        assert _format_cookie_snapshot("offline-fixture", saved, "")["syncIssue"] == "retry"
+        dlg._sync_timer.stop()
+        dlg._reload_scnet()
+        assert dlg._restoring
+    assert len(loads) == 8 and len(writes) == 1
+    monkeypatch.setattr(dlg, "_run_page_script", lambda script, cb: cb("summary 100,000.00 99,978.41"))
+    dlg._restore_ready(True)
+    assert not saved.get("syncIssue") and saved["amount"] == 99978.41
+    assert dlg._sync_timer.interval() == 60000 and dlg._sync_failures == 0
+    dlg._sync_timer.stop()
+    dlg._reload_scnet()
+    dlg._sync_load_finished(False)
+    assert dlg._sync_timer.interval() == 15000
+    dlg.show()
+    dlg._toggle_scnet()
+    assert not dlg._sync_timer.isActive() and not saved["resumeSync"]
+    dlg._reload_scnet()
+    assert len(loads) == 9 and not dlg._restoring
+
+
+def test_scnet_browser_recovers_after_connection_drop(scnet_background, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from codepulse.desktop.settings import desktop_quota_login as login
+
+    dlg, saved, _, _ = scnet_background
+    online = threading.Event()
+    expired = threading.Event()
+
+    class Console(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if not online.is_set():
+                self.close_connection = True
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write("""<p>GLM-5.3-Flash 生效中</p>
+                <section><div>套餐 Credits 用量</div>总额 100,000.00 Credits
+                剩余 99,978.30 Credits 已用 21.70 Credits</section>""".encode())
+            if expired.is_set():
+                self.wfile.write("<div>消耗统计</div><div>登录已过期，请重新登录</div>".encode())
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Console) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            address = QUrl(f"http://127.0.0.1:{server.server_port}/")
+            original = login._console_url_allowed
+            monkeypatch.setattr(login, "_console_url_allowed",
+                                lambda url, domains: url == address.toString() or original(url, domains))
+            monkeypatch.setattr(dlg._web_view, "load", lambda _: dlg._web_page.load(address))
+            dlg._web_page.load(address)
+            assert _wait_until(lambda: dlg._sync_pause == "retry")
+            assert saved["syncIssue"] == "retry" and saved["amount"] == 99978.51
+            online.set()
+            # Accelerate only the timers. Qt handles the network, document and callbacks.
+            dlg._sync_timer.start(5)
+            dlg._poll_timer.start(150)
+            assert _wait_until(lambda: saved["amount"] == 99978.30)
+            assert not saved.get("syncIssue") and dlg._sync_timer.isActive()
+            stamp = saved["capturedAt"]
+            expired.set()
+            monkeypatch.setattr(dlg._web_view, "reload", lambda: dlg._web_page.load(address))
+            dlg._sync_timer.start(5)
+            assert _wait_until(lambda: saved.get("syncIssue") == "login")
+            assert not dlg._sync_timer.isActive() and saved["capturedAt"] == stamp
+            dlg.show()
+            expired.clear()
+            dlg._web_page.load(address)
+            assert _wait_until(lambda: not saved.get("syncIssue") and saved["capturedAt"] > stamp)
+            assert dlg._sync_timer.isActive()
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def test_scnet_login_pause_and_return(scnet_background, monkeypatch):
+    from codepulse.provider_quota import _format_cookie_snapshot
+
+    dlg, saved, writes, loads = scnet_background
+    stamp = saved["capturedAt"]
+    dlg._restore_ready("login")
+    for _ in range(250):
+        dlg._poll_captures()
+    assert not loads and len(writes) == 1 and not dlg._sync_timer.isActive()
+    result = _format_cookie_snapshot("offline-fixture", saved, "")
+    assert result["syncIssue"] == "login" and result["checkedAt"] == stamp
+    assert result["remaining"] == 99978.51
+    dlg.show()
+    monkeypatch.setattr(dlg._web_view, "url", lambda: QUrl("https://www.scnet.cn/#/login"))
+    dlg._use_builtin()
+    assert not loads and dlg._sync_pause == "login"
+    monkeypatch.setattr(dlg._web_view, "url", lambda: QUrl("https://www.scnet.cn/ui/mall/"))
+    monkeypatch.setattr(dlg, "_run_page_script", lambda script, cb: cb(
+        True if "服务导航" in script else "summary 100,000.00 99,978.39"))
+    dlg._sync_load_finished(True)
+    assert saved["amount"] == 99978.39 and not saved.get("syncIssue")
+    assert dlg._sync_timer.isActive()
+    dlg.reject()
+    assert dlg._keep_syncing() and not dlg.isVisible()
+
+
+def test_scnet_hung_read_and_late_result(scnet_background, monkeypatch):
+    dlg, saved, writes, loads = scnet_background
+    pending = []
+    monkeypatch.setattr(dlg._web_page, "runJavaScript", lambda script, cb: pending.append(cb))
+    dlg._restore_ready(True)
+    for _ in range(15):
+        dlg._poll_captures()
+    assert dlg._sync_pause == "retry" and dlg._sync_timer.isActive()
+    for cb in pending:
+        cb("summary 100,000.00 20.00")
+    assert len(writes) == 1 and saved["amount"] == 99978.51
+    assert not loads
+
+
+def test_scnet_clear_without_settings_bridge_stops_retry(scnet_background, monkeypatch):
+    from codepulse import provider_quota_cookie as store
+
+    dlg, saved, _, loads = scnet_background
+    dlg._sync_load_finished(False)
+    assert dlg._sync_timer.isActive()
+    win = SimpleNamespace(_open_quota_dialogs={dlg._provider_id: dlg})
+    monkeypatch.setattr(store, "list_cookie_meta", lambda: {})
+    monkeypatch.setattr(store, "clear_all_browser_profiles", lambda: 0)
+    builtin_quota.clear_all_quota_logins(win)
+    assert not win._open_quota_dialogs and dlg._closing and not dlg._sync_timer.isActive()
+    dlg._reload_scnet()
+    assert not loads
+
+
+def test_scnet_long_run_recovers_repeated_interruptions(scnet_background, monkeypatch):
+    dlg, saved, writes, loads = scnet_background
+    monkeypatch.setattr(dlg, "_run_page_script", lambda script, cb: cb("summary 100,000.00 99,978.50"))
+    dlg._restore_ready(True)
+    for tick in range(1440):
+        dlg._sync_timer.stop()
+        dlg._reload_scnet()
+        if tick % 90 == 0:
+            dlg._sync_load_finished(False)
+            dlg._sync_timer.stop()
+            dlg._reload_scnet()
+            dlg._restore_ready(True)
+        else:
+            dlg._sync_load_finished(True)
+            dlg._poll_captures()
+        assert dlg._keep_syncing() and dlg._sync_timer.isActive() and not dlg.isVisible()
+        assert not saved.get("syncIssue") and dlg._sync_failures == 0
+    assert len(loads) == 1440 + 16 and len(writes) == 1441 + 16
+    assert saved["amount"] == 99978.50 and saved["quotaRecords"] == [{"remaining": 10000000}]
+
+
+def test_scnet_background_close_reopen_and_stop(qapp, tmp_path, monkeypatch):
+    from codepulse.desktop.settings import desktop_quota_login as login
+    from codepulse.provider_quota_cookie import ConsoleProfile
+
+    monkeypatch.setattr(login.userdirs, "path", lambda *args: tmp_path)
+    dlg = login.QuotaLoginDialog(
+        None, provider_id="scnet-background", provider_name="测试",
+        profile_cfg=ConsoleProfile(login_url="about:blank", cookie_domains=("scnet.cn",), adapter="scnet_cookie"),
+    )
+    dlg.show()
+    try:
+        _wait_for_initial_page(dlg)
+        dlg._sync_url = "https://www.scnet.cn/"
+        dlg._background.show()
+        dlg._sync_timer.start(60000)
+        dlg.close()
+        assert not dlg.isVisible() and not dlg._closing and dlg._sync_timer.isActive()
+        dlg.show()
+        dlg.reject()
+        assert not dlg.isVisible() and dlg._poll_timer.isActive()
+        dlg.show()
+        dlg._sync_button.click()
+        assert not dlg._sync_url and not dlg._sync_timer.isActive()
+        dlg.close()
+        assert dlg._closing and not dlg._poll_timer.isActive()
+    finally:
+        if not dlg._closing:
+            dlg._finalize_close()
+            dlg.close()
+        QApplication.processEvents()
+
+
+def test_scnet_refresh_preserves_grant_when_rows_move():
+    from codepulse import provider_quota as quota
+
+    small = dict(model="GLM-5.3-Flash", total=10000000, remaining=10000000, expiry="2027-01-18")
+    large = dict(small, total=100000000, remaining=99947618)
+    saved = dict(selectedRecord=1, quotaRecords=[small, large])
+    changed = dict(large, remaining=99947491)
+    assert quota._match_scnet_grant(saved, [changed, small]) == 0
+    assert quota._match_scnet_grant(saved, [small]) is None
+    assert quota._match_scnet_grant(saved, [changed, changed]) is None
+    assert quota._match_scnet_grant(saved, [dict(changed, expiry="2027-02-01")]) is None
+
+
 def test_scnet_visible_table_survives_401(qapp, tmp_path, monkeypatch):
+    from codepulse import provider_quota as quota
+
+    for pick in (None, 0, 1):
+        _save_scnet_visible_table(qapp, tmp_path, monkeypatch, pick)
+    # Re-read both providers after the second selection, with identical URL and model.
+    for pick, expected in enumerate((10000000, 99947618)):
+        pid = f"scnet-visible-{pick}"
+        try:
+            result = quota.query_provider_quota(
+                pid, base_url="https://api.scnet.cn/api/llm/v1", api_key="fixture", model="GLM-5.3-Flash",
+                settings_path=tmp_path / "config.json", vault_dir=tmp_path, force=True,
+                http_get=lambda *_: (404, None, {}, ""), http_post=lambda *_: (401, None, {}, ""),
+            )
+            # The picker groups by model, while records retain the console's row order.
+            selected = result["quotaRecords"][result["selectedRecord"]]
+            assert selected["model"] == "GLM-5.3-Flash"
+            assert selected["remaining"] == result["remaining"] == expected
+            assert sum(r["model"] == "SCNet-Max" for r in result["quotaRecords"]) == 2
+            from codepulse.provider_quota_cookie import scnet_page_snapshot, update_scnet_page_snapshot
+
+            old = scnet_page_snapshot(pid, vault_dir=tmp_path)
+            updated = dict(old, pageSync=True, amount=expected - 1,
+                           headline=f"{expected - 1} tok", capturedAt=old["capturedAt"] + 1)
+            updated["quotaRecords"] = [dict(row) for row in old["quotaRecords"]]
+            updated["quotaRecords"][updated["selectedRecord"]]["remaining"] = expected - 1
+            assert update_scnet_page_snapshot(pid, old, updated, vault_dir=tmp_path)
+            assert not update_scnet_page_snapshot(pid, old, old, vault_dir=tmp_path)
+            quota.invalidate_quota_cache(pid)
+            fresh = quota.query_provider_quota(
+                pid, base_url="https://api.scnet.cn/api/llm/v1", api_key="fixture", model="GLM-5.3-Flash",
+                settings_path=tmp_path / "config.json", vault_dir=tmp_path, force=True,
+                http_post=lambda *_: pytest.fail("page sync must not call the console API"),
+            )
+            assert fresh["remaining"] == expected - 1 and not fresh.get("refreshWarning")
+            assert fresh["headline"] == f"{expected - 1:,} tok"
+        finally:
+            quota.invalidate_quota_cache(pid)
+
+
+def _save_scnet_visible_table(qapp, tmp_path, monkeypatch, pick):
+    _allow_fixture_html(monkeypatch)
     from PySide6.QtTest import QTest
 
     from codepulse import provider_quota as quota
@@ -850,7 +1330,7 @@ def test_scnet_visible_table_survives_401(qapp, tmp_path, monkeypatch):
     from codepulse.provider_quota_cookie import ConsoleProfile
 
     monkeypatch.setattr(login.userdirs, "path", lambda *args: tmp_path)
-    pid = "scnet-visible"
+    pid = f"scnet-visible-{pick}"
     dlg = login.QuotaLoginDialog(
         None, provider_id=pid, provider_name="测试",
         model="GLM-5.3-Flash",
@@ -863,16 +1343,17 @@ def test_scnet_visible_table_survives_401(qapp, tmp_path, monkeypatch):
     try:
         _wait_for_initial_page(dlg)
         dlg._captured_cookies = {"fixture": "1"}
-        html = """<p>免费额度 有可用额度条数 4 条</p><table>
+        html = """<p>免费额度</p><div><span>有可用额度条数</span>
+            <div aria-label="4"><ul><li>0 1 2 3 4 5 6 7 8 9</li></ul></div>条</div><table>
             <tr><th>序号</th><th>可用模型</th><th>额度余量</th><th>状态</th></tr>"""
         for i, (name, left, total) in enumerate([
             ("GLM-5.3-Flash", 10000000, 10000000), ("SCNet-Max", 30000000, 30000000),
             ("SCNet-Max", 30000000, 30000000), ("GLM-5.3-Flash", 99947618, 100000000),
         ], 1):
-            html += (f"<tr><td>{i}</td><td>{name}</td><td>剩余 100%<br>剩 {left:,} / 共 {total:,}</td>"
+            html += (f"<tr><td>{i}</td><td>{name}<button>复制</button></td><td>100 剩余 100%<br>剩 {left:,} / 共 {total:,}</td>"
                      "<td>2027-01-18 剩余 29 天</td><td>生效中</td></tr>")
         for count in (5, 4):
-            dlg._web_view.setHtml(html.replace("4 条", f"{count} 条") + "</table>")
+            dlg._web_view.setHtml(html.replace('aria-label="4"', f'aria-label="{count}"') + "</table>")
             _wait_for_initial_page(dlg)
             dlg._api_candidates[("other", "balance")] = {"label": "OCR", "headline": "¥200.00"}
             dlg._choose.click()
@@ -884,10 +1365,15 @@ def test_scnet_visible_table_survives_401(qapp, tmp_path, monkeypatch):
                 assert not dlg._picker.records and not dlg._picker.save.isEnabled()
             else:
                 assert [(c["meta"]["scope"], c["amount"]) for c in dlg._picker.visible_records] == [
-                    ("GLM-5.3-Flash", 109947618), ("SCNet-Max", 60000000),
+                    ("GLM-5.3-Flash", 10000000), ("GLM-5.3-Flash", 99947618),
+                    ("SCNet-Max", 30000000), ("SCNet-Max", 30000000),
                 ]
-                dlg._picker.list.setCurrentRow(0)
-                assert "109,947,618" in dlg._picker.help.text()
+                dlg._picker.list.setCurrentRow(1)
+                assert "99,947,618" in dlg._picker.help.text()
+                if pick is not None:
+                    dlg._picker.list.setCurrentRow(pick)
+                    dlg._picker.save.click()
+                    break
             dlg._auto_button.click()
             for _ in range(200):
                 if not dlg._reading:
@@ -902,8 +1388,14 @@ def test_scnet_visible_table_survives_401(qapp, tmp_path, monkeypatch):
             settings_path=tmp_path / "config.json", vault_dir=tmp_path, force=True,
             http_get=lambda *_: (404, None, {}, ""), http_post=lambda *_: (401, None, {}, ""),
         )
-        assert result["source"] == "cookie_snapshot" and "401" in result["refreshWarning"]
-        assert result["remaining"] == 109947618 and result["accountQuota"]["remaining"] == 169947618
+        assert result["source"] == "cookie_snapshot"
+        assert len(result["quotaRecords"]) == 4
+        if pick is None:
+            assert "401" in result["refreshWarning"]
+            assert result["remaining"] is None and result["headline"] == "2 个模型 · 4 条"
+        else:
+            assert result["remaining"] == [10000000, 99947618][pick]
+            assert result["quotaRecords"][result["selectedRecord"]]["remaining"] == result["remaining"]
     finally:
         quota.invalidate_quota_cache(pid)
         if not dlg._closing:
@@ -912,6 +1404,7 @@ def test_scnet_visible_table_survives_401(qapp, tmp_path, monkeypatch):
 
 
 def test_real_quota_page_keeps_labels_signs_and_units_separate(qapp, tmp_path, monkeypatch):
+    _allow_fixture_html(monkeypatch)
     from PySide6.QtTest import QTest
 
     from codepulse.desktop.settings import desktop_quota_login as login
@@ -953,3 +1446,35 @@ def test_real_quota_page_keeps_labels_signs_and_units_separate(qapp, tmp_path, m
     finally:
         dlg.reject()
         QApplication.processEvents()
+
+
+def test_scnet_first_plan_without_free_grant(qapp, tmp_path, monkeypatch):
+    from codepulse.desktop.settings import desktop_quota_login as login
+    from codepulse.provider_quota_cookie import ConsoleProfile
+
+    monkeypatch.setattr(login.userdirs, "path", lambda *args: tmp_path.joinpath(*args))
+    for first in (True, False):
+        dlg = login.QuotaLoginDialog(
+            None, provider_id="first", provider_name="套餐",
+            profile_cfg=ConsoleProfile(login_url="about:blank", cookie_domains=("scnet.cn",), adapter="scnet_cookie"),
+        )
+        dlg._poll_timer.stop()
+        try:
+            _wait_for_initial_page(dlg)
+            if first:
+                assert not dlg._plan_sync
+                dlg._switch_source.click()
+                dlg._sync_scnet("summary 100,000.00 99,978.51", once=True)
+                saved = login.scnet_page_snapshot("first")
+                assert saved["syncPlan"] and saved["amount"] == 99978.51
+                assert not saved.get("quotaRecords")
+            else:
+                dlg._sync_scnet("summary 100,000.00 99,900.00", once=True)
+                assert login.scnet_page_snapshot("first")["amount"] == 99900
+            assert dlg._plan_sync
+            dlg._switch_source.click()
+            assert not dlg._plan_sync
+        finally:
+            dlg._finalize_close()
+            dlg.close()
+            qapp.processEvents()

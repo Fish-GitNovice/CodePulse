@@ -8,12 +8,12 @@ going through the browser again.
 from __future__ import annotations
 
 import json
-import os
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from ..mutations import atomic_write, file_lock
 from .crypto import AccountKeyring
 from .session import AuthSession, KeyMismatchError
 
@@ -87,7 +87,7 @@ class FileSessionStorage:
         return self.keyring.encryption_label
 
     def load(self) -> AuthSession | None:
-        with self._lock:
+        with self._lock, file_lock(self.session_path):
             self.last_error = None
             path = self.session_path
             if not path.is_file():
@@ -105,7 +105,7 @@ class FileSessionStorage:
                 return None
 
     def save(self, session: AuthSession, *, remember: bool = True) -> Path:
-        with self._lock:
+        with self._lock, file_lock(self.session_path):
             self.directory.mkdir(parents=True, exist_ok=True)
             payload = self._seal_session(session, resource=SESSION_FILENAME)
             path = self.session_path
@@ -118,8 +118,24 @@ class FileSessionStorage:
                     pass
             return path
 
+    def replace_if_current(
+        self, expected: AuthSession, replacement: AuthSession | None, *, forget: bool = False,
+    ) -> tuple[bool, AuthSession | None]:
+        """Only commit a network result if no other window changed the session."""
+        with self._lock, file_lock(self.session_path):
+            actual = self.load()
+            if actual != expected:
+                return False, actual
+            if replacement is None:
+                self.clear()
+                if forget:
+                    self.remove_account(expected.account.uid)
+            else:
+                self.save(replacement)
+            return True, replacement
+
     def clear(self) -> None:
-        with self._lock:
+        with self._lock, file_lock(self.session_path):
             self.last_error = None
             try:
                 self.session_path.unlink()
@@ -129,7 +145,7 @@ class FileSessionStorage:
     # ── multi-account book ─────────────────────────────────────────────
     def load_accounts(self) -> list[AuthSession]:
         """Return every remembered account in the order they were saved."""
-        with self._lock:
+        with self._lock, file_lock(self.session_path):
             rows = self._read_accounts_locked()
             sessions: list[AuthSession] = []
             for row in rows:
@@ -144,7 +160,7 @@ class FileSessionStorage:
 
     def switch_to(self, uid: str) -> AuthSession | None:
         """Make the remembered account *uid* the active session."""
-        with self._lock:
+        with self._lock, file_lock(self.session_path):
             for session in self.load_accounts():
                 if session.account.uid == uid:
                     self.save(session, remember=True)
@@ -152,7 +168,7 @@ class FileSessionStorage:
             return None
 
     def remove_account(self, uid: str) -> None:
-        with self._lock:
+        with self._lock, file_lock(self.session_path):
             rows = self._read_accounts_locked()
             kept = [
                 row for row in rows
@@ -199,13 +215,7 @@ class FileSessionStorage:
 
     @staticmethod
     def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
-        tmp = path.with_suffix(".json.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+        atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2), mode=0o600)
 
     def _seal_session(
         self,

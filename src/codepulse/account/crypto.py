@@ -1,8 +1,8 @@
-"""Field-level AES-256-GCM encryption backed by a DPAPI-protected data key.
+"""Field-level AES-256-GCM encryption backed by a platform-protected data key.
 
 Three-layer envelope:
 1. ``protector.v2.bin``: 32-byte master key wrapped with Windows DPAPI
-   (or owner-only file permissions on non-Windows platforms).
+   or an opaque reference to a system keyring entry on macOS/Linux.
 2. ``keyblob.v2``: JSON containing the 32-byte data key wrapped with the protector.
 3. Individual sensitive fields sealed with AES-256-GCM + AAD bound to
    ``purpose | resource | field_path`` so ciphertext cannot be transplanted
@@ -15,7 +15,6 @@ import base64
 import ctypes
 import hashlib
 import json
-import os
 import secrets
 import sys
 import threading
@@ -25,6 +24,7 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ..mutations import atomic_write_bytes, file_lock
 from .session import KeyMismatchError
 
 SUITE = 1
@@ -111,24 +111,55 @@ if _dpapi_available():
             _kernel32.LocalFree(out_blob.pbData)
 else:
     def _dpapi_protect(data: bytes) -> bytes:
-        return data
+        return _store_system_key(data)
 
     def _dpapi_unprotect(blob: bytes) -> bytes:
-        if len(blob) != KEY_BYTES:
-            raise KeyMismatchError("Invalid protector key length")
-        return blob
+        return _read_system_key(blob)
+
+
+_SYSTEM_REF = b"codepulse-keyring-v1:"
+
+
+def _system_backend():
+    # Never use an arbitrary keyring plugin or plaintext fallback.
+    if sys.platform == "darwin":
+        from keyring.backends.macOS import Keyring
+        return Keyring()
+    if sys.platform.startswith("linux"):
+        from keyring.backends.SecretService import Keyring as SecretService
+        return SecretService()
+    raise KeyMismatchError("此平台没有可用的安全账号密钥库")
+
+
+def _store_system_key(key: bytes) -> bytes:
+    name = secrets.token_hex(24)
+    try:
+        backend = _system_backend()
+        value = base64.b64encode(key).decode("ascii")
+        backend.set_password(PROTECTOR_PURPOSE, name, value)
+        if backend.get_password(PROTECTOR_PURPOSE, name) != value:
+            raise KeyMismatchError("系统密钥库写入校验失败")
+    except Exception as exc:
+        raise KeyMismatchError("无法写入系统密钥库，请先解锁 Keychain 或 Secret Service") from exc
+    return _SYSTEM_REF + name.encode("ascii")
+
+
+def _read_system_key(ref: bytes) -> bytes:
+    if not ref.startswith(_SYSTEM_REF) or len(ref) != len(_SYSTEM_REF) + 48:
+        raise KeyMismatchError("无效的系统密钥引用")
+    try:
+        name = ref[len(_SYSTEM_REF):].decode("ascii")
+        value = _system_backend().get_password(PROTECTOR_PURPOSE, name)
+        key = base64.b64decode(value or "", validate=True)
+        if len(key) != KEY_BYTES:
+            raise KeyMismatchError("系统密钥库缺少账号密钥")
+        return key
+    except Exception as exc:
+        raise KeyMismatchError("无法读取系统密钥库，请检查账号密钥并解锁密钥库") from exc
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
-    fd = os.open(str(tmp), flags, 0o600)
-    try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+    atomic_write_bytes(path, data, mode=0o600)
 
 
 # ── Keyring ─────────────────────────────────────────────────────────────
@@ -151,20 +182,27 @@ class AccountKeyring:
 
     @property
     def encryption_label(self) -> str:
-        return "DPAPI + AES-256-GCM" if _dpapi_available() else "AES-256-GCM (本机密钥)"
+        return "DPAPI + AES-256-GCM" if _dpapi_available() else "系统密钥库 + AES-256-GCM"
 
     def _load_or_create_protector(self, *, create: bool) -> bytes:
         path = self.protector_path
         if path.is_file():
             raw = path.read_bytes()
-            key = _dpapi_unprotect(raw)
+            if not _dpapi_available() and len(raw) == KEY_BYTES:
+                # Migrate only after successfully opening the corresponding keyblob.
+                if create and not self.keyblob_path.exists():
+                    key = secrets.token_bytes(KEY_BYTES)
+                    _atomic_write_bytes(path, _store_system_key(key))
+                    return key
+                return raw
+            key = _dpapi_unprotect(raw) if _dpapi_available() else _read_system_key(raw)
             if len(key) != KEY_BYTES:
                 raise KeyMismatchError("Account protector key is corrupted")
             return key
         if not create:
             raise KeyMismatchError("Account protector key is missing")
         key = secrets.token_bytes(KEY_BYTES)
-        _atomic_write_bytes(path, _dpapi_protect(key))
+        _atomic_write_bytes(path, _dpapi_protect(key) if _dpapi_available() else _store_system_key(key))
         return key
 
     def _write_keyblob(self, protector: bytes, data_key: bytes, key_id: str) -> None:
@@ -194,7 +232,16 @@ class AccountKeyring:
             blob = json.loads(legacy_blob.read_text(encoding="utf-8"))
             if not isinstance(blob, dict) or "wrapped_key" not in blob:
                 return None
-            protector = _dpapi_unprotect(legacy_protector_path.read_bytes())
+            original = legacy_protector_path.read_bytes()
+            legacy_plain = not _dpapi_available() and len(original) == KEY_BYTES
+            if _dpapi_available():
+                protector = _dpapi_unprotect(original)
+            elif legacy_plain:
+                protector = original
+            elif original.startswith(_SYSTEM_REF):
+                protector = _read_system_key(original)
+            else:
+                return None
             if len(protector) != KEY_BYTES:
                 return None
             nonce = base64.b64decode(blob["nonce"])
@@ -202,21 +249,27 @@ class AccountKeyring:
             expected_id = str(blob["key_id"])
             aad = _make_aad("wrap", LEGACY_KEYBLOB_NAME, "data_key")
             data_key = AESGCM(protector).decrypt(nonce, ct, aad)
-        except (KeyError, ValueError, TypeError, OSError, InvalidTag, KeyMismatchError):
+        except KeyMismatchError:
+            if not _dpapi_available():
+                raise
+            return None
+        except (KeyError, ValueError, TypeError, OSError, InvalidTag):
             return None
         if len(data_key) != KEY_BYTES or derive_key_id(data_key) != expected_id:
             return None
-        # Persist v2 files using the same data_key so existing sealed tokens stay valid,
-        # leaving legacy files intact on disk.
+        # Protect the legacy copy before committing v2. If interrupted, the next
+        # attempt can reopen that verified keyring reference and finish migration.
         try:
+            if legacy_plain:
+                _atomic_write_bytes(legacy_protector_path, _store_system_key(protector))
             v2_protector = self._load_or_create_protector(create=True)
             self._write_keyblob(v2_protector, data_key, expected_id)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise KeyMismatchError("无法安全迁移旧账号密钥") from exc
         return data_key, expected_id
 
     def _load_or_create_data_key(self, *, create: bool) -> tuple[bytes, str]:
-        with self._lock:
+        with self._lock, file_lock(self.keyblob_path):
             if self._data_key is not None and self._key_id is not None:
                 return self._data_key, self._key_id
 
@@ -234,6 +287,8 @@ class AccountKeyring:
                     raise KeyMismatchError("Account keyblob cannot be unwrapped") from exc
                 if len(data_key) != KEY_BYTES or derive_key_id(data_key) != expected_id:
                     raise KeyMismatchError("Account data key ID mismatch")
+                if not _dpapi_available() and self.protector_path.read_bytes() == protector:
+                    _atomic_write_bytes(self.protector_path, _store_system_key(protector))
                 self._data_key = data_key
                 self._key_id = expected_id
                 return data_key, expected_id

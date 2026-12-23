@@ -17,10 +17,10 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
+import ipaddress
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import re
 import shutil
@@ -71,12 +71,16 @@ def _host_of(url: str) -> str:
 
 
 def _registrable_suffix(host: str) -> str:
-    parts = [p for p in str(host or "").lower().strip(".").split(".") if p]
-    if len(parts) <= 2:
-        return ".".join(parts)
-    if len(parts) >= 3 and parts[-1] in {"cn", "uk", "jp", "au"} and parts[-2] in {"com", "net", "org", "gov", "edu", "co"}:
-        return ".".join(parts[-3:])
-    return ".".join(parts[-2:])
+    # Unrecognized providers have no authority to extend cookie scope to a parent domain.
+    return str(host or "").strip().lower().strip(".")
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def domain_matches(cookie_domain: str, allowed_domains: Iterable[str]) -> bool:
@@ -88,7 +92,7 @@ def domain_matches(cookie_domain: str, allowed_domains: Iterable[str]) -> bool:
         ad = str(allowed or "").strip().lower().lstrip(".")
         if not ad:
             continue
-        if cd == ad or cd.endswith("." + ad):
+        if cd == ad or (cd.endswith("." + ad) and not _is_ip(cd) and not _is_ip(ad)):
             return True
     return False
 
@@ -296,10 +300,13 @@ def cookie_matches_url(
     now_ts: float | None = None,
 ) -> bool:
     """Return True if a stored ``{domain, path, name, value[, expiresAt]}`` cookie applies to ``target_url``."""
-    parts = urlsplit(str(target_url or "").strip())
-    host = (parts.hostname or "").lower()
-    req_path = parts.path or "/"
-    if not host:
+    from .http_redirects import http_origin
+    try:
+        scheme, host, _ = http_origin(target_url)
+    except ValueError:
+        return False
+    req_path = urlsplit(target_url).path or "/"
+    if scheme != "https":
         return False
     exp_ts = _cookie_expiry_ts(cookie_entry)
     if exp_ts is not None:
@@ -331,19 +338,22 @@ def build_cookie_header_for_url(
     target_url: str,
     fallback_header: str = "",
     *,
+    fallback_domain: str = "",
     now_ts: float | None = None,
 ) -> str:
     """Build a scoped ``Cookie`` header containing only entries matching ``target_url``.
 
-    When ``cookie_entries`` is non-empty and no entry matches ``target_url``, returns
-    ``""`` rather than falling back to ``fallback_header`` so cookies never leak across
-    domains. ``fallback_header`` is only used for legacy records without ``cookie_entries``.
+    Flat legacy headers require an explicit saved console domain. Never infer
+    that domain from the requested endpoint or from a recipe.
     """
     entries = [
         e for e in (cookie_entries or ())
         if isinstance(e, Mapping) and e.get("name")
     ]
     if not entries:
+        domain = str(fallback_domain or "").strip().lstrip(".")
+        if not domain or not cookie_matches_url({"domain": "." + domain}, target_url):
+            return ""
         return str(fallback_header or "")
     matched = [
         e for e in entries
@@ -451,11 +461,12 @@ def _read_raw_vault(base_dir: Path | None = None) -> dict[str, dict[str, Any]]:
 
 
 def _write_raw_vault(data: dict[str, dict[str, Any]], base_dir: Path | None = None) -> None:
+    from .mutations import atomic_write, file_lock
+
     path = _cookies_path(base_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    with file_lock(path):
+        atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2), mode=0o600)
 
 
 def save_provider_cookies(
@@ -485,6 +496,7 @@ def save_provider_cookies(
             "path": str(e.get("path") or "/"),
             "name": str(e.get("name") or ""),
             "value": str(e.get("value") or ""),
+            "secure": bool(e.get("secure", True)),
         }
         exp_ts = _cookie_expiry_ts(e)
         if exp_ts is not None:
@@ -528,7 +540,7 @@ def save_provider_cookies(
             record["cookieEntries"] = existing["cookieEntries"]
         if extra is not None:
             record["extra"] = kr.seal_text(
-                json.dumps(dict(extra), ensure_ascii=False),
+                json.dumps({k: v for k, v in extra.items() if k not in _LEGACY_SCNET_FIELDS}, ensure_ascii=False),
                 purpose=_COOKIE_PURPOSE,
                 resource=pid,
                 field_path="extra",
@@ -566,6 +578,25 @@ def save_provider_cookies(
         "hasSnapshot": bool(record.get("snapshot")),
         "hasAutoRecipes": bool(record.get("autoRecipes")),
     }
+
+
+def scnet_page_snapshot(provider_id: str, *, vault_dir: Path | None = None) -> dict[str, Any]:
+    with _STORE_LOCK:
+        snap = _read_raw_vault(vault_dir).get(provider_id, {}).get("snapshot") or {}
+        if isinstance(snap, dict) and (snap.get("quotaRecords") or snap.get("selection") == "scnet_plan"):
+            return snap
+        return {}
+
+
+def update_scnet_page_snapshot(provider_id: str, old: dict[str, Any], new: dict[str, Any],
+                               *, vault_dir: Path | None = None) -> bool:
+    with _STORE_LOCK:
+        vault = _read_raw_vault(vault_dir)
+        if not old or vault.get(provider_id, {}).get("snapshot") != old:
+            return False
+        vault[provider_id]["snapshot"] = new
+        _write_raw_vault(vault, vault_dir)
+        return True
 
 
 def load_provider_cookie_session(
@@ -614,7 +645,7 @@ def load_provider_cookie_session(
                 )
                 parsed = json.loads(raw_extra or "{}")
                 if isinstance(parsed, dict):
-                    extra = parsed
+                    extra = {k: v for k, v in parsed.items() if k not in _LEGACY_SCNET_FIELDS}
             if "autoRecipes" in record:
                 raw_recipes = kr.unseal_text(
                     record["autoRecipes"],
@@ -806,6 +837,7 @@ def parse_scnet_free_quota(body: Any, *, now_ts: float | None = None) -> dict[st
     raw_list = data.get("list")
     cur_ts = time.time() if now_ts is None else now_ts
     by_model: dict[str, float] = {}
+    records = []
     active_sum = 0.0
     total_purchase = _safe_float(data.get("totalPurchaseCount")) or 0.0
     total_used = _safe_float(data.get("totalUsed")) or 0.0
@@ -827,6 +859,9 @@ def parse_scnet_free_quota(body: Any, *, now_ts: float | None = None) -> dict[st
             if bal is None or bal < 0:
                 continue
             model_name = str(item.get("resourceId") or "模型").strip()
+            records.append({"model": model_name, "remaining": bal, "total": _safe_float(item.get("purchaseCount")),
+                            "expiry": _short_time_label(item.get("expireTime")),
+                            "received": _short_time_label(item.get("validTime"))})
             by_model[model_name] = by_model.get(model_name, 0.0) + bal
             active_sum += bal
             found_item = True
@@ -850,28 +885,11 @@ def parse_scnet_free_quota(body: Any, *, now_ts: float | None = None) -> dict[st
         "total": total_purchase if total_purchase > 0 else None,
         "used": total_used if total_used > 0 else None,
         "byModel": by_model,
+        "quotaRecords": records,
     }
 
 
-_SCNET_FORBIDDEN_HEADERS: frozenset[str] = frozenset({
-    "host", "content-length", "connection", "cookie", "transfer-encoding",
-    "origin", "referer", "accept-encoding", "content-type",
-})
-
-
-def _redact_secrets(text: str, *secret_values: str) -> str:
-    clean = str(text or "")
-    for raw in secret_values:
-        if not raw:
-            continue
-        clean = clean.replace(raw, "••••")
-        for seg in str(raw).split(";"):
-            seg = seg.strip()
-            if "=" in seg:
-                val = seg.split("=", 1)[1].strip()
-                if len(val) >= 6:
-                    clean = clean.replace(val, "••••")
-    return clean[:240]
+_LEGACY_SCNET_FIELDS = frozenset({"scnetHeaders", "scnetBody"})
 
 
 def query_scnet_with_cookie(
@@ -882,7 +900,7 @@ def query_scnet_with_cookie(
     http_post,
     console_url: str = "",
 ) -> dict[str, Any]:
-    """Query SCNet free-quota token balances via Cookie + captured session headers."""
+    """Query SCNet using the scoped Cookie and fixed request parameters."""
     url = "https://www.scnet.cn/acx/charge/account/llmapi/resource/list/statistics"
     headers: dict[str, str] = {
         "Cookie": cookie_header,
@@ -890,25 +908,8 @@ def query_scnet_with_cookie(
         "Referer": "https://www.scnet.cn/ui/mall/",
         "Content-Type": "application/json",
     }
-    secret_vals: list[str] = [cookie_header]
-    extra_hdrs = (extra or {}).get("scnetHeaders")
-    if isinstance(extra_hdrs, Mapping):
-        for hk, hv in extra_hdrs.items():
-            sk = str(hk or "").strip()
-            lk = sk.lower()
-            sv = str(hv or "").strip()
-            if (
-                sk and sv and lk not in _SCNET_FORBIDDEN_HEADERS
-                and not lk.startswith("sec-")
-                and "\r" not in sk and "\n" not in sk and "\r" not in sv and "\n" not in sv
-            ):
-                headers[sk] = sv
-                if len(sv) >= 6:
-                    secret_vals.append(sv)
-    req_body = (extra or {}).get("scnetBody")
-    payload: Mapping[str, Any] = req_body if isinstance(req_body, Mapping) else {"pageNum": 1, "pageSize": 100}
-
-    status, body, _rh, err = http_post(url, headers, payload)
+    # Never replay headers or request data from old browser captures.
+    status, body, _rh, _err = http_post(url, headers, {"pageNum": 1, "pageSize": 100})
     if status == 200 and body is not None and not _looks_like_auth_error_body(body):
         parsed = parse_scnet_free_quota(body)
         if parsed is not None:
@@ -919,6 +920,7 @@ def query_scnet_with_cookie(
                 "adapter": "scnet_cookie",
                 "headline": parsed["headline"],
                 "byModel": parsed["byModel"],
+                "quotaRecords": parsed["quotaRecords"],
                 "detail": parsed["detail"],
                 "provenance": "acx/charge/account/llmapi/resource/list/statistics",
                 "currency": "",
@@ -932,7 +934,7 @@ def query_scnet_with_cookie(
                 "error": "",
             }
     if status in {401, 403} or (status == 200 and _looks_like_auth_error_body(body)):
-        hint = _redact_secrets(err or f"HTTP {status}", *secret_vals)
+        hint = f"HTTP {status}" if status != 200 else "接口要求登录"
         denied = status == 403
         reason = f"HTTP {status}" if status != 200 else "接口要求登录"
         return {
@@ -947,7 +949,7 @@ def query_scnet_with_cookie(
             "cached": False,
             "error": hint,
         }
-    hint = _redact_secrets(err or f"HTTP {status}", *secret_vals)
+    hint = f"HTTP {status}" if status else "连接失败"
     return {
         "providerId": provider_id,
         "status": "error",
@@ -2292,6 +2294,7 @@ def query_auto_recipes_with_cookie(
     recipes: Iterable[Mapping[str, Any]],
     *,
     cookie_entries: Iterable[Mapping[str, Any]] | None = None,
+    fallback_domain: str = "",
     http_get,
     console_url: str = "",
 ) -> dict[str, Any] | None:
@@ -2311,7 +2314,9 @@ def query_auto_recipes_with_cookie(
     for r in recipe_list:
         url = str(r["url"])
         if url not in resp_cache:
-            scoped_cookie = build_cookie_header_for_url(cookie_entries, url, fallback_header=cookie_header)
+            scoped_cookie = build_cookie_header_for_url(
+                cookie_entries, url, fallback_header=cookie_header, fallback_domain=fallback_domain,
+            )
             if not scoped_cookie:
                 if has_expired_cookies_for_url(cookie_entries, url):
                     saw_auth_error = True

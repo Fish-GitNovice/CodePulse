@@ -401,6 +401,7 @@ def test_multi_voucher_list_keeps_singles_ahead_and_supports_explicit_sum(tmp_pa
         "p_multi_v",
         sess["cookieHeader"],
         sess["autoRecipes"],
+        fallback_domain=sess["domain"],
         http_get=lambda _u, _h: (200, payload, {}, ""),
     )
     assert res is not None and res["status"] == "ok"
@@ -462,6 +463,7 @@ def test_pin_single_voucher_by_id_survives_reorder_and_reports_missing(tmp_path)
         "p_pin",
         "sid=ok",
         [pinned],
+        fallback_domain="aliyun.com",
         http_get=lambda _u, _h: (200, reordered_payload, {}, ""),
     )
     assert res is not None and res["status"] == "ok"
@@ -475,6 +477,7 @@ def test_pin_single_voucher_by_id_survives_reorder_and_reports_missing(tmp_path)
         "p_pin",
         "sid=ok",
         [pinned],
+        fallback_domain="aliyun.com",
         http_get=lambda _u, _h: (200, missing_payload, {}, ""),
     )
     assert res_missing is not None and res_missing["status"] == "error"
@@ -723,6 +726,7 @@ def test_nested_list_item_cents_scaling_and_http200_soft_auth_expiry():
         "p_cent",
         "sid=ok",
         [cent_recipe],
+        fallback_domain="console.example.cn",
         http_get=lambda _u, _h: (200, {"data": {"balanceCent": 1850, "currency": "CNY"}}, {}, ""),
     )
     assert replayed is not None and replayed["status"] == "ok" and replayed["headline"] == "¥18.50"
@@ -732,6 +736,7 @@ def test_nested_list_item_cents_scaling_and_http200_soft_auth_expiry():
         "p_cent",
         "sid=expired",
         [cent_recipe],
+        fallback_domain="console.example.cn",
         http_get=lambda _u, _h: (200, {"code": 401, "success": False, "message": "请登录", "data": None}, {}, ""),
     )
     assert exp is not None and exp["status"] == "error" and exp["headline"] == "登录已过期"
@@ -833,6 +838,7 @@ def test_nested_diff_resource_pack_uses_relative_subpaths():
         "p_nested_diff",
         "sid=ok",
         [recipe],
+        fallback_domain="scnet.cn",
         http_get=lambda _u, _h: (200, {
             "data": {
                 "packs": [
@@ -1089,13 +1095,12 @@ def test_scnet_dedicated_adapter_parses_real_free_quota_payload(tmp_path):
     assert res["status"] == "ok"
     assert res["adapter"] == "scnet_cookie"
     assert res["unit"] == "tokens"
-    assert res["headline"] == "169.95M tok"
-    assert res["remaining"] == 169947618.0
-    assert res["total"] == 170000000.0
-    assert res["used"] == 52382.0
-    assert "GLM-5.3-Flash 109.95M" in res["detail"]
-    assert "SCNet-Max 60.00M" in res["detail"]
-    assert "已用 52.4K" in res["detail"]
+    assert res["headline"] == "2 个模型 · 4 条" and res["remaining"] is None
+    assert [r["remaining"] for r in res["quotaRecords"]] == [99947618, 10000000, 30000000, 30000000]
+    assert res["accountQuota"]["remaining"] == 169947618.0
+    assert res["accountQuota"]["total"] == 170000000.0
+    assert res["accountQuota"]["used"] == 52382.0
+    assert "已用 52.4K" in res["accountQuota"]["detail"]
     assert res.get("estimatedTokens") is None
 
     # Expired cookie surfaces clearly and redacts cookie + session header values
@@ -1113,7 +1118,7 @@ def test_scnet_dedicated_adapter_parses_real_free_quota_payload(tmp_path):
     assert "HTTP 401" in exp["detail"] and "自动查询" in exp["detail"]
     assert "tok_sc_123" not in exp["error"]
 
-    # Forwarded encrypted scnetHeaders + scnetBody are sent verbatim and redacted on failure
+    # Legacy request metadata must never be persisted, replayed, or reflected on failure.
     pqc.save_provider_cookies(
         "p_scnet_hdr",
         "scnet_sid=tok_sc_hdr",
@@ -1137,8 +1142,9 @@ def test_scnet_dedicated_adapter_parses_real_free_quota_payload(tmp_path):
         vault_dir=vault,
         http_post=check_post,
     )
-    assert seen and seen[0][1].get("Authorization") == "Bearer secret_scnet_jwt"
-    assert seen[0][2] == {"pageNum": 1, "pageSize": 50}
+    assert seen and "Authorization" not in seen[0][1]
+    assert seen[0][2] == {"pageNum": 1, "pageSize": 100}
+    assert not pqc.load_provider_cookie_session("p_scnet_hdr", vault_dir=vault)["extra"]
     assert exp2["status"] == "error" and "secret_scnet_jwt" not in exp2["error"]
 
 
@@ -1311,7 +1317,8 @@ def test_changed_currency_or_scale_never_reuses_the_old_amount_unit():
             "https://test.example.com/fees", data,
         ))
     result = pqc.query_auto_recipes_with_cookie(
-        "unit-change", "fixture=1", [single], http_get=lambda *_: (200, data, {}, ""),
+        "unit-change", "fixture=1", [single], fallback_domain="test.example.com",
+        http_get=lambda *_: (200, data, {}, ""),
     )
     assert result["status"] == "error" and result["headline"] == "额度单位已变化"
     assert result.get("remaining") is None
@@ -1396,6 +1403,27 @@ def test_unreported_currency_does_not_default_to_yuan_or_dollars():
         assert pqc.resolve_recipe_value(data, recipe) == (None, "unit_changed")
 
 
+def test_scnet_selected_record_does_not_refresh_with_an_unrelated_session(tmp_path, monkeypatch):
+    page = {"selection": "snapshot", "headline": "30 tok", "unit": "tokens", "amount": 30,
+            "selectedRecord": 0, "quotaRecords": [{"model": "example", "remaining": 30}]}
+    monkeypatch.setattr(pq, "get_provider_cookie_meta", lambda *a, **kw: {"hasSnapshot": True})
+    monkeypatch.setattr(pq, "load_provider_cookie_session", lambda *a, **kw: {
+        "snapshot": page, "cookieHeader": "fixture=1", "domain": "other.example",
+        "extra": {"scnetHeaders": {"X-Example": "test"}},
+    })
+
+    def no_network(*args):
+        raise AssertionError("unrelated login must never trigger a refresh")
+
+    result = pq.query_provider_quota(
+        "scnet-wrong-session", base_url="https://api.scnet.cn/api/llm/v1", api_key="fixture",
+        force=True, settings_path=tmp_path / "config.json", vault_dir=tmp_path,
+        http_get=no_network, http_post=no_network,
+    )
+    assert result["source"] == "cookie_snapshot" and result["remaining"] == 30
+    assert "重新登录" in result["refreshWarning"]
+
+
 def test_scnet_denied_refresh_preserves_dated_page_snapshot(tmp_path, monkeypatch):
     captured = time.time() - 120
     page = {"selection": "scnet_page", "unit": "tokens", "amount": 169947618,
@@ -1403,7 +1431,7 @@ def test_scnet_denied_refresh_preserves_dated_page_snapshot(tmp_path, monkeypatc
             "byModel": {"GLM-5.3-Flash": 109947618, "SCNet-Max": 60000000}}
     monkeypatch.setattr(pq, "get_provider_cookie_meta", lambda *a, **kw: {"hasSnapshot": True})
     monkeypatch.setattr(pq, "load_provider_cookie_session", lambda *a, **kw: {
-        "snapshot": page, "cookieHeader": "fixture=1",
+        "snapshot": page, "cookieHeader": "fixture=1", "domain": "scnet.cn",
     })
     for model, expected in [("GLM-5.3-Flash", 109947618), ("SCNet-Max", 60000000), ("", 169947618)]:
         result = pq.query_provider_quota(

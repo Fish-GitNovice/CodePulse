@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..mutations import atomic_write, file_lock
+
 DEFAULT_SERVER_URL = "http://127.0.0.1:8765"
 CONFIG_FILENAME = "auth.json"
 
@@ -117,9 +119,14 @@ def normalize_server_url(url: str) -> str:
     raw = str(url or "").strip().rstrip("/")
     if not raw:
         return DEFAULT_SERVER_URL
+    from ..http_redirects import http_origin
+
+    scheme, _, _ = http_origin(raw)
     parsed = urlsplit(raw)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("服务地址必须以 http:// 或 https:// 开头")
+    if parsed.query or parsed.fragment:
+        raise ValueError("账号服务地址不能包含查询参数或片段")
+    if scheme != "https" and not is_loopback_url(raw):
+        raise ValueError("远程账号服务必须使用 HTTPS")
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
 
@@ -173,9 +180,8 @@ class AuthConfig:
             "http_timeout": self.http_timeout,
             "auto_start_local": self.auto_start_local,
         }
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        with file_lock(path):
+            atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2), mode=0o600)
         return path
 
 

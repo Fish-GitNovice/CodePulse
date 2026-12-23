@@ -88,6 +88,12 @@ def test_browser_defaults_to_headless_and_headless_login_handoff_avoids_popup(tm
         browser = SimpleNamespace(is_connected=lambda: True)
         pages = []
 
+        def route(self, pattern, cb):
+            pass
+
+        def route_web_socket(self, pattern, cb):
+            pass
+
         def set_default_timeout(self, ms):
             pass
 

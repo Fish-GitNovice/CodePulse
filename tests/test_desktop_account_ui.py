@@ -8,7 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtCore import QEvent, QPoint
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QPushButton, QWidget
 
 from codepulse.account import AccountStore, AuthAccount, AuthSession, AuthTokens
 from codepulse.desktop.settings.desktop_login import AccountController
@@ -17,7 +18,11 @@ from codepulse.desktop.shell.desktop_account import (
     AccountChip,
     AccountPopup,
     GearSettingsButton,
+    POPUP_CARD_INSET,
+    _PopupMenuRow,
 )
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.usage_stats import UsageEvent, provider_usage_rows
 
 
@@ -27,16 +32,32 @@ def qapp():
 
 
 class _FakeWindow:
-    def __init__(self, controller: AccountController, providers=None):
+    def __init__(self, controller: AccountController, providers=None, sidebar=None):
         self._controller = controller
         self.providers = list(providers or [])
+        self.provider_index = 0
+        self.navigation_sidebar = sidebar
         self.opened_categories: list[object] = []
+        self.usage_opened = 0
+        self.shortcuts_opened = 0
+        self.applied_themes: list[str] = []
+        self.window_bar = SimpleNamespace(shortcuts=self._open_shortcuts)
 
     def account_controller(self):
         return self._controller
 
     def open_settings(self, category=None):
         self.opened_categories.append(category)
+
+    def _open_usage(self):
+        self.usage_opened += 1
+
+    def _open_shortcuts(self):
+        self.shortcuts_opened += 1
+
+    def apply_theme(self, name: str):
+        self.applied_themes.append(name)
+        theme.set_theme(name, app=QApplication.instance())
 
 
 def _session(uid: str, username: str, nickname: str, email: str) -> AuthSession:
@@ -73,19 +94,25 @@ def test_account_chip_and_popup_guest_and_signed_in(qapp, tmp_path):
     gear = GearSettingsButton()
     assert gear.accessibleName() == "设置"
 
-    # Guest popup offers only user manager + login (no profile/settings/sign-out)
+    # Guest popup offers user manager, shortcuts & login (no settings/sign-out/switch)
     popup_guest = AccountPopup(chip, window=win)
-    labels_guest = [b.text() for b in popup_guest.findChildren(QPushButton)]
-    assert labels_guest == ["用户管理", "登录 / 注册"]
-    assert "设置" not in labels_guest
-    assert "个人资料" not in labels_guest
-    assert "退出登录" not in labels_guest
+    guest_labels = [lbl.text() for lbl in popup_guest.findChildren(QLabel)]
+    assert "未登录" in guest_labels
+    assert not any("本地游客模式" in t or "游客" == t for t in guest_labels)
+    assert not any(bad in t for t in guest_labels for bad in ("CodePulse v", "本地服务", "远程服务"))
+    menu_labels_guest = [b.text() for b in popup_guest.findChildren(_PopupMenuRow)]
+    assert menu_labels_guest == ["用户管理", "快捷键", "登录 / 注册"]
+    all_labels_guest = [b.text() for b in popup_guest.findChildren(QPushButton)]
+    assert "设置" not in all_labels_guest
+    assert "个人资料" not in all_labels_guest
+    assert "退出登录" not in all_labels_guest
+    assert "切换账号" not in all_labels_guest
+    assert "今日用量" in all_labels_guest
+    assert "当前模型" in all_labels_guest
     popup_guest.close()
     QApplication.processEvents()
 
     # Errors must not clutter or truncate inside the compact AccountPopup menu.
-    from PySide6.QtWidgets import QLabel
-
     controller._last_error = r"本地登录服务启动超时（端口 8765），请查看 C:\Users\admin\.codepulse\account\server.log"
     popup_with_err = AccountPopup(chip, window=win)
     err_texts = [lbl.text() for lbl in popup_with_err.findChildren(QLabel)]
@@ -94,22 +121,254 @@ def test_account_chip_and_popup_guest_and_signed_in(qapp, tmp_path):
     controller._last_error = ""
     QApplication.processEvents()
 
-    # Sign in updates chip & popup options
+    # Signed-in without email shows only avatar + display name (no status badge or local/handle subtitle)
+    store.auth.set_session(_session("u-7", "fish_handle", "Fish", ""))
+    chip.set_account(controller.current_account())
+    popup_no_email = AccountPopup(chip, window=win)
+    no_email_labels = [lbl.text() for lbl in popup_no_email.findChildren(QLabel)]
+    assert "Fish" in no_email_labels
+    assert not any(
+        bad in t for t in no_email_labels for bad in ("已登录", "本地账号", "远程账号", "已加密", "@fish_handle", "CodePulse v", "本地服务", "远程服务")
+    )
+    popup_no_email.close()
+    QApplication.processEvents()
+
+    # Sign in with email shows email under display name (still no status badge)
     store.auth.set_session(_session("u-42", "lin", "林同学", "lin@example.com"))
     chip.set_account(controller.current_account())
     assert "林同学" in chip.accessibleName()
 
     popup_signed = AccountPopup(chip, window=win)
-    labels_signed = [b.text() for b in popup_signed.findChildren(QPushButton)]
-    assert labels_signed == ["用户管理", "退出登录"]
+    signed_labels = [lbl.text() for lbl in popup_signed.findChildren(QLabel)]
+    assert "林同学" in signed_labels
+    assert "lin@example.com" in signed_labels
+    assert not any(
+        bad in t for t in signed_labels for bad in ("已登录", "本地账号", "远程账号", "已加密", "CodePulse v", "本地服务", "远程服务")
+    )
+    menu_labels_signed = [b.text() for b in popup_signed.findChildren(_PopupMenuRow)]
+    assert menu_labels_signed == ["用户管理", "切换账号", "快捷键", "退出登录"]
 
     # Clicking "用户管理" jumps to Settings -> account category
-    manager_btn = next(b for b in popup_signed.findChildren(QPushButton) if b.text() == "用户管理")
+    manager_btn = next(b for b in popup_signed.findChildren(_PopupMenuRow) if b.text() == "用户管理")
     manager_btn.click()
     QApplication.processEvents()
     assert win.opened_categories == ["account"]
 
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+    chip.deleteLater()
+    gear.deleteLater()
     controller.close()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+
+
+def test_account_popup_aligned_and_contained_within_left_sidebar(qapp, tmp_path):
+    store = AccountStore(account_dir=tmp_path / "acct", auto_refresh=False)
+    store.auth.set_session(_session("u-7", "fish", "Fish", ""))
+    controller = AccountController(store)
+
+    class _Sidebar(QFrame):
+        def __init__(self):
+            super().__init__()
+            self._collapsed = False
+            self.setObjectName("aetherSidebar")
+
+        def is_collapsed(self) -> bool:
+            return self._collapsed
+
+    host = QWidget()
+    host.resize(800, 640)
+    host.move(120, 80)
+    sidebar = _Sidebar()
+    sidebar.setParent(host)
+    sidebar.setGeometry(0, 0, 258, 640)
+    chip = AccountChip(controller.current_account(), parent=sidebar)
+    chip.setGeometry(8, 596, 202, 36)
+    host.show()
+    QApplication.processEvents()
+
+    win = _FakeWindow(controller, sidebar=sidebar)
+    prev_size = typography._ui_font_size
+    try:
+        for font_size in (14, 16, 18):
+            typography.set_ui_font_size(font_size)
+            popup = AccountPopup(chip, window=win)
+            popup.show_above(chip)
+            QApplication.processEvents()
+
+            sb_left = sidebar.mapToGlobal(QPoint(0, 0)).x()
+            sb_right = sb_left + sidebar.width()
+            card_left = popup.x() + POPUP_CARD_INSET
+            card_right = card_left + popup.card_width
+
+            assert popup.width() <= sidebar.width(), (font_size, popup.width(), sidebar.width())
+            assert card_left == sb_left + POPUP_CARD_INSET, (font_size, card_left, sb_left)
+            assert card_right <= sb_right, (font_size, card_right, sb_right)
+            assert popup.card_width >= 240, (font_size, popup.card_width)
+            assert popup.y() + popup.height() - POPUP_CARD_INSET <= chip.mapToGlobal(QPoint(0, 0)).y()
+            popup.close()
+            QApplication.processEvents()
+
+        # Collapsed sidebar falls back to a legible compact width instead of collapsing to 50px
+        sidebar._collapsed = True
+        sidebar.setGeometry(0, 0, 50, 640)
+        chip.set_compact(True)
+        popup_collapsed = AccountPopup(chip, window=win)
+        assert popup_collapsed.card_width >= 240
+        popup_collapsed.close()
+        QApplication.processEvents()
+    finally:
+        typography.set_ui_font_size(prev_size)
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+        host.close()
+        host.deleteLater()
+        controller.close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
+
+def test_account_popup_quick_tiles_theme_shortcuts_and_account_switch(qapp, tmp_path):
+    store = AccountStore(account_dir=tmp_path / "acct", auto_refresh=False)
+    store.auth.set_session(_session("u-1", "alice", "Alice", "alice@example.com"))
+    store.auth.set_session(_session("u-2", "fish", "Fish", ""))
+    controller = AccountController(store)
+
+    providers = [
+        SimpleNamespace(name="DeepSeek", display_name="DeepSeek V3", model="deepseek-chat", provider="deepseek", protocol="openai"),
+    ]
+    win = _FakeWindow(controller, providers=providers)
+    win._usage_page = SimpleNamespace(_dataset=SimpleNamespace(today_tokens=12_400, events=()))
+    chip = AccountChip(controller.current_account())
+
+    # 1. Quick stat tiles reflect live data and trigger actions
+    popup = AccountPopup(chip, window=win)
+    usage_tile = popup.findChild(QPushButton, "accountStatUsage")
+    model_tile = popup.findChild(QPushButton, "accountStatModel")
+    assert usage_tile is not None and "12.4K" in usage_tile.accessibleName()
+    assert model_tile is not None and "DeepSeek" in model_tile.accessibleName()
+    usage_tile.click()
+    QApplication.processEvents()
+    assert win.usage_opened == 1
+
+    popup = AccountPopup(chip, window=win)
+    popup.findChild(QPushButton, "accountStatModel").click()
+    QApplication.processEvents()
+    assert win.opened_categories == ["models"]
+
+    # 2. Shortcuts row opens shortcuts dialog
+    popup = AccountPopup(chip, window=win)
+    shortcut_btn = next(b for b in popup.findChildren(_PopupMenuRow) if b.text() == "快捷键")
+    shortcut_btn.click()
+    QApplication.processEvents()
+    assert win.shortcuts_opened == 1
+
+    # 3. Remembered account quick-switch switches directly to Alice
+    popup = AccountPopup(chip, window=win)
+    switch_row = popup.findChild(QPushButton, "accountQuickSwitchRow")
+    assert switch_row is not None and switch_row.text() == "Alice"
+    switch_row.click()
+    QApplication.processEvents()
+    assert controller.current_account().uid == "u-1"
+
+    # 4. Inline theme switch triggers opposite theme
+    orig_theme = theme.current()
+    try:
+        target_name = "accountThemeLight" if orig_theme == theme.DARK else "accountThemeDark"
+        expected_theme = theme.LIGHT if orig_theme == theme.DARK else theme.DARK
+        popup = AccountPopup(chip, window=win)
+        popup.findChild(QPushButton, target_name).click()
+        QApplication.processEvents()
+        assert expected_theme in win.applied_themes
+    finally:
+        theme.set_theme(orig_theme, app=QApplication.instance())
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+        chip.deleteLater()
+        controller.close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
+
+def test_account_popup_stat_tiles_hug_usage_and_fit_model_name(qapp, tmp_path):
+    store = AccountStore(account_dir=tmp_path / "acct", auto_refresh=False)
+    store.auth.set_session(_session("u-1", "fish", "Fish", "fish@example.com"))
+    controller = AccountController(store)
+    providers = [
+        SimpleNamespace(
+            name="dashscope",
+            display_name="",
+            model="deepseek-v4.1-flash-1017",
+            model_label="",
+            provider="dashscope",
+            protocol="openai-compat",
+        ),
+    ]
+
+    class _Sidebar(QFrame):
+        def __init__(self):
+            super().__init__()
+            self.setObjectName("aetherSidebar")
+
+        def is_collapsed(self) -> bool:
+            return False
+
+    sidebar = _Sidebar()
+    sidebar.resize(320, 600)
+    win = _FakeWindow(controller, providers=providers, sidebar=sidebar)
+    win._usage_page = SimpleNamespace(_dataset=SimpleNamespace(today_tokens=27_500_000, events=()))
+    chip = AccountChip(controller.current_account())
+    prev_size = typography._ui_font_size
+    try:
+        from codepulse.desktop.theme.desktop_ui import elide, navigation_font
+
+        # Default card width across 14/16/18px: usage tile stays tight, model name renders untruncated.
+        win.navigation_sidebar = None
+        for font_size in (14, 16, 18):
+            typography.set_ui_font_size(font_size)
+            popup = AccountPopup(chip, window=win)
+            popup.resize(popup.sizeHint())
+            QApplication.processEvents()
+            usage_tile = popup.findChild(QPushButton, "accountStatUsage")
+            model_tile = popup.findChild(QPushButton, "accountStatModel")
+            assert usage_tile is not None and model_tile is not None
+            assert usage_tile.width() <= 72, (font_size, usage_tile.width())
+            assert model_tile.width() >= usage_tile.width() * 2, (font_size, usage_tile.width(), model_tile.width())
+            assert model_tile._value == "DeepSeek-V4.1-Flash"
+            assert "DeepSeek-V4.1-Flash-1017" in model_tile.toolTip()
+            avail = max(1, int(model_tile.width() - model_tile._PAD_X * 2))
+            cap_font = navigation_font(model_tile._CAPTION_FONT_SIZE, 400)
+            val_font = model_tile._fitted_value_font(avail, cap_font)
+            assert elide(model_tile._value, val_font, avail) == "DeepSeek-V4.1-Flash"
+            popup.close()
+            QApplication.processEvents()
+
+        # Wide sidebar gives extra room to model tile instead of stretching usage tile.
+        win.navigation_sidebar = sidebar
+        typography.set_ui_font_size(14)
+        popup = AccountPopup(chip, window=win)
+        popup.resize(popup.sizeHint())
+        QApplication.processEvents()
+        usage_tile = popup.findChild(QPushButton, "accountStatUsage")
+        model_tile = popup.findChild(QPushButton, "accountStatModel")
+        w_14 = usage_tile.width()
+        assert w_14 <= 64
+        assert model_tile.width() >= 210
+
+        # Live font-size change updates usage tile width via refresh_typography().
+        typography.set_ui_font_size(18)
+        assert popup.refresh_typography()
+        assert usage_tile.width() > w_14
+        popup.close()
+        QApplication.processEvents()
+    finally:
+        typography.set_ui_font_size(prev_size)
+        sidebar.deleteLater()
+        chip.deleteLater()
+        controller.close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
 
 
 def test_remembered_accounts_switch_and_encrypt(qapp, tmp_path):

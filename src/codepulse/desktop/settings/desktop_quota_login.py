@@ -26,8 +26,10 @@ import logging
 import re
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -39,10 +41,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from codepulse import userdirs
-from .quota_picker import QuotaPicker, candidate_description, quota_button
-from codepulse.provider_quota import invalidate_quota_cache
+from codepulse import quota_feature, userdirs
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_menu import MENU_SHADOW_RING, RoundedMenu
+from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
+from codepulse.desktop.settings.quota_picker import QuotaPicker, candidate_description, quota_button
+from codepulse.provider_quota import _match_scnet_grant, invalidate_quota_cache
 from codepulse.provider_quota_cookie import (
+    scnet_page_snapshot,
+    update_scnet_page_snapshot,
     ConsoleProfile,
     _parse_amount,
     _valid_quantity,
@@ -63,31 +70,59 @@ from codepulse.provider_quota_cookie import (
 
 _LOG = logging.getLogger(__name__)
 
+_SCNET_CHECK_SECONDS = 210
+_SCNET_RECHECK_MS = 12000
+_SCNET_NORMAL_MS = 60000
+_SCNET_RETRY_MS = (15000, 30000, 60000, 120000, 240000, 300000)
+
+
+def _scnet_needs_login(url: QUrl) -> bool:
+    # An offline browser error or an empty document is not evidence of expiry.
+    if url.scheme() != "https":
+        return False
+    if url.host() != "www.scnet.cn":
+        return True  # Stop at external verification. Never drive the redirected page.
+    return bool(re.search(r"(?:^|/)(?:login|signin|sign-in|sso)(?:/|[?.]|$)",
+                          url.path() + "/" + url.fragment(), re.I))
+
+def _console_url_allowed(url: str, domains: tuple[str, ...]) -> bool:
+    if not url or "\\" in url or any(ord(c) < 33 for c in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme == "https" and parts.username is None and parts.port in (None, 443)
+                and domain_matches(parts.hostname or "", domains))
+    except ValueError:
+        return False
+
+
 _OBSERVER_JS = r"""
 (() => {
+  const domains = __CP_CONSOLE_DOMAINS__;
+  function allowed(url) {
+    try {
+      const u = new URL(url, location.href);
+      return u.protocol === 'https:' && !u.port && !u.username && !u.password &&
+        domains.some(domain => u.hostname === domain || u.hostname.endsWith('.' + domain));
+    } catch (_) { return false; }
+  }
+  if (!allowed(location.href)) return;
   if (window.__cpQuotaObserverInstalled) return;
   window.__cpQuotaObserverInstalled = true;
   const MAX_ITEMS = 80;
   const MAX_BODY = 524288;
   const SKIP_RE = /(?:login|signin|sign-in|logout|password|passwd|captcha|oauth|authorize|register|signup|csrf|telemetry|analytics|beacon|sentry)/i;
   const ALLOW_HDRS = new Set(['x-subject-id','bigmodel-organization','bigmodel-project','x-tenant-id','x-org-id','x-workspace-id']);
-  const SCNET_STATS_RE = /\/acx\/charge\/account\/llmapi\/resource\/list\/statistics(?:$|\?)/i;
-  const SCNET_SKIP_HDRS = new Set(['accept','accept-language','accept-encoding','content-type','content-length','origin','referer','user-agent','host','connection','cookie','cache-control','pragma','dnt']);
   const store = (window.__cpQuotaCaptures = []);
 
-  function isScnetHeaderAllowed(lk) {
-    return !!lk && !SCNET_SKIP_HDRS.has(lk) && !lk.startsWith('sec-');
-  }
-
-  function pickHeaders(hdrs, targetUrl) {
+  function pickHeaders(hdrs) {
     const out = {};
-    const allowScnet = SCNET_STATS_RE.test(String(targetUrl || ''));
     if (!hdrs) return out;
     try {
       const add = (k, v) => {
         const lk = String(k || '').toLowerCase();
         if (!v) return;
-        if (ALLOW_HDRS.has(lk) || (allowScnet && isScnetHeaderAllowed(lk))) {
+        if (ALLOW_HDRS.has(lk)) {
           out[lk] = String(v).slice(0, 4096);
         }
       };
@@ -102,10 +137,10 @@ _OBSERVER_JS = r"""
     return out;
   }
 
-  function pushRecord(url, method, status, bodyText, reqHeaders, reqBody) {
+  function pushRecord(url, method, status, bodyText, reqHeaders) {
     try {
       const fullUrl = new URL(String(url || ''), location.href).href;
-      if (!fullUrl.startsWith('http') || SKIP_RE.test(fullUrl)) return;
+      if (!allowed(fullUrl) || SKIP_RE.test(fullUrl)) return;
       if (!bodyText || bodyText.length > MAX_BODY) return;
       const trimmed = bodyText.trim();
       if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return;
@@ -117,9 +152,6 @@ _OBSERVER_JS = r"""
         headers: reqHeaders || {},
         body: trimmed,
       };
-      if (SCNET_STATS_RE.test(fullUrl) && typeof reqBody === 'string' && reqBody.length <= 4096) {
-        rec.reqBody = reqBody;
-      }
       store.push(rec);
     } catch (_) {}
   }
@@ -130,26 +162,24 @@ _OBSERVER_JS = r"""
       let reqUrl = '';
       let method = 'GET';
       let reqHeaders = {};
-      let reqBody = '';
       try {
         if (typeof input === 'string') reqUrl = input;
         else if (input && typeof input.url === 'string') {
           reqUrl = input.url;
           method = input.method || method;
-          reqHeaders = pickHeaders(input.headers, reqUrl);
+          reqHeaders = pickHeaders(input.headers);
         }
         if (init) {
           if (init.method) method = init.method;
-          if (init.headers) reqHeaders = Object.assign(reqHeaders, pickHeaders(init.headers, reqUrl));
-          if (typeof init.body === 'string' && SCNET_STATS_RE.test(reqUrl)) reqBody = init.body;
+          if (init.headers) reqHeaders = Object.assign(reqHeaders, pickHeaders(init.headers));
         }
       } catch (_) {}
       return origFetch.apply(this, arguments).then(resp => {
         try {
-          if (resp && resp.status === 200 && !SKIP_RE.test(reqUrl)) {
+          if (resp && resp.status === 200 && allowed(resp.url || reqUrl) && !SKIP_RE.test(reqUrl)) {
             const ct = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
             if (!ct || /json|javascript|text\/plain/i.test(ct)) {
-              resp.clone().text().then(txt => pushRecord(resp.url || reqUrl, method, resp.status, txt, reqHeaders, reqBody)).catch(() => {});
+              resp.clone().text().then(txt => pushRecord(resp.url || reqUrl, method, resp.status, txt, reqHeaders)).catch(() => {});
             }
           }
         } catch (_) {}
@@ -165,29 +195,22 @@ _OBSERVER_JS = r"""
     this.__cpMethod = String(method || 'GET').toUpperCase();
     this.__cpUrl = String(url || '');
     this.__cpHeaders = {};
-    this.__cpBody = '';
     return origOpen.apply(this, arguments);
   };
   XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
     try {
       const lk = String(name || '').toLowerCase();
-      const allowScnet = SCNET_STATS_RE.test(String(this.__cpUrl || ''));
-      if (value && (ALLOW_HDRS.has(lk) || (allowScnet && isScnetHeaderAllowed(lk)))) {
+      if (value && ALLOW_HDRS.has(lk)) {
         if (!this.__cpHeaders) this.__cpHeaders = {};
         this.__cpHeaders[lk] = String(value).slice(0, 4096);
       }
     } catch (_) {}
     return origSetHeader.apply(this, arguments);
   };
-  XMLHttpRequest.prototype.send = function(bodyArg) {
-    try {
-      if (typeof bodyArg === 'string' && SCNET_STATS_RE.test(String(this.__cpUrl || ''))) {
-        this.__cpBody = bodyArg.slice(0, 4096);
-      }
-    } catch (_) {}
+  XMLHttpRequest.prototype.send = function() {
     this.addEventListener('load', () => {
       try {
-        if (this.status === 200) {
+        if (this.status === 200 && allowed(this.responseURL || this.__cpUrl)) {
           let txt = '';
           if (!this.responseType || this.responseType === 'text') {
             txt = this.responseText;
@@ -195,7 +218,7 @@ _OBSERVER_JS = r"""
             txt = JSON.stringify(this.response);
           }
           if (txt) {
-            pushRecord(this.responseURL || this.__cpUrl, this.__cpMethod, this.status, txt, this.__cpHeaders, this.__cpBody);
+            pushRecord(this.responseURL || this.__cpUrl, this.__cpMethod, this.status, txt, this.__cpHeaders);
           }
         }
       } catch (_) {}
@@ -212,15 +235,95 @@ _DRAIN_CAPTURES_JS = r"""
 })()
 """
 
+_SCNET_PLAN_JS = r"""
+(() => {
+  const pages = [document, ...Array.from(document.querySelectorAll("iframe"))
+    .filter(f => f.getClientRects().length).map(f => f.contentDocument).filter(Boolean)];
+  if (pages.some(p => /登录已过期|登录状态已失效|请重新登录/.test(p.body?.innerText || ""))) return "login";
+  for (const p of pages) {
+    const body = (p.body?.innerText || "").split("消耗统计")[0];
+    if (!body.includes("生效中")) continue;
+    // The rolling counters contain 0..9 for each digit. Only their numeric
+    // accessible labels describe the displayed amount.
+    const heading = /套餐\s*Credits\s*用量/i;
+    if (!heading.test(body)) continue;
+    const title = Array.from(p.querySelectorAll("div,span,p,h3,h4"))
+      .find(el => heading.test(el.innerText) && el.innerText.trim().length < 24 && el.getClientRects().length);
+    for (let box = title?.parentElement; box; box = box.parentElement) {
+      if (!box.innerText.includes("已用") || !box.innerText.includes("剩余")) continue;
+      // Only the total and balance have accessible amounts. The chart has
+      // unrelated percentage labels, and its legend repeats animated digits.
+      const amounts = Array.from(box.querySelectorAll("[aria-label],[aria-valuenow],[title]"), el =>
+        (el.getAttribute("aria-label") || el.getAttribute("aria-valuenow") || el.title || "").trim()
+      ).filter(value => /^[\d,]+\.\d{2}$/.test(value));
+      if (amounts.length === 2) return "summary " + amounts.join(" ");
+      if (amounts.length) return "";
+      const usage = box.innerText.split(heading)[1]?.split("消耗统计")[0] || "";
+      if (/0\s+1\s+2\s+3\s+4\s+5\s+6\s+7\s+8\s+9/.test(usage)) return "";
+      return (usage.match(/[\d,]+(?:\.\d+)?\s*Credits/gi) || []).join(" ");
+    }
+  }
+  return "";
+})()
+"""
+
+
+def _scnet_plan_snapshot(raw: Any) -> dict[str, Any] | None:
+    raw = str(raw or "")
+    summary = raw.startswith("summary ")
+    numbers = raw.split()[1:] if summary else re.findall(r"([\d,]+(?:\.\d+)?)\s*Credits", raw, re.I)
+    if not all(re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?", n) for n in numbers):
+        return None
+    if len(numbers) not in ((2,) if summary else (3, 4)):
+        return None
+    total, balance, *legend = [float(n.replace(",", "")) for n in numbers]
+    used = round(total - balance, 2)
+    if total <= 0 or balance > total or (legend and legend not in ([used], [balance, used])):
+        return None
+    return dict(selection="scnet_plan", unit="credits", amount=balance, total=total, used=used,
+                headline=f"{balance:,.2f} Credits", detail="Token Plan",
+                capturedAt=time.time(), syncPlan=True)
+
+
 _SCNET_TABLE_JS = r"""
 (() => {
   const pages = [document];
   for (const frame of document.querySelectorAll("iframe")) {
     if (frame.contentDocument && frame.getClientRects().length) pages.push(frame.contentDocument);
   }
+  if (pages.some(p => /登录已过期|登录状态已失效|请重新登录/.test(p.body?.innerText || ""))) return "login";
   for (const page of pages) {
     const text = page.body?.innerText || "";
-    if (/有可用额度条数/.test(text) && text.includes("额度余量")) return text.slice(0, 100000);
+    const title = "有可用额度条数";
+    if (!text.includes(title) || !text.includes("额度余量")) continue;
+    // Animated counters expose every digit in innerText. Read the accessible value instead.
+    let count = text.match(/有可用额度条数\s*(\d{1,5})\s*条/)?.[1];
+    const label = Array.from(page.querySelectorAll("span,div,p,h3,h4"))
+      .find(el => el.textContent.trim() === title && el.getClientRects().length);
+    for (let card = label?.parentElement; card; card = card.parentElement) {
+      if (card.innerText.includes("使用率超") || card.innerText.includes("额度余量")) break;
+      const counter = Array.from(card.querySelectorAll("[aria-label],[aria-valuenow],[title]"))
+        .find(el => /^\d{1,5}$/.test(el.getAttribute("aria-label") || el.getAttribute("aria-valuenow") || el.title));
+      if (counter) {
+        count = counter.getAttribute("aria-label") || counter.getAttribute("aria-valuenow") || counter.title;
+        break;
+      }
+    }
+    if (!count) return "";
+    const rows = [];
+    for (const tr of page.querySelectorAll("tr,[role=row]")) {
+      if (!tr.getClientRects().length) continue;
+      const cells = Array.from(tr.querySelectorAll("td,[role=cell],[role=gridcell]"), el => el.innerText.trim());
+      if (cells.length < 4 || !cells.some(v => v === "生效中")) continue;
+      const pair = cells[2].match(/剩\s*([\d,]+)\s*\/\s*共\s*([\d,]+)/);
+      if (!pair) continue;
+      const model = cells[1].replace(/复制.*$/, "").trim().split(/\s/)[0];
+      const dates = cells.slice(3).join(" ").match(/\d{4}-\d{2}-\d{2}/g) || [];
+      rows.push([cells[0], model, "剩", pair[1], "/", "共", pair[2], ...dates, "生效中"].join(" "));
+    }
+    const header = title + " " + count + " 条 可用模型 额度余量 ";
+    if (rows.length) return header + rows.join("\n");
+    return header + text.split("额度余量").slice(1).join(" ").slice(0, 100000);
   }
   return "";
 })()
@@ -240,6 +343,7 @@ def _scnet_table_snapshot(raw: Any) -> dict[str, Any] | None:
         r"(?=\s)(.{0,120}?)生效中", table,
     )
     models: dict[str, int] = {}
+    records = []
     seen: set[int] = set()
     for row in rows:
         index, name, left, total, dates = row.groups()
@@ -251,12 +355,15 @@ def _scnet_table_snapshot(raw: Any) -> dict[str, Any] | None:
         if not 0 < amount <= int(total.replace(",", "")):
             return None
         seen.add(int(index))
+        days = re.findall(r"\d{4}-\d{2}-\d{2}", dates)
+        records.append({"model": name, "remaining": amount, "total": int(total.replace(",", "")),
+                        "expiry": days[-1] if days else "", "received": days[0] if len(days) > 1 else ""})
         models[name] = models.get(name, 0) + amount
     if len(seen) != int(count[1]):
         return None
     balance = sum(models.values())
     return {
-        "selection": "scnet_page", "byModel": models, "unit": "tokens", "currency": "",
+        "selection": "scnet_page", "byModel": models, "quotaRecords": records, "unit": "tokens", "currency": "",
         "amount": balance, "headline": format_quota_value(balance, "", "tokens"),
         "detail": " · ".join(f"{name} {value:,} tok" for name, value in models.items()),
         "capturedAt": time.time(),
@@ -458,6 +565,28 @@ def describe_candidate_binding(cand: dict[str, Any] | None) -> str:
     return f"锁定此字段，每次刷新读取同一位置。{prov}"
 
 
+class _QuotaMenu(RoundedMenu):
+    """Fixed-dark rounded menu matching QuotaLoginDialog's dark top bar without square Windows corners."""
+
+    corner_radius = 10
+
+    def paintEvent(self, event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            surface = QRectF(self.rect()).adjusted(
+                MENU_SHADOW_RING, MENU_SHADOW_RING, -MENU_SHADOW_RING, -MENU_SHADOW_RING
+            )
+            paint_popup_shadow(painter, surface, self.corner_radius, ring=MENU_SHADOW_RING)
+            theme.paint_surface(
+                painter,
+                surface,
+                self.corner_radius,
+                fill=QColor("#191d25"),
+                border=QColor("#343c4b"),
+            )
+        QMenu.paintEvent(self, event)
+
+
 class QuotaLoginDialog(QDialog):
     """Isolated WebEngine dialog that passively discovers balance/voucher APIs while signing in."""
 
@@ -473,7 +602,7 @@ class QuotaLoginDialog(QDialog):
         model: str = "",
     ) -> None:
         super().__init__(parent)
-        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript
+        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings
         from PySide6.QtWebEngineWidgets import QWebEngineView
 
         self._provider_id = provider_id
@@ -488,6 +617,19 @@ class QuotaLoginDialog(QDialog):
         self._raw_captures: dict[tuple[str, str], dict[str, Any]] = {}  # (method, url_no_query) -> record
         self._saved_snapshot: dict[str, Any] | None = None
         self._closing = False
+        self._sync_url = ""
+        self._restoring = False
+        self._sync_pause = ""
+        self._sync_failures = 0
+        self._sync_loading = False
+        self._check_until = 0.0
+        self._next_call_reload = 0.0
+        self._plan_sync = profile_cfg.adapter == "scnet_cookie" and bool(
+            scnet_page_snapshot(provider_id).get("syncPlan"))
+        self._sync_wait = 0
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.timeout.connect(self._reload_scnet)
         self._clear_profile_on_close = False
 
         self._selected: dict[str, Any] | None = None
@@ -499,7 +641,8 @@ class QuotaLoginDialog(QDialog):
         self._auto_opened = False
         self._clear_pending = False
         self.setWindowTitle(f"控制台额度 · {provider_name}")
-        area = self.screen().availableGeometry()
+        screen = self.screen()
+        area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 860)
         self.resize(min(1220, area.width() - 48), min(810, area.height() - 72))
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setStyleSheet("QDialog { background:#0b0e14; }")
@@ -539,9 +682,10 @@ class QuotaLoginDialog(QDialog):
             )
             bar_layout.addWidget(btn_voucher)
         more = quota_button("更多", role="tab")
-        self._menu = QMenu(more)
+        menu_pad = MENU_SHADOW_RING + 5
+        self._menu = _QuotaMenu(more)
         self._menu.setStyleSheet(
-            "QMenu{background:#191d25;color:#e5eaf3;border:1px solid #343c4b;border-radius:10px;padding:5px;}"
+            f"QMenu{{background:transparent;color:#e5eaf3;border:none;padding:{menu_pad}px;}}"
             "QMenu::item{font-size:13px;padding:8px 20px;border-radius:6px;}"
             "QMenu::item:selected{background:#2c3c57;color:white;}"
             "QMenu::separator{height:1px;background:#343946;margin:4px 8px;}"
@@ -561,6 +705,22 @@ class QuotaLoginDialog(QDialog):
         if self._is_auto_cookie:
             self._auto_button = quota_button("自动查询", role="primary")
             self._auto_button.setToolTip("使用内置适配器，替换之前的手动选择")
+            if profile_cfg.adapter == "scnet_cookie":
+                self._auto_button.setToolTip("按原选择更新额度，无法唯一匹配时请重选")
+                self._switch_source = quota_button("切换到免费额度" if self._plan_sync else "切换到 Token Plan")
+                self._switch_source.clicked.connect(self._switch_scnet_source)
+                bar_layout.insertWidget(bar_layout.indexOf(self._choose), self._switch_source)
+                if self._plan_sync:
+                    self._choose.hide()
+                    self._auto_button.setToolTip("更新 Token Plan 套餐余额")
+                self._sync_button = quota_button("定时同步")
+                self._sync_button.setToolTip("每分钟刷新，关闭窗口后继续，下次启动自动恢复。点击停止可取消。")
+                self._sync_button.clicked.connect(self._toggle_scnet)
+                bar_layout.addWidget(self._sync_button)
+                self._background = quota_button("转到后台")
+                self._background.clicked.connect(self.reject)
+                self._background.hide()
+                bar_layout.addWidget(self._background)
             self._auto_button.clicked.connect(self._use_builtin)
             bar_layout.addWidget(self._auto_button)
         root.addWidget(bar)
@@ -598,10 +758,11 @@ class QuotaLoginDialog(QDialog):
         # Inject passive read-only fetch/XHR observer script at DocumentCreation
         observer = QWebEngineScript()
         observer.setName("cp-quota-observer")
-        observer.setSourceCode(_OBSERVER_JS)
+        domains = tuple(d.lower().lstrip(".") for d in profile_cfg.cookie_domains if d)
+        observer.setSourceCode(_OBSERVER_JS.replace("__CP_CONSOLE_DOMAINS__", json.dumps(domains)))
         observer.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
         observer.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
-        observer.setRunsOnSubFrames(True)
+        observer.setRunsOnSubFrames(False)
         self._web_profile.scripts().insert(observer)
 
         cookie_store = self._web_profile.cookieStore()
@@ -609,9 +770,21 @@ class QuotaLoginDialog(QDialog):
         cookie_store.cookieRemoved.connect(self._on_cookie_removed)
         cookie_store.loadAllCookies()
 
-        self._web_page = QWebEnginePage(self._web_profile, self._web_view)
+        class ConsolePage(QWebEnginePage):
+            def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+                address = url.toString()
+                return address == "about:blank" or _console_url_allowed(address, domains)
+
+        self._web_page = ConsolePage(self._web_profile, self._web_view)
+        for attr in ("LocalContentCanAccessFileUrls", "LocalContentCanAccessRemoteUrls",
+                     "JavascriptCanOpenWindows", "JavascriptCanAccessClipboard", "JavascriptCanPaste",
+                     "AllowRunningInsecureContent", "AllowWindowActivationFromJavaScript"):
+            flag = getattr(QWebEngineSettings.WebAttribute, attr, None)
+            if flag is not None:
+                self._web_page.settings().setAttribute(flag, False)
         self._web_view.setPage(self._web_page)
         self._web_view.loadStarted.connect(self._page_started)
+        self._web_view.loadFinished.connect(self._sync_load_finished)
         self._web_view.load(QUrl(profile_cfg.login_url))
         body.addWidget(self._web_view, 0, 0, 3, 3)
         body.setRowMinimumHeight(0, 16)
@@ -628,6 +801,41 @@ class QuotaLoginDialog(QDialog):
         self._poll_timer.timeout.connect(self._poll_captures)
         self._poll_timer.start()
 
+    def _set_web_lifecycle(self, *, active: bool) -> None:
+        """Pause Chromium ticks/rasterization while the background sync dialog is hidden and idle."""
+        page = getattr(self, "_web_page", None)
+        view = getattr(self, "_web_view", None)
+        if page is None:
+            return
+        if not active and (self.isVisible() or getattr(self, "_closing", False)):
+            return
+        try:
+            # QtWebEngine silently ignores Frozen while the child view/page still reports visible.
+            if view is not None:
+                if active and view.isHidden():
+                    view.show()
+                elif not active and not view.isHidden():
+                    view.hide()
+            from PySide6.QtWebEngineCore import QWebEnginePage
+
+            state_enum = getattr(QWebEnginePage, "LifecycleState", None)
+            if state_enum is None or not hasattr(page, "setLifecycleState"):
+                return
+            target = state_enum.Active if active else state_enum.Frozen
+            if page.lifecycleState() != target:
+                page.setLifecycleState(target)
+        except Exception:
+            _LOG.debug("切换额度页生命周期状态失败", exc_info=True)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._set_web_lifecycle(active=True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if not getattr(self, "_closing", False) and not getattr(self, "_restoring", False) and not getattr(self, "_sync_loading", False):
+            self._set_web_lifecycle(active=False)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if hasattr(self, "_picker"):
@@ -638,7 +846,7 @@ class QuotaLoginDialog(QDialog):
             return
         self._finalized_close = True
         self._closing = True
-        for name in ("_poll_timer", "_read_timer"):
+        for name in ("_poll_timer", "_read_timer", "_sync_timer", "_clear_timer"):
             timer = getattr(self, name, None)
             if timer is not None:
                 timer.stop()
@@ -648,7 +856,22 @@ class QuotaLoginDialog(QDialog):
                 lambda *_args, _pid=pid: QTimer.singleShot(0, lambda: clear_provider_browser_profile(_pid))
             )
 
+    def _keep_syncing(self) -> bool:
+        return bool((self._sync_url or self._restoring or self._sync_pause)
+                    and not self._closing and not self._clear_profile_on_close
+                    and not self._background.isHidden())
+
+    def reject(self) -> None:
+        if self._keep_syncing():
+            self.hide()
+            return
+        super().reject()
+
     def closeEvent(self, event) -> None:
+        if self._keep_syncing():
+            event.ignore()
+            self.hide()
+            return
         self._finalize_close()
         super().closeEvent(event)
 
@@ -673,6 +896,7 @@ class QuotaLoginDialog(QDialog):
                 "path": path,
                 "name": name,
                 "value": value,
+                "secure": cookie.isSecure(),
                 "_expMs": exp_ms,
             }
             self._captured_cookies[name] = value
@@ -753,8 +977,330 @@ class QuotaLoginDialog(QDialog):
         except RuntimeError:
             self._read_failed()
 
+    def resume_scnet(self) -> None:
+        self._set_web_lifecycle(active=True)
+        self._sync_timer.stop()
+        self._sync_pause = ""
+        self._sync_url = ""
+        self._auto_button.setText("自动查询")
+        self._sync_loading = False
+        self._restoring = True
+        self._sync_wait = 30
+        self._background.show()
+        self._sync_button.setText("停止同步")
+        self._status_lbl.setText("正在恢复套餐同步…" if self._plan_sync else "正在恢复免费额度同步…")
+        self._web_view.resize(1150, 720)
+
+    def _restore_step(self) -> None:
+        self._sync_wait -= 1
+        if self._sync_wait <= 0:
+            self._retry_scnet_or_stop("未能恢复同步，请打开控制台检查登录。")
+            return
+        url = self._web_view.url()
+        if url.scheme() != "https" or _scnet_needs_login(url):
+            return
+        # Follow only the console's visible quota navigation, never login or purchase controls.
+        self._run_page_script(r"""(() => {
+          const plan = PLAN_MODE;
+          const pages = [document, ...Array.from(document.querySelectorAll("iframe"))
+            .filter(f => f.getClientRects().length).map(f => f.contentDocument).filter(Boolean)];
+          const text = pages.map(p => p.body?.innerText || "").join("\n");
+          if (/登录已过期|登录状态已失效|请重新登录|扫码登录|密码登录/.test(text)) return "login";
+          if (plan ? /套餐\s*Credits\s*用量/i.test(text) :
+              text.includes("有可用额度条数") && text.includes("额度余量")) return true;
+          for (const label of [plan ? "Token Plan" : "免费额度", "模型服务", "控制台"]) {
+            if (label === "Token Plan" && !text.includes("模型用量")) continue;
+            if (label === "模型服务" && !text.includes("服务导航")) continue;
+            if (label === "控制台" && !text.includes("首页")) continue;
+            const item = pages.flatMap(p => Array.from(p.querySelectorAll("a,button,span,div,li,p,label,[role=menuitem]")))
+              .reverse().find(el => el.getClientRects().length &&
+                el.innerText?.trim().replace(/\s*HOT$/i, "").replace(/\s+/g, " ") === label);
+            if (item) { item.click(); return label; }
+          }
+          return false;
+        })()""".replace("PLAN_MODE", json.dumps(self._plan_sync)), self._restore_ready)
+
+    def _restore_ready(self, ready: Any) -> None:
+        if ready == "login" and self._restoring:
+            self._pause_scnet("login")
+            return
+        if ready is True and self._restoring:
+            self._restoring = False
+            self._sync_wait = 12
+            self._sync_url = self._web_view.url().toString()
+            self._read_sync_page()
+
+    def _read_sync_page(self) -> None:
+        if _scnet_needs_login(self._web_view.url()):
+            self._pause_scnet("login")
+            return
+        self._run_page_script(_SCNET_PLAN_JS if self._plan_sync else _SCNET_TABLE_JS, self._sync_scnet)
+
+    def _publish_scnet_issue(self, issue: str) -> None:
+        # Only change status. A failed attempt must not advance the balance timestamp.
+        try:
+            old = scnet_page_snapshot(self._provider_id)
+            if not old.get("pageSync") or old.get("syncIssue") == issue:
+                return
+            if not update_scnet_page_snapshot(self._provider_id, old, dict(
+                    old, syncIssue=issue, checkingAfterCall=False)):
+                return
+        except Exception:
+            _LOG.warning("无法更新 SCNet 同步状态")
+            return
+        invalidate_quota_cache(self._provider_id)
+        self.completed.emit(self._provider_id)
+
+    def _pause_scnet(self, issue: str) -> None:
+        if not self._keep_syncing():
+            self._stop_scnet("请登录后再开启同步。")
+            return
+        self._page_epoch += 1
+        self._sync_timer.stop()
+        self._sync_url = ""
+        self._sync_loading = self._restoring = False
+        self._sync_pause = issue
+        self._auto_opened = True
+        if issue == "login":
+            self._auto_button.setText("登录后恢复")
+            self._status_lbl.setText("请在官网完成登录或验证，再点击「登录后恢复」。")
+        else:
+            delay = _SCNET_RETRY_MS[self._sync_failures]
+            self._sync_failures = min(self._sync_failures + 1, len(_SCNET_RETRY_MS) - 1)
+            self._sync_timer.start(delay)
+            self._auto_button.setText("立即重试")
+            self._status_lbl.setText("额度页暂不可用。转到后台后自动重试，保留上次余额。")
+        self._publish_scnet_issue(issue)
+        if not self.isVisible():
+            self._set_web_lifecycle(active=False)
+
+    def _retry_scnet_or_stop(self, message: str) -> None:
+        if not self._keep_syncing():
+            self._stop_scnet(message)
+            return
+        self._pause_scnet("login" if _scnet_needs_login(self._web_view.url()) else "retry")
+
+    def _recover_scnet(self) -> None:
+        if self._closing or not self._sync_pause:
+            return
+        if _scnet_needs_login(self._web_view.url()):
+            self._pause_scnet("login")
+            return
+        reload_page = self._sync_pause == "retry"
+        self.resume_scnet()
+        if reload_page:
+            self._web_view.load(QUrl(self._profile_cfg.login_url))
+        else:
+            self._restore_step()
+
+    def _stop_scnet(self, message: str) -> None:
+        self._page_epoch += 1
+        self._sync_pause = ""
+        self._sync_failures = 0
+        self._auto_button.setText("自动查询")
+        self._check_until = 0.0
+        self._next_call_reload = 0.0
+        quota_feature.take_scnet_call(self._provider_id)
+        self._sync_loading = False
+        self._restoring = False
+        self._sync_url = ""
+        self._background.hide()
+        self._sync_timer.stop()
+        self._auto_opened = True
+        self._sync_button.setText("定时同步")
+        self._status_lbl.setText(message)
+        if not self.isVisible():
+            self.close()
+
+    def _switch_scnet_source(self) -> None:
+        if self._closing or self._reading:
+            return
+        if self._sync_url or self._restoring or self._sync_pause:
+            self._status_lbl.setText("请先停止当前同步，再切换额度来源。")
+            return
+        self._page_epoch += 1
+        self._collapse_picker()
+        self._plan_sync = not self._plan_sync
+        self._choose.setVisible(not self._plan_sync)
+        self._switch_source.setText("切换到免费额度" if self._plan_sync else "切换到 Token Plan")
+        label = "Token Plan" if self._plan_sync else "免费额度"
+        self._auto_button.setToolTip(f"读取并保存{label}")
+        self._status_lbl.setText(f"请打开「{label}」，点击自动查询保存，或开启定时同步。")
+
+    def _toggle_scnet(self) -> None:
+        if self._sync_url or self._restoring or self._sync_pause:
+            old = scnet_page_snapshot(self._provider_id)
+            stopped = dict(old, resumeSync=False, checkingAfterCall=False, syncIssue="")
+            if old and not update_scnet_page_snapshot(self._provider_id, old, stopped):
+                self._status_lbl.setText("设置已更改，请再次点击停止。")
+                return
+            self._stop_scnet("已停止同步，保留上次额度。")
+            invalidate_quota_cache(self._provider_id)
+            self.completed.emit(self._provider_id)
+            return
+        url = self._web_view.url()
+        if url.scheme() != "https" or url.host() != "www.scnet.cn" or self._reading:
+            self._stop_scnet("请打开 Token Plan 后再开启同步。" if self._plan_sync else
+                             "请打开 SCNet 免费额度页后再开启同步。")
+            return
+        self._sync_url = url.toString()
+        self._sync_button.setText("停止同步")
+        self._sync_wait = 5
+        self._read_sync_page()
+
+    def _check_scnet_calls(self) -> None:
+        # A call during loading stays queued until a new document can be requested.
+        # Repeated completions from a tool loop must not keep restarting the load.
+        now = time.monotonic()
+        if now < self._next_call_reload or self._picker.isVisible():
+            return
+        called = quota_feature.take_scnet_call(self._provider_id)
+        if called is None or called + _SCNET_CHECK_SECONDS <= now:
+            return
+        self._check_until = called + _SCNET_CHECK_SECONDS
+        self._sync_timer.stop()
+        self._reload_scnet()
+
+    def _reload_scnet(self) -> None:
+        if self._sync_pause == "retry" and not self._closing:
+            if self.isVisible():
+                self._sync_timer.start(_SCNET_NORMAL_MS)
+            else:
+                self._recover_scnet()
+            return
+        if self._closing or not self._sync_url or self._sync_loading:
+            return
+        if _scnet_needs_login(self._web_view.url()):
+            self._pause_scnet("login")
+            return
+        if not self.isVisible() and self._web_view.url().toString() != self._sync_url:
+            self._retry_scnet_or_stop("额度页已跳转。")
+            return
+        if self._web_view.url().toString() != self._sync_url or self._picker.isVisible() or self._reading:
+            self._stop_scnet("页面已切换，定时同步已停止。")
+            return
+        # reload() returns while the previous document can still answer JS queries.
+        # Invalidate reads already in flight and wait for the replacement document.
+        self._set_web_lifecycle(active=True)
+        self._page_epoch += 1
+        self._next_call_reload = time.monotonic() + 8
+        self._sync_loading = True
+        self._sync_wait = 20
+        self._web_view.reload()
+
+    def _sync_load_finished(self, ok: bool) -> None:
+        if self._closing:
+            return
+        if self._sync_pause == "login" and ok and self.isVisible():
+            url = self._web_view.url()
+            if url.scheme() == "https" and not _scnet_needs_login(url):
+                self._recover_scnet()
+            return
+        if self._restoring and not ok and not self.isVisible():
+            self._retry_scnet_or_stop("额度页加载失败。")
+            return
+        if not self._sync_loading:
+            return
+        self._sync_loading = False
+        if not ok:
+            self._retry_scnet_or_stop("额度页加载失败，已保留上次余额。")
+            return
+        self._sync_wait = 12
+
+    def _sync_scnet(self, raw: Any, *, once: bool = False) -> None:
+        if self._closing or self._sync_loading or (not once and (not self._sync_url or self._sync_timer.isActive())):
+            return
+        if once:
+            self._set_reading(False)
+        if raw == "login":
+            self._pause_scnet("login")
+            return
+        page = _scnet_plan_snapshot(raw) if self._plan_sync else _scnet_table_snapshot(raw)
+        if not once and self._web_view.url().toString() != self._sync_url and not self.isVisible():
+            self._retry_scnet_or_stop("额度页已跳转。")
+            return
+        if (not once and self._web_view.url().toString() != self._sync_url) or self._picker.isVisible():
+            self._stop_scnet("页面已切换，定时同步已停止。")
+            return
+        if not page:
+            if once or self._sync_wait <= 0:
+                self._retry_scnet_or_stop("未读到完整套餐，请检查 Token Plan。" if self._plan_sync else
+                                          "未读到完整免费额度，已停止同步。请检查登录和筛选条件。")
+            return
+        try:
+            old = scnet_page_snapshot(self._provider_id)
+            if not old and not self._plan_sync:
+                self._stop_scnet("请先选择并保存一次额度。")
+                return
+            if self._plan_sync and old.get("quotaRecords"):
+                page.update(quotaRecords=old["quotaRecords"],
+                            freeCapturedAt=old.get("freeCapturedAt", old.get("capturedAt")))
+            elif not self._plan_sync and "selectedRecord" in old:
+                idx = _match_scnet_grant(old, page["quotaRecords"])
+                if idx is None:
+                    self._publish_scnet_issue("reselect")
+                    self._stop_scnet("原额度无法唯一匹配，已停止同步，请重选。")
+                    return
+                amount = page["quotaRecords"][idx]["remaining"]
+                page = dict(old, quotaRecords=page["quotaRecords"], selectedRecord=idx, amount=amount,
+                            headline=f"{amount:,} tok", capturedAt=page["capturedAt"])
+            page["pageSync"] = True
+            page.pop("syncIssue", None)
+            page["resumeSync"] = old.get("resumeSync", False) if once else True
+            # Keep the official amount until a debit is visible. Credits cannot
+            # be derived from token counts, and a model may have several grants.
+            if (time.monotonic() >= self._check_until or page.get("unit") != old.get("unit")
+                    or page["amount"] < old.get("amount", page["amount"])):
+                self._check_until = 0.0
+            page["checkingAfterCall"] = bool(self._check_until)
+            if not old:
+                self._saved_snapshot = page
+                if not self._persist_and_finish(auto_recipes=[], replace_auto_recipes=True, keep_open=True):
+                    self._sync_url = ""
+                    self._sync_button.setText("定时同步")
+                    return
+            elif not update_scnet_page_snapshot(self._provider_id, old, page):
+                self._stop_scnet("额度设置已变化，已停止同步。")
+                return
+        except Exception:
+            self._retry_scnet_or_stop("无法保存额度，已停止同步。")
+            return
+        self._auto_opened = True
+        if once:
+            self._status_lbl.setText(time.strftime("%H:%M:%S 已更新套餐余额"))
+        else:
+            self._sync_failures = 0
+            self._sync_timer.start(_SCNET_RECHECK_MS if self._check_until else _SCNET_NORMAL_MS)
+            self._background.show()
+            self._status_lbl.setText(time.strftime(
+                "%H:%M:%S 调用后核对中 · 官网余额暂未变化" if self._check_until else
+                "%H:%M:%S 已同步 · 调用后自动核对，平时每分钟更新"))
+            if not self.isVisible():
+                self._set_web_lifecycle(active=False)
+        invalidate_quota_cache(self._provider_id)
+        self.completed.emit(self._provider_id)
+
     def _poll_captures(self) -> None:
         if not self._closing and not self._reading:
+            if self._sync_pause:
+                return
+            if self._restoring:
+                self._restore_step()
+                return
+            if self._sync_url and self._sync_timer.isActive():
+                self._check_scnet_calls()
+            if self._sync_url and not self._sync_timer.isActive():
+                self._sync_wait -= 1
+                if self._sync_wait < 0:
+                    self._retry_scnet_or_stop("读取额度超时，已保留上次余额。")
+                    return
+                if self._sync_loading:
+                    if self._sync_wait <= 0:
+                        self._retry_scnet_or_stop("额度页加载超时，已保留上次余额。")
+                    return
+                self._read_sync_page()
+            if not self.isVisible() and self._sync_url:
+                return
             self._run_page_script(_DRAIN_CAPTURES_JS, self._ingest_captures)
 
     def _ingest_captures(self, raw: Any, *, then=None) -> None:
@@ -770,6 +1316,15 @@ class QuotaLoginDialog(QDialog):
                     continue
                 url = str(rec.get("url") or "")
                 method = str(rec.get("method") or "GET")
+                if not _console_url_allowed(url, self._profile_cfg.cookie_domains):
+                    continue
+                if rec.get("status", 200) != 200 or method.upper() not in {"GET", "POST"}:
+                    continue
+                parts = urlsplit(url)
+                stats = "/acx/charge/account/llmapi/resource/list/statistics"
+                if self._profile_cfg.adapter == "scnet_cookie" and stats in url:
+                    if parts.hostname != "www.scnet.cn" or parts.path != stats or method.upper() != "POST":
+                        continue
                 req_headers = rec.get("headers") if isinstance(rec.get("headers"), dict) else {}
                 safe_h = extract_routing_headers(req_headers)
                 if "x-subject-id" in safe_h:
@@ -779,45 +1334,14 @@ class QuotaLoginDialog(QDialog):
                     payload = json.loads(str(body_text or ""))
                 except Exception:
                     continue
-                # For SCNet's exact free-quota stats endpoint, keep encrypted session headers + request body
-                # and cache a verified snapshot directly from the live authenticated response.
-                if self._profile_cfg.adapter == "scnet_cookie" and "/acx/charge/account/llmapi/resource/list/statistics" in url:
-                    sc_hdrs: dict[str, str] = {}
-                    skip_scnet = {
-                        "accept", "accept-language", "accept-encoding", "content-type", "content-length",
-                        "origin", "referer", "user-agent", "host", "connection", "cookie",
-                        "cache-control", "pragma", "dnt",
-                    }
-                    for hk, hv in req_headers.items():
-                        raw_hk = str(hk or "")
-                        lk = raw_hk.strip().lower()
-                        sv = str(hv or "").strip()
-                        if (
-                            lk
-                            and sv
-                            and lk not in skip_scnet
-                            and not lk.startswith("sec-")
-                            and "\r" not in raw_hk
-                            and "\n" not in raw_hk
-                            and "\r" not in sv
-                            and "\n" not in sv
-                        ):
-                            sc_hdrs[raw_hk] = sv
-                    if sc_hdrs:
-                        self._extra["scnetHeaders"] = sc_hdrs
-                    raw_req_body = rec.get("reqBody")
-                    if isinstance(raw_req_body, str) and raw_req_body.strip():
-                        try:
-                            parsed_rb = json.loads(raw_req_body)
-                            if isinstance(parsed_rb, dict):
-                                self._extra["scnetBody"] = parsed_rb
-                        except Exception:
-                            pass
+                # Keep only the response-derived balance, never the request payload.
+                if self._profile_cfg.adapter == "scnet_cookie" and parts.path == stats:
                     parsed_sc = parse_scnet_free_quota(payload)
                     if parsed_sc is not None:
                         self._saved_snapshot = {
                             "selection": "scnet_page",
                             "byModel": parsed_sc["byModel"],
+                            "quotaRecords": parsed_sc["quotaRecords"],
                             "headline": parsed_sc["headline"],
                             "amount": parsed_sc["remaining"],
                             "currency": "",
@@ -861,11 +1385,12 @@ class QuotaLoginDialog(QDialog):
             then()
 
     def _update_status_text(self) -> None:
-        if self._clear_pending or self._reading or self._closing or self._picker.manual.isChecked():
+        if self._clear_pending or self._reading or self._closing or self._sync_pause or self._picker.manual.isChecked():
             return
         if self._profile_cfg.adapter == "scnet_cookie":
-            if not self._picker.isVisible() and not self._auto_opened:
-                self._status_lbl.setText("打开「免费额度」页，等列表显示后点击「选择额度」或「自动查询」。")
+            if not self._picker.isVisible() and not self._auto_opened and not self._restoring:
+                self._status_lbl.setText("打开「Token Plan」查看套餐，点击「自动查询」更新余额。" if self._plan_sync else
+                                         "打开「免费额度」页，等列表显示后点击「选择额度」或「自动查询」。")
             return
         count = len(self._api_candidates)
         if count:
@@ -970,6 +1495,25 @@ class QuotaLoginDialog(QDialog):
         if self._reading or self._closing:
             return
         if self._profile_cfg.adapter == "scnet_cookie":
+            if self._sync_pause:
+                self._recover_scnet()
+                return
+            if self._restoring:
+                return
+            if self._sync_url:
+                self._sync_timer.stop()
+                self._status_lbl.setText("正在刷新额度…")
+                self._reload_scnet()
+                return
+            if self._plan_sync:
+                url = self._web_view.url()
+                if url.scheme() != "https" or url.host() != "www.scnet.cn":
+                    self._status_lbl.setText("请先打开 SCNet 的 Token Plan 页面。")
+                    return
+                self._set_reading(True)
+                self._status_lbl.setText("正在核对套餐余额…")
+                self._run_page_script(_SCNET_PLAN_JS, lambda raw: self._sync_scnet(raw, once=True))
+                return
             self._set_reading(True)
             self._status_lbl.setText("正在核对免费额度表格…")
             self._run_page_script(_DRAIN_CAPTURES_JS, lambda data: self._ingest_captures(
@@ -1003,16 +1547,28 @@ class QuotaLoginDialog(QDialog):
             self._picker.populate([
                 {
                     "sourceKind": "scnet_table", "label": "免费额度", "replayable": False,
-                    "unit": "tokens", "currency": "", "amount": amount,
-                    "headline": format_quota_value(amount, "", "tokens"),
-                    "capturedAt": snapshot["capturedAt"], "meta": {"models": [name], "scope": name},
+                    "unit": "tokens", "currency": "", "amount": row["remaining"],
+                    "headline": format_quota_value(row["remaining"], "", "tokens"),
+                    "capturedAt": snapshot["capturedAt"], "quotaRecords": snapshot["quotaRecords"],
+                    "selectedRecord": index,
+                    "meta": {"models": [row["model"]], "scope": row["model"], "expireTime": row["expiry"]},
                 }
-                for name, amount in snapshot["byModel"].items()
+                for index, row in enumerate(snapshot["quotaRecords"])
             ])
             self._picker.show()
             self._picker.raise_()
-            self._status_lbl.setText("同一模型的免费额度已合并。选择模型保存快照，或点击「自动查询」。")
+            self._status_lbl.setText("为此提供商选一条额度。其他记录会保留在明细里。")
             return
+        previous = scnet_page_snapshot(self._provider_id)
+        if "selectedRecord" in previous:
+            rows = snapshot["quotaRecords"]
+            idx = _match_scnet_grant(previous, rows)
+            if idx is None:
+                self._status_lbl.setText("原额度已失效或有重复记录，请点击「选择额度」重新确认。")
+                return
+            amount = rows[idx]["remaining"]
+            snapshot = dict(previous, quotaRecords=rows, selectedRecord=idx, amount=amount,
+                            headline=format_quota_value(amount, "", "tokens"), capturedAt=snapshot["capturedAt"])
         self._saved_snapshot = snapshot
         self._persist_and_finish(auto_recipes=[], replace_auto_recipes=True)
 
@@ -1134,6 +1690,8 @@ class QuotaLoginDialog(QDialog):
                         return
                     recipe = recipe_from_candidate(cand, pinned=True)
             snap = {key: cand.get(key) for key in ("headline", "amount", "currency", "unit", "capturedAt")}
+            if cand.get("sourceKind") == "scnet_table":
+                snap.update(quotaRecords=cand["quotaRecords"], selectedRecord=cand["selectedRecord"])
             detail = str(cand.get("label") or "额度")
             identity = candidate_description(cand)
             if identity:
@@ -1149,7 +1707,8 @@ class QuotaLoginDialog(QDialog):
         *,
         auto_recipes: list[dict[str, Any]] | None = None,
         replace_auto_recipes: bool = False,
-    ) -> None:
+        keep_open: bool = False,
+    ) -> bool:
         self._clear_profile_on_close = False
         entries: list[dict[str, Any]] = []
         for e in self._captured_cookie_entries.values():
@@ -1158,6 +1717,7 @@ class QuotaLoginDialog(QDialog):
                 "path": str(e.get("path") or "/"),
                 "name": str(e.get("name") or ""),
                 "value": str(e.get("value") or ""),
+                "secure": bool(e.get("secure", True)),
             }
             exp_ms = e.get("_expMs")
             if isinstance(exp_ms, (int, float)) and exp_ms > 0:
@@ -1182,7 +1742,9 @@ class QuotaLoginDialog(QDialog):
             self._picker.error.show()
             self._picker.show()
             self._picker.save.setEnabled(bool(self._selected or self._picker.manual.isChecked()))
-            return
-        invalidate_quota_cache(self._provider_id)
-        self.completed.emit(self._provider_id)
-        self.accept()
+            return False
+        if not keep_open:
+            invalidate_quota_cache(self._provider_id)
+            self.completed.emit(self._provider_id)
+            self.accept()
+        return True

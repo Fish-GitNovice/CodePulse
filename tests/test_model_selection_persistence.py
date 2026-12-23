@@ -22,6 +22,8 @@ def qapp():
 
 
 def catalogue(project, models):
+    from codepulse import config_trust
+
     path = project_config_path(project)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump({'providers': [
@@ -29,6 +31,7 @@ def catalogue(project, models):
          'api_key': 'test-key', 'base_url': 'https://example.test/v1'}
         for name, model in models
     ]}), encoding='utf-8')
+    config_trust.remember_sections(None, project, {}, yaml.safe_load(path.read_text(encoding="utf-8")), {"providers"})
 
 
 @pytest.fixture

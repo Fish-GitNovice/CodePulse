@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
+import re
 
 import pytest
 from PySide6.QtCore import QEventLoop, QPoint, QTimer
@@ -89,9 +90,14 @@ def test_render_settings_html_injects_embedded_state_and_escapes_script_tags():
     assert "window.__CP_INITIAL_STATE__ =" in html
     assert "</script><script>alert(1)" not in html
     assert r"<\/script>" in html
+    nonce, = set(re.findall(r'<script nonce="([^"]+)"', html))
+    assert html.count(f'nonce="{nonce}"') == 3
+    assert f"script-src 'nonce-{nonce}'" in html
+    assert nonce not in render_settings_html(state, "dark")
 
 
-def test_web_settings_bridge_persists_all_core_categories(window, tmp_path):
+def test_web_settings_bridge_persists_all_core_categories(window, tmp_path, monkeypatch):
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access", lambda *_: True)
     window._open_settings_now()
     QApplication.processEvents()
     dialog = window._settings_dialog
@@ -118,6 +124,17 @@ def test_web_settings_bridge_persists_all_core_categories(window, tmp_path):
         "shell": "powershell",
         "proxy": "http://127.0.0.1:7890",
     }
+    original = window.preferences
+    def confirm(_parent, **changes):
+        assert changes["full_access"]
+        assert changes["disable_sandbox"] == original.os_sandbox_enabled
+        return False
+
+    gate = "codepulse.desktop.chat.desktop_full_access.confirm_access_change"
+    monkeypatch.setattr(gate, confirm)
+    assert not json.loads(bridge.savePreferencesWithAck(json.dumps(payload)))["ok"]
+    assert window.preferences == original
+    monkeypatch.setattr(gate, lambda *_a, **_kw: True)
     bridge.savePreferences(json.dumps(payload))
     QApplication.processEvents()
     prefs = window.preferences
@@ -201,10 +218,18 @@ def test_web_settings_bridge_persists_all_core_categories(window, tmp_path):
     dir_add = json.loads(bridge.addTrustDir(extra_dir))
     assert dir_add["ok"] is True
     assert any(Path(d).resolve() == Path(extra_dir) for d in dir_add["trustDirs"])
+    assert bridge._allowed_settings_path(extra_dir) == Path(extra_dir)
+    config_path = str(window._model_config_path())
+    assert bridge._allowed_settings_path(config_path) == Path(config_path).resolve()
+    for denied in [str(tmp_path), "relative", extra_dir + "/../shared-libs", "//server/share", r"\\host\path"]:
+        with pytest.raises(ValueError):
+            bridge._allowed_settings_path(denied)
 
     dir_del = json.loads(bridge.removeTrustDir(extra_dir))
     assert dir_del["ok"] is True
     assert all(Path(d).resolve() != Path(extra_dir) for d in dir_del["trustDirs"])
+    with pytest.raises(ValueError):
+        bridge._allowed_settings_path(extra_dir)
 
     # 6. Reset preferences keeps providers intact
     before_providers = len(window.providers)
@@ -227,6 +252,12 @@ def test_web_settings_dom_interaction_updates_real_preferences(window):
     loaded, ready = _wait_web_ready(view)
     assert loaded is True
     assert ready is True
+    assert _run_js(view, """(() => {
+      const node = document.createElement('script');
+      node.textContent = 'window.unapprovedSettingsScript = true';
+      document.body.appendChild(node);
+      return window.unapprovedSettingsScript !== true;
+    })()""") is True
 
     # Verify all 10 nav categories rendered in DOM (including memory, tools & account)
     nav_labels = json.loads(
@@ -495,9 +526,11 @@ def test_html_provider_editor_dom_workflow(window):
       const checks = document.querySelectorAll('.pe-model-detail input[type="checkbox"]').length;
       return { chips, checks };
     })())"""))
-    assert "32K" in card_info["chips"]
+    assert "32.8K" in card_info["chips"]
+    assert "131.1K" in card_info["chips"]
+    assert "1M" in card_info["chips"]
     assert "512K" in card_info["chips"]
-    assert "8K" in card_info["chips"]
+    assert "8.2K" in card_info["chips"]
     assert card_info["checks"] == 2
 
     # Expanding "自定义设置" in preset mode exposes display name input
@@ -1055,8 +1088,14 @@ def test_repeated_theme_toggles_keep_settings_panel_theme_in_sync(window):
         assert _wait_until(lambda: window._theme_reveal is None, timeout_ms=4000)
         window.theme_toggle.click()
         assert window.preferences.theme == target
+        # The embedded page commits data-theme before the two animation frames
+        # that release CSS suppression. Observe both in the same renderer tick.
         assert _wait_until(
-            lambda: _run_js(view, "document.documentElement.dataset.theme") == target,
+            lambda: _run_js(
+                view,
+                "!document.documentElement.classList.contains('cp-theme-transitioning')"
+                " && document.documentElement.dataset.theme",
+            ) == target,
             timeout_ms=1500,
         ), f"设置浮窗未跟随主窗切到 {target}"
         meta = json.loads(_run_js(view, "JSON.stringify(window.__CP_LAST_THEME_REVEAL__)"))
@@ -1289,7 +1328,8 @@ def test_p0_4_permissions_rules_real_persistence_and_project_policy(window):
     QApplication.processEvents()
 
 
-def test_p0_5_p0_6_json_export_redacts_mcp_kv_and_import_persists_all_sections(window):
+def test_p0_5_p0_6_json_export_redacts_mcp_kv_and_import_persists_all_sections(window, monkeypatch):
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access", lambda *_: True)
     """P0-5 & P0-6: 导出自动脱敏 MCP kv/cmd 与密钥，导入完整持久化全部模块并保留脱敏密钥原值。"""
     from codepulse.config import load_mcp_servers, upsert_mcp_server
     from codepulse.desktop.settings.desktop_settings_web import sanitize_snapshot_dict
@@ -1315,6 +1355,10 @@ def test_p0_5_p0_6_json_export_redacts_mcp_kv_and_import_persists_all_sections(w
 
     # P0-6: Server-side export sanitization redacts mcp.kv, mcp.cmd, apiKey, proxy credentials
     snap = bridge.build_initial_state()
+    encoded = json.dumps(snap["mcp"], ensure_ascii=False)
+    assert "supersecretquerytoken99" not in encoded
+    assert "sk-mcp-header-secret-123456" not in encoded
+    assert "Authorization=••••" in encoded
     snap["proxy"] = "http://alice:topsecret@127.0.0.1:7890"
     for item in snap["mcp"]:
         if item["name"] == "sec-mcp":
@@ -1567,9 +1611,11 @@ def test_external_pushes_before_js_ready_are_queued_and_flushed_on_notify_ready(
     assert "mcp" in emitted[0]
 
 
-def test_mcp_switch_toggle_updates_in_place_without_replacing_dom(window):
+def test_mcp_switch_toggle_updates_in_place_without_replacing_dom(window, monkeypatch):
     """MCP 开关切换成功后就地更新节点，不重建整页 DOM，避免过渡被打断与悬停态闪烁。"""
     from codepulse.config import upsert_mcp_server
+
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access", lambda *_: True)
 
     upsert_mcp_server(
         window.project,
@@ -1690,6 +1736,8 @@ def test_mcp_switch_toggle_updates_in_place_without_replacing_dom(window):
         s["name"] == "alpha-mcp" and s["enabled"] is False
         for s in dialog.web_bridge._build_mcp_state()
     ))
+    # The config watcher can echo the same server list while the drawer is open.
+    dialog.web_bridge.push_external_providers()
     loop3 = QEventLoop()
     QTimer.singleShot(120, loop3.quit)
     loop3.exec()
@@ -1705,10 +1753,25 @@ def test_mcp_switch_toggle_updates_in_place_without_replacing_dom(window):
       }});
     }})()"""))
     assert dr_after["sameDrSw"] is True
+    assert _run_js(view, f"document.getElementById('mcpSw_{a_idx}') === window.__cpTestSw")
     assert dr_after["drOn"] is False
     assert dr_after["btnText"] == "启用"
     assert "已停用" in dr_after["state"]
 
+    # A genuine change still needs to reach the visible drawer.
+    rows = dialog.web_bridge._build_mcp_state()
+    rows[a_idx]["enabled"] = True
+    dialog.web_bridge.externalStateSync.emit(json.dumps({"mcp": rows}))
+    assert _wait_until(lambda: _run_js(view, f"""
+      document.getElementById("drMcpSw_{a_idx}") === window.__cpTestDrSw &&
+      window.__cpTestDrSw.getAttribute("aria-checked") === "true"
+    """))
+    rows[a_idx]["cmd"] = "https://alpha.example.com/changed/"
+    dialog.web_bridge.externalStateSync.emit(json.dumps({"mcp": rows}))
+    assert _wait_until(lambda: _run_js(view, f"""
+      document.getElementById("drMcpSw_{a_idx}") !== window.__cpTestDrSw &&
+      document.getElementById("mcpDrawer").textContent.includes("alpha.example.com/changed/")
+    """))
     dialog.reject()
 
 
@@ -1795,6 +1858,29 @@ def test_account_page_renders_provider_quota_panel_and_updates_in_place(window):
     }})()""")
     assert dlg_ok is True
     # Keep the open settings form in sync without overwriting unsaved edits.
+    assert _run_js(view, """(() => {
+      const el = document.createElement("div");
+      el.innerHTML = quotaModelDetails({unit:"credits", scope:"Token Plan", total:100000, used:21.49,
+        quotaRecords:[{model:"GLM", remaining:10000000}]});
+      return el.querySelector(".qd-plan").textContent.includes("100,000.00 Credits")
+        && el.querySelector(".qd-plan").textContent.includes("21.49 Credits")
+        && !el.querySelector("details").open && el.textContent.includes("不计入套餐");
+    })()""") is True
+    bridge.providerQuotaDone.emit("q_test", json.dumps({**payload, "quotaRecords": [
+        {"model": "GLM", "remaining": 10000000, "total": 10000000},
+        {"model": "GLM", "remaining": 99947618, "total": 100000000},
+        {"model": "SCNet-Max", "remaining": 30000000, "expiry": "2027-01-18"},
+    ], "selectedRecord": 1}, ensure_ascii=False))
+    assert _wait_until(lambda: _run_js(view, """(() => {
+      const models = document.querySelectorAll('.qd-models details');
+      if (models.length !== 2 || !models[0].open || models[1].open) return false;
+      models[0].querySelector('summary').click();
+      models[1].querySelector('summary').click();
+      return !models[0].open && models[1].open && models[1].innerText.includes('30,000,000')
+        && models[0].querySelectorAll('.qd-grant').length === 2
+        && models[0].querySelectorAll('.qd-grant')[1].textContent.includes('本提供商已选')
+        && models[1].textContent.includes('2027-01-18');
+    })()"""))
     _run_js(view, "document.querySelector('#qdBudgetLimit').value = '4321';")
     bridge.providerQuotaDone.emit("q_test", json.dumps({**payload, "headline": "¥77.25"}, ensure_ascii=False))
     assert _wait_until(lambda: _run_js(view, """(() => {
@@ -1805,3 +1891,244 @@ def test_account_page_renders_provider_quota_panel_and_updates_in_place(window):
     })()"""))
 
     dialog.reject()
+
+
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_settings_scrollbar_uses_custom_pill_and_clears_bottom_corner(window):
+    """Settings scrollbars must not trigger Chromium's native arrowed scrollbar or clip the bottom-right corner."""
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    view = dialog.web_view
+    loaded, ready = _wait_web_ready(view)
+    assert loaded is True
+    assert ready is True
+
+    # 切换到内容较长的快捷键页并滚到最底，核对标准属性为 auto（不禁用 ::-webkit-scrollbar*）且槽宽稳定。
+    info = json.loads(_run_js(view, """(() => {
+      const idx = CATEGORIES.findIndex(c => c.id === 'shortcuts');
+      if (idx >= 0) showCategory(idx);
+      const page = document.querySelector('.page.on');
+      const nav = document.getElementById('navlist');
+      if (page) page.scrollTop = page.scrollHeight;
+      return JSON.stringify({
+        pageSw: page ? getComputedStyle(page).scrollbarWidth : null,
+        pageSc: page ? getComputedStyle(page).scrollbarColor : null,
+        navSw: nav ? getComputedStyle(nav).scrollbarWidth : null,
+        navSc: nav ? getComputedStyle(nav).scrollbarColor : null,
+        gutter: page ? (page.offsetWidth - page.clientWidth) : 0,
+        scrolled: page ? page.scrollTop : 0,
+        scrollable: page ? (page.scrollHeight > page.clientHeight) : false,
+        theme: document.documentElement.dataset.theme || 'dark',
+      });
+    })()"""))
+    assert info["pageSw"] == "auto"
+    assert info["pageSc"] == "auto"
+    assert info["navSw"] == "auto"
+    assert info["navSc"] == "auto"
+    assert info["scrollable"] is True
+    assert info["scrolled"] > 0
+    assert info["gutter"] == 10
+
+    # 等渲染帧提交后抓图，确认滑块在圆角上方正常绘制，且右下 12px 圆角净空带内无滑块或箭头像素。
+    loop = QEventLoop()
+    QTimer.singleShot(250, loop.quit)
+    loop.exec()
+    img = view.grab().toImage()
+    dpr = max(1.0, float(img.devicePixelRatio()))
+    w, h = img.width(), img.height()
+    bar_x = max(0, w - round(6 * dpr))
+    thumb = (61, 65, 78) if info["theme"] == "dark" else (204, 204, 204)
+
+    def _is_thumb(x: int, y: int) -> bool:
+        c = img.pixelColor(x, y)
+        return (
+            abs(c.red() - thumb[0]) <= 6
+            and abs(c.green() - thumb[1]) <= 6
+            and abs(c.blue() - thumb[2]) <= 6
+        )
+
+    # 滚到底部时，距底边 16..40 CSS px 处应命中自定义胶囊滑块，证明确实绘制在画面里。
+    y_thumb_top = max(0, h - round(40 * dpr))
+    y_thumb_bot = max(0, h - round(16 * dpr))
+    assert any(_is_thumb(bar_x, y) for y in range(y_thumb_top, y_thumb_bot)), (
+        f"滚到底部后未在圆角上方检测到滑块像素 (x={bar_x}, y={y_thumb_top}..{y_thumb_bot})"
+    )
+
+    # 距底边 3..12 CSS px（13px 右下圆角弧段内）不得出现滑块或向下箭头像素。
+    y_clear_top = max(0, h - round(12 * dpr))
+    y_clear_bot = max(0, h - round(3 * dpr))
+    for y in range(y_clear_top, y_clear_bot):
+        c = img.pixelColor(bar_x, y)
+        assert not _is_thumb(bar_x, y), (
+            f"右下圆角净空区 (x={bar_x}, y={y}) 出现滚动条像素 rgb=({c.red()},{c.green()},{c.blue()})"
+        )
+
+    dialog.reject()
+    QApplication.processEvents()
+
+
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_embedded_modal_backdrop_clips_to_panel_rounded_corners(window):
+    """Embedded #dlgLayer/#pickerLayer backdrops must stay clipped inside the 14px panel corners."""
+    from PySide6.QtGui import QImage
+
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    view = dialog.web_view
+    loaded, ready = _wait_web_ready(view)
+    assert loaded is True
+    assert ready is True
+
+    styles = json.loads(_run_js(view, """(() => {
+      openDialog({
+        title: '额度设置 · scnet',
+        hint: '圆角回归检查',
+        body: '<div style="height:80px">内容</div>',
+        width: 420,
+        footer: [{ label: '关闭', close: true }],
+      });
+      const dlg = getComputedStyle(document.getElementById('dlgLayer'));
+      const pk = getComputedStyle(document.getElementById('pickerLayer'));
+      return JSON.stringify({
+        dlgRadius: dlg.borderRadius,
+        dlgOverflow: dlg.overflow,
+        pkRadius: pk.borderRadius,
+        pkOverflow: pk.overflow,
+      });
+    })()"""))
+    assert styles["dlgRadius"] == "14px"
+    assert styles["dlgOverflow"] == "hidden"
+    assert styles["pkRadius"] == "14px"
+    assert styles["pkOverflow"] == "hidden"
+
+    def _assert_transparent_outer_corners(label: str) -> None:
+        for _ in range(2):
+            QApplication.processEvents()
+            loop = QEventLoop()
+            QTimer.singleShot(180, loop.quit)
+            loop.exec()
+            img = dialog.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        w, h = img.width(), img.height()
+        assert w > 40 and h > 40
+        for corner_name, x, y in (
+            ("top-left", 0, 0),
+            ("top-right", w - 1, 0),
+            ("bottom-left", 0, h - 1),
+            ("bottom-right", w - 1, h - 1),
+        ):
+            c = img.pixelColor(x, y)
+            assert c.alpha() == 0, (
+                f"{label} {corner_name} corner ({x},{y}) leaked non-transparent pixel "
+                f"rgba=({c.red()},{c.green()},{c.blue()},{c.alpha()})"
+            )
+
+    _assert_transparent_outer_corners("dark #dlgLayer")
+
+    _run_js(view, """(() => {
+      const pk = document.getElementById('pickerLayer');
+      pk.innerHTML = '<div class="dlg dlg-pk"><div>Picker</div></div>';
+      pk.classList.add('show');
+      document.documentElement.setAttribute('data-theme', 'light');
+      return true;
+    })()""")
+    _assert_transparent_outer_corners("light #pickerLayer")
+
+    _run_js(view, "closeModal(); true;")
+    dialog.reject()
+    QApplication.processEvents()
+
+
+def test_snapshot_checks_all_sections_and_reports_each_failure(window, monkeypatch):
+    window._open_settings_now()
+    QApplication.processEvents()
+    bridge = window._settings_dialog.web_bridge
+    applied = []
+    monkeypatch.setattr(bridge, "_apply_preferences_dict", lambda data: (applied.append(data["theme"]) is None, ""))
+    result = json.loads(bridge.importConfigSnapshot(json.dumps({"theme": "dark", "policyRules": [None]})))
+    assert not result["ok"] and not applied
+    for invalid in [
+        {"unknown": 1}, {"preferences": {"theme": "dark"}},
+        {"theme": "dark", "sandbox": "false"}, {"theme": "invalid"},
+        {"theme": "dark", "providers": [{"enabled": "true"}]},
+        {"theme": "dark", "mcp": [{"name": {}, "tools": []}]},
+        {"theme": "dark", "policyRules": [{"tool": "run", "rule": "read"}]},
+    ]:
+        result = json.loads(bridge.importConfigSnapshot(json.dumps(invalid)))
+        assert not result["ok"] and not applied
+    monkeypatch.setattr(bridge, "_persist_all_provider_groups", lambda *a, **kw: (False, "disk full"))
+    monkeypatch.setattr(bridge, "_apply_comfyui_dict", lambda data: (False, "offline"))
+    result = json.loads(bridge.importConfigSnapshot(json.dumps({
+        "theme": "dark", "comfyui": {}, "providers": [
+            {"name": "local", "url": "http://localhost:8888", "models": ["sample"]},
+        ],
+    })))
+    assert applied == ["dark"]
+    assert result["ok"] and len(result["warnings"]) == 2
+    assert "disk full" in result["warnings"][0] and "offline" in result["warnings"][1]
+    assert [bool(s["warnings"]) for s in result["sections"]] == [False, True, True]
+
+
+def test_failed_preference_import_keeps_previous_values(window, monkeypatch):
+    window._open_settings_now()
+    QApplication.processEvents()
+    bridge = window._settings_dialog.web_bridge
+    previous = bridge._preferences
+    calls = []
+    monkeypatch.setattr(bridge, "_save_no_proxy", calls.append)
+    with monkeypatch.context() as patch:
+        patch.setattr(bridge._dialog, "commit_preferences", lambda: False)
+        result = json.loads(bridge.importConfigSnapshot(json.dumps({"notify": not previous.notify_on_complete,
+                                                                    "noProxy": "example.org"})))
+        assert not result["ok"] and not calls and bridge._preferences == previous
+    result = json.loads(bridge.importConfigSnapshot('{"sandbox":false}'))
+    assert result["ok"] and bridge._preferences.os_sandbox_enabled == previous.os_sandbox_enabled
+    assert bool(result["warnings"]) == previous.os_sandbox_enabled
+
+
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_import_dialog_keeps_every_warning_and_allows_retry(window, monkeypatch):
+    import time
+    from PySide6.QtTest import QTest
+
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    view = dialog.web_view
+    assert _wait_web_ready(view) == (True, True)
+    monkeypatch.setattr(dialog.web_bridge, "_persist_all_provider_groups", lambda *a, **kw: (False, "disk full"))
+    monkeypatch.setattr(dialog.web_bridge, "_apply_comfyui_dict", lambda data: (False, "offline"))
+    assert _run_js(view, """
+      (() => {
+        document.querySelector('[data-act="importJson"]').click();
+        const area = document.querySelector('#impJsonArea');
+        area.value = JSON.stringify({queue:"queue",comfyui:{},
+          providers:[{name:"local",url:"http://localhost:8888",models:["sample"]}]});
+        area.dispatchEvent(new Event("input"));
+        const plan = document.querySelector('#impPlan').textContent;
+        document.querySelector('.dlg [data-submit]').click();
+        return plan.includes("模型提供商") && plan.includes("ComfyUI");
+      })()
+    """)
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        message = _run_js(view, "document.querySelector('#dlgErr.show')?.textContent || ''")
+        if message:
+            break
+        QTest.qWait(25)
+    assert "disk full" in message and "offline" in message
+    assert window.preferences.queue_send_mode == "queue"
+    assert _run_js(view, """
+      (() => {
+        const area = document.querySelector('#impJsonArea');
+        if (!area.value.includes("sample")) return false;
+        area.value = JSON.stringify({queue:"immediate"});
+        document.querySelector('.dlg [data-submit]').click();
+        return true;
+      })()
+    """)
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline and window.preferences.queue_send_mode != "immediate":
+        QTest.qWait(25)
+    assert window.preferences.queue_send_mode == "immediate"

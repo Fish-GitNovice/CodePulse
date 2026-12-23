@@ -43,9 +43,14 @@ def write_config(project, providers, **extra):
 
 @pytest.fixture
 def window(qapp, tmp_path):
+    from codepulse import config_trust
+
     project = tmp_path / "proj"
-    write_config(project, [{"use": "deepseek", "api_key": "sk-test", "model": "deepseek-chat"}],
-                 mcp_servers={"echo": {"command": "echo-server"}})
+    path = write_config(project, [{"use": "deepseek", "api_key": "sk-test", "model": "deepseek-chat"}],
+                        mcp_servers={"echo": {"command": "echo-server"}})
+    # This fixture exercises editing an already configured connection.
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config_trust.remember_sections(None, project, {}, data, {"providers"})
     client = desktop_glass.SilverDesktopApp(project)
     # 隔离：绝不读写用户真实的 ~/.codepulse/config.yaml。
     client.user_config_path = tmp_path / "global.yaml"

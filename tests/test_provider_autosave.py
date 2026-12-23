@@ -181,7 +181,7 @@ def test_invalid_edit_keeps_disk_and_runtime_then_corrected_edit_saves(qapp, win
         "displayName": first["name"],
         "url": "https://proxy.example/v1",
         "protocol": first["protocol"],
-        "apiKey": "",
+        "apiKey": "new-proxy-test-key",
         "models": [{"id": "deepseek-chat"}],
     })))
     assert ok["ok"] is True, ok

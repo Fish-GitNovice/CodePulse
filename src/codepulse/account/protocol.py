@@ -18,7 +18,9 @@ from typing import Any, Callable
 
 import httpx
 
+from ..http_redirects import same_http_origin
 from .session import (
+    normalize_server_url,
     AuthAccount,
     AuthConfig,
     AuthSession,
@@ -92,6 +94,7 @@ class BrowserAuthClient:
     """Stateless HTTP client talking to the CodePulse SSO REST API."""
 
     def __init__(self, config: AuthConfig, *, transport: httpx.BaseTransport | None = None):
+        normalize_server_url(config.server_url)
         self.config = config
         self._transport = transport
 
@@ -131,6 +134,8 @@ class BrowserAuthClient:
         authorize_url = str(data.get("authorize_url") or "").strip()
         if not ticket_id or not authorize_url:
             raise SignError("服务端返回的登录票据不完整")
+        if not same_http_origin(authorize_url, self.config.server_url):
+            raise SignError("登录授权地址与账号服务不同源或格式无效")
         return TicketInfo(
             ticket_id=ticket_id,
             authorize_url=authorize_url,

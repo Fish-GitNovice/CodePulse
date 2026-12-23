@@ -79,7 +79,7 @@ def stylesheet(p):
        边框用中性灰 @line_strong（≈#d6d6da）：@line 压在白底上几乎看不见，
        参考稿那条线是能数出来的 1px 浅灰。 */
     QFrame#providerCard { background:transparent; border:1px solid transparent; border-radius:14px; }
-    QLabel#providerCardTitle { color:@text; font-size:17px; font-weight:500; }
+    QLabel#providerCardTitle { color:@text; font-size:15px; font-weight:500; }
     QLabel#providerCardCount { color:@muted; font-size:13px; }
     /* 状态点：一条已经配好的连接。10px 的圆靠半径 5px 画出来。 */
     QWidget#providerCardDot { background:@live; border-radius:5px; }
@@ -96,7 +96,7 @@ def stylesheet(p):
     /* 「＋ 添加模型提供商」：空槽，视觉上是一条还没填的卡片。 */
     QPushButton#providerAddRow {
         background:transparent; border:1px solid transparent; border-radius:14px;
-        color:@text; padding:0 12px; font-size:16px;
+        color:@text; padding:0 12px; font-size:14px;
     }
     /* 页面内联的编辑面板（参考稿的灰色圆角块）。 */
     QFrame#providerInlineHost { background:transparent; border:1px solid transparent; border-radius:16px; }
@@ -164,7 +164,7 @@ def stylesheet(p):
        `QFrame#providerModelRow QLineEdit`，这里只压一下档位按钮的尺寸，
        六个档位（含 512K）并排也不会把输入框挤窄或撑破模型行。 */
     QWidget#providerModelDetail QPushButton#providerTokenPreset {
-        min-width:0px; padding:2px 7px; font-size:12px; border-radius:7px; min-height:24px;
+        min-width:0px; padding:2px 7px 4px 7px; font-size:12px; border-radius:7px; min-height:24px;
     }
     /* 空目录：一块占位说明模型选择器此刻的行为。边框同样是实线（理由见
        providerAddRow），只是比卡片浅一档。 */
@@ -305,8 +305,8 @@ def stylesheet(p):
     QScrollArea, QStackedWidget { background: transparent; border: none; }
     /* 设置窗口滚动条 2026-11-03 用户反馈太细（把手只有槽宽减左右边距的 3px）：
        槽加宽到 10px、左右各留 2px，把手 6px，圆角跟着把手半径走。 */
-    QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
-    QScrollBar::handle:vertical { background: @border; border-radius: 3px; min-height: 30px; margin: 0 2px; }
+    QScrollBar:vertical { background: transparent; width: 10px; margin: 4px 0 12px 0; padding: 0; border: none; }
+    QScrollBar::handle:vertical { background: @border; border-radius: 3px; min-height: 30px; margin: 0 2px; border: none; }
     QScrollBar::handle:vertical:hover { background: @muted; }
     QScrollBar::handle:vertical:disabled { background: transparent; }
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; border: none; }
@@ -380,7 +380,7 @@ def stylesheet(p):
         color:@danger_ink; background:@danger_bg; border-radius:6px; padding:2px 8px; font-size:11px;
     }
     QLabel#memoryScopePill {
-        color:@muted; background:@panel; border-radius:6px; padding:2px 8px; font-size:11px;
+        color:@muted; background:@panel; border-radius:6px; padding:2px 8px 3px 8px; font-size:11px;
     }
     QLabel#mediaEngineSectionTitle { color:@muted; font-size:13px; font-weight:500; }
     QLabel#mediaEngineTitle { color:@text; font-size:15px; font-weight:500; }
@@ -427,7 +427,7 @@ def stylesheet(p):
     }
     QFrame#mediaEngineEndpoint QLineEdit:disabled { color:@muted; }
     QPushButton#mediaEngineConnect {
-        background:@text; color:@shell; border:none; padding:0 16px;
+        background:@text; color:@shell; border:none; padding:0 16px 3px 16px;
         border-top-right-radius:9px; border-bottom-right-radius:9px;
         font-size:13px; min-height:36px;
     }
@@ -441,7 +441,7 @@ def stylesheet(p):
     QWidget#mcpFilterTabs { background:transparent; border:1px solid transparent; border-radius:10px; }
     QPushButton#mcpFilterTab {
         background:transparent; border:1px solid transparent; border-radius:8px;
-        color:@muted; padding:4px 12px; font-size:12px;
+        color:@muted; padding:4px 12px 6px 12px; font-size:12px;
     }
     QPushButton#mcpFilterTab:checked { color:@text; }
     QPushButton#mcpFilterTab:hover:!checked { color:@text; }

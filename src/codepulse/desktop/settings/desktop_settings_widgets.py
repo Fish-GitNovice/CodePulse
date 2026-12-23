@@ -611,7 +611,7 @@ class SegmentedChoice(QFrame):
             theme.style_widget(
                 btn,
                 "QPushButton { background:transparent; border:1px solid transparent;"
-                f" border-radius:7px; padding:0 12px; font-size:12px; color:{'@ink' if active else '@muted'}; }}"
+                f" border-radius:7px; padding:0 12px 2px 12px; font-size:12px; color:{'@ink' if active else '@muted'}; }}"
                 "QPushButton:hover { color:@ink; }",
             )
             btn.update()
@@ -646,7 +646,7 @@ class _ThemeMiniSwatch(QWidget):
                 painter.setClipPath(clip)
                 half = self.width() / 2.0
                 painter.fillRect(QRectF(0, 0, half, self.height()), QColor("#ffffff"))
-                painter.fillRect(QRectF(half, 0, self.width() - half, self.height()), QColor("#141414"))
+                painter.fillRect(QRectF(half, 0, self.width() - half, self.height()), QColor("#08090c"))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#f1f1f4"))
                 painter.drawRoundedRect(QRectF(2.5, 2.5, self.width() * 0.28, self.height() - 5.0), 3, 3)
@@ -654,7 +654,7 @@ class _ThemeMiniSwatch(QWidget):
                 painter.drawEllipse(QPointF(self.width() * 0.50, 7.0), 2.2, 2.2)
                 painter.setBrush(QColor("#d8d8de"))
                 painter.drawRoundedRect(QRectF(self.width() * 0.36, 11.5, half - self.width() * 0.36, 2.2), 1.0, 1.0)
-                painter.setBrush(QColor("#2f2f34"))
+                painter.setBrush(QColor("#252832"))
                 painter.drawRoundedRect(QRectF(half, 11.5, self.width() * 0.36, 2.2), 1.0, 1.0)
                 painter.restore()
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -663,10 +663,10 @@ class _ThemeMiniSwatch(QWidget):
             return
 
         is_dark = self._mode == "dark"
-        bg = QColor("#141414" if is_dark else "#ffffff")
-        side = QColor("#1f1f22" if is_dark else "#f4f4f6")
-        border = QColor("#36363a" if is_dark else "#d6d6da")
-        line = QColor("#2f2f34" if is_dark else "#e6e6ea")
+        bg = QColor("#08090c" if is_dark else "#ffffff")
+        side = QColor("#111216" if is_dark else "#f4f4f6")
+        border = QColor("#23252d" if is_dark else "#d6d6da")
+        line = QColor("#252832" if is_dark else "#e6e6ea")
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setBrush(bg)

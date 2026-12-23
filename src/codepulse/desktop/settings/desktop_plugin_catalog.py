@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.automation.desktop_automation_ui import button, scroll_page
+from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
 from codepulse.desktop.shell.desktop_usage_kit import (
     PillSegmentButton,
@@ -286,6 +287,7 @@ class PluginCatalog(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.scroll, canvas = scroll_page()
+        install_reveal_scrollbars(self.scroll, width=RevealScrollBar.HANDLE_WIDTH + 2, bottom_inset=8)
         outer.addWidget(self.scroll)
         canvas_layout = QVBoxLayout(canvas)
         canvas_layout.setContentsMargins(ui_px(USAGE_MARGIN_H), ui_px(USAGE_MARGIN_TOP), ui_px(USAGE_MARGIN_H), ui_px(USAGE_MARGIN_BOTTOM))
@@ -419,7 +421,7 @@ class PluginCatalog(QWidget):
         empty_box = QVBoxLayout(self.empty)
         empty_box.setContentsMargins(16, ui_px(48), 16, ui_px(48))
         self.empty_title = QLabel('没有找到匹配的插件', objectName='pluginEmptyTitle')
-        self.empty_title.setFont(ui_font(16, 500))
+        self.empty_title.setFont(ui_font(14, 500))
         empty_box.addWidget(self.empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
         self.empty_hint = QLabel(objectName='pluginMuted')
         self.empty_hint.setFont(ui_font(13, 400))
@@ -480,7 +482,7 @@ class PluginCatalog(QWidget):
             'QPushButton { color:@ink; background:transparent; border:0; padding:6px 10px;'
             ' border-radius:14px; font-size:12px; }'
             'QPushButton:hover { background:@hover; }'
-            'QFrame#pluginCard QPushButton { padding:4px 10px; border-radius:12px; }'
+            'QFrame#pluginCard QPushButton { padding:4px 10px 6px 10px; border-radius:12px; }'
             'QPushButton#pluginImportZip, QPushButton#pluginImportZip:hover, QPushButton#pluginImportZip:disabled,'
             'QPushButton#pluginInstallUrl, QPushButton#pluginInstallUrl:hover, QPushButton#pluginInstallUrl:disabled,'
             'QPushButton#pluginAddRegistry, QPushButton#pluginAddRegistry:hover, QPushButton#pluginAddRegistry:disabled {'

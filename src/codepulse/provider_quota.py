@@ -22,21 +22,20 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import gzip
+from contextlib import contextmanager
 import hashlib
 import http.client
 import io
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import re
 import threading
 import time
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request as UrlRequest, build_opener
+from urllib.parse import urljoin, urlsplit
+import httpx
 import zlib
 
 from . import userdirs
@@ -54,8 +53,8 @@ from .provider_quota_cookie import (
     query_scnet_with_cookie,
     query_siliconflow_with_cookie,
 )
-from .http_redirects import SameOriginRedirect
-from .public_http import proxy_url_for
+from .http_redirects import same_http_origin
+from .public_http import PinnedTransport, http_url, open_public_stream
 from .usage_stats import (
     _APPROX_CNY_PER_USD,
     model_price,
@@ -216,7 +215,24 @@ def estimate_remaining_tokens(
     return int(tokens) if math.isfinite(tokens) else None
 
 
+def _match_scnet_grant(saved: dict[str, Any], rows: list[dict[str, Any]]) -> int | None:
+    old = saved.get("quotaRecords") or []
+    index = saved.get("selectedRecord")
+    if not isinstance(index, int) or not 0 <= index < len(old):
+        return None
+    grant = old[index]
+    if not grant.get("model") or not grant.get("total") or not grant.get("expiry"):
+        return None
+    def matches(row: dict[str, Any]) -> bool:
+        return all(row.get(k) == grant.get(k) for k in ("model", "total", "expiry", "received"))
+
+    found = [i for i, row in enumerate(rows) if matches(row)]
+    return found[0] if len(found) == 1 and sum(map(matches, old)) == 1 else None
+
+
 def _apply_model_quota(payload: dict[str, Any], model: str) -> None:
+    if "selectedRecord" in payload:
+        return
     by_model = payload.get("byModel")
     if payload.get("adapter") != "scnet_cookie" or not isinstance(by_model, dict) or not by_model:
         return
@@ -227,6 +243,23 @@ def _apply_model_quota(payload: dict[str, Any], model: str) -> None:
     payload["scope"] = "全部模型合计"
     full_name = model.strip().casefold()
     target = full_name.rsplit("/", 1)[-1]
+    records = payload.get("quotaRecords") or []
+    if records:
+        matching = [r for r in records if r["model"].casefold() == full_name]
+        if not matching and target:
+            matching = [r for r in records if ("/" not in full_name or "/" not in r["model"])
+                        and r["model"].casefold().rsplit("/", 1)[-1] == target]
+        if len(matching) != 1:
+            payload.update(
+                headline=f"{len(by_model)} 个模型 · {len(records)} 条", remaining=None, total=None, used=None,
+                scope="查看模型额度", detail=f"{model} 有多条额度，请重选一条" if matching else "点击查看各模型额度",
+            )
+            return
+        row = matching[0]
+        payload.update(scope="当前模型", remaining=row["remaining"], total=row.get("total"), used=None,
+                       headline=f"{format_tokens_compact(int(row['remaining']))} tok",
+                       detail=f"{row['model']} · 点击查看 {len(records)} 条额度")
+        return
     values = [v for name, v in by_model.items() if name.strip().casefold() == full_name]
     if not values and target:
         values = [v for name, v in by_model.items()
@@ -452,9 +485,9 @@ def _save_quota_settings(settings: QuotaSettings, path: Path | None = None) -> N
         existing["budgets"] = settings.budgets
         existing["customEndpoints"] = settings.custom_endpoints
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, target)
+        from .mutations import atomic_write
+
+        atomic_write(target, json.dumps(existing, ensure_ascii=False, indent=2), mode=0o600)
 
 
 def _normalize_budget_entry(
@@ -499,6 +532,8 @@ def _normalize_custom_endpoint_entry(
         or (port is not None and not 1 <= port <= 65535)
     ):
         raise ValueError("自定义查询地址必须是有效的 http(s) URL（不含账号密码且端口合法）")
+    if parts.scheme != "https" and parts.hostname not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("非本机自定义查询地址必须使用 HTTPS")
     clean_path = str(json_path or "").strip()
     if not clean_path:
         raise ValueError("请填写 JSON 字段路径（例如 data.balance）")
@@ -652,9 +687,9 @@ def clear_all_provider_quota_settings(path: Path | None = None) -> bool:
                 data["budgets"] = {}
                 data["customEndpoints"] = {}
                 target.parent.mkdir(parents=True, exist_ok=True)
-                tmp = target.with_suffix(".tmp")
-                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(tmp, target)
+                from .mutations import atomic_write
+
+                atomic_write(target, json.dumps(data, ensure_ascii=False, indent=2), mode=0o600)
     invalidate_quota_cache(None)
     return changed
 
@@ -779,6 +814,52 @@ def get_cached_quota(
     return out
 
 
+def cached_quota_alert_summary(
+    *,
+    warn_pct: float = 20.0,
+    danger_pct: float = 10.0,
+) -> tuple[str | None, str]:
+    """Inspect in-memory non-expired quota cache for low-remaining alerts (zero I/O).
+
+    Returns ``(tone, note)`` where ``tone`` is ``"danger"``, ``"warning"``, or ``None``.
+    """
+    now = time.time()
+    lowest_pct: float | None = None
+    lowest_label = ""
+    with _CACHE_LOCK:
+        items = list(_QUOTA_CACHE.items())
+    for provider_id, (ts, ttl, _fp, payload) in items:
+        if now < ts or now - ts > ttl or not isinstance(payload, Mapping):
+            continue
+        if payload.get("source") == "headers" and now - float(payload.get("checkedAt") or 0) > RATE_LIMIT_TTL_SEC:
+            continue
+        if str(payload.get("status") or "") not in {"ok", "window", "local_budget"}:
+            continue
+        raw_pct = payload.get("remainingPct")
+        if raw_pct is None or isinstance(raw_pct, bool):
+            continue
+        try:
+            pct = float(raw_pct)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(pct):
+            continue
+        pct = max(0.0, min(100.0, pct))
+        if lowest_pct is None or pct < lowest_pct:
+            lowest_pct = pct
+            lowest_label = str(
+                payload.get("providerName")
+                or payload.get("providerLabel")
+                or payload.get("headline")
+                or provider_id
+            ).strip()
+    if lowest_pct is None or lowest_pct > warn_pct:
+        return None, ""
+    tone = "danger" if lowest_pct <= danger_pct else "warning"
+    label = lowest_label or "提供商"
+    return tone, f"{label} 剩余 {lowest_pct:.0f}%"
+
+
 def _store_cache(
     provider_id: str,
     payload: dict[str, Any],
@@ -895,55 +976,7 @@ def _http_get_json(
     *,
     timeout: float = DEFAULT_TIMEOUT_SEC,
 ) -> tuple[int, dict[str, Any] | list[Any] | None, dict[str, str], str]:
-    """Perform a bounded, same-origin GET request returning ``(status, json_body, headers, err)``."""
-    parts = urlsplit(url)
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
-        return 0, None, {}, "无效的查询 URL"
-    req_headers = {"Accept": "application/json", "User-Agent": "CodePulse-Quota/1.0"}
-    req_headers.update(headers)
-    has_cookie = any(str(k).lower() == "cookie" and v for k, v in req_headers.items())
-    req = UrlRequest(url, headers=req_headers, method="GET")
-    proxy = proxy_url_for(url)
-    handlers: list[Any] = [SameOriginRedirect()]
-    if proxy:
-        handlers.append(ProxyHandler({"http": proxy, "https": proxy}))
-    opener = build_opener(*handlers)
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = int(getattr(resp, "status", 200) or 200)
-            resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-            final_url = str(getattr(resp, "url", "") or url)
-            if has_cookie and final_url != url:
-                fp_low = urlsplit(final_url).path.lower()
-                if any(tok in fp_low for tok in ("/login", "/signin", "/sign-in", "/oauth", "/passport", "/sso")):
-                    return 401, None, resp_headers, "HTTP 401 (redirected to login)"
-            raw = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                return status, None, resp_headers, "响应体超过上限"
-    except HTTPError as exc:
-        status = int(getattr(exc, "code", 0) or 0)
-        resp_headers = {str(k).lower(): str(v) for k, v in (exc.headers.items() if exc.headers else ())}
-        err_msg = str(getattr(exc, "reason", "") or f"HTTP {status}")
-        if status in {301, 302, 303, 307, 308} and "another origin" in err_msg.lower():
-            return 401 if has_cookie else status, None, resp_headers, "跨域重定向已拦截"
-        return status, None, resp_headers, f"HTTP {status}"
-    except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-        return 0, None, {}, str(getattr(exc, "reason", None) or exc)
-    if "gzip" in resp_headers.get("content-encoding", "").lower():
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
-                raw = gz.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                return status, None, resp_headers, "解压后响应体超过上限"
-        except (OSError, EOFError, zlib.error):
-            return status, None, resp_headers, "gzip 解压失败"
-    try:
-        parsed = json.loads(raw.decode("utf-8-sig", errors="replace"))
-    except Exception:
-        return status, None, resp_headers, "响应不是有效的 JSON"
-    if not isinstance(parsed, (dict, list)):
-        return status, None, resp_headers, "响应格式不支持"
-    return status, parsed, resp_headers, ""
+    return _quota_json(url, headers, timeout=timeout)
 
 
 def _http_post_json(
@@ -953,45 +986,65 @@ def _http_post_json(
     *,
     timeout: float = DEFAULT_TIMEOUT_SEC,
 ) -> tuple[int, dict[str, Any] | list[Any] | None, dict[str, str], str]:
-    """Perform a bounded, same-origin POST JSON request returning ``(status, json_body, headers, err)``."""
-    parts = urlsplit(url)
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
-        return 0, None, {}, "无效的查询 URL"
-    req_headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "CodePulse-Quota/1.0",
-    }
-    req_headers.update(headers)
-    has_cookie = any(str(k).lower() == "cookie" and v for k, v in req_headers.items())
     data = json.dumps(dict(payload or {}), ensure_ascii=False).encode("utf-8")
-    req = UrlRequest(url, data=data, headers=req_headers, method="POST")
-    proxy = proxy_url_for(url)
-    handlers: list[Any] = [SameOriginRedirect()]
-    if proxy:
-        handlers.append(ProxyHandler({"http": proxy, "https": proxy}))
-    opener = build_opener(*handlers)
+    return _quota_json(url, headers, data=data, timeout=timeout)
+
+
+@contextmanager
+def _local_quota_stream(host, address, url, method, data, headers, timeout):
+    with httpx.Client(transport=PinnedTransport(host, address), trust_env=False, timeout=timeout,
+                      follow_redirects=False) as client:
+        with client.stream(method, url, content=data, headers=headers) as response:
+            yield response
+
+
+def _quota_json(url: str, headers: Mapping[str, str], *, timeout: float, data: bytes | None = None):
+    """Recheck and pin each hop. The only local exception is an explicit loopback URL."""
+    req_headers = {"Accept": "application/json", "User-Agent": "CodePulse-Quota/1.0", **headers}
+    if data is not None:
+        req_headers["Content-Type"] = "application/json"
+    req_headers["Accept-Encoding"] = "gzip"
+    has_cookie = any(str(k).lower() == "cookie" and v for k, v in req_headers.items())
+    original = url
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = int(getattr(resp, "status", 200) or 200)
-            resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
-            final_url = str(getattr(resp, "url", "") or url)
-            if has_cookie and final_url != url:
-                fp_low = urlsplit(final_url).path.lower()
-                if any(tok in fp_low for tok in ("/login", "/signin", "/sign-in", "/oauth", "/passport", "/sso")):
-                    return 401, None, resp_headers, "HTTP 401 (redirected to login)"
-            raw = resp.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                return status, None, resp_headers, "响应体超过上限"
-    except HTTPError as exc:
-        status = int(getattr(exc, "code", 0) or 0)
-        resp_headers = {str(k).lower(): str(v) for k, v in (exc.headers.items() if exc.headers else ())}
-        err_msg = str(getattr(exc, "reason", "") or f"HTTP {status}")
-        if status in {301, 302, 303, 307, 308} and "another origin" in err_msg.lower():
-            return 401 if has_cookie else status, None, resp_headers, "跨域重定向已拦截"
-        return status, None, resp_headers, f"HTTP {status}"
-    except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-        return 0, None, {}, str(getattr(exc, "reason", None) or exc)
+        for _ in range(5):
+            parts = urlsplit(http_url(url, allow_custom_ports=True))
+            method = "POST" if data is not None else "GET"
+            host = parts.hostname or ""
+            if host in {"127.0.0.1", "::1", "localhost"}:
+                address = "127.0.0.1" if host == "localhost" else host
+                stream = _local_quota_stream(host, address, url, method, data, req_headers, timeout)
+            elif parts.scheme != "https":
+                return 0, None, {}, "非本机查询地址必须使用 HTTPS"
+            else:
+                stream = open_public_stream(url, method=method, content=data, headers=req_headers,
+                                            allow_custom_ports=True, timeout=timeout)
+            with stream as resp:
+                status = resp.status_code
+                resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                if status in {301, 302, 303, 307, 308} and resp_headers.get("location"):
+                    url = urljoin(url, resp_headers["location"])
+                    if not same_http_origin(original, url):
+                        return 401 if has_cookie else status, None, resp_headers, "跨域重定向已拦截"
+                    if has_cookie and any(t in urlsplit(url).path.lower() for t in (
+                        "/login", "/signin", "/sign-in", "/oauth", "/passport", "/sso",
+                    )):
+                        return 401, None, resp_headers, "HTTP 401 (redirected to login)"
+                    if status in {301, 302, 303}:
+                        data = None
+                    continue
+                if not 200 <= status < 300:
+                    return status, None, resp_headers, f"HTTP {status}"
+                raw = bytearray()
+                for chunk in resp.iter_raw(65536):
+                    if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
+                        return status, None, resp_headers, "响应体超过上限"
+                    raw.extend(chunk)
+                break
+        else:
+            return 0, None, {}, "查询重定向次数过多"
+    except (httpx.HTTPError, OSError, ValueError, http.client.HTTPException) as exc:
+        return 0, None, {}, str(exc)
     if "gzip" in resp_headers.get("content-encoding", "").lower():
         try:
             with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
@@ -1859,6 +1912,35 @@ def _format_cookie_snapshot(
         unit=str(snapshot.get("unit") or ("currency" if snapshot.get("currency") else "")),
         console_url=console_url,
     )
+    records = snapshot.get("quotaRecords")
+    if snapshot.get("pageSync"):
+        issue = snapshot.get("syncIssue") if snapshot.get("resumeSync", True) else "stopped"
+        warnings = {
+            "login": "需要登录或验证，已暂停同步",
+            "retry": "暂时无法更新，后台将自动重试",
+            "reselect": "原额度无法唯一匹配，请重选额度",
+            "stopped": "已停止同步，显示上次余额",
+        }
+        if issue in warnings:
+            result.update(syncIssue=issue, refreshWarning=warnings[issue])
+        elif time.time() - ts > 100:
+            result.update(syncIssue="stale", refreshWarning="快照未更新，请检查定时同步和登录状态")
+    if snapshot.get("selection") == "scnet_plan" and snapshot.get("unit") == "credits":
+        result.update(scope="Token Plan", total=snapshot.get("total"), used=snapshot.get("used"),
+                      quotaRecords=records, freeCapturedAt=snapshot.get("freeCapturedAt"))
+        return result
+    if isinstance(records, list) and records and snapshot.get("unit") == "tokens":
+        result["quotaRecords"] = records
+        index = snapshot.get("selectedRecord")
+        if isinstance(index, int) and 0 <= index < len(records):
+            result["selectedRecord"] = index
+            result["scope"] = records[index]["model"]
+            result["total"] = records[index].get("total")
+            # A small request is invisible at the precision of a compact M-token headline.
+            remaining = records[index].get("remaining")
+            if isinstance(remaining, int) and remaining == result["remaining"]:
+                result["headline"] = f"{remaining:,} tok"
+            result["detail"] = f"已选单条 · 点击查看 {len(records)} 条额度"
     if snapshot.get("selection") == "scnet_page" and snapshot.get("unit") == "tokens":
         result["adapter"] = "scnet_cookie"
         result["byModel"] = snapshot.get("byModel") or {}
@@ -1988,6 +2070,7 @@ def query_provider_quota(
     cookie_session = load_provider_cookie_session(provider_id, vault_dir=vault_dir) if cookie_meta.get("hasCookie") or cookie_meta.get("hasSnapshot") else None
     cookie_header = str((cookie_session or {}).get("cookieHeader") or "")
     cookie_entries = list((cookie_session or {}).get("cookieEntries") or [])
+    cookie_domain = str((cookie_session or {}).get("domain") or "")
     auto_recipes = list((cookie_session or {}).get("autoRecipes") or [])
     cookie_console_url = str((cookie_session or {}).get("consoleUrl") or cookie_meta.get("consoleUrl") or "")
     console_url = _resolve_console_url(provider_key, base_url, cookie_console_url)
@@ -2023,15 +2106,46 @@ def query_provider_quota(
 
     # Respect the explicit picker choice. Never switch to another wallet when a selection fails.
     selected = (cookie_session or {}).get("snapshot")
+    if isinstance(selected, dict) and selected.get("pageSync") and _host_of(base_url) == "api.scnet.cn":
+        page = _format_cookie_snapshot(provider_id, selected, console_url)
+        if page and (page.get("quotaRecords") or page.get("scope") == "Token Plan"):
+            if selected.get("selection") != "scnet_plan":
+                page["detail"] = "来自免费额度页 · 点击查看明细"
+            if not page.get("refreshWarning") and selected.get("checkingAfterCall"):
+                page["detail"] = "调用后核对中 · 官网余额暂未变化"
+            return _commit(page, TRANSIENT_ERROR_CACHE_TTL_SEC)
     if isinstance(selected, dict) and selected.get("selection") == "snapshot":
         snapshot = _format_cookie_snapshot(provider_id, selected, console_url)
         if snapshot is not None:
+            if ("selectedRecord" in snapshot and _host_of(base_url) == "api.scnet.cn"
+                    and (cookie_header or cookie_entries)):
+                sc_cookie = build_cookie_header_for_url(
+                    cookie_entries, "https://www.scnet.cn/", fallback_header=cookie_header, fallback_domain=cookie_domain,
+                )
+                if not sc_cookie:
+                    snapshot["refreshWarning"] = "当前登录信息不适用于此控制台，请重新登录。显示原快照"
+                    return _commit(snapshot, TRANSIENT_ERROR_CACHE_TTL_SEC)
+                live = query_scnet_with_cookie(
+                    provider_id, sc_cookie,
+                    extra=(cookie_session or {}).get("extra") or {}, http_post=http_post or _http_post_json,
+                    console_url=console_url or "https://www.scnet.cn/ui/mall/",
+                )
+                rows = live.get("quotaRecords") or []
+                idx = _match_scnet_grant(snapshot, rows)
+                if live.get("status") == "ok" and idx is not None:
+                    row = rows[idx]
+                    live.update(selectedRecord=idx, remaining=row["remaining"], total=row["total"],
+                                scope=row["model"], used=None, detail="已同步选中额度",
+                                headline=f"{int(row['remaining']):,} tok")
+                    return _commit(live)
+                snapshot["refreshWarning"] = ("额度无法唯一匹配，请重新选择" if rows else "控制台未同步，显示原快照")
+                return _commit(snapshot, TRANSIENT_ERROR_CACHE_TTL_SEC)
             return _commit(snapshot)
     if isinstance(selected, dict) and selected.get("selection") == "binding":
         pinned = [r for r in auto_recipes if isinstance(r, dict) and r.get("pinned")]
         if len(pinned) == 1 and (cookie_header or cookie_entries):
             result = query_auto_recipes_with_cookie(
-                provider_id, cookie_header, pinned, cookie_entries=cookie_entries,
+                provider_id, cookie_header, pinned, cookie_entries=cookie_entries, fallback_domain=cookie_domain,
                 http_get=getter, console_url=console_url,
             )
             if result is not None:
@@ -2043,10 +2157,23 @@ def query_provider_quota(
 
     # Tier 4a: Explicit custom endpoint template overrides auto-detection (and sends scoped saved Cookie if any)
     if custom:
+        # 本地设置可能来自旧版本，发送凭据之前重新校验。
+        try:
+            custom = _normalize_custom_endpoint_entry(
+                custom.get("url", ""), custom.get("jsonPath", "data.balance"),
+                custom.get("currency", "USD"), custom.get("header", "Authorization"), custom.get("prefix", "Bearer "),
+            )
+            if not custom:
+                raise ValueError("缺少自定义查询地址")
+        except ValueError as exc:
+            return _commit(_base_payload(
+                provider_id, status="error", source="custom", headline="自定义查询地址无效",
+                detail=str(exc), error=str(exc), console_url=console_url,
+            ))
         scoped_custom_cookie = build_cookie_header_for_url(
             cookie_entries,
             str(custom.get("url") or ""),
-            fallback_header=cookie_header,
+            fallback_header=cookie_header, fallback_domain=cookie_domain,
         )
         res = _adapter_custom_endpoint(provider_id, clean_key, custom, adapter_get, console_url, cookie_header=scoped_custom_cookie)
         return _commit(res)
@@ -2057,7 +2184,7 @@ def query_provider_quota(
                 provider_id,
                 cookie_header,
                 auto_recipes,
-                cookie_entries=cookie_entries,
+                cookie_entries=cookie_entries, fallback_domain=cookie_domain,
                 http_get=getter,
                 console_url=console_url,
             )
@@ -2096,7 +2223,7 @@ def query_provider_quota(
     if builtin == "siliconflow":
         extra_meta = (cookie_session or {}).get("extra") or {}
         sf_cloud_url = "https://cloud.siliconflow.com/" if _host_of(base_url).endswith(".com") else "https://cloud.siliconflow.cn/"
-        sf_cookie = build_cookie_header_for_url(cookie_entries, sf_cloud_url, fallback_header=cookie_header)
+        sf_cookie = build_cookie_header_for_url(cookie_entries, sf_cloud_url, fallback_header=cookie_header, fallback_domain=cookie_domain)
         sf_cookie_expired = (not sf_cookie) and has_expired_cookies_for_url(cookie_entries, sf_cloud_url)
         has_pinned_recipe = any(bool(r.get("pinned")) for r in auto_recipes)
         auto_recipes_tried = False
@@ -2108,7 +2235,7 @@ def query_provider_quota(
                 provider_id,
                 cookie_header,
                 auto_recipes,
-                cookie_entries=cookie_entries,
+                cookie_entries=cookie_entries, fallback_domain=cookie_domain,
                 http_get=getter,
                 console_url=console_url,
             )
@@ -2137,7 +2264,7 @@ def query_provider_quota(
                 provider_id,
                 cookie_header,
                 auto_recipes,
-                cookie_entries=cookie_entries,
+                cookie_entries=cookie_entries, fallback_domain=cookie_domain,
                 http_get=getter,
                 console_url=console_url,
             )
@@ -2215,8 +2342,8 @@ def query_provider_quota(
             return _commit(relay)
 
     # Tier 2a: Verified SCNet Cookie adapter (free-quota model token balances)
-    if _host_of(base_url).endswith("scnet.cn") and (cookie_header or cookie_entries):
-        sc_cookie = build_cookie_header_for_url(cookie_entries, "https://www.scnet.cn/", fallback_header=cookie_header)
+    if (_host_of(base_url) == "scnet.cn" or _host_of(base_url).endswith(".scnet.cn")) and (cookie_header or cookie_entries):
+        sc_cookie = build_cookie_header_for_url(cookie_entries, "https://www.scnet.cn/", fallback_header=cookie_header, fallback_domain=cookie_domain)
         if sc_cookie:
             poster = http_post or _http_post_json
             sc_res = query_scnet_with_cookie(
@@ -2255,7 +2382,7 @@ def query_provider_quota(
             provider_id,
             cookie_header,
             auto_recipes,
-            cookie_entries=cookie_entries,
+            cookie_entries=cookie_entries, fallback_domain=cookie_domain,
             http_get=getter,
             console_url=console_url,
         )

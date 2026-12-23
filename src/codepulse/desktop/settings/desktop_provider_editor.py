@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.token_display import compact_count as preset_label
 from codepulse.config import ConfigError, ProviderConfig, _expand_api_key, _expand_env_refs
 from codepulse.desktop.settings.desktop_models import CAPABILITY_LABELS, ProbeThread, PROTOCOL_CHOICES
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
@@ -263,25 +264,9 @@ class AdaptiveRow(QWidget):
         super().resizeEvent(event)
 
 
-# Token 上限的快捷档位。数值都是常用的整档，用户点一下就填进上面的输入框，
-# 免得手动换算 128K 到底是 131072 还是 128000。
-# 前四档是 2 的幂（256K = 262144）；300K / 512K 是中转站按「30 万 / 51.2 万 tokens」
-# 整千报出来的整数档，写成 300000 / 512000 才和圆环弹窗上的 300.0k / 512.0k 分母一致，
-# 别改成 307200 / 524288。
-TOKEN_PRESETS_INPUT: tuple[int, ...] = (32_768, 65_536, 131_072, 262_144, 300_000, 512_000)
+# 档位保留服务商的精确 token 值，按钮和上下文面板统一用十进制 K / M 显示。
+TOKEN_PRESETS_INPUT: tuple[int, ...] = (32_768, 65_536, 131_072, 262_144, 300_000, 512_000, 1_000_000)
 TOKEN_PRESETS_OUTPUT: tuple[int, ...] = (8_192, 16_384, 32_768, 65_536)
-
-
-def preset_label(value: int) -> str:
-    """档位按钮的文字：2 的幂档位按 1024 写（256K），整千档位按 1000 写（300K / 512K）。
-
-    注意不能用 ``value % 1024 == 0`` 判断 2 的幂：``512_000 == 500 * 1024``
-    也能被 1024 整除，会错误显示成 ``500K``。
-    """
-    value = int(value)
-    if value >= 1024 and (value & (value - 1)) == 0:
-        return f'{value // 1024}K'
-    return f'{value // 1000}K'
 
 
 class TokenPresets(QWidget):

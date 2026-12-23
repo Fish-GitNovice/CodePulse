@@ -43,6 +43,8 @@ from codepulse.plugins.installer import (
 )
 from codepulse.plugins.marketplace import (
     MarketplaceEntry,
+    check_marketplace_entry,
+    check_marketplace_trust,
     configured_registry_urls,
     fetch_all_registries,
     fetch_marketplace_index,
@@ -95,6 +97,7 @@ def _format_install_confirmation(inspection, source_label: str, *, is_update: bo
         f"名称：{m.name}（v{m.version}）",
         f"ID：{m.id}",
         f"来源：{source_label}",
+        "已用本地公钥验证发布者签名。" if inspection.publisher_verified else "未验证发布者身份，请核对来源。",
     ]
     if m.author:
         lines.append(f"作者：{m.author}")
@@ -286,6 +289,9 @@ class PluginsPage(QWidget):
         self.controls = self.catalog.controls
         reload_window_runtime(self.host, affected_mcp_names=affected_mcp_names)
         self.refresh()
+        rail = getattr(self.host, "left_rail", None)
+        if rail is not None and hasattr(rail, "_refresh_badges"):
+            rail._refresh_badges(force=True)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -378,21 +384,28 @@ class PluginsPage(QWidget):
         *,
         confirm: bool = True,
         fallback_name: str = "",
+        market_entry: MarketplaceEntry | None = None,
     ) -> bool:
         existing = self.store.get(inspection.manifest.id)
         is_update = existing is not None
-        preserve_enabled = existing.enabled if existing is not None else True
+        preserve_enabled = confirm and (existing is None or existing.enabled)
         if confirm:
+            detail = _format_install_confirmation(inspection, source, is_update=is_update)
+            if market_entry is not None:
+                status = "市场清单签名已验证。" if market_entry.registry_verified else "市场清单未配置可信公钥。"
+                detail = status + "\n" + detail
             reply = QMessageBox.question(
                 self.host,
                 "确认更新插件" if is_update else "确认安装插件",
-                _format_install_confirmation(inspection, source, is_update=is_update),
+                detail,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes if not inspection.has_risks else QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return False
         try:
+            if market_entry is not None and check_marketplace_trust(market_entry, data) != inspection.publisher_verified:
+                raise PluginInstallError("发布者公钥已变更，请重新确认")
             installed = install_from_bytes(data, self.store, enable=preserve_enabled, source=source)
         except (PluginInstallError, OSError, ValueError) as exc:
             label = fallback_name or inspection.manifest.name
@@ -403,7 +416,7 @@ class PluginsPage(QWidget):
             sorted(set(inspection.mcp_names) | (set(existing.inspection.mcp_names) if existing is not None else set()))
         )
         self._reload_catalog(affected_mcp_names=mcp_names)
-        verb = "已更新" if is_update else "已安装并启用"
+        verb = "已更新" if is_update else ("已安装并启用" if installed.enabled else "已安装，尚未启用")
         if hasattr(self.host, "_set_status"):
             self.host._set_status(f"{verb}插件「{installed.manifest.name}」v{installed.manifest.version}")
         return True
@@ -418,8 +431,10 @@ class PluginsPage(QWidget):
         self.error.hide()
 
         def _fetch():
+            from codepulse.plugins.marketplace import verify_marketplace_package
+            check_marketplace_entry(entry)
             data = download_bytes(entry.download_url)
-            return data, inspect_archive_bytes(data)
+            return data, verify_marketplace_package(entry, data)
 
         if not async_mode:
             try:
@@ -434,6 +449,7 @@ class PluginsPage(QWidget):
                 entry.download_url,
                 confirm=confirm_remote,
                 fallback_name=entry.name,
+                market_entry=entry,
             )
 
         self._run_async(
@@ -445,6 +461,7 @@ class PluginsPage(QWidget):
                 entry.download_url,
                 confirm=confirm_remote,
                 fallback_name=entry.name,
+                market_entry=entry,
             ),
             lambda err: (self.error.setText(f"下载「{entry.name}」失败：{err}"), self.error.show()),
         )
@@ -552,6 +569,9 @@ class PluginsPage(QWidget):
             entries, errors = result
             self._remote_market_entries = list(entries)
             self.catalog.set_market_entries(self._all_market_entries())
+            rail = getattr(self.host, "left_rail", None)
+            if rail is not None and hasattr(rail, "_refresh_badges"):
+                rail._refresh_badges(force=True)
             if errors:
                 msg = "；".join(f"{u}: {e}" for u, e in errors)
                 self.error.setText(f"部分市场源刷新失败：{msg}")
@@ -575,12 +595,19 @@ class PluginsPage(QWidget):
         self.error.hide()
 
         def _apply(entries):
-            self.store.add_registry(url)
-            by_id = {e.id: e for e in self._remote_market_entries}
+            by_id = {e.id: e for e in self._remote_market_entries if e.registry_url != url}
             for entry in entries:
+                if entry.id in by_id:
+                    self.error.setText(f"插件 ID 冲突，已取消添加市场源：{entry.id}")
+                    self.error.show()
+                    return
                 by_id[entry.id] = entry
+            self.store.add_registry(url)
             self._remote_market_entries = list(by_id.values())
             self.catalog.set_market_entries(self._all_market_entries())
+            rail = getattr(self.host, "left_rail", None)
+            if rail is not None and hasattr(rail, "_refresh_badges"):
+                rail._refresh_badges(force=True)
             self.catalog.market_tab.setChecked(True)
             self.catalog._relayout()
             if hasattr(self.host, "_set_status"):

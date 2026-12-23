@@ -17,7 +17,7 @@ from codepulse.desktop.chat.desktop_permissions import (
     legacy_permission_notice,
 )
 from codepulse.desktop.shell import desktop_panels
-from codepulse.memory.instructions import load_instructions
+from codepulse.memory.context_trust import prompt_instructions
 from codepulse.memory.manager import MemoryManager
 
 
@@ -264,6 +264,9 @@ class _GlassAccountMixin:
                         dialog._prewarm_painted = bool(painted)
                         dialog.hide()
                         dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+                        freeze = getattr(bridge, "freeze_if_hidden", None)
+                        if callable(freeze):
+                            freeze()
                     except Exception:
                         pass
 
@@ -587,6 +590,11 @@ class _GlassAccountMixin:
         titles = {value: title for title, value, _description, _icon in PERMISSION_CHOICES}
         if mode not in titles:
             return False
+        if (mode == "bypassPermissions" and self.permission_mode != mode
+                and getattr(self, "confirm_full_access", True)):
+            from codepulse.desktop.chat.desktop_full_access import confirm_access_change
+            if not confirm_access_change(self):
+                return False
         if self.plan_mode:
             self._toggle_plan_mode()
         for index in range(self.permission_menu.count()):
@@ -603,7 +611,10 @@ class _GlassAccountMixin:
     def _reset_session_resources(self):
         self._flush_persistence()
         self.memory_manager = MemoryManager(self.project)
-        self.instruction_text = load_instructions(self.project)
+        self.instruction_text = prompt_instructions(self.project)
+        from codepulse.memory.context_trust import NOTICE, review
+        if hasattr(self, "_status_timer") and review(self.memory_manager).pending:
+            self._set_status(NOTICE, timeout_ms=12000)
         self.hook_engine, self.pending_hook_rules = self._load_session_hooks()
         if self.pending_hook_rules and hasattr(self, "_status_timer"):
             names = "、".join(f"{rule.name}({rule.action.type})" for rule in self.pending_hook_rules)

@@ -95,9 +95,12 @@ class _GlassAppearanceMixin:
         if getattr(self, "input", None) is not None:
             self.input.send_shortcut = preferences.send_shortcut
         if getattr(self, "send_button", None) is not None:
-            self.send_button.setToolTip(
-                "发送 · Ctrl+Enter" if preferences.send_shortcut == "ctrl_enter" else "发送 · Enter"
-            )
+            if hasattr(self, "_sync_send_controls"):
+                self._sync_send_controls()
+            else:
+                self.send_button.setToolTip(
+                    "发送 · Ctrl+Enter" if preferences.send_shortcut == "ctrl_enter" else "发送 · Enter"
+                )
         if getattr(self, "transcript", None) is not None:
             self.transcript.auto_scroll_enabled = preferences.auto_scroll_chat
         from codepulse.desktop.theme.desktop_smooth_scroll import set_smooth_scroll_enabled
@@ -393,6 +396,11 @@ class _GlassAppearanceMixin:
             automation = self._automation_page
             if automation is not None:
                 automation.detail.apply_appearance(preferences, {'theme'}, smooth=smooth)
+            palette = getattr(self, "_command_palette", None)
+            if palette is not None:
+                from shiboken6 import isValid
+                if isValid(palette) and hasattr(palette, "apply_theme"):
+                    palette.apply_theme()
             # 占位符必须**最后**写：上面任何 setStyleSheet（refresh_widgets、reference
             # 的重磨）都会让 Qt 把 QSS 的 color 顺带写进 PlaceholderText，先写会被冲掉。
             self._apply_input_palette()

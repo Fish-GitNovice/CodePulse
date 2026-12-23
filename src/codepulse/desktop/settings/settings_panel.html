@@ -338,7 +338,8 @@ input:focus-visible, textarea:focus-visible {
 #navlist {
   flex: 1; overflow-y: auto; overflow-x: hidden;
   padding-bottom: 10px;
-  scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; min-height: 0;
+  margin-right: -6px; padding-right: 6px;
+  min-height: 0;
 }
 .nav-header {
   font-size: 12px; font-weight: 600; letter-spacing: 0.04em; color: var(--muted);
@@ -412,7 +413,6 @@ input:focus-visible, textarea:focus-visible {
 .page {
   position: absolute; inset: 0; overflow-y: auto; overflow-x: hidden; display: none;
   scrollbar-gutter: stable;
-  scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent;
 }
 .page.on { display: block; }
 .page-canvas {
@@ -925,7 +925,7 @@ mark.hl {
   max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); overflow-y: auto;
   animation: popIn 130ms var(--ease);
 }
-.dlg-title { font-size: 16.5px; font-weight: 600; color: var(--ink); }
+.dlg-title { font-size: 15.5px; font-weight: 600; color: var(--ink); }
 .dlg-hint { font-size: 13.5px; color: var(--muted); margin-bottom: 4px; line-height: 1.5; }
 .dlg-label { font-size: 13px; font-weight: 500; color: var(--muted); margin: 8px 0 4px; display: flex; justify-content: space-between; align-items: center; }
 .dlg input[type="text"], .dlg input[type="password"] {
@@ -944,17 +944,36 @@ mark.hl {
 .dlg-row { display: flex; gap: 12px; }
 .dlg-row > div { flex: 1; }
 .dlg-err { font-size: 13px; color: var(--danger); margin-top: 4px; display: none; }
-.dlg-err.show { display: block; }
+.dlg-err.show { display: block; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26vh; overflow-y: auto; }
 .dlg-footer { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 .dlg-footer .stretch { flex: 1; }
 .dlg-status { font-size: 13px; color: var(--ok-text); font-family: var(--font-mono); }
 
 /* ── 滚动条 & 窄窗响应（< 680px） ──────────────────────────────────────── */
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }
-::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-hover); border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }
+/* 不对滚动容器同时声明标准 scrollbar-width/scrollbar-color：Chromium 121+ 一旦命中标准属性
+   就会完全禁用 ::-webkit-scrollbar*，回退为带上下箭头的系统细滚动条并顶进面板圆角。 */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar); border-radius: 99px;
+  border: 2px solid transparent; background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:vertical { min-height: 36px; }
+::-webkit-scrollbar-thumb:horizontal { min-width: 36px; }
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background: var(--scrollbar-hover); border-radius: 99px;
+  border: 2px solid transparent; background-clip: content-box;
+}
 ::-webkit-scrollbar-track { background: transparent; }
-.page::-webkit-scrollbar-track { margin: 2px 0 10px; }
+::-webkit-scrollbar-corner { background: transparent; }
+/* 主内容画布与圆角弹层底部/上下留出圆角净空，避免滑块滚到底时擦到圆角边框。 */
+.page::-webkit-scrollbar-track { margin: 2px 0 12px; }
+.combo-popup::-webkit-scrollbar-track,
+.pe-cand-pop::-webkit-scrollbar-track,
+.dlg::-webkit-scrollbar-track { margin: 8px 0; }
+.pe-pop-list::-webkit-scrollbar-track { margin: 2px 0 8px; }
+.pk-list::-webkit-scrollbar-track { margin: 4px 0; }
 
 @media (max-width: 680px) {
   #panel {
@@ -964,12 +983,14 @@ mark.hl {
   #sidebar {
     width: auto; flex: 0 0 auto; flex-direction: column;
     padding: 8px 10px 6px; gap: 6px;
+    border-radius: 13px 13px 0 0;
     border-right: none; border-bottom: 1px solid var(--sidebar-border);
   }
+  #rightPane { border-radius: 0 0 13px 13px; }
   .nav-header { display: none; }
-  #navlist { display: flex; flex-direction: row; gap: 4px; overflow-x: auto; }
+  #navlist { display: flex; flex-direction: row; gap: 4px; overflow-x: auto; margin-right: 0; padding-right: 0; }
   .nav-item { flex: 0 0 auto; height: 34px; margin: 0; font-size: 13.5px; }
-  #rightChrome { flex: 0 0 32px; height: 32px; padding: 4px 8px 0; }
+  #rightChrome { flex: 0 0 32px; height: 32px; padding: 4px 8px 0; border-radius: 0; }
   .page-header { flex-wrap: wrap; }
   .page-canvas { padding: 4px 16px 28px; }
   .row { flex-wrap: wrap; gap: 10px; }
@@ -988,7 +1009,7 @@ mark.hl {
 .acct-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .acct-meta { flex: 1; min-width: 0; }
 .acct-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.acct-name { font-size: 16px; font-weight: 650; color: var(--ink); letter-spacing: -0.01em; }
+.acct-name { font-size: 15px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; }
 .acct-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; word-break: break-all; }
 .acct-pill {
   font-size: 11px; font-weight: 600; padding: 2px 9px; border-radius: 999px;
@@ -1281,15 +1302,15 @@ mark.hl {
   gap: 5px; flex: 0 0 auto; min-width: 116px;
 }
 .quota-headline {
-  font-size: 17.5px; font-weight: 650; letter-spacing: -0.02em; color: var(--ink);
+  font-size: 16px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink);
   font-family: var(--font-mono); font-variant-numeric: tabular-nums; line-height: 1.15;
   white-space: nowrap;
 }
 .quota-headline.ok { color: var(--ok-text); }
-.quota-headline.window, .quota-headline.local_budget { color: var(--ok-text); font-size: 17px; }
+.quota-headline.window, .quota-headline.local_budget { color: var(--ok-text); font-size: 15.5px; }
 .quota-headline.window.tone-warn, .quota-headline.local_budget.tone-warn { color: var(--amber); }
 .quota-headline.window.tone-low, .quota-headline.local_budget.tone-low { color: var(--danger); }
-.quota-headline.local_usage { color: var(--ink-soft); font-size: 16px; font-weight: 600; }
+.quota-headline.local_usage { color: var(--ink-soft); font-size: 15px; font-weight: 600; }
 .quota-headline.error {
   color: var(--danger); font-size: 14.5px; font-weight: 600;
   font-family: var(--font-ui); letter-spacing: 0; line-height: 1.2;
@@ -1411,6 +1432,16 @@ mark.hl {
 .qd-status-val.tone-warn { color: var(--amber); }
 .qd-status-val.error, .qd-status-val.tone-low { color: var(--danger); }
 .qd-status-val.local_usage { color: var(--ink-soft); }
+.qd-models { flex: 0 0 auto; max-height: min(300px, 40vh); overflow-y: auto; margin: 10px 0; }
+.qd-models:empty { display: none; }
+.qd-models details { border: 1px solid var(--card-border); border-radius: 10px; margin: 6px 0; background:var(--card-bg); }
+.qd-models summary { cursor:pointer; padding: 10px 12px; font-size:13px; overflow-wrap:anywhere; }
+.qd-models summary span { float:right; color:var(--ink-soft); }
+.qd-grant { padding:9px 12px; border-top:1px solid var(--card-border); font-size:13px; font-variant-numeric:tabular-nums; }
+.qd-grant small { display:block; margin-top:4px; color:var(--ink-soft); }
+.qd-grant b { float:right; color:var(--ok-text); }
+.qd-plan { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px 12px;
+  color:var(--ink); font-size:13px; font-variant-numeric:tabular-nums; margin-bottom:10px; }
 .qd-card {
   padding: 12px 14px 14px; border-radius: 10px;
   background: var(--well-bg); border: 1px solid var(--card-border);
@@ -1482,6 +1513,13 @@ mark.hl {
   background-clip: border-box;
   box-shadow: none !important;
 }
+:root[data-embedded="1"] #dlgLayer,
+:root[data-embedded="1"] #pickerLayer {
+  /* 透明 WebEngine 表面无原生区域裁剪：全屏模态遮罩必须跟随 #panel 的 14px 外圆角，
+     避免 backdrop + blur 铺出四角形成直角黑边。 */
+  border-radius: 14px;
+  overflow: hidden;
+}
 
 /* ── 主题切换圆形扩散过渡（与桌面主窗口 560ms InOutCubic 同步） ─────────── */
 :root.cp-theme-transitioning *,
@@ -1535,7 +1573,7 @@ mark.hl {
   background: var(--sidebar-bg);
   flex: 0 0 auto;
 }
-.pe-head-title { font-size: 16.5px; font-weight: 600; color: var(--ink); }
+.pe-head-title { font-size: 15.5px; font-weight: 600; color: var(--ink); }
 .pe-scroll {
   flex: 1 1 auto; min-height: 0; overflow-y: auto;
   padding: 18px 22px 16px;
@@ -2101,7 +2139,7 @@ const DEFAULT_STATE = {
   providerQuotas: {},
 
   // 8. 权限与安全
-  perm: "bypassPermissions",
+  perm: "default",
   confirmFull: true,
   sandbox: true,
   trustDirs: ["D:/workspace/shared-libs"],
@@ -2247,8 +2285,6 @@ const esc = s => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>
 let currentCat = 0;
 let searchMatches = new Map();
 let activeDrawerIdx = null;
-let drawerRevealSecret = false;
-let drawerRevealKvSecret = false;
 let toolsAdvancedExpanded = false;
 let recordingShortcutId = null;
 let toastTimer = null;
@@ -2430,7 +2466,29 @@ function initQtBridge() {
             FONT_CHOICES.length = 0;
             patch.fontChoices.forEach(f => FONT_CHOICES.push(f));
           }
-          const openMcpName = activeDrawerIdx !== null ? S.mcp[activeDrawerIdx]?.name : null;
+          const openMcpKey = activeDrawerIdx !== null ? mcpServerKey(S.mcp[activeDrawerIdx]) : null;
+          const providerPatch = Object.keys(patch).every(k =>
+            ["providers", "providerQuotas", "quotaEnabled", "comfyui", "mcp"].includes(k))
+            && !themeRevealSync && !resolvedTheme;
+          // The file watcher echoes our own toggle. Keep the existing objects
+          // and their event handlers when the server definitions haven't changed.
+          const sameServers = providerPatch && Array.isArray(patch.mcp)
+            && patch.mcp.length === S.mcp.length && patch.mcp.every((item, i) =>
+              mcpServerKey(item) === mcpServerKey(S.mcp[i]) &&
+              Object.keys(item).every(k => ["enabled", "probe", "testing"].includes(k)
+                || JSON.stringify(item[k]) === JSON.stringify(S.mcp[i][k])));
+          const updatedServers = [];
+          if (sameServers) {
+            patch.mcp.forEach((item, i) => {
+              if (mcpToggleInFlight.has(mcpServerKey(item))) return;
+              if (item.enabled === S.mcp[i].enabled && !item.probe) return;
+              if (item.enabled !== S.mcp[i].enabled) S.mcp[i].probe = null;
+              S.mcp[i].enabled = item.enabled;
+              if (item.probe) S.mcp[i].probe = item.probe;
+              updatedServers.push(i);
+            });
+            delete patch.mcp;
+          }
           const nextTheme = patch.theme !== undefined ? patch.theme : prevTheme;
           const nextResolved = resolveThemeValue(nextTheme, resolvedTheme);
           Object.assign(S, patch);
@@ -2443,9 +2501,17 @@ function initQtBridge() {
           const finishSync = () => {
             if (S.font !== prevFont) applyFont();
             applyTypographyVars();
-            render();
-            if (openMcpName) {
-              const nextIdx = S.mcp.findIndex(x => x.name === openMcpName);
+            if (providerPatch) {
+              if (patch.providers || patch.comfyui) renderCategory("models");
+              renderCategory("account");
+              if (updatedServers.length) {
+                updatedServers.forEach(i => syncMcpCardUi(i));
+                if (updatedServers.includes(activeDrawerIdx)) syncMcpDrawerToggleUi(activeDrawerIdx);
+                syncMcpFilterVisibility();
+              } else if (patch.mcp) renderCategory("mcp");
+            } else render();
+            if (openMcpKey && (!providerPatch || patch.mcp)) {
+              const nextIdx = S.mcp.findIndex(x => mcpServerKey(x) === openMcpKey);
               if (nextIdx >= 0) openMcpDrawer(nextIdx, true);
               else closeMcpDrawer();
             }
@@ -2908,29 +2974,6 @@ function buildGeneralInner() {
     ${row("长任务防休眠", "任务执行期间阻止设备休眠", sw("swNoSleep", S.nosleep), "休眠 唤醒 sleep")}
     ${row("回复审查", "发送最终回复前自动检查完整性与交付质量", sw("swReplyReview", S.replyReview !== false), "回复 审查 review")}
     ${row("自动检查点", "修改文件前自动创建可回退检查点", sw("swAutoCheckpoints", S.autoCheckpoints !== false), "检查点 checkpoint 回退 撤销")}
-    ${(() => {
-      const gpu = S.webengineGpu;
-      if (!gpu || !gpu.supported) return "";
-      const choices = [
-        ["自动（推荐）", "auto"],
-        ["硬件加速 (D3D11)", "0"],
-        ["硬件加速 (D3D11on12)", "1"],
-        ["兼容模式 (软 2D)", "2"],
-        ["安全模式 (纯软件)", "3"],
-      ];
-      let note = gpu.needsRestart
-        ? `当前运行：${esc(gpu.activeLabel || "")}；重启后生效：${esc(gpu.label || "")}`
-        : `当前运行：${esc(gpu.activeLabel || gpu.label || "Tier 0 · 硬件加速 (D3D11)")}`;
-      if (gpu.mode === "auto" && (gpu.tier || 0) > 0 && gpu.lastCrash && gpu.lastCrash.module) {
-        note += `（因 ${esc(gpu.lastCrash.module)} 异常已自动降级）`;
-      }
-      return row(
-        "预览渲染加速",
-        note,
-        combo("webengineGpuCombo", choices, String(gpu.mode || "auto"), { w: 184, scope: "general" }),
-        "预览 渲染 硬件加速 gpu webengine d3d11on12 降级 卡顿 黑屏"
-      );
-    })()}
   </div></div>`;
   return pageInnerShell(CATEGORIES.find(c => c.id === "general"), h);
 }
@@ -3140,7 +3183,7 @@ function buildModelsInner() {
                 ${trustBadge}
                 ${!isOn ? `<span class="pill">已停用</span>` : ""}
               </div>
-              <div class="provider-url">${esc(p.url || "默认端点")}</div>
+              <div class="provider-url">${p.untrusted ? "请编辑并确认连接后再使用" : esc(p.url || "默认端点")}</div>
             </div>
           </div>
           <div class="row-ctl" style="gap:6px">
@@ -3148,7 +3191,7 @@ function buildModelsInner() {
             ${latHtml}
             <button class="qbtn w-test" data-act="providerTest" data-i="${i}" ${!isOn ? "disabled" : ""}>测试</button>
             ${ctlActions}
-            ${sw("provSw_" + i, isOn)}
+            ${p.untrusted ? "" : sw("provSw_" + i, isOn)}
           </div>
         </div>`;
       }).join("")
@@ -3278,6 +3321,11 @@ function buildToolsInner() {
 
   let h = "";
   h += `<div class="sec"><div class="sec-h">扩展能力</div><div class="card">${capRows}</div></div>`;
+  const deps = S.toolsCatalog?.dependencies;
+  if (deps) h += `<div class="sec"><div class="sec-h">本机依赖 · ${esc(deps.checked)} 检查</div><div class="card">
+    ${row("浏览器操作", esc(deps.browser), "", "Playwright Chromium")}
+    ${row("扫描件 OCR", esc(deps.ocr), "", "RapidOCR")}
+  </div></div>`;
   h += `<div class="sec"><div class="sec-h">高级设置</div><div class="card">
     ${row("内置工具明细", `当前已启用 ${enabledCount} / ${totalTools || enabledCount} 项内置工具`,
       `${btn("恢复默认", "toolsResetDefaults", "xs")}${btn(showAdvanced ? "收起" : "展开全部", "toolsToggleAdvanced", "xs")}`,
@@ -3523,7 +3571,7 @@ function buildPermissionsInner() {
   h += `<div class="sec"><div class="sec-h">执行授权</div><div class="card">
     ${row("默认权限", "文件修改与命令执行的授权模式", permSegHtml, "权限 授权 默认 完全访问")}
     ${row("切换完全访问时确认", "开启完全访问前弹窗确认", sw("swConfirmFull", S.confirmFull), "安全 确认 完全访问")}
-    ${row("系统命令沙箱", "隔离命令执行与系统资源访问", sw("swSandbox", S.sandbox), "sandbox 沙箱")}
+    ${row("系统命令沙箱", "Windows 限制进程权限、资源和剪贴板，仍可访问用户文件和网络。Linux 和 macOS 限制目录和网络访问。", sw("swSandbox", S.sandbox), "sandbox 沙箱")}
   </div></div>`;
 
   h += `<div class="sec"><div class="sec-h">放行与拦截规则</div>
@@ -3535,7 +3583,7 @@ function buildPermissionsInner() {
   h += `<div class="sec"><div class="sec-h">目录与项目信任</div>
     <div class="card">
       ${row("项目权限配置", ppDesc, btn("查看配置", "projectPolicyInspect", "xs"), "项目权限 配置 规则 permissions.yaml policy")}
-      ${S.configTrusted ? row("项目配置路由信任", "已信任当前项目的自定义端点配置，可随时撤销", btn("撤销信任", "revokeConfigTrust", "xs danger"), "路由 信任 安全 配置") : ""}
+      ${S.configTrusted ? row("项目配置路由信任", "此项目有保存的连接授权。各模型的当前状态见模型设置。", btn("撤销信任", "revokeConfigTrust", "xs danger"), "路由 信任 安全 配置") : ""}
       ${row("受信任附加目录", `已授权 ${S.trustDirs.length} 个目录`, btn("+ 添加目录", "dirAdd", "xs"), "受信任 目录 白名单")}
       ${dirRows}
     </div>
@@ -3975,13 +4023,18 @@ function quotaDisplayFor(p, pid) {
   const detailTitle = q.provenance ? (detailText ? `${detailText}\n来源：${q.provenance}` : `来源：${q.provenance}`) : detailText;
 
   // 官方 API 自动查询正常的提供商无需在行内显示「登录」按钮；需要重登或无接口读取时才展示
-  const expired = st === "error" && q.headline === "登录已过期";
+  const expired = q.syncIssue === "login" || (st === "error" && q.headline === "登录已过期");
+  if (q.syncIssue) {
+    headCls = "window tone-warn";
+    tag = ({login:"需要登录", retry:"等待重试", stopped:"已停止同步", reselect:"需重选额度"})[q.syncIssue] || "上次余额";
+    barPct = null;
+  }
   const isHealthyAutoApi = (st === "ok" || st === "window" || st === "local_budget")
     && ["builtin", "custom", "local_budget", "relay", "headers"].includes(q.source)
     && q.available !== false
     && !hasCookieAuth;
   const showLoginBtn = !isHealthyAutoApi;
-  const loginProminent = st === "error" || (st === "ok" && q.available === false);
+  const loginProminent = expired || st === "error" || (st === "ok" && q.available === false);
   const loginLabel = expired ? "重新登录" : (hasCookieAuth ? "重选额度" : "选择额度");
 
   return {
@@ -4120,6 +4173,9 @@ function quotaSortRank(p, pid) {
 }
 const QUOTA_ICO_CHEVRON = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
+function quotaRefreshLabel(q) {
+  return q?.source === "cookie_snapshot" && q.quotaRecords?.length ? "尝试同步" : "立即刷新";
+}
 function buildProviderQuotaRowHtml(p, idx) {
   const pid = quotaProviderId(p, idx);
   const d = quotaDisplayFor(p, pid);
@@ -4160,7 +4216,7 @@ function buildProviderQuotaRowHtml(p, idx) {
         <div class="quota-title-line">
           <span class="quota-name" title="${esc(nameTitle)}">${esc(p.name || host)}</span>
           <div class="quota-hover-tools">
-            <button class="quota-ico-btn${isLoading ? " is-spinning" : ""}" data-act="quotaRefreshOne" data-pid="${esc(pid)}" title="刷新额度" aria-label="刷新"${isLoading || isDisabled ? " disabled" : ""}>${QUOTA_ICO_REFRESH}</button>
+            <button class="quota-ico-btn${isLoading ? " is-spinning" : ""}" data-act="quotaRefreshOne" data-pid="${esc(pid)}" title="${quotaRefreshLabel(q)}" aria-label="${quotaRefreshLabel(q)}"${isLoading || isDisabled ? " disabled" : ""}>${QUOTA_ICO_REFRESH}</button>
             <button class="${consoleCls}" data-act="quotaConsole" data-url="${esc(d.consoleUrl)}" title="打开控制台" aria-label="打开控制台">${QUOTA_ICO_EXT}</button>
             <button class="${loginCls}" data-act="quotaLogin" data-pid="${esc(pid)}" title="登录控制台读取余额"${isDisabled ? " disabled" : ""}>${esc(d.loginLabel)}</button>
             <button class="quota-ico-btn" data-act="quotaConfig" data-pid="${esc(pid)}" title="额度设置" aria-label="额度设置">${QUOTA_ICO_GEAR}</button>
@@ -4226,13 +4282,23 @@ function syncProviderQuotaRow(pid) {
   const strip = document.querySelector(".qd-status-strip");
   if (p && strip?.dataset.quotaPid === pid) {
     const info = quotaDisplayFor(p, pid);
+    const records = strip.parentElement.querySelector(".qd-models");
+    if (records && !quotaLoadingIds.has(pid)) {
+      const expanded = records.querySelector("details")
+        ? new Set(Array.from(records.querySelectorAll("details[open]"), el => el.dataset.model))
+        : null;
+      records.innerHTML = quotaModelDetails(S.providerQuotas?.[pid] || {}, expanded);
+    }
     const value = strip.querySelector(".qd-status-val");
     value.className = "qd-status-val " + info.headCls;
     value.textContent = info.headline;
     value.title = info.detailTitle || info.detail || "";
     strip.querySelector(".quota-status-dot").className = "dot-s " + info.dotCls + " quota-status-dot";
     const button = strip.querySelector('[data-act="quotaRefreshOne"]');
-    if (button) button.disabled = quotaLoadingIds.has(pid);
+    if (button) {
+      button.disabled = quotaLoadingIds.has(pid);
+      button.querySelector("span").textContent = quotaRefreshLabel(S.providerQuotas?.[pid]);
+    }
     const login = strip.querySelector('[data-act="quotaLogin"]');
     if (login) login.textContent = info.loginLabel;
     const badge = strip.querySelector(".qd-cookie-badge");
@@ -4298,6 +4364,10 @@ function syncProviderQuotaRow(pid) {
       loginBtn.disabled = p.enabled === false;
     }
     const refreshBtn = rowEl.querySelector('[data-act="quotaRefreshOne"]');
+    if (refreshBtn) {
+      refreshBtn.title = quotaRefreshLabel(S.providerQuotas?.[pid]);
+      refreshBtn.setAttribute("aria-label", refreshBtn.title);
+    }
     if (refreshBtn) {
       refreshBtn.disabled = isLoading || p.enabled === false;
       refreshBtn.classList.toggle("is-spinning", isLoading);
@@ -4391,7 +4461,41 @@ function maybeAutoRefreshQuotas() {
 }
 function quotaCookieLabel(q) {
   const cm = q.cookieMeta || {};
+  if (q.syncIssue) return q.syncIssue === "login" ? "需要登录" : "上次余额";
   return q.headline === "登录已过期" ? "登录已过期" : cm.hasAutoRecipes ? "已选字段" : cm.hasSnapshot ? "已存快照" : "已保存登录";
+}
+function quotaModelDetails(q, expanded = null) {
+  const rows = Array.isArray(q.quotaRecords) ? q.quotaRecords : [];
+  if (!rows.length && q.scope !== "Token Plan") return "";
+  const groups = new Map();
+  rows.forEach((row, i) => {
+    if (!groups.has(row.model)) groups.set(row.model, []);
+    groups.get(row.model).push({...row, selected: i === q.selectedRecord});
+  });
+  const fmt = n => Number(n).toLocaleString("en-US");
+  const plan = q.unit === "credits" && q.scope === "Token Plan";
+  const activeModel = plan ? null : (rows[q.selectedRecord]?.model ?? rows[0].model);
+  const cards = Array.from(groups, ([name, items]) => {
+    const open = expanded ? expanded.has(name) : name === activeModel;
+    const entries = items.map(r => {
+      const dates = [r.received && r.received + " 领取", r.expiry && r.expiry + " 到期"].filter(Boolean);
+      const total = Number.isFinite(r.total) ? " / " + fmt(r.total) : "";
+      return `<div class="qd-grant">${r.selected ? "<b>本提供商已选</b>" : ""}剩余 ${fmt(r.remaining)}${total} tok
+        ${dates.length ? "<small>" + esc(dates.join(" · ")) + "</small>" : ""}</div>`;
+    }).join("");
+    return `<details data-model="${esc(name)}" ${open ? "open" : ""}><summary><span>${items.length} 条</span>${esc(name)}</summary>${entries}</details>`;
+  });
+  const credits = n => n.toLocaleString("en-US", {minimumFractionDigits:2, maximumFractionDigits:2});
+  const summary = plan && Number.isFinite(q.total) && Number.isFinite(q.used)
+    ? '<div class="qd-plan"><span>套餐总额 ' + credits(q.total) + ' Credits</span><span>已用 ' + credits(q.used) + ' Credits</span></div>'
+    : "";
+  const hint = plan
+    ? (rows.length ? "免费额度快照（" + esc(quotaFormatTime(q.freeCapturedAt) || "时间未知") + "）· 不计入套餐" : "当前显示套餐积分，未绑定免费额度。")
+    : q.source === "cookie_snapshot"
+    ? "点「重选额度」管理定时同步。开启后每分钟更新，下次启动自动恢复。"
+    : "账号内可见额度 · 点击模型查看明细。重选额度仅改变本地显示。";
+  const warning = q.syncIssue ? '<div class="qd-grant">' + esc(q.refreshWarning) + '</div>' : "";
+  return warning + summary + '<div class="qd-card-sub">' + hint + '</div>' + cards.join("");
 }
 function openProviderQuotaDialog(pid) {
   if (!S.quotaEnabled) return;
@@ -4502,7 +4606,7 @@ function openProviderQuotaDialog(pid) {
     ? `<span class="qd-cookie-badge"><span class="dot-s"></span>${quotaCookieLabel(q)}</span>`
     : "";
   const refreshShortcutHtml = p.enabled !== false
-    ? `<button class="abtn xs" type="button" data-act="quotaRefreshOne" data-pid="${esc(pid)}"${quotaLoadingIds.has(pid) ? " disabled" : ""}>${QUOTA_ICO_REFRESH}<span>立即刷新</span></button>`
+    ? `<button class="abtn xs" type="button" data-act="quotaRefreshOne" data-pid="${esc(pid)}"${quotaLoadingIds.has(pid) ? " disabled" : ""}>${QUOTA_ICO_REFRESH}<span>${quotaRefreshLabel(q)}</span></button>`
     : "";
   const consoleShortcutHtml = dInfo.consoleUrl
     ? `<button class="abtn xs" type="button" data-act="quotaConsole" data-url="${esc(dInfo.consoleUrl)}" title="打开官方控制台">${QUOTA_ICO_EXT}<span>打开控制台</span></button>`
@@ -4535,6 +4639,7 @@ function openProviderQuotaDialog(pid) {
         </div>
         ${hasQuickActions ? `<div class="qd-status-actions">${refreshShortcutHtml}${loginShortcutHtml}${consoleShortcutHtml}</div>` : ""}
       </div>
+      <div class="qd-models">${quotaModelDetails(q)}</div>
 
       <div class="qd-card">
         <div class="qd-card-head">
@@ -4720,11 +4825,10 @@ function toggleMcpItem(idx, refreshDrawer = false) {
   }
 }
 
-function openMcpDrawer(idx, keepReveal = false) {
+function openMcpDrawer(idx) {
   const m = S.mcp[idx];
   if (!m) return;
   if (recordingShortcutId) { recordingShortcutId = null; renderCategory("shortcuts"); }
-  if (!keepReveal) { drawerRevealSecret = false; drawerRevealKvSecret = false; }
   activeDrawerIdx = idx;
   const tools = ensureMcpTools(m);
   const enabledToolsCount = tools.filter(t => t.enabled !== false).length;
@@ -4733,10 +4837,10 @@ function openMcpDrawer(idx, keepReveal = false) {
   const epLabel = m.type === "http" ? "远程地址" : "启动命令";
   const kvLabel = m.type === "http" ? "请求头" : "环境变量";
   const secretPresent = hasSecretQuery(m.cmd);
-  const shownCmd = (secretPresent && !drawerRevealSecret) ? maskSecretUrl(m.cmd) : m.cmd;
+  const shownCmd = secretPresent ? maskSecretUrl(m.cmd) : m.cmd;
   const kvMaskedText = m.kvMasked || (m.kv ? maskSecretKv(m.kv, m.type) : "");
   const kvHasSecret = Boolean(m.hasSecretKv || (m.kv && kvMaskedText !== m.kv));
-  const shownKv = (kvHasSecret && !drawerRevealKvSecret) ? kvMaskedText : (m.kv || "");
+  const shownKv = kvMaskedText;
   const statusBadge = mcpStatePillHtml(m);
   const probeSummaryHtml = m.testing
     ? "正在测试服务连通性…"
@@ -4765,7 +4869,7 @@ function openMcpDrawer(idx, keepReveal = false) {
     <div class="dr-head">
       <div style="display:flex;align-items:center;gap:8px;min-width:0">
         <span class="dot-s ${!m.enabled ? "off" : (m.testing ? "amber" : (m.probe && !m.probe.ok ? "fail" : ""))}" id="drMcpDot"></span>
-        <span style="font-size:15.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.name)}</span>
+        <span style="font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(m.name)}</span>
         <span class="pill proto">${m.type.toUpperCase()}</span>
       </div>
       <button class="tb-btn" id="drClose" aria-label="关闭检查器">×</button>
@@ -4788,7 +4892,7 @@ function openMcpDrawer(idx, keepReveal = false) {
         <div class="meta-label">
           <span>${epLabel}</span>
           <span style="display:inline-flex;gap:4px">
-            ${secretPresent ? `<button class="qbtn w-secret" id="drToggleSecret">${drawerRevealSecret ? "隐藏密钥" : "显示密钥"}</button>` : ""}
+            ${secretPresent ? `<span class="pill">已遮盖</span>` : ""}
             <button class="qbtn w-copy" id="drCopyCmd">复制</button>
           </span>
         </div>
@@ -4798,7 +4902,7 @@ function openMcpDrawer(idx, keepReveal = false) {
       ${m.kv ? `<div class="meta-block">
         <div class="meta-label">
           <span>${kvLabel}</span>
-          ${kvHasSecret ? `<button class="qbtn w-secret" id="drToggleKvSecret">${drawerRevealKvSecret ? "隐藏密钥" : "显示密钥"}</button>` : ""}
+          ${kvHasSecret ? `<span class="pill">值已遮盖</span>` : ""}
         </div>
         <div class="meta-code">${esc(shownKv)}</div>
       </div>` : ""}
@@ -4876,16 +4980,8 @@ function openMcpDrawer(idx, keepReveal = false) {
       };
     }
   });
-  $("#drToggleSecret")?.addEventListener("click", () => {
-    drawerRevealSecret = !drawerRevealSecret;
-    openMcpDrawer(idx, true);
-  });
-  $("#drToggleKvSecret")?.addEventListener("click", () => {
-    drawerRevealKvSecret = !drawerRevealKvSecret;
-    openMcpDrawer(idx, true);
-  });
   $("#drCopyCmd").onclick = e => {
-    copyText(m.cmd); e.target.textContent = "✓ 已复制";
+    copyText(shownCmd); e.target.textContent = "✓ 已复制";
     setTimeout(() => { if (e.target.isConnected) e.target.textContent = "复制"; }, 1500);
   };
   $("#drCopyFp")?.addEventListener("click", e => {
@@ -4958,8 +5054,6 @@ function openMcpDrawer(idx, keepReveal = false) {
 
 function closeMcpDrawer() {
   activeDrawerIdx = null;
-  drawerRevealSecret = false;
-  drawerRevealKvSecret = false;
   $("#drawerMask").classList.remove("show");
   $("#mcpDrawer").classList.remove("show");
 }
@@ -5081,32 +5175,6 @@ function selectComboOption(btnEl, reg, val) {
     const prev = S.capabilityMode;
     S.capabilityMode = val;
     markSaved("prefs", () => { S.capabilityMode = prev; renderCategory("general"); });
-  }
-  if (btnEl.id === "webengineGpuCombo") {
-    const prev = S.webengineGpu ? { ...S.webengineGpu } : null;
-    try {
-      cpBridge.setWebengineGpuMode(val, raw => {
-        const res = JSON.parse(raw || "{}");
-        if (res.ok && res.webengineGpu) {
-          S.webengineGpu = res.webengineGpu;
-          renderCategory("general");
-          showToast(
-            res.webengineGpu.needsRestart
-              ? "已保存渲染加速档位，重启 CodePulse 后生效"
-              : "已更新预览渲染加速档位",
-            "ok"
-          );
-        } else {
-          if (prev) S.webengineGpu = prev;
-          renderCategory("general");
-          showToast(res.error || "切换渲染加速档位失败", "err");
-        }
-      });
-    } catch (_) {
-      if (prev) S.webengineGpu = prev;
-      renderCategory("general");
-      showToast("切换渲染加速档位失败", "err");
-    }
   }
   if (btnEl.id === "reasoningCombo") {
     const prev = S.defaultReasoningLevel;
@@ -6379,7 +6447,7 @@ function handleAction(b) {
     const pid = b.dataset.pid || "";
     if (!pid) return;
     const q = (S.providerQuotas && S.providerQuotas[pid]) || null;
-    if (q && q.status === "error" && q.headline === "登录已过期" && IS_EMBEDDED) {
+    if (q && (q.syncIssue === "login" || (q.status === "error" && q.headline === "登录已过期")) && IS_EMBEDDED) {
       bridgeInvokeJson("openQuotaLogin", [pid], res => {
         if (!res?.ok) showToast(res?.error || "打开登录窗口失败", "fail");
       });
@@ -6502,11 +6570,11 @@ function handleAction(b) {
   if (act === "importJson") {
     openDialog({
       title: "导入配置快照（JSON）",
-      hint: "支持选择备份文件或直接粘贴 JSON，含 •••• 的脱敏密钥会自动保留本机原值",
+      hint: "支持选择备份文件或直接粘贴 JSON，分区独立保存。脱敏密钥仅在连接匹配时保留",
       width: 470,
       body: `<div class="dlg-label"><span>JSON 配置内容</span><button type="button" class="qbtn" id="impPickFile">选择 JSON 文件…</button></div>
         <input type="file" id="impFileInput" accept=".json,application/json" style="display:none">
-        <textarea id="impJsonArea" class="mono" style="height:170px;font-size:12px" placeholder='粘贴由「导出 JSON」生成的配置快照…'></textarea>`,
+        <textarea id="impJsonArea" class="mono" style="height:170px;font-size:12px" placeholder='粘贴由「导出 JSON」生成的配置快照…'></textarea><div id="impPlan" class="dlg-label"></div>`,
       footer: [
         { stretch: true }, { label: "取消", cls: "ghost", close: true },
         { label: "导入并应用", cls: "primary", onClick(d, btnEl) {
@@ -6531,9 +6599,13 @@ function handleAction(b) {
                 applyTheme(resolvedTheme); applyFont(); applyTypographyVars(); render();
                 const warns = Array.isArray(res.warnings) ? res.warnings : [];
                 if (warns.length) {
-                  showToast(`配置已导入（${warns.length} 项提示：${warns[0]}）`, "warn");
+                  const lines = (res.sections || []).map(s =>
+                    s.section + (s.warnings.length ? " · 需核对\n" + s.warnings.join("\n") : " · 已处理"));
+                  d.err("部分设置需要核对，已保存的分区仍然生效。\n" + (lines.length ? lines : warns).join("\n"));
+                  btnEl.textContent = "修改后重新导入";
+                  return;
                 } else {
-                  showToast("配置快照已完整导入并持久化生效", "ok");
+                  showToast("已处理快照中支持的设置", "ok");
                 }
                 d.close();
               } else {
@@ -6586,12 +6658,25 @@ function handleAction(b) {
         }},
       ],
     });
+    const previewImport = () => {
+      const names = {shortcuts:"快捷键", providers:"模型提供商", comfyui:"ComfyUI", mcp:"MCP 服务", trustDirs:"受信任目录", policyRules:"权限规则"};
+      const plan = $("#impPlan");
+      try {
+        const data = JSON.parse($("#impJsonArea").value);
+        const prefs = currentPrefsPayload();
+        const sections = Object.keys(names).filter(k => Object.hasOwn(data, k)).map(k => names[k]);
+        if (Object.keys(data).some(k => Object.hasOwn(prefs, k)) || data.wallpaper?.effectsEnabled !== undefined)
+          sections.unshift("偏好设置");
+        plan.textContent = sections.length ? "将处理 " + sections.join("、") : "没有可导入的设置";
+      } catch { plan.textContent = ""; }
+    };
+    $("#impJsonArea").oninput = previewImport;
     $("#impPickFile").onclick = () => $("#impFileInput").click();
     $("#impFileInput").onchange = e => {
       const f = e.target.files?.[0];
       if (!f) return;
       const reader = new FileReader();
-      reader.onload = () => { $("#impJsonArea").value = String(reader.result || ""); };
+      reader.onload = () => { $("#impJsonArea").value = String(reader.result || ""); previewImport(); };
       reader.readAsText(f);
     };
     return;
@@ -6707,8 +6792,8 @@ const FALLBACK_PROVIDER_CATALOG = {
     ["Anthropic Messages", "anthropic"],
   ],
   reasoningLevels: [["low", "低"], ["high", "高"], ["max", "极致"]],
-  inputTokenPresets: [[32768, "32K"], [65536, "64K"], [131072, "128K"], [262144, "256K"], [300000, "300K"], [512000, "512K"]],
-  outputTokenPresets: [[8192, "8K"], [16384, "16K"], [32768, "32K"], [65536, "64K"]],
+  inputTokenPresets: [[32768, "32.8K"], [65536, "65.5K"], [131072, "131.1K"], [262144, "262.1K"], [300000, "300K"], [512000, "512K"], [1000000, "1M"]],
+  outputTokenPresets: [[8192, "8.2K"], [16384, "16.4K"], [32768, "32.8K"], [65536, "65.5K"]],
 };
 
 const PE_CHEV_R = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -7843,6 +7928,7 @@ function openMcpModal(existing) {
         <input type="text" id="mcpNewEndpoint" placeholder="${initKind === "http" ? "https://example.com/mcp" : "npx -y some-mcp-server"}" value="${isEdit ? esc(m.cmd) : ""}">
         <div class="dlg-label" id="mcpNewKvLabel">${initKind === "http" ? "请求头（可选）" : "环境变量（可选）"}</div>
         <textarea id="mcpNewKv" style="height:74px;font-family:var(--font-mono);font-size:12px" placeholder="每行 KEY=VALUE，可留空">${isEdit ? esc(m.kv || "") : ""}</textarea>
+        ${isEdit && m.hasSecretKv ? '<div class="hint">保留遮盖符号可沿用原值。修改服务地址或命令后，请重新填写这些值。</div>' : ''}
       </div>
       ${!isEdit ? `<div id="mcpJsonPane" style="display:none">
         <div class="dlg-label"><span>标准 MCP JSON 配置</span><button type="button" class="qbtn" id="mcpFillSample">填入示例</button></div>

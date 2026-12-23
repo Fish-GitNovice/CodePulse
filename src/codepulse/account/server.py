@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import http.cookies
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
+from ..http_redirects import same_http_origin
 from .auth_page import render_authorize_page
 
 SERVICE_NAME = "codepulse-auth-sqlite"
@@ -132,6 +134,11 @@ class AuthDatabase:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        if self.db_path != ":memory:" and os.name != "nt":
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
         self._init_schema()
 
     def close(self) -> None:
@@ -433,7 +440,7 @@ class AuthDatabase:
     # ── Tickets (PKCE) ──────────────────────────────────────────────────
     def create_ticket(self, code_challenge: str) -> str:
         challenge = str(code_challenge or "").strip()
-        if len(challenge) < 32:
+        if not challenge.isascii() or not 32 <= len(challenge) <= 128:
             raise ValueError("无效的 code_challenge")
         now = time.time()
         tid = secrets.token_urlsafe(24)
@@ -483,10 +490,10 @@ class AuthDatabase:
             )
 
     def poll_ticket(self, ticket_id: str, code_verifier: str) -> tuple[int, dict[str, Any]]:
-        if not code_verifier:
-            return 403, {"error": "缺少 PKCE 校验码"}
+        if not code_verifier or not code_verifier.isascii():
+            return 403, {"error": "缺少或无效的 PKCE 校验码"}
         now = time.time()
-        with self._lock:
+        with self._lock, self._conn:
             self._prune_locked(now)
             row = self._conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
             if row is None or row["expires_at"] <= now:
@@ -516,6 +523,8 @@ class _AuthHTTPServer(ThreadingHTTPServer):
         self.db = db
         self.public_base_url = public_base_url.rstrip("/")
         super().__init__(address, handler_cls)
+        if not self.public_base_url:
+            self.public_base_url = f"http://{address[0]}:{self.server_port}"
 
 
 def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTTPRequestHandler]:
@@ -524,10 +533,34 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             return
 
         def _base_url(self) -> str:
-            if public_base_url:
-                return public_base_url.rstrip("/")
-            host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"  # type: ignore[attr-defined]
-            return f"http://{host}"
+            return (public_base_url or getattr(self.server, "public_base_url", "")
+                    or f"http://127.0.0.1:{self.server.server_port}").rstrip("/")
+
+        def _check_request(self, *, write: bool = False) -> bool:
+            base = self._base_url()
+            hosts = self.headers.get_all("Host", [])
+            origins = self.headers.get_all("Origin", [])
+            browser_write = write and self.path.startswith("/sso/api/")
+            if (len(hosts) != 1 or any(c in hosts[0] for c in "/?#")
+                    or not same_http_origin(f"{urlsplit(base).scheme}://{hosts[0]}", base)):
+                self._send_json(403, {"error": "非法服务地址"})
+                return False
+            if (browser_write and not origins) or (origins and (
+                    len(origins) != 1 or not same_http_origin(origins[0], base)
+                    or origins[0].count("/") != 2 or "?" in origins[0] or "#" in origins[0])):
+                self._send_json(403, {"error": "非法请求来源"})
+                return False
+            if write and (len(self.headers.get_all("Content-Type", [])) != 1
+                          or self.headers.get_content_type() != "application/json"):
+                self._send_json(415, {"error": "请求必须使用 application/json"})
+                return False
+            if write and not db.check_rate_limit(f"write:{self.client_address[0]}", limit=60):
+                self._send_json(429, {"error": "操作过于频繁，请稍后再试"})
+                return False
+            return True
+
+        def _cookie_header(self, header: str) -> str:
+            return header + ("; Secure" if urlsplit(self._base_url()).scheme == "https" else "")
 
         def _send_json(self, code: int, payload: dict[str, Any], *, cookies: list[str] | None = None) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -536,7 +569,7 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             for header in cookies or []:
-                self.send_header("Set-Cookie", header)
+                self.send_header("Set-Cookie", self._cookie_header(header))
             self.end_headers()
             self.wfile.write(raw)
 
@@ -549,7 +582,7 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             for header in cookies or []:
-                self.send_header("Set-Cookie", header)
+                self.send_header("Set-Cookie", self._cookie_header(header))
             self.end_headers()
             self.wfile.write(raw)
 
@@ -591,16 +624,10 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
         def _clear_session_cookie(self) -> str:
             return f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
 
-        def _same_origin_ok(self) -> bool:
-            origin = (self.headers.get("Origin") or "").strip()
-            if not origin:
-                return True
-            parsed = urlsplit(origin)
-            host = (self.headers.get("Host") or "").strip()
-            return bool(parsed.netloc and parsed.netloc == host)
-
         # ── Routes ──────────────────────────────────────────────────────
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_request():
+                return
             parsed = urlsplit(self.path)
             path = parsed.path
             query = parse_qs(parsed.query)
@@ -625,9 +652,7 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                     "csrf": csrf,
                     "error": "登录票据已过期或无效，请回到桌面端重试。" if (ticket is None or ticket["status"] != "pending") else "",
                 }
-                cookies = None
-                if not self._cookie_value("cp_csrf"):
-                    cookies = [f"cp_csrf={csrf}; Path=/; HttpOnly; SameSite=Lax"]
+                cookies = [f"cp_csrf={csrf}; Path=/; HttpOnly; SameSite=Lax"]
                 self._send_html(200, render_authorize_page(context), cookies=cookies)
                 return
 
@@ -649,6 +674,8 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_request(write=True):
+                return
             parsed = urlsplit(self.path)
             path = parsed.path
 
@@ -688,15 +715,13 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                 return
 
             if path.startswith("/sso/api/"):
-                if not self._same_origin_ok():
-                    self._send_json(403, {"error": "非法请求来源"})
-                    return
                 # Verify CSRF token against session cookie or cp_csrf cookie.
                 sent_csrf = (self.headers.get("X-CSRF-Token") or "").strip()
                 sid = self._cookie_value(COOKIE_NAME)
                 sess_account, sess_csrf = db.resolve_browser_session(sid)
                 expected_csrf = sess_csrf or self._cookie_value("cp_csrf")
-                if expected_csrf and (not sent_csrf or not hmac.compare_digest(sent_csrf, expected_csrf)):
+                if (not expected_csrf or not sent_csrf or not expected_csrf.isascii()
+                        or not sent_csrf.isascii() or not hmac.compare_digest(sent_csrf, expected_csrf)):
                     self._send_json(403, {"error": "CSRF 校验失败，请刷新页面重试"})
                     return
 
@@ -719,12 +744,12 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
-                    new_sid, new_csrf = db.create_browser_session(account["uid"])
                     try:
                         approved = db.approve_ticket(ticket_id, account["uid"])
                     except (ValueError, LookupError) as exc:
-                        self._send_json(400, {"error": str(exc)}, cookies=[self._set_session_cookie(new_sid)])
+                        self._send_json(400, {"error": str(exc)})
                         return
+                    new_sid, new_csrf = db.create_browser_session(account["uid"])
                     self._send_json(
                         200,
                         {"approved": True, "account": approved, "csrf": new_csrf},
@@ -743,12 +768,12 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                     if account is None:
                         self._send_json(401, {"error": "用户名或密码不正确"})
                         return
-                    new_sid, new_csrf = db.create_browser_session(account["uid"])
                     try:
                         approved = db.approve_ticket(ticket_id, account["uid"])
                     except (ValueError, LookupError) as exc:
-                        self._send_json(400, {"error": str(exc)}, cookies=[self._set_session_cookie(new_sid)])
+                        self._send_json(400, {"error": str(exc)})
                         return
+                    new_sid, new_csrf = db.create_browser_session(account["uid"])
                     self._send_json(
                         200,
                         {"approved": True, "account": approved, "csrf": new_csrf},
@@ -790,6 +815,8 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             self._send_json(404, {"error": "not found"})
 
         def do_PATCH(self) -> None:  # noqa: N802
+            if not self._check_request(write=True):
+                return
             parsed = urlsplit(self.path)
             if parsed.path == "/api/auth/me":
                 account = db.resolve_access_token(self._bearer_token())
