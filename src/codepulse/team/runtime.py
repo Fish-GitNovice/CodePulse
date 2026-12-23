@@ -106,10 +106,16 @@ class TeamRuntime:
                 for attr in attrs:
                     if hasattr(host_tool, attr) and hasattr(child_tool, attr):
                         setattr(child_tool, attr, getattr(host_tool, attr))
+        from ..tool.skill_tool import SkillTool
         for item in host.registry.definitions():
             name = str(item["name"])
-            if name.startswith("mcp__"):
-                registry.register(host.registry.get(name))
+            if registry.get(name) is not None or name in COLLABORATION_TOOLS:
+                continue
+            tool_obj = host.registry.get(name)
+            # Only forward stateless/scoped dynamic tools (MCP and SkillTool).
+            # Never leak host-bound tools (TaskStop, open_preview, load_skill, install_skill).
+            if tool_obj is not None and (name.startswith("mcp__") or isinstance(tool_obj, SkillTool)):
+                registry.register(tool_obj)
         for cls in (TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool, SendMessageTool):
             registry.register(cls(self.manager))
         child_host = replace(host, registry=registry, cwd=cwd)

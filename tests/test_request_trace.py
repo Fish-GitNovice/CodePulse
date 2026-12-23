@@ -90,3 +90,40 @@ def test_analyzer_exposes_missing_or_unused_visual_channels_and_keeps_turns_sepa
     assert [item['visual_status'] for item in report] == ['unavailable', 'not_attempted', 'attempt_failed', 'tool_completed']
     assert report[0]['active'] is None  # Older traces cannot prove task intent.
     assert report[-1]['visual_channel'] == 'direct' and report[-1]['pending_screenshots'] == 1
+
+
+def test_payload_trace_off_by_default_and_redacts_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.delenv('CODEPULSE_TRACE_PAYLOAD', raising=False)
+    trace = TurnTrace(tmp_path, turn_id='turn-off')
+    request = Request()
+    trace.begin(request, 1)
+    record_transport(request, {'input': 'hello', 'headers': {'Authorization': 'Bearer sk-secret1234567890'}}, 'openai')
+    payload_path = tmp_path / 'payload-trace.jsonl'
+    assert not payload_path.exists()
+
+    monkeypatch.setenv('CODEPULSE_TRACE_PAYLOAD', '1')
+    trace2 = TurnTrace(tmp_path, turn_id='turn-on')
+    req2 = Request()
+    trace2.begin(req2, 1)
+    b64 = 'A' * 200
+    record_transport(
+        req2,
+        {
+            'input': 'check',
+            'headers': {'Authorization': 'Bearer sk-secret1234567890', 'x-api-key': 'raw-key-value'},
+            'image': f'data:image/png;base64,{b64}',
+            'source': {'type': 'base64', 'media_type': 'image/png', 'data': b64},
+        },
+        'anthropic',
+    )
+    assert payload_path.exists()
+    text = payload_path.read_text(encoding='utf-8')
+    assert 'sk-secret1234567890' not in text
+    assert 'raw-key-value' not in text
+    assert b64 not in text
+    row = json.loads(text.splitlines()[0])
+    assert row['protocol'] == 'anthropic'
+    assert row['payload']['headers']['Authorization'] == '<redacted>'
+    assert row['payload']['image']['omitted_data_url'] is True
+    assert row['payload']['image']['base64_chars'] == len(b64)
+    assert row['payload']['source']['data'].startswith('<omitted base64:')

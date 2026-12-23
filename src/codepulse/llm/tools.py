@@ -194,7 +194,7 @@ def build_tool_definitions(definitions: list[dict[str, Any]], protocol: str, *, 
                 if index:
                     entry = _TOOL_DEFS_CACHE.pop(index)
                     _TOOL_DEFS_CACHE.insert(0, entry)
-                return [dict(item) for item in c_result]
+                return deepcopy(list(c_result))
     result = []
     for definition in definitions:
         parameters = deepcopy(definition["input_schema"])
@@ -207,7 +207,9 @@ def build_tool_definitions(definitions: list[dict[str, Any]], protocol: str, *, 
                     parameters = strict_schema(parameters)
                 except ValueError:
                     use_strict = False
-            function = {"name": definition["name"], "description": definition["description"], "parameters": parameters, "strict": use_strict}
+            function: dict[str, Any] = {"name": definition["name"], "description": definition["description"], "parameters": parameters}
+            if use_strict or protocol == "openai":
+                function["strict"] = use_strict
             if protocol == "openai":
                 result.append({"type": "function", **function})
             elif protocol == "openai-compat":
@@ -216,9 +218,9 @@ def build_tool_definitions(definitions: list[dict[str, Any]], protocol: str, *, 
                 raise ValueError(f"未知工具协议：{protocol}")
     if len(definitions) <= 256:
         with _TOOL_DEFS_LOCK:
-            _TOOL_DEFS_CACHE.insert(0, (protocol, strict, [dict(d) for d in definitions], tuple(result)))
+            _TOOL_DEFS_CACHE.insert(0, (protocol, strict, deepcopy(definitions), tuple(deepcopy(result))))
             del _TOOL_DEFS_CACHE[_TOOL_DEFS_CACHE_MAX:]
-    return [dict(item) for item in result]
+    return deepcopy(result)
 
 
 def complete_tool_call(tool_id: str, name: str, raw: str) -> ToolCallComplete:
@@ -228,5 +230,5 @@ def complete_tool_call(tool_id: str, name: str, raw: str) -> ToolCallComplete:
         if not isinstance(args, dict):
             raise ValueError("工具参数必须是 JSON 对象")
         return ToolCallComplete(tool_id, name, args, raw_arguments=raw)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         return ToolCallComplete(tool_id, name, {}, raw_arguments=raw, error=f"JSON 参数解析失败：{exc}")

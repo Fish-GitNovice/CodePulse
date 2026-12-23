@@ -218,12 +218,13 @@ def build_repo_map(
         if not blocks and used_chars + len(block) > budget_chars:
             # Always include at least the top-ranked file, trimmed if needed.
             avail = max(120, budget_chars - used_chars)
-            block = block[:avail].rstrip()
+            marker = f"\n  ... [truncated; use read(path={rel!r}, outline=true)]"
+            keep = max(40, avail - len(marker))
+            block = block[:keep].rstrip() + marker
             blocks.append(block)
             used_chars += len(block) + 2
             shown_files += 1
-            if len(ranked) > 1:
-                clipped = True
+            clipped = True
             break
         blocks.append(block)
         used_chars += len(block) + 2

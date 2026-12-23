@@ -328,7 +328,8 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
                         yield candidate
                 return
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass  # Plain directories and machines without Git retain bounded walking.
+        if budget is not None:
+            budget.reasons.add('git 文件枚举不可用，已回退目录遍历（未应用 .gitignore）')
     yield from _walk_files(root, sandbox, budget)
 
 
@@ -416,7 +417,7 @@ class Glob(BaseTool):
         budget = ScanBudget()
         directory = root.is_dir()
         if not directory and not root.is_file():
-            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
+            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。', True, 'file_not_found')
         match_all = pattern in ("", "**/*")
 
         def matched_files() -> Iterator[tuple[Path, str]]:
@@ -439,7 +440,7 @@ class Glob(BaseTool):
         budget = ScanBudget()
         directory = root.is_dir()
         if not directory and not root.is_file():
-            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
+            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。', True, 'file_not_found')
         for count, file in enumerate(iter_files(root, budget=budget), 1):
             relative = file.relative_to(root).as_posix() if directory else file.name
             if matches(relative, pattern):
@@ -756,7 +757,7 @@ class Grep(BaseTool):
         root = self.path(args.get("path", "."))
         budget = ScanBudget()
         if not root.exists():
-            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
+            return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。', True, 'file_not_found')
         glob_pattern = args.get("glob")
         match_all = glob_pattern in (None, "", "**/*")
         root_is_dir = root.is_dir()
@@ -876,13 +877,15 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                         if candidate != root:
                             continue
                         if sandbox.contains(candidate) and candidate.is_file():
-                            if secret_file_name(str(candidate.resolve(strict=False))) is None:
-                                yield raw_path, candidate.name
+                            resolved_str = str(candidate.resolve(strict=False))
+                            if secret_file_name(resolved_str) is None:
+                                yield resolved_str, candidate.name
                         continue
                     rel_os = _clean_relative_str(root_str, root_prefix, raw_path, require_file=True)
                     if rel_os is not None:
-                        if secret_file_name(os.path.join(resolved_root_str, rel_os)) is None:
-                            yield raw_path, (rel_os.replace("\\", "/") if "\\" in rel_os else rel_os)
+                        resolved_str = os.path.join(resolved_root_str, rel_os)
+                        if secret_file_name(resolved_str) is None:
+                            yield resolved_str, (rel_os.replace("\\", "/") if "\\" in rel_os else rel_os)
                         continue
                     candidate = Path(raw_path)
                     if sandbox.contains(candidate) and candidate.is_file():
@@ -890,8 +893,9 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                             resolved = candidate.resolve(strict=False)
                         except (OSError, RuntimeError):
                             continue
-                        if secret_file_name(str(resolved)) is None:
-                            yield raw_path, None
+                        resolved_str = str(resolved)
+                        if secret_file_name(resolved_str) is None:
+                            yield resolved_str, None
 
             candidates_str = _iter_passed_files()
         utf8_decoder_factory = codecs.getincrementaldecoder("utf-8-sig")
@@ -911,11 +915,21 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             else:
                 if rel_posix is None:
                     file_path = Path(file_str)
-                    rel_posix = file_path.relative_to(root).as_posix() if root_is_dir else file_path.name
+                    rel_posix = (file_path.relative_to(sandbox.root if files is not None else root).as_posix()
+                                 if root_is_dir else file_path.name)
                 matched_glob = matches(rel_posix, str(glob_pattern))
             if matched_glob:
                 try:
-                    with open(file_str, "rb") as handle:
+                    if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
+                        fd = os.open(file_str, os.O_RDONLY | os.O_NOFOLLOW)
+                        try:
+                            handle_ctx = os.fdopen(fd, "rb")
+                        except Exception:
+                            os.close(fd)
+                            raise
+                    else:
+                        handle_ctx = open(file_str, "rb")
+                    with handle_ctx as handle:
                         data = handle.read(MAX_CONTENT + 1)
                     if b"\x00" not in data:
                         content_clipped = len(data) > MAX_CONTENT

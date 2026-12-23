@@ -33,13 +33,12 @@ from .base import (
     Result,
     archive_redacted_text,
     schema,
-    truncate,
 )
 from .ctx import cwd_from_ctx
 from ..process_runtime import run_process
 from ..process_guard import ProcessProtectionError, check_process_command
 from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_options
-from ..git_safety import inspection_environment
+from ..git_safety import _filter_overrides, _non_interactive_environment, git_executable, inspection_environment
 from ..child_env import filtered_environment
 from ..permission.commands import command_kind
 from ..permission.os_sandbox import wrap_posix_command
@@ -62,6 +61,51 @@ def _archive_output(stdout: str, stderr: str, exit_code: int, shell: str, comple
         "stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell,
         "output_complete": complete, "output_truncated": not complete,
     }, ensure_ascii=False))
+
+
+def _git_inspection_dirs(command: str, work_dir: str) -> list[str]:
+    from ..permission.commands import _strict_tokens, command_parts
+
+    base = Path(work_dir)
+    dirs: list[str] = []
+    seen: set[str] = set()
+    parts = command_parts(command)
+    for part in parts or [command]:
+        words = _strict_tokens(part)
+        if not words or words[0].lower() != "git":
+            continue
+        if len(words) > 2 and words[1] == "-C" and not words[2].startswith("-"):
+            target = Path(words[2]).expanduser()
+            resolved = str((target if target.is_absolute() else base / target).resolve(strict=False))
+        else:
+            resolved = str(base.resolve(strict=False))
+        key = os.path.normcase(resolved)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(resolved)
+    return dirs or [work_dir]
+
+
+def _inspection_environment_for_dirs(base: dict[str, str], dirs: list[str]) -> dict[str, str]:
+    if len(dirs) == 1:
+        return inspection_environment(base, work_dir=dirs[0])
+    git_exe = git_executable(base.get("PATH"))
+    probe_env = _non_interactive_environment(base)
+    env = inspection_environment(base)
+    count = int(env["GIT_CONFIG_COUNT"])
+    existing = {
+        (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+        for i in range(count)
+    }
+    for directory in dirs:
+        for key, value in _filter_overrides(directory, probe_env, git_exe):
+            if (key, value) not in existing:
+                existing.add((key, value))
+                env[f"GIT_CONFIG_KEY_{count}"] = key
+                env[f"GIT_CONFIG_VALUE_{count}"] = value
+                count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return env
 
 
 def _env_timeout() -> float | None:
@@ -106,6 +150,18 @@ def _shell_output(raw: bytes, shell: str, *, truncated: bool = False) -> str:
         if node.tag.rsplit('}', 1)[-1] == 'S' and node.attrib.get('S', '').lower() != 'progress':
             lines.append(re.sub(r'_x([0-9A-Fa-f]{4})_', lambda match: chr(int(match[1], 16)), node.text or ''))
     return prefix + ''.join(lines) if lines else text
+
+
+def _bound_stream(text: str, limit: int, already_truncated: bool = False) -> str:
+    """Keep head + tail so trailing test/build errors survive truncation."""
+    if len(text) <= limit:
+        return text + ("\n[truncated]" if already_truncated else "")
+    marker = f"\n[…中间已省略（原 {len(text):,} 字符，共保留首尾）…]\n"
+    usable = max(64, limit - len(marker))
+    head = usable // 5
+    tail = usable - head
+    clipped = text[:head].rstrip() + marker + text[-tail:].lstrip()
+    return clipped + ("\n[truncated]" if already_truncated and "[truncated]" not in clipped else "")
 
 
 class Bash(BaseTool):
@@ -209,7 +265,7 @@ class Bash(BaseTool):
                 json.dumps(
                     {
                         "error": "Windows 默认 cmd 不支持多行命令（换行后内容会被截断丢弃）；"
-                                 "请改用单行命令（可用 && / ;），或指定 shell=\"powershell\" 后再执行；"
+                                 "请改用单行命令（可用 && 连接依赖步骤），或指定 shell=\"powershell\" 后再执行；"
                                  "若需执行多行 Python 代码，也可先 write 临时脚本再用 python 执行。",
                         "shell": shell,
                         "cwd": work_dir,
@@ -233,8 +289,11 @@ class Bash(BaseTool):
         is_read_only = not args.get('env') and command_kind(args['command'], eval_sandbox) == 'read_only'
         if is_read_only:
             try:
-                child_env = (await asyncio.to_thread(inspection_environment, child_env, work_dir=work_dir)
-                             if "git" in args["command"].casefold() else inspection_environment(child_env))
+                if "git" in args["command"].casefold():
+                    git_dirs = _git_inspection_dirs(args["command"], work_dir)
+                    child_env = await asyncio.to_thread(_inspection_environment_for_dirs, child_env, git_dirs)
+                else:
+                    child_env = await asyncio.to_thread(inspection_environment, child_env)
             except OSError as exc:
                 return Result(str(exc), True, "git_filter_error")
         # Pipes on Chinese Windows otherwise make Python use GBK. A diagnostic
@@ -311,8 +370,8 @@ class Bash(BaseTool):
 
         out_text, out_hits = await prepare(captured.stdout, captured.stdout_truncated)
         err_text, err_hits = await prepare(captured.stderr, captured.stderr_truncated)
-        stdout = truncate(out_text + ("\n[truncated]" if captured.stdout_truncated else ""), OUTPUT_LIMIT // 2)
-        stderr = truncate(err_text + ("\n[truncated]" if captured.stderr_truncated else ""), OUTPUT_LIMIT // 2)
+        stdout = _bound_stream(out_text, OUTPUT_LIMIT // 2, captured.stdout_truncated)
+        stderr = _bound_stream(err_text, OUTPUT_LIMIT // 2, captured.stderr_truncated)
         metadata: dict[str, Any] = {'output_complete': captured.output_complete,
                     'output_truncated': captured.stdout_truncated or captured.stderr_truncated
                     or len(out_text) > OUTPUT_LIMIT // 2 or len(err_text) > OUTPUT_LIMIT // 2}
@@ -328,8 +387,10 @@ class Bash(BaseTool):
             path = await asyncio.to_thread(_archive_output, out_text, err_text, exit_code, shell, complete)
             if path and complete:
                 archive = metadata["archive_path"] = path
+                metadata["how_to_read"] = "完整输出已归档；如需查看被省略部分，请用 read(path=archive_path, offset=..., limit=...) 分段读取。"
             elif path:
                 metadata["partial_archive_path"] = path
+                metadata["how_to_read"] = "部分输出已归档（命令输出未完整捕获）；如需查看可用 read(path=partial_archive_path, offset=..., limit=...)。"
             metadata["archive_complete"] = bool(archive)
         if violated_files:
             names = '、'.join(violated_files)

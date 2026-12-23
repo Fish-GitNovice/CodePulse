@@ -658,6 +658,9 @@ def _build_daemon_service(
     permission_prompt: Callable[[Any], Awaitable[str]] | None = None,
     max_turns: int | None = None,
     allowed_tools: list[str] | None = None,
+    session_id: str | None = None,
+    conversation: Conversation | None = None,
+    synced: bool = False,
 ) -> tuple[CoreSessionService, Callable[[], Any]]:
     from typing import cast
 
@@ -721,8 +724,15 @@ def _build_daemon_service(
             summary_provider=summary_provider,
         ))
     controller = SessionController(cwd)
-    conv = Conversation()
-    controller.bind(cwd, conv, active_skills=active_skills, hook_engine=hook_engine)
+    conv = conversation if conversation is not None else Conversation()
+    controller.bind(
+        cwd,
+        conv,
+        session_id=session_id,
+        active_skills=active_skills,
+        hook_engine=hook_engine,
+        synced=synced,
+    )
 
     async def _deny_prompt(_request: Any) -> str:
         return "deny"
@@ -750,6 +760,11 @@ def _build_daemon_service(
     service = CoreSessionService(agent, conv)
 
     async def _cleanup() -> None:
+        if controller.writer is not None or controller.persistence_error is not None:
+            try:
+                await asyncio.to_thread(controller.save, model=selected.model, provider=selected.name)
+            except Exception:
+                pass
         await asyncio.gather(
             close_provider(summary_provider),
             close_provider(provider),

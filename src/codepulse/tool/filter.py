@@ -35,6 +35,8 @@ ASYNC_AGENT_ALLOWED_TOOLS: list[str] = [
     "read", "read_image", "review_ui", "write", "edit", "generate_image", "generate_video",
     "find", "search",
     "web_search", "web_fetch", "get_weather",
+    "git_status", "git_diff", "git_log",
+    "validate_file", "read_document_image",
     "run",
     "load_skill",
 ]

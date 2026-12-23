@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .sandbox import PathSandbox
 
-_READ_ONLY = re.compile(r"^(?:pwd|Get-Location|git\s+status(?:\s+(?:--short|--branch|--porcelain(?:=v[12])?|-sb|-s|-b))*|git\s+log(?:\s+(?:--oneline|--stat|--no-decorate|--decorate|--all|-[0-9]+))*|git\s+diff(?:\s+(?:--stat|--name-only|--name-status|--cached|--staged|--check|--no-ext-diff|--no-textconv))*|git\s+branch(?:\s+(?:--list|--all|-a|-r))*|git\s+ls-files(?:\s+(?:--cached|--others|--exclude-standard|--modified|--deleted))*|git\s+rev-parse\s+(?:--show-toplevel|--is-inside-work-tree|--git-dir)|ls(?:\s+-(?:l|a|h|la|al|lah))*|dir(?:\s+/(?:b|a|s))*|(?:python[3]?|node|npm|pnpm|yarn|git|uv|java|javac)\s+--version)$", re.I)
+_READ_ONLY = re.compile(r"^(?:pwd|Get-Location|git\s+status(?:\s+(?:--short|--branch|--porcelain(?:=v[12])?|-sb|-s|-b))*|git\s+log(?:\s+(?:--oneline|--stat|--no-decorate|--decorate|--all|-[0-9]+))*|git\s+diff(?:\s+(?:--stat|--name-only|--name-status|--cached|--staged|--check|--no-ext-diff|--no-textconv))*|git\s+show(?:\s+(?:--stat|--name-only|--name-status|--oneline|-s|--no-ext-diff|--no-textconv))*|git\s+branch(?:\s+(?:--list|--all|-a|-r))*|git\s+ls-files(?:\s+(?:--cached|--others|--exclude-standard|--modified|--deleted))*|git\s+rev-parse\s+(?:--show-toplevel|--is-inside-work-tree|--git-dir)|ls(?:\s+-(?:l|a|h|la|al|lah))*|dir(?:\s+/(?:b|a|s))*|(?:python[3]?|node|npm|pnpm|yarn|git|uv|java|javac)\s+--version)$", re.I)
 _TASK_NAMES = {"build", "test", "lint", "typecheck", "type-check", "check"}
 
 
@@ -69,7 +69,7 @@ def _read_only(command: str, sandbox: PathSandbox) -> bool:
     plain = " ".join(words)
     if not _READ_ONLY.fullmatch(plain):
         return False
-    if len(words) > 1 and words[:2] == ["git", "diff"]:
+    if len(words) > 1 and words[:2] in (["git", "diff"], ["git", "show"]):
         return {"--no-ext-diff", "--no-textconv"} <= set(words[2:])
     # Do not permit quoted operators to become code after token normalization.
     return True
@@ -98,14 +98,23 @@ def _project_task(command: str, sandbox: PathSandbox) -> bool:
         words = words[2:]
         name = "pytest"
     if name == "pytest":
+        expect_expr = False
         for word in words:
-            if word in {"-q", "-v", "-vv", "-x", "-s", "--disable-warnings", "--collect-only"}:
+            if expect_expr:
+                if not re.fullmatch(r"[A-Za-z0-9_.\-:,\[\]]+", word):
+                    return False
+                expect_expr = False
+                continue
+            if word in {"-q", "-v", "-vv", "-x", "-s", "--disable-warnings", "--collect-only", "--co", "--lf", "--last-failed", "--ff", "--failed-first", "--no-header"}:
+                continue
+            if word in {"-k", "-m"}:
+                expect_expr = True
                 continue
             if re.fullmatch(r"--(?:maxfail=[1-9][0-9]*|tb=(?:short|long|line|native|no))", word):
                 continue
             if word.startswith("-") or not sandbox.contains(word.split("::", 1)[0]):
                 return False
-        return True
+        return not expect_expr
     if name in {"npm", "pnpm", "yarn"}:
         if words[:1] == ["run"]:
             words = words[1:]
@@ -113,8 +122,23 @@ def _project_task(command: str, sandbox: PathSandbox) -> bool:
             return False
         return all(word in {"--", "--run", "--runInBand", "--watch=false", "--no-watch"} for word in words[1:])
     if name == "ruff":
-        return bool(words) and words[0] == "check" and all(
-            not word.startswith("-") and sandbox.contains(word) for word in words[1:])
+        if not words or words[0] != "check":
+            return False
+        expect_rule = False
+        for word in words[1:]:
+            if expect_rule:
+                if not re.fullmatch(r"[A-Za-z0-9_,]+", word):
+                    return False
+                expect_rule = False
+                continue
+            if word in {"--select", "--ignore"}:
+                expect_rule = True
+                continue
+            if word == "--no-fix" or re.fullmatch(r"--(?:select|ignore)=[A-Za-z0-9_,]+", word) or re.fullmatch(r"--output-format=(?:concise|full|json|github|grouped|text)", word):
+                continue
+            if word.startswith("-") or not sandbox.contains(word):
+                return False
+        return not expect_rule
     return False
 
 

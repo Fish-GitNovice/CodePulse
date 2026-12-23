@@ -128,6 +128,7 @@ class _AgentToolsMixin:
         execution_id: str
         _uncertain_calls: set[str]
         _browser_was_closed: bool
+        pending_clarification: Any
         _recovered_results: dict[str, dict[str, Any]]
         _execute_accepts_validate: tuple[Any, bool] | None
         _nonzero_exit_runs: set[str]
@@ -698,12 +699,23 @@ class _AgentToolsMixin:
                     on_complete(call, result)
 
         if len(calls) > 1 and any(call.tool_name == 'ask_user' for call in calls):
-            for call in calls:
-                yield call, None
-                result = Result('追问必须单独提交；本批所有操作均未执行。', True, 'clarification_isolation')
-                complete(call, result)
-                yield call, result
-            return
+            from ..harness_profile import is_legacy
+            _pseudo_readonly = {'load_skill', 'update_plan', 'review_ui'}
+            has_mutating = any(
+                call.tool_name != 'ask_user' and (
+                    call.tool_name in _pseudo_readonly
+                    or call.tool_name.startswith('mcp__')
+                    or not self.registry.is_read_only(call.tool_name)
+                )
+                for call in calls
+            )
+            if is_legacy() or has_mutating:
+                for call in calls:
+                    yield call, None
+                    result = Result('追问必须单独提交；本批所有操作均未执行。', True, 'clarification_isolation')
+                    complete(call, result)
+                    yield call, result
+                return
         # 并发批次里的审批必须串行：一次 gather 里可能有多个调用同时要确认，
         # 不串行就会同时弹好几个框，用户的答复落到哪一个上全看谁先到。
         approval_lock = asyncio.Lock()
@@ -857,3 +869,10 @@ class _AgentToolsMixin:
                           grace_ms=round(pkg_symbol('STEERING_INTERRUPT_GRACE', STEERING_INTERRUPT_GRACE) * 1000, 3))
                 return
             index = end
+            if self.pending_clarification is not None and index < len(calls):
+                for skipped in calls[index:]:
+                    yield skipped, None
+                    result = Result('已进入等待用户答复状态，后续调用未执行。', True, 'clarification_isolation')
+                    complete(skipped, result)
+                    yield skipped, result
+                return

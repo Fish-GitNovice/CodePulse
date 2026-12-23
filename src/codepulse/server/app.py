@@ -27,11 +27,13 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Route
 
 from .. import bounded_yaml, config as cp_config, sessions, userdirs
+from ..child_env import runtime_environment
+from ..git_safety import git_executable, inspection_environment
 from ..agent.headless_runtime import CoreSessionService, _build_daemon_service, event_to_dict
 from ..agent.types import PlanMode
 from ..config import load_effective
 from ..llm import ImageBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
-from ..mutations import atomic_write, file_lock, win_long_path
+from ..mutations import atomic_write, atomic_write_bytes, file_lock, win_long_path
 from ..permission.rule import secret_file_name
 from ..tool.search import IGNORED_DIRS
 from ..tool.static_preview import (
@@ -251,9 +253,11 @@ def _sse_frame(event_name: str, payload: dict[str, Any]) -> bytes:
 
 
 def _run_git(project: Path, args: list[str], *, timeout: float = 5.0) -> tuple[int, str, str]:
-    git_exe = shutil.which("git")
-    if not git_exe:
-        return 127, "", "git 未安装"
+    try:
+        git_exe = git_executable()
+        env = inspection_environment(work_dir=project, git=git_exe)
+    except (FileNotFoundError, OSError) as exc:
+        return 127, "", str(exc)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
@@ -263,6 +267,7 @@ def _run_git(project: Path, args: list[str], *, timeout: float = 5.0) -> tuple[i
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            env=env,
             creationflags=creationflags,
         )
         return proc.returncode, proc.stdout, proc.stderr
@@ -336,6 +341,7 @@ class _ActiveTurn:
     task: asyncio.Task[None] | None = None
     queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = field(default_factory=asyncio.Queue)
     cancelled: bool = False
+    cleaning_up: bool = False
 
 
 class ServerState:
@@ -735,6 +741,18 @@ def create_app(state: ServerState) -> Starlette:
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 return "deny"
 
+        existing_conv = None
+        synced = False
+        try:
+            _meta, existing_conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
+            synced = True
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            if state._active_turns.get(session_id) is placeholder:
+                state._active_turns.pop(session_id, None)
+            return JSONResponse({"error": f"加载会话失败: {exc}"}, status_code=500)
+
         try:
             service, cleanup = await asyncio.to_thread(
                 state.service_builder,
@@ -742,24 +760,22 @@ def create_app(state: ServerState) -> Starlette:
                 model=model,
                 permission_mode=perm_mode,
                 permission_prompt=_permission_prompt,
+                session_id=session_id,
+                conversation=existing_conv,
+                synced=synced,
             )
         except Exception as exc:
             if state._active_turns.get(session_id) is placeholder:
                 state._active_turns.pop(session_id, None)
             return JSONResponse({"error": f"初始化 Agent 失败: {exc}"}, status_code=500)
 
-        try:
-            _meta, existing_conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
-            if existing_conv.history:
-                service.conversation.history = list(existing_conv.history)
-        except Exception:
-            pass
-
         if placeholder.cancelled:
             if state._active_turns.get(session_id) is placeholder:
                 state._active_turns.pop(session_id, None)
             try:
-                cleanup()
+                res = cleanup()
+                if asyncio.iscoroutine(res):
+                    await res
             except Exception:
                 pass
             return JSONResponse({"error": "回合已取消"}, status_code=409)
@@ -773,12 +789,15 @@ def create_app(state: ServerState) -> Starlette:
         async def _run_turn() -> None:
             writer = None
             try:
+                if turn.cancelled:
+                    queue.put_nowait(("done", {"session_id": session_id, "cancelled": True}))
+                    return
                 queue.put_nowait(("ready", {"session_id": session_id, "project": str(project)}))
                 async for event in service.run_turn(plan_mode):
                     data = event_to_dict(event)
                     if data:
                         queue.put_nowait(("agent", data))
-                if not turn.cancelled:
+                if not turn.cancelled and service.conversation.on_append is None:
                     try:
                         writer = sessions.Writer(project, session_id, model=model)
                         writer.replace_all(service.conversation.messages())
@@ -790,8 +809,10 @@ def create_app(state: ServerState) -> Starlette:
             except Exception as exc:
                 queue.put_nowait(("error", {"type": type(exc).__name__, "message": str(exc)}))
             finally:
+                turn.cleaning_up = True
                 state.cancel_permissions_for(session_id)
-                state._active_turns.pop(session_id, None)
+                if state._active_turns.get(session_id) is turn:
+                    state._active_turns.pop(session_id, None)
                 if writer is not None:
                     try:
                         writer.close()
@@ -800,10 +821,11 @@ def create_app(state: ServerState) -> Starlette:
                 try:
                     res = cleanup()
                     if asyncio.iscoroutine(res):
-                        await res
+                        await asyncio.shield(res)
                 except Exception:
                     _LOG.debug("清理 Agent 服务失败", exc_info=True)
-                queue.put_nowait(None)
+                finally:
+                    queue.put_nowait(None)
 
         turn.task = asyncio.create_task(_run_turn())
 
@@ -817,7 +839,9 @@ def create_app(state: ServerState) -> Starlette:
                     yield _sse_frame(ev_name, payload)
             except asyncio.CancelledError:
                 turn.cancelled = True
-                service.cancel()
+                did = service.cancel()
+                if not did and not turn.cleaning_up and turn.task is not None and not turn.task.done():
+                    turn.task.cancel()
                 state.cancel_permissions_for(session_id)
                 raise
 
@@ -844,6 +868,9 @@ def create_app(state: ServerState) -> Starlette:
         if turn.service is None:
             return JSONResponse({"ok": True, "cancelled": True})
         did = turn.service.cancel()
+        if not did and not turn.cleaning_up and turn.task is not None and not turn.task.done():
+            turn.task.cancel()
+            did = True
         return JSONResponse({"ok": True, "cancelled": bool(did)})
 
     async def steer_turn(request: Request) -> Response:
@@ -907,11 +934,15 @@ def create_app(state: ServerState) -> Starlette:
                     truncated = True
                     break
                 try:
-                    rel = child.resolve().relative_to(project.resolve()).as_posix()
+                    resolved = child.resolve()
+                    rel_path = resolved.relative_to(project.resolve())
                 except ValueError:
                     continue
+                if any(part.startswith(".") for part in rel_path.parts) or secret_file_name(str(resolved)):
+                    continue
+                rel = rel_path.as_posix()
                 try:
-                    size = child.stat().st_size if child.is_file() else 0
+                    size = resolved.stat().st_size if resolved.is_file() else 0
                 except OSError:
                     size = 0
                 entries.append({
@@ -996,16 +1027,9 @@ def create_app(state: ServerState) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=400)
         if target.is_dir():
             return JSONResponse({"error": "目标路径是目录"}, status_code=400)
-        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            win_long_path(tmp).write_bytes(encoded)
-            os.replace(win_long_path(tmp), win_long_path(target))
+            atomic_write_bytes(target, encoded)
         except OSError as exc:
-            try:
-                win_long_path(tmp).unlink(missing_ok=True)
-            except OSError:
-                pass
             return JSONResponse({"error": f"保存文件失败: {exc}"}, status_code=500)
         return JSONResponse({
             "ok": True,
@@ -1076,10 +1100,10 @@ def create_app(state: ServerState) -> Starlette:
             ]
             if not pathspecs:
                 return JSONResponse({"path": rel, "diff": "", "truncated": False, "error": ""})
-        args = ["-c", "core.quotepath=false", "diff", "HEAD", "--", *pathspecs]
+        args = ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", *pathspecs]
         rc, out, err = await asyncio.to_thread(_run_git, project, args)
         if rc != 0:
-            args_fallback = ["-c", "core.quotepath=false", "diff", "--", *pathspecs]
+            args_fallback = ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--", *pathspecs]
             rc, out, err = await asyncio.to_thread(_run_git, project, args_fallback)
         return JSONResponse({"path": rel, "diff": out[:MAX_FILE_READ_BYTES], "truncated": len(out) > MAX_FILE_READ_BYTES, "error": err.strip() if rc != 0 else ""})
 
@@ -1345,6 +1369,7 @@ def create_app(state: ServerState) -> Starlette:
                 [exe, f"--app={launch_url}"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=runtime_environment(),
             )
         except OSError as exc:
             return JSONResponse({"error": f"启动独立窗口失败: {exc}"}, status_code=500)

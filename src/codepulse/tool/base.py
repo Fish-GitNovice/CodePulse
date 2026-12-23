@@ -182,9 +182,16 @@ def _limit_large_result(result: Result) -> None:
         result.archive_path = archive_redacted_text(text)
     if structured:
         # A clipped fragment is a string, never a partially valid tool response.
-        preview = {"truncated": True, "original_size": result.raw_size, "preview": text[:8192]}
+        preview_chars = min(len(text), 32768)
+        preview = {
+            "truncated": True,
+            "original_size": result.raw_size,
+            "preview_chars": preview_chars,
+            "preview": text[:preview_chars],
+        }
         if result.archive_path:
             preview["archive_path"] = result.archive_path
+            preview["how_to_read"] = "完整内容已归档；请用 read(path=archive_path, offset=..., limit=...) 分段读取。"
         result.content = json.dumps(preview, ensure_ascii=False)
     else:
         suffix = "\n[truncated]"
@@ -248,9 +255,11 @@ class BaseTool:
                 if name not in properties:
                     raise ValueError(f"未知参数：{name}")
                 _validate_value(name, value, properties[name])
-            for name in ("path", "command", "pattern"):
+            for name in ("path", "command"):
                 if name in args and isinstance(args[name], str) and not args[name].strip():
                     raise ValueError(f"{name} 不能为空")
+            if "pattern" in args and isinstance(args["pattern"], str) and args["pattern"] == "":
+                raise ValueError("pattern 不能为空")
             return await limit_result(await self._execute(args))
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             return Result(str(exc), True, "invalid_arguments")

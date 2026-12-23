@@ -198,7 +198,7 @@ def test_builtin_definitions_are_shipped_with_the_package():
     # 内置 Explore 用 inherit 而不是写死 haiku：本仓库的 model 是用户配置的模型名
     # （可能是 gpt-5.5 之类），写死一个 Anthropic 档位会让别的端点直接报错。
     assert definitions["Explore"].model == "inherit"
-    assert definitions["Explore"].disallowed_tools == ["write", "edit"]
+    assert definitions["Explore"].disallowed_tools == ["write", "edit", "Agent"]
     assert definitions["Explore"].permission_mode == "plan"
     assert definitions["Plan"].permission_mode == "plan" and definitions["Plan"].max_turns == 15
     assert definitions["general-purpose"].disallowed_tools == []

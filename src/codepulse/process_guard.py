@@ -95,12 +95,17 @@ _ENC_FLAG = r'-(?:en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?
 def check_process_command(command: str) -> None:
     if len(command) > 100_000 and any(marker in command for marker in ("|", "$(", "`")):
         raise ProcessProtectionError("嵌套命令超过安全检查上限")
-    if not re.search(rf'taskkill|stop-process|spps|kill|tskill|{_ENC_FLAG}', command, re.I):
-        return
-    from .permission.blacklist import _mask_text_sink_variants
+    from .permission.blacklist import _mask_text_sink_variants, _normalize_obfuscation
 
+    normalized_cmd = _normalize_obfuscation(command)
+    if (not re.search(rf'taskkill|stop-process|spps|kill|tskill|{_ENC_FLAG}', command, re.I)
+            and not re.search(rf'taskkill|stop-process|spps|kill|tskill|{_ENC_FLAG}',
+                              normalized_cmd.replace('"', "").replace("'", ""), re.I)):
+        return
     for masked in _mask_text_sink_variants(command):
-        _check_process_command_source(masked)
+        norm = _normalize_obfuscation(masked)
+        for candidate in dict.fromkeys((masked, norm, norm.replace('"', "").replace("'", ""))):
+            _check_process_command_source(candidate)
 
 
 def _piped_sink_payloads(source: str) -> list[str]:
@@ -121,7 +126,7 @@ def _piped_sink_payloads(source: str) -> list[str]:
 
 
 def _check_process_command_source(command: str) -> None:
-    from .permission.blacklist import _find_balanced_substitutions
+    from .permission.blacklist import _find_balanced_substitutions, _normalize_obfuscation
 
     # Inspect nested PowerShell encoded commands and command substitutions too
     # (the normal run wrapper is checked before encoding). Bound nesting/size.
@@ -141,7 +146,7 @@ def _check_process_command_source(command: str) -> None:
                     raise ProcessProtectionError("嵌套命令超过安全检查上限")
                 if inner not in sources and inner not in extra:
                     extra.append(inner)
-            for match in re.finditer(rf'{_ENC_FLAG}\s+["\']?([A-Za-z0-9+/=]+)', source, re.I):
+            for match in re.finditer(rf'''{_ENC_FLAG}\s+["']?([A-Za-z0-9+/=]+)(?=$|[\s"'&|;\r\n)}}])''', source, re.I):
                 try:
                     if len(match[1]) > 266_668:
                         raise ProcessProtectionError("编码命令超过安全检查上限")
@@ -152,8 +157,10 @@ def _check_process_command_source(command: str) -> None:
                     raise ProcessProtectionError("无法校验编码命令") from exc
                 if len(decoded) > 100_000:
                     raise ProcessProtectionError("嵌套命令超过安全检查上限")
-                if decoded not in sources and decoded not in extra:
-                    extra.append(decoded)
+                norm_decoded = _normalize_obfuscation(decoded)
+                for item in dict.fromkeys((decoded, norm_decoded, norm_decoded.replace('"', "").replace("'", ""))):
+                    if item not in sources and item not in extra:
+                        extra.append(item)
         if not extra:
             break
         sources.extend(extra)

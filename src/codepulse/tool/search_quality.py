@@ -12,9 +12,14 @@ GENERIC = frozenset({'搜索', '查询', '查找', '资料', '介绍', '相关',
                      '主播', '网络主播', '网络', '人物', '是谁', '知道', '了解', '信息', 'the', 'a',
                      'about', 'search', 'official', 'information', 'who', 'is', 'what'})
 
-# 中文常把修饰词和名称连写（“少羽主播是谁”）。这些词留在关键词里会让
-# 结果必须字面包含整句，等于把相关页面全部过滤掉。
-PARTICLES = ('请问', '帮我', '查一下', '搜索一下', '一下', '的', '了', '吗', '呢', '啊', '吧')
+# 中文常把修饰词和名称连写（“少羽主播是谁”）。仅剥离句首礼貌词、句尾语气词与
+# 明确位于边界的通用检索词，避免误删词中字符（如“神经网络”“信息技术”“贴吧”）。
+_LEADING_PARTICLES = ('请问', '帮我', '搜索一下', '查一下')
+_TRAILING_PARTICLES = ('一下', '是谁', '的', '了', '吗', '呢', '啊', '吧')
+_BOUNDARY_GENERIC = tuple(sorted((
+    '搜索', '查询', '查找', '资料', '介绍', '相关', '最新',
+    '官网', '官方', '网络主播', '主播', '人物', '是谁', '知道', '了解',
+), key=len, reverse=True))
 
 _LATIN = re.compile(r'[a-z0-9][a-z0-9_+.-]*')
 _WORD = re.compile(r'[a-z0-9][a-z0-9_+.-]*|[\u3400-\u9fff]+')
@@ -32,7 +37,6 @@ _DATE = re.compile(
 def is_date_focus(value: str) -> bool:
     """Quoted dates constrain a search; they are not entity names."""
     return bool(_DATE.fullmatch(normalize(value).strip()))
-_CJK_GENERIC = tuple(sorted((word for word in GENERIC if not word.isascii()), key=len, reverse=True))
 # Model display names often separate family/version with spaces while API IDs
 # use hyphens. Keep the decimal version literal; never apply this to identities
 # or to arbitrary punctuation in person names.
@@ -44,10 +48,33 @@ def normalize(text: str) -> str:
 
 
 def _cjk_term(run: str) -> str:
-    for word in _CJK_GENERIC:
-        run = run.replace(word, '')
-    for word in PARTICLES:
-        run = run.replace(word, '')
+    changed = True
+    while changed and run:
+        changed = False
+        for word in _LEADING_PARTICLES:
+            if run.startswith(word) and len(run) > len(word):
+                run = run[len(word):]
+                changed = True
+                break
+        if changed:
+            continue
+        for word in _TRAILING_PARTICLES:
+            min_len = len(word) + (2 if len(word) == 1 else 1)
+            if run.endswith(word) and len(run) >= min_len:
+                run = run[:-len(word)]
+                changed = True
+                break
+        if changed:
+            continue
+        for word in _BOUNDARY_GENERIC:
+            if run.startswith(word) and len(run) > len(word):
+                run = run[len(word):]
+                changed = True
+                break
+            if run.endswith(word) and len(run) > len(word):
+                run = run[:-len(word)]
+                changed = True
+                break
     return run
 
 

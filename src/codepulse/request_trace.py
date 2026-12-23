@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import time
 from uuid import uuid4
@@ -12,6 +13,79 @@ from .llm.errors import LLMError
 from .llm.serialization import image_payload_counts
 from .metrics import TurnMetrics, categories
 from .mutations import win_long_path
+from .secret_guard import redact, redact_json_value
+
+_MAX_PAYLOAD_TRACE_BYTES = 10 * 1024 * 1024
+_REDACTED_HEADER_KEYS = frozenset({'api_key', 'authorization', 'proxy-authorization', 'x-api-key', 'cookie', 'set-cookie'})
+
+
+def _sanitize_payload_value(value: object, depth: int = 0) -> object:
+    """Strip base64 pixels and credential-like fields for opt-in payload debug traces."""
+    if depth > 24:
+        return '<max_depth>'
+    if isinstance(value, str):
+        if value.startswith('data:') and ';base64,' in value[:128]:
+            header, _, b64 = value.partition(';base64,')
+            return {
+                'omitted_data_url': True,
+                'media_type': header[5:],
+                'base64_chars': len(b64),
+                'sha256': hashlib.sha256(b64.encode('utf-8')).hexdigest()[:16],
+            }
+        return redact(value)[0]
+    if isinstance(value, list):
+        return [_sanitize_payload_value(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        kind = value.get('type')
+        if kind == 'base64' and isinstance(value.get('data'), str):
+            data = value['data']
+            return {
+                **{k: _sanitize_payload_value(v, depth + 1) for k, v in value.items() if k != 'data'},
+                'data': f'<omitted base64: {len(data)} chars, sha256={hashlib.sha256(data.encode("utf-8")).hexdigest()[:16]}>',
+            }
+        out: dict[str, object] = {}
+        for k, v in value.items():
+            key = str(k)
+            if key.casefold() in _REDACTED_HEADER_KEYS:
+                out[key] = '<redacted>'
+            else:
+                out[key] = _sanitize_payload_value(v, depth + 1)
+        return out
+    return redact_json_value(value)
+
+
+def _write_payload_trace(trace: TurnTrace, protocol: str, request: object, effective: dict) -> None:
+    if os.getenv('CODEPULSE_TRACE_PAYLOAD', '').strip() != '1':
+        return
+    try:
+        path = win_long_path(trace.path.parent / 'payload-trace.jsonl')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size >= _MAX_PAYLOAD_TRACE_BYTES:
+            return
+        safe_kwargs = {
+            k: _sanitize_payload_value(v)
+            for k, v in effective.items()
+            if str(k).casefold() not in _REDACTED_HEADER_KEYS
+        }
+        record = {
+            'version': 1,
+            'time': time.time(),
+            'turn_id': trace.turn_id,
+            'provider': trace.provider,
+            'model': trace.model,
+            'origin': trace.origin,
+            'protocol': protocol,
+            'routine_continuation': bool(getattr(request, 'routine_continuation', False)),
+            'payload': safe_kwargs,
+        }
+        encoded = json.dumps(record, ensure_ascii=False) + '\n'
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, encoded.encode('utf-8'))
+        finally:
+            os.close(fd)
+    except (OSError, TypeError, ValueError):
+        logging.getLogger(__name__).warning('调试 Payload 记录无法写入；任务继续执行')
 
 
 def digest(value):
@@ -73,6 +147,8 @@ def record_transport(request, kwargs, protocol):
                  images=images,
                  prefix_hash=prefix_hash,
                  input_hashes=input_hashes)
+        if trace is not None:
+            _write_payload_trace(trace, protocol, request, effective)
     # All three adapters call this before issuing their HTTP request. A lost
     # image must be an explicit local error, not an ordinary text-only answer.
     if images['missing']:

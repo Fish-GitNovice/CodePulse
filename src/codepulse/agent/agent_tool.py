@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 from ..prompt import build_system_prompt, compose_role_prompt
@@ -449,7 +449,7 @@ class AgentTool:
             try:
                 provider = host.provider_factory(wanted) or host.provider
             except Exception as exc:  # 换模型失败不该让整次委派失败
-                print(f"[subagent] warning: 无法为 model={wanted} 建立 provider（{exc}），沿用父 provider", file=sys.stderr)
+                logging.getLogger(__name__).warning("无法为 model=%s 建立 provider（%s），沿用父 provider", wanted, exc)
                 provider = host.provider
         if provider is None:
             # fail closed：没有 provider 的子 Agent 起不来，这里给出明确原因，

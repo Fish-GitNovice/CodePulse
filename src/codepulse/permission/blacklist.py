@@ -15,15 +15,15 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s(?:/home/[^\s/]+|/Users/[^\s/]+)(?:/\*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除用户主目录"),
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:\*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除 Windows 根目录"),
     (re.compile(r"\bmkfs(?:\.[\w.-]+)?\s+", re.I), "拒绝格式化磁盘"),
-    (re.compile(r"\bdd\b[^\n]*\bof\s*=\s*/dev/(?:sd|nvme|vd|xvd|mmcblk|disk)", re.I), "拒绝向块设备写入数据"),
-    (re.compile(r"\bchmod\b(?=[^\n]*(?:-[\w]*R|--recursive))[^\n]*\s0?777\s+(?:--\s+)?/(?:\s|$)", re.I), "拒绝将根目录权限改为 777"),
+    (re.compile(r"\bdd\b[^;&|\n]*\bof\s*=\s*/dev/(?:sd|nvme|vd|xvd|mmcblk|disk)", re.I), "拒绝向块设备写入数据"),
+    (re.compile(r"\bchmod\b(?=[^;&|\n]*(?:-[\w]*R|--recursive))[^;&|\n]*\s0?777\s+(?:--\s+)?/(?:\s|$)", re.I), "拒绝将根目录权限改为 777"),
     (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", re.I), "拒绝 fork bomb"),
-    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|&?\s*(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝下载后直接执行脚本"),
+    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|&?\s*(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*(?!\s+-m\s+json\.tool\b))\b", re.I), "拒绝下载后直接执行脚本"),
     (re.compile(r"(?:>|>>|1>|2>)\s*/dev/(?:sd|nvme|vd|xvd|mmcblk|disk)", re.I), "拒绝重定向到块设备"),
-    (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*push\b[^\n]*\s(?:-[\w]*f[\w]*|--force(?:-with-lease)?(?:=\S*)?|\+\S+)(?:\s|$)", re.I), "拒绝强制推送 Git 分支"),
-    (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*reset\b[^\n]*--hard\b", re.I), "拒绝丢弃工作区修改"),
+    (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*push\b[^;&|\n]*\s(?:-[\w]*f[\w]*|--force(?:=\S*)?|\+\S+)(?:\s|$)", re.I), "拒绝强制推送 Git 分支"),
+    (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*reset\b[^;&|\n]*--hard\b", re.I), "拒绝丢弃工作区修改"),
     (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*(?:[a-z]:[/\\](?:\*|\*\.\*)?|%USERPROFILE%[/\\]?)(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 根目录或主目录"),
-    (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*clean\b[^\n]*\s(?:-[\w]*f[\w]*|--force)(?:\s|$)", re.I), "拒绝强制删除未跟踪文件"),
+    (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*clean\b[^;&|\n]*\s(?:-[\w]*f[\w]*|--force)(?:\s|$)", re.I), "拒绝强制删除未跟踪文件"),
     (re.compile(r"\b(?:Remove-Item|ri)\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:(?:USERPROFILE|HOME)[/\\]?|~(?:/[^\s]*)?|\$HOME(?:/[^\s]*)?|\$\{HOME\}(?:/[^\s]*)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除根目录或主目录"),
     (re.compile(r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n|]*\|&?\s*(?:Invoke-Expression|iex)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
     # --- 补充覆盖：系统目录递归删除 / 当前目录删除 / 解码执行变形 ---
@@ -33,15 +33,17 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s~(?:/[^\s]*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除用户主目录"),
     # 递归删除当前/上级目录（rm -rf . 、 rm -rf .. 、 rm -rf ./），但放行 ./build 这类子路径。
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s\.{1,2}(?:/+(?:\s|$|[;&|])|\s|$|[;&|])", re.I), "拒绝递归删除当前目录或上级目录"),
-    # 递归删除 Windows 系统目录（C:\Windows、C:\Program Files、C:\Users 等）。
-    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝递归删除 Windows 系统目录"),
-    (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*[a-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 系统目录"),
-    (re.compile(r"\b(?:Remove-Item|ri)\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s[A-Za-z]:[/\\](?:windows|program files(?: \(x86\))?|programdata|users)(?:[/\\][^\s;&|]*)?(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除 Windows 系统目录"),
+    # 递归删除 Windows 系统目录（C:\Windows、C:\Program Files、C:\ProgramData）或 C:\Users 及用户主目录根；
+    # 放行 C:\Users\<user>\<project>\... 深层工作区子目录（仍受权限审批与沙箱约束）。
+    (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:(?:windows|program files(?: \(x86\))?|programdata)(?:[/\\][^\s;&|]*)?|users(?:[/\\](?:[^/\\\s;&|]+(?:[/\\](?:\*)?)?)?)?)(?:\s|$|[;&|])", re.I), "拒绝递归删除 Windows 系统目录"),
+    (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*[a-z]:[/\\](?:(?:windows|program files(?: \(x86\))?|programdata)(?:[/\\][^\s;&|]*)?|users(?:[/\\](?:[^/\\\s;&|]+(?:[/\\](?:\*)?)?)?)?)(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 系统目录"),
+    (re.compile(r"\b(?:Remove-Item|ri)\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s[A-Za-z]:[/\\](?:(?:windows|program files(?: \(x86\))?|programdata)(?:[/\\][^\s;&|]*)?|users(?:[/\\](?:[^/\\\s;&|]+(?:[/\\](?:\*)?)?)?)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除 Windows 系统目录"),
     # base64 解码结果直接管道给 shell/解释器。
     (re.compile(r"\bbase64\b[^\n|]*(?:-[a-z]*d|-[a-z]*-decode|--decode)[^\n|]*\|&?\s*(?:sudo\s+|env\s+)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝解码后直接执行脚本"),
-    # curl/wget 之后用 && 或 ; 接 shell/解释器执行（无管道的下载执行变形）。
-    (re.compile(r"\b(?:curl|wget)\b[^\n;&|]*(?:&&|;)\s*(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝下载后执行脚本"),
-    (re.compile(r"\bchmod\b(?=[^\n]*(?:-[\w]*R|--recursive))[^\n]*\s0?777\s+(?:--\s+)?/+(?:etc|usr|bin|sbin|var|lib|opt|boot|sys|proc|dev)(?:/|\s|$)", re.I), "拒绝将系统目录权限改为 777"),
+    # curl/wget 之后用 && 或 ; 接 shell/解释器执行（无管道的下载执行变形）；
+    # 放行常见的 python -m pytest/unittest/mypy/ruff/json.tool 测试与格式化命令。
+    (re.compile(r"\b(?:curl|wget)\b[^\n;&|]*(?:&&|;)\s*(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*(?!\s+-m\s+(?:pytest|unittest|mypy|ruff|json\.tool)\b))\b", re.I), "拒绝下载后执行脚本"),
+    (re.compile(r"\bchmod\b(?=[^;&|\n]*(?:-[\w]*R|--recursive))[^;&|\n]*\s0?777\s+(?:--\s+)?/+(?:etc|usr|bin|sbin|var|lib|opt|boot|sys|proc|dev)(?:/|\s|$)", re.I), "拒绝将系统目录权限改为 777"),
 )
 
 
@@ -215,10 +217,34 @@ def _segment_head(segment: str) -> str:
     return ""
 
 
+def _mask_git_commit_messages(part: str, *, allow_single_quote: bool, allow_backslash_escape: bool) -> str:
+    """Mask literal quoted message args after `git commit -m/--message` (no command substitution)."""
+    head = _segment_head(part)
+    if head not in {"git", "git.exe"}:
+        return part
+    if not re.match(r"^\s*[;&|\n]*\s*(?:[\w./\\-]+/)?git(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*commit\b", part, re.I):
+        return part
+    def _replace_msg(match: re.Match[str]) -> str:
+        prefix, quoted = match.group(1), match.group(2)
+        if quoted.startswith('"'):
+            if _has_substitution(quoted, allow_backslash_escape=allow_backslash_escape):
+                return match.group(0)
+            return f'{prefix}""'
+        if allow_single_quote or not re.search(r"[;&|\n<>]", quoted):
+            return f'{prefix}""'
+        return match.group(0)
+    return re.sub(
+        r"""((?:^|\s)(?:-m\s*|--message(?:=|\s+)))("(?:\\.|[^"\\])*"|'[^']*')""",
+        _replace_msg,
+        part,
+    )
+
+
 def _mask_segment(part: str, *, allow_single_quote: bool, allow_backslash_escape: bool) -> str:
     head = _segment_head(part)
     if head not in _TEXT_SINKS:
-        return part
+        return _mask_git_commit_messages(part, allow_single_quote=allow_single_quote,
+                                         allow_backslash_escape=allow_backslash_escape)
     # `rg --pre <cmd>` and `sort --compress-program <cmd>` invoke external executables;
     # strip quotes before checking so quoted flags cannot bypass the guard or hard-deny.
     unquoted_part = part.replace('"', '').replace("'", '')
@@ -370,6 +396,13 @@ def _disk_invocation(command: str, depth: int = 0) -> bool:
     return False
 
 
+_DASHES = str.maketrans({"\u2013": "-", "\u2014": "-", "\u2015": "-"})
+
+
+def _normalize_obfuscation(text: str) -> str:
+    return re.sub(r"[\x60^\\](?=[A-Za-z0-9\-+/=\"'])", "", text.translate(_DASHES))
+
+
 def dangerous_command_reason(command: str) -> str | None:
     return _inspect_command(command, 0)
 
@@ -380,24 +413,26 @@ def _inspect_command(command: str, depth: int) -> str | None:
     if depth > 4:
         return "嵌套命令超过安全检查层数"
     for masked in _mask_text_sink_variants(command):
-        normalized = re.sub(r"[\x60^\\](?=[a-zA-Z-])", "", masked)
+        normalized = _normalize_obfuscation(masked)
         if normalized != masked:
             reason = _inspect_command(normalized, depth + 1)
             if reason:
                 return reason
-        for match in re.finditer(rf"""{_ENC_FLAG}\s+["']?([A-Za-z0-9+/=]+)""", masked, re.I):
-            if len(match[1]) > 266_668:
-                return "编码命令超过安全检查上限"
-            try:
-                inner = base64.b64decode(match[1], validate=True).decode("utf-16-le")
-            except (ValueError, UnicodeError):
-                return "无法校验编码命令"
-            if len(inner) > 100_000:
-                return "编码命令超过安全检查上限"
-            reason = _inspect_command(inner, depth + 1)
-            if reason:
-                return reason
         candidate = masked.replace("\"", "").replace("'", "")
+        enc_sources = (masked,) if candidate == masked else (masked, candidate)
+        for enc_src in enc_sources:
+            for match in re.finditer(rf"""{_ENC_FLAG}\s+["']?([A-Za-z0-9+/=]+)(?=$|[\s"'&|;\r\n)}}])""", enc_src, re.I):
+                if len(match[1]) > 266_668:
+                    return "编码命令超过安全检查上限"
+                try:
+                    inner = base64.b64decode(match[1], validate=True).decode("utf-16-le")
+                except (ValueError, UnicodeError):
+                    return "无法校验编码命令"
+                if len(inner) > 100_000:
+                    return "编码命令超过安全检查上限"
+                reason = _inspect_command(inner, depth + 1)
+                if reason:
+                    return reason
         if _disk_invocation(masked) or _disk_invocation(candidate):
             return '拒绝破坏性磁盘操作'
         revealed = _reveal_substitutions(candidate)

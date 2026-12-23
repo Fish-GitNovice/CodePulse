@@ -60,7 +60,7 @@ _PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
 # PEM 证书不在列：公开证书不含私钥，私钥内容还有 secret_guard 的形态兜底。
 _CREDENTIAL_STORES = frozenset({
     ".git-credentials", ".netrc", "_netrc", ".npmrc", ".pypirc",
-    "credentials.json", ".dockerconfigjson",
+    "credentials.json", ".dockerconfigjson", ".pgpass", ".my.cnf",
 })
 
 
@@ -119,9 +119,11 @@ def secret_file_name(value: str) -> str | None:
         return "项目配置可能含明文密钥"
     if (name == "credentials" and parent == ".aws") or (name == "config.json" and parent == ".docker"):
         return "凭据存储文件（可能含访问令牌或明文口令）"
+    if name == "config" and parent in {".git", ".ssh", ".kube"}:
+        return "凭据存储文件（可能含访问令牌或明文口令）"
     if name == ".env" or (name.startswith(".env.") and name not in _ENV_TEMPLATES):
         return "环境变量文件可能含凭据（模板文件 .env.example 等不受限）"
-    if name in _PRIVATE_KEY_NAMES or name == "private.key":
+    if name in _PRIVATE_KEY_NAMES or name == "private.key" or name.endswith((".p12", ".pfx", ".jks")):
         # 公开证书（.pem/.crt）不在此列：它们不含私钥，读它们是正常需求；
         # 私钥内容本身还有 secret_guard 的 PEM 形态兜底。
         return "私钥文件"

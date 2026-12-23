@@ -7,11 +7,14 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import threading
 import time
 from typing import Any
 import uuid
+
+from ..child_env import filtered_environment
 
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -90,7 +93,7 @@ class TerminalManager:
 
         shell_exe, shell_args = _default_shell()
         tid = f"term-{uuid.uuid4().hex[:10]}"
-        env = os.environ.copy()
+        env = filtered_environment()
         env["TERM"] = "xterm-256color"
         env.setdefault("PYTHONIOENCODING", "utf-8")
 
@@ -167,6 +170,16 @@ class TerminalManager:
                 sub, master_fd = session.proc
                 try:
                     while not session.closed and sub.poll() is None:
+                        if session.fd_closed:
+                            break
+                        try:
+                            ready, _, _ = select.select([master_fd], [], [], 0.1)
+                        except (OSError, ValueError):
+                            break
+                        if not ready:
+                            continue
+                        if session.closed or session.fd_closed:
+                            break
                         try:
                             data = os.read(master_fd, 4096)
                         except OSError:
@@ -179,9 +192,10 @@ class TerminalManager:
                 finally:
                     self._close_master_fd(session)
         finally:
-            session.closed = True
-            session.publish({"type": "exit"})
-            session.publish(None)
+            with self._lock:
+                session.closed = True
+                session.publish({"type": "exit"})
+                session.publish(None)
 
     def subscribe(self, terminal_id: str) -> tuple[_TerminalSession, asyncio.Queue[dict[str, Any] | None], list[str]] | None:
         with self._lock:
@@ -189,8 +203,12 @@ class TerminalManager:
             if session is None:
                 return None
             q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-            session.subscribers.append(q)
             replay = list(session.history)
+            if session.closed:
+                q.put_nowait({"type": "exit"})
+                q.put_nowait(None)
+            else:
+                session.subscribers.append(q)
             return session, q, replay
 
     def unsubscribe(self, session: _TerminalSession, q: asyncio.Queue[dict[str, Any] | None]) -> None:
@@ -207,8 +225,11 @@ class TerminalManager:
             if session.backend == "winpty":
                 session.proc.write(data)
             else:
-                _sub, master_fd = session.proc
-                os.write(master_fd, data.encode("utf-8"))
+                with session.fd_lock:
+                    if session.fd_closed:
+                        return False
+                    _sub, master_fd = session.proc
+                    os.write(master_fd, data.encode("utf-8"))
             return True
         except Exception:
             return False
@@ -227,12 +248,15 @@ class TerminalManager:
             import fcntl
             import struct
             import termios
-            _sub, master_fd = session.proc
-            getattr(fcntl, "ioctl")(
-                master_fd,
-                getattr(termios, "TIOCSWINSZ"),
-                struct.pack("HHHH", rows, cols, 0, 0),
-            )
+            with session.fd_lock:
+                if session.fd_closed:
+                    return False
+                _sub, master_fd = session.proc
+                getattr(fcntl, "ioctl")(
+                    master_fd,
+                    getattr(termios, "TIOCSWINSZ"),
+                    struct.pack("HHHH", rows, cols, 0, 0),
+                )
             return True
         except Exception:
             return False
@@ -260,11 +284,11 @@ class TerminalManager:
             if session.fd_closed:
                 return
             session.fd_closed = True
-        _sub, master_fd = session.proc
-        try:
-            os.close(master_fd)
-        except OSError:
-            pass
+            _sub, master_fd = session.proc
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
 
     @classmethod
     def _terminate_session(cls, session: _TerminalSession) -> None:

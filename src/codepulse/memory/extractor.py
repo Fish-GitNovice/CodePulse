@@ -125,7 +125,23 @@ class MemoryExtractor:
         if text in {"NONE", ""}:
             return []
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-        actions = json.loads(text)
+        try:
+            actions = json.loads(text)
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            actions = None
+            pos = text.find("[")
+            while pos >= 0:
+                try:
+                    candidate, _ = decoder.raw_decode(text[pos:])
+                    if isinstance(candidate, list):
+                        actions = candidate
+                        break
+                except json.JSONDecodeError:
+                    pass
+                pos = text.find("[", pos + 1)
+            if actions is None:
+                return []
         if not isinstance(actions, list) or len(actions) > 100:
             return []
         # Bind provenance locally. The extraction model cannot invent roles,

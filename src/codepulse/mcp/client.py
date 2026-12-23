@@ -379,7 +379,7 @@ class _HTTPTransport(_Transport):
         self.session_id: str | None = None
         self.protocol_version: str = "2025-11-25"
         self._client: Any = None
-        self._pinned_clients: dict[tuple[str, str], Any] = {}
+        self._pinned_clients: dict[tuple[str, str], list[Any]] = {}
         self._closing_tasks: set[asyncio.Task[Any]] = set()
         self._timeout = getattr(config, "call_timeout", DEFAULT_MCP_CALL_TIMEOUT)
 
@@ -393,26 +393,22 @@ class _HTTPTransport(_Transport):
             )
         return self._client
 
-    def _ensure_pinned_client(self, pinned_host: str, address: str):
+    def _acquire_pinned_entry(self, pinned_host: str, address: str, *, track: bool) -> tuple[Any, bool, list[Any] | None]:
         key = (pinned_host, address)
-        pinned = self._pinned_clients.get(key)
-        if pinned is not None and not pinned.is_closed:
+        entry = self._pinned_clients.get(key)
+        if entry is not None and not entry[0].is_closed:
             # 移至尾部作为最近使用项
             self._pinned_clients[key] = self._pinned_clients.pop(key)
-            return pinned
-        import httpx
-        pinned = httpx.AsyncClient(
-            transport=AsyncPinnedTransport(pinned_host, address),
-            timeout=httpx.Timeout(max(30.0, self._timeout), connect=10.0),
-            follow_redirects=False,
-            trust_env=False,
-        )
-        self._pinned_clients[key] = pinned
-        while len(self._pinned_clients) > 8:
-            old_key = next(iter(self._pinned_clients))
-            if old_key == key:
+            if track:
+                entry[1] += 1
+            return entry[0], True, entry
+        if key in self._pinned_clients:
+            self._pinned_clients.pop(key, None)
+        while len(self._pinned_clients) >= 8:
+            old_key = next((k for k, v in self._pinned_clients.items() if v[1] == 0), None)
+            if old_key is None:
                 break
-            stale = self._pinned_clients.pop(old_key)
+            stale, _ = self._pinned_clients.pop(old_key)
             if not stale.is_closed:
                 try:
                     task = asyncio.get_running_loop().create_task(stale.aclose())
@@ -420,7 +416,37 @@ class _HTTPTransport(_Transport):
                     task.add_done_callback(self._closing_tasks.discard)
                 except RuntimeError:
                     logging.getLogger(__name__).debug("无法在当前线程异步关闭已淘汰的 MCP HTTP 客户端", exc_info=True)
+        import httpx
+        pinned = httpx.AsyncClient(
+            transport=AsyncPinnedTransport(pinned_host, address),
+            timeout=httpx.Timeout(max(30.0, self._timeout), connect=10.0),
+            follow_redirects=False,
+            trust_env=False,
+        )
+        if len(self._pinned_clients) < 8:
+            entry = [pinned, 1 if track else 0]
+            self._pinned_clients[key] = entry
+            return pinned, True, entry
+        return pinned, False, None
+
+    def _ensure_pinned_client(self, pinned_host: str, address: str):
+        pinned, _pooled, _entry = self._acquire_pinned_entry(pinned_host, address, track=False)
         return pinned
+
+    @asynccontextmanager
+    async def _pinned_client(self, pinned_host: str, address: str):
+        method = self._ensure_pinned_client
+        if getattr(method, "__func__", None) is not _HTTPTransport._ensure_pinned_client:
+            yield method(pinned_host, address)
+            return
+        pinned, pooled, entry = self._acquire_pinned_entry(pinned_host, address, track=True)
+        try:
+            yield pinned
+        finally:
+            if pooled and entry is not None:
+                entry[1] -= 1
+            else:
+                await pinned.aclose()
 
     @asynccontextmanager
     async def _open_stream(self, client: Any, method: str, url: str, *, content: bytes | None, headers: dict[str, str]):
@@ -439,9 +465,9 @@ class _HTTPTransport(_Transport):
             pinned_host, address = await public_target_async(url, allow_custom_ports=True)
         except PublicAddressError as exc:
             raise MCPError(f"HTTP MCP endpoint rejected: {exc}") from exc
-        pinned_client = self._ensure_pinned_client(pinned_host, address)
-        async with pinned_client.stream(method, url, content=content, headers=headers) as response:
-            yield response
+        async with self._pinned_client(pinned_host, address) as pinned_client:
+            async with pinned_client.stream(method, url, content=content, headers=headers) as response:
+                yield response
 
     async def _request_pooled(self, payload: dict[str, Any]) -> dict[str, Any]:
         import httpx
@@ -625,55 +651,61 @@ class _HTTPTransport(_Transport):
         self.session_id = None
         client = self._client
         self._client = None
-        pinned_clients = list(self._pinned_clients.values())
+        pinned_clients = [entry[0] for entry in self._pinned_clients.values()]
         self._pinned_clients.clear()
-        if session_id:
-            headers = {
-                "Mcp-Session-Id": session_id,
-                "MCP-Protocol-Version": self.protocol_version,
-                **self.config.headers,
-            }
-            if urlopen is _DEFAULT_URLOPEN:
-                import httpx
-                host = urlsplit(self.config.url).hostname or ""
-                delete_client = None
-                if _is_loopback_host(host):
-                    if client is None or client.is_closed:
-                        client = self._ensure_client()
-                        self._client = None
-                    delete_client = client
-                else:
-                    try:
-                        pinned_host, address = await public_target_async(
-                            self.config.url, allow_custom_ports=True,
-                        )
-                    except (PublicAddressError, OSError):
-                        delete_client = None
+        try:
+            if session_id:
+                headers = {
+                    "Mcp-Session-Id": session_id,
+                    "MCP-Protocol-Version": self.protocol_version,
+                    **self.config.headers,
+                }
+                if urlopen is _DEFAULT_URLOPEN:
+                    import httpx
+                    host = urlsplit(self.config.url).hostname or ""
+                    if _is_loopback_host(host):
+                        if client is None or client.is_closed:
+                            client = self._ensure_client()
+                            self._client = None
+                        try:
+                            await client.delete(self.config.url, headers=headers, timeout=5.0)
+                        except (httpx.HTTPError, TimeoutError, OSError):
+                            print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
                     else:
-                        delete_client = self._ensure_pinned_client(pinned_host, address)
-                        if delete_client not in pinned_clients:
-                            pinned_clients.append(delete_client)
-                        self._pinned_clients.clear()
-                if delete_client is not None:
-                    try:
-                        await delete_client.delete(self.config.url, headers=headers, timeout=5.0)
-                    except (httpx.HTTPError, TimeoutError, OSError):
-                        print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
-            else:
-                def terminate() -> None:
-                    request = URLRequest(self.config.url, headers=headers, method="DELETE")
-                    try:
-                        with urlopen(request, timeout=5):
+                        try:
+                            pinned_host, address = await public_target_async(
+                                self.config.url, allow_custom_ports=True,
+                            )
+                        except (PublicAddressError, OSError):
                             pass
-                    except (HTTPError, URLError, TimeoutError, OSError):
-                        print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
+                        else:
+                            try:
+                                async with self._pinned_client(pinned_host, address) as delete_client:
+                                    try:
+                                        await delete_client.delete(self.config.url, headers=headers, timeout=5.0)
+                                    except (httpx.HTTPError, TimeoutError, OSError):
+                                        print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
+                            finally:
+                                for entry in self._pinned_clients.values():
+                                    if entry[0] not in pinned_clients:
+                                        pinned_clients.append(entry[0])
+                                self._pinned_clients.clear()
+                else:
+                    def terminate() -> None:
+                        request = URLRequest(self.config.url, headers=headers, method="DELETE")
+                        try:
+                            with urlopen(request, timeout=5):
+                                pass
+                        except (HTTPError, URLError, TimeoutError, OSError):
+                            print(f"[mcp] warning: failed to close HTTP session {self.config.name}", file=sys.stderr)
 
-                await asyncio.to_thread(terminate)
-        if client is not None and not client.is_closed:
-            await client.aclose()
-        for pinned in pinned_clients:
-            if not pinned.is_closed:
-                await pinned.aclose()
+                    await asyncio.to_thread(terminate)
+        finally:
+            if client is not None and not client.is_closed:
+                await client.aclose()
+            for pinned in pinned_clients:
+                if not pinned.is_closed:
+                    await pinned.aclose()
 
 
 class MCPClient:
@@ -796,7 +828,7 @@ class MCPClient:
             schema = raw.get("inputSchema")
             if not isinstance(schema, dict):
                 schema = {"type": "object", "properties": {}}
-            elif len(json.dumps(schema, ensure_ascii=False)) > MAX_TOOL_SCHEMA_BYTES:
+            elif len(json.dumps(schema, ensure_ascii=False).encode("utf-8")) > MAX_TOOL_SCHEMA_BYTES:
                 skipped.append((full_name, "schema_too_large"))
                 if (full_name, "schema_too_large") not in warned:
                     warned.add((full_name, "schema_too_large"))
@@ -832,9 +864,10 @@ class MCPClient:
 
     async def _request(self, method: str, params: dict[str, Any], *,
                        timeout: float | None = None) -> dict[str, Any]:
-        if self.transport is None:
+        transport = self.transport
+        if transport is None:
             raise MCPError("MCP client is not connected")
-        serial = not isinstance(self.transport, _HTTPTransport) or method == "initialize"
+        serial = not isinstance(transport, _HTTPTransport) or method == "initialize"
         loop = asyncio.get_running_loop()
         start = loop.time()
         acquired = sent = None
@@ -850,7 +883,11 @@ class MCPClient:
                 self._next_id += 1
                 payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
                 sent = loop.time()
-                response = await self.transport.request(payload)
+                response = await transport.request(payload)
+        except asyncio.CancelledError:
+            if serial and sent is not None and not isinstance(transport, _HTTPTransport) and self.transport is transport:
+                self.healthy = False
+            raise
         except TimeoutError as exc:
             if acquired is None:
                 raise _MCPApplicationError("排队已超时，未发送请求") from exc
@@ -896,6 +933,8 @@ class MCPClient:
             return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
         except _MCPApplicationError as exc:
             return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
+        except asyncio.CancelledError:
+            raise
         except (MCPError, asyncio.TimeoutError) as exc:
             if self.transport is failed_transport:
                 self.healthy = False
@@ -1038,6 +1077,8 @@ class MCPTool:
             raise
         except _MCPApplicationError as exc:
             return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
+        except asyncio.CancelledError:
+            raise
         except (MCPError, asyncio.TimeoutError) as exc:
             if client.transport is failed_transport:
                 client.healthy = False

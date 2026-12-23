@@ -482,6 +482,6 @@ class StartPreview(BaseTool):
         if not self.sandbox.contains(entry.parent):
             raise SandboxViolation('静态预览需要入口所在目录在项目或受信任目录范围内')
         if not entry.is_file():
-            raise ValueError('HTML 入口文件不存在')
+            return Result('HTML 入口文件不存在', True, 'file_not_found')
         payload = await asyncio.to_thread(previews.start, entry, scope=current_scope())
         return Result(json.dumps(payload, ensure_ascii=False))

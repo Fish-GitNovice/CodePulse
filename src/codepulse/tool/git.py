@@ -35,6 +35,7 @@ class GitTool(BaseTool):
         self.name = name
         self.read_only = name in GIT_READ_TOOLS
         self.requires_permission = not self.read_only
+        self.timeout = 60 if self.read_only else 420
         self.parameters = GIT_SCHEMAS[name]
         self.description = (GIT_TITLES[name] + '。使用系统 Git，返回真实仓库状态与执行结果。'
                             + _GUIDANCE.get(name, '') + 'path 默认为当前工作目录；失败后先核对状态，不盲目重放操作。')
@@ -79,8 +80,17 @@ class GitTool(BaseTool):
             was_truncated = True
             encoded = json.dumps(payload, ensure_ascii=False)
             if len(encoded) > MAX_CONTENT:
-                msg = 'Git 输出超过限制，请缩小路径或历史范围。'
-                return Result(msg, True, 'git_output_limit', truncated=True, raw_size=raw_len, returned_size=len(msg))
+                fallback = {
+                    'exit_code': payload.get('exit_code'),
+                    'code': code,
+                    'timed_out': bool(payload.get('timed_out')),
+                    'output_truncated': True,
+                    'output_complete': False,
+                    'original_size': raw_len,
+                    'hint': 'Git 输出超过限制，请缩小路径、commit 数量或历史范围。',
+                }
+                encoded = json.dumps(fallback, ensure_ascii=False)
+                return Result(encoded, code != 'ok', 'git_output_limit', truncated=True, raw_size=raw_len, returned_size=len(encoded))
         return Result(encoded, code != 'ok', code, truncated=was_truncated, raw_size=raw_len, returned_size=len(encoded))
 
 

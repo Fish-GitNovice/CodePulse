@@ -157,11 +157,8 @@ class ReadImage(BaseTool):
                 notes.append(resize_note)
             if truncated:
                 notes.append("画面可能不完整（数据流存在缺损，已按宽松模式解码）")
-            if dark_ratio >= 0.65:
-                notes.append(
-                    f"注意：该图约 {int(round(dark_ratio * 100))}% 为纯黑/极暗区域（疑似黑边缩略图或未渲染完）；"
-                    "若作为原版视觉参考图，请主动用 web_search / web_fetch 寻找更清晰无黑边原图"
-                )
+            if dark_ratio >= 0.98:
+                notes.append(f"该图约 {int(round(dark_ratio * 100))}% 为纯黑/极暗像素（如非深色主题/夜景，请核对是否渲染完整）")
             note = ("；" + "；".join(notes)) if notes else ""
             return Result(f"已读取图片 {path.name}（{wire_type}，{wire_w}x{wire_h}，{len(wire_data)} 字节）{note}", image=payload)
 

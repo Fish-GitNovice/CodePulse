@@ -22,8 +22,12 @@ _GRAPHICS = re.compile(r'3\s*d|三维|低多边形|low[-\s]?poly|three\.?js|webg
                        r'3d\s*建模|三维建模|光线追踪|场景搭建', re.I)
 # 2D 角色/插画是第三种物种：既不是 3D（无光照材质），也不是游戏（无玩法），
 # 通用前端口径只问"渲染是否成立"，问不到"造型是否成立"。这里单独开一条。
-_FIGURE = re.compile(r'插画|立绘|角色|吉祥物|卡通|矢量绘|剪影|拟人|手绘|'
-                     r'\b(?:character|mascot|illustration|vector\s*art|creature|avatar)\b', re.I)
+_FIGURE = re.compile(
+    r'插画|立绘|吉祥物|卡通|矢量绘|剪影|拟人|手绘|'
+    r'(?:画|绘制)(?:一个|一只|个|只|名)?角色|角色(?:插画|立绘|造型|动画|设计稿)|'
+    r'\b(?:character\s+(?:art|design|illustration)|mascot|illustration|vector\s*art|creature|avatar)\b',
+    re.I,
+)
 _VECTOR_SHAPE = re.compile(r'<(?:path|circle|ellipse|polygon|polyline)\b', re.I)
 _VECTOR_FIGURE_MIN_SHAPES = 12
 _PROSE_REQUEST = re.compile(
@@ -174,13 +178,9 @@ def graphics_reminder():
 def figure_reminder():
     """2D 角色/插画的验收口径：整体轮廓流畅、无内部拼贴接缝、动画灵动、快速收敛。"""
     return ('【2D 角色/插画造型要点】\n'
-            '① 无接缝一体造型：保持 400~800 行精简结构，主体用平滑贝塞尔闭合曲线（`C`/`Q`）与半圆封口胶囊 `cap()` 塑造；'
-            '**禁止给头/颈/躯干/翅/尾每个部件单独加完整外框线后叠压拼贴（产生剪纸硬盖感）**——'
-            '改为**无内描边色阶渐变融合**（相邻交界不描边，只用明暗色差、暖象牙柔和阴影或仅在最外缘加开放弧线），避免纯线框火柴人或硬折线多边形。\n'
-            '② 舒展姿态与生动动态：通过共享锚点 ANCHOR（轮心、曲柄、车把、髋点）对齐联动；'
-            '蹬踏/步态保持微前倾动势与自然屈膝幅度（大腿+小腿略长于髋到踏心落差），并加入随风波浪飘带、头部微颠、眨眼等次级随动，避免僵硬贴片感。\n'
-            '③ 协调细节与直接交付：兼顾画面细节（12+ 细辐条双层轮圈、镂空齿盘、明亮眼神光与自然配景）与构图纯净（不裁切主体，不额外加角落标牌）；'
-            '直接跑 1 次 `ui_test` 看图核对，无明显穿帮即收敛交付。\n')
+            '① 无接缝一体轮廓：主体用平滑贝塞尔曲线（`C`/`Q`）与半圆封口胶囊塑造，相邻部位避免各自闭合描边硬盖拼贴。\n'
+            '② 协调姿态与动态：通过共享锚点对齐联动部件，加入自然次级随动。\n'
+            '③ 直接跑 `ui_test` 看图核对，无明显穿帮即收敛交付。\n')
 
 
 def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has_open_preview=True,
@@ -219,9 +219,7 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             compact_anchors += ('【2D/游戏视觉核对】深度优先于广度：核对桌面与窄屏完整网格列数、角色部件连接与接地投影、'
                                 '前景背景风格统一、无粗黑贴纸框/斑马投影/惨白受击穿帮与 HUD 压字。\n')
         if figure:
-            compact_anchors += ('【2D 角色看图三点核对】① 无拼贴接缝：头/颈/躯干/翅/喙交界不能各自带一圈外框硬盖拼贴，白羽不压冷灰脏块；'
-                                '② 穿戴与胶囊肢体：围巾贴合颈部不浮空成圈，四肢用平滑胶囊无粗线棒/膝盖圆点或硬木板；'
-                                '③ 方向与细节：行进时地面/背景相对主体朝反方向移动，12+ 辐条与镂空齿盘清晰；无明显穿帮即收敛交付。\n')
+            compact_anchors += ('【2D 角色看图要点】核对轮廓衔接自然无硬拼贴接缝、部件连接合理、构图不裁切；无明显穿帮即收敛交付。\n')
         return ('【交互成品视觉验收】\n'
                 + ('无明显阻塞缺陷即可直接收尾交付，不为轻微主观细节多轮返工；\n' if figure else
                    '集中修清阻塞问题与明显视觉差距（2~3 轮改查内收敛，不为轻微主观细节无限返工）；\n')
@@ -251,9 +249,8 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             + ('、game-2d' if game else '')
             + ('、graphics' if graphics else '')
             + ' Skill 落实构图、层级、色彩与质感，不套同一种默认模板；'
-              '纯 2D/SVG/Canvas 动画让全屏画布做主角并配紧凑悬浮控制栏，禁止擅自加杂志刊号/大标题卡框或角落心情标牌；'
-              '用户要求的动画须默认播放（paused=false，禁因 reduced-motion 首帧锁死暂停），SVG rotate() 用角度制（弧度×180/π）；'
-              '朝右行进时路面/前景向左移（用 translate(-dx,0)，若对从左向右 <path> 用 stroke-dashoffset 须正向递增 +v*t，禁负值导致路面倒着走）。\n'
+              '纯 2D/SVG/Canvas 动画让全屏画布做主角并配紧凑悬浮控制栏，避免多余大标题框遮挡画面；'
+              '用户明确要求动画时默认播放（paused=false）并提供明显暂停/继续控件，同时合理尊重 `prefers-reduced-motion`（如减弱装饰闪烁/视差，不锁死主交互控件）；\n'
             '实现后在真实浏览器验证桌面与窄屏的布局、交互、失败/重开流程，分别检查首屏、关键区域与活跃交互状态。'
             '有 read_image 时直接看图；主模型无视觉但有 review_ui 时调用视觉模型审查；用户有参考图时用 reference_path 或 read_image 对照相近视口与区域。'
             '发现缺陷后集中修清所有阻塞问题与明显可见差距（不要人为限制每轮只改两三项），复查截图如仍有明显硬伤则在同一回合继续收敛，不要改一半就列出“还剩几项”停下；'

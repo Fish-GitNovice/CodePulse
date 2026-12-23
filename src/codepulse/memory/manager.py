@@ -215,7 +215,10 @@ class MemoryManager:
                     or not path.resolve().is_relative_to(base) or secret_file_name(str(path))):
                 return ""
             with path.open("r", encoding="utf-8-sig") as handle:
-                return redact(_active_index(handle.read(MEMORY_BYTES).strip()))[0]
+                raw = handle.read(MAX_ENTRYPOINT_BYTES + 1)
+                if len(raw) > MAX_ENTRYPOINT_BYTES:
+                    raw = raw[:MAX_ENTRYPOINT_BYTES].rpartition("\n")[0] or raw[:MAX_ENTRYPOINT_BYTES]
+                return redact(_active_index(raw.strip()))[0]
         except (OSError, UnicodeError, ValueError, RuntimeError):
             return ""
 

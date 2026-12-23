@@ -30,7 +30,10 @@ class ReadDocumentImage(BaseTool):
         path = self.path(args['path'])
         def read(cancelled: Event) -> Result:
             from ..documents.document_images import document_image
-            image, label = document_image(path, args.get('index', 1), cancelled, args.get('mode', 'page'))
+            try:
+                image, label = document_image(path, args.get('index', 1), cancelled, args.get('mode', 'page'))
+            except ValueError as exc:
+                return Result(str(exc), True, 'document_error')
             try:
                 output = BytesIO()
                 image.save(output, format='JPEG', quality=88)
@@ -54,7 +57,10 @@ class ValidateFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..documents.document_validation import validate_file
         path = self.path(args['path'])
-        report = await _background(lambda cancelled: validate_file(path, cancelled))
+        try:
+            report = await _background(lambda cancelled: validate_file(path, cancelled))
+        except ValueError as exc:
+            return Result(str(exc), True, 'validation_error')
         from ..verification import file_verification
         verification = file_verification(report)
         failed = verification['status'] == 'failed'

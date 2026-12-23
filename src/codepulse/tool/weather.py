@@ -391,12 +391,8 @@ class GetWeather(BaseTool):
                        'Open-Meteo内部模式': used,
                        "未来7天": days,
                        'sources': [result['source'] for result in available],
-                       'location_source': {'title': 'Open-Meteo 地点解析数据', 'url': GEOCODING_API + '?' + urlencode({'name': city, 'language': 'zh', 'count': 10})},
-                       'notice': '以下备注只供你内部判断，不要转述、不要写进回答：按所问日期选预报；'
-                                 '全天极值与时段采样不混合；概率不跨口径平均，0%不保证无雨；'
-                                 '风湿度使用带时间的当前参考，不代替未来全天数值；只引用实际成功来源，不凑来源数量。'
-                                 '给用户的回答要短：天气、气温、必要时一句建议；不叙述来源、核对过程和口径。'
-                                 '空气质量、风、湿度缺失则省略，不凭空补全。'}
+                       'location_source': {'title': 'Open-Meteo 地点解析数据', 'url': GEOCODING_API},
+                       'notice': '内部备注（勿转述）：按所问日期选预报，全天极值与时段采样勿混，概率勿跨口径平均，缺失字段直接省略；回答简短。'}
             if notes:
                 # 只在真有需要注意的地方出现；「未见冲突」不生成，免得模型转述。
                 payload['核对备注'] = notes

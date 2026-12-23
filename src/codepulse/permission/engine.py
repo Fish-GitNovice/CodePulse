@@ -7,7 +7,7 @@ import hashlib
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from .blacklist import _split_unquoted, dangerous_command_reason
+from .blacklist import _find_balanced_substitutions, _split_unquoted, dangerous_command_reason
 from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
 from ..shell_runtime import SHELL_NAMES, command_identity, native_shell, validate_run_options
@@ -100,6 +100,13 @@ def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
             return "项目指令文件（内容会进入系统提示词）"
     if resolve_failed:
         return "无法解析的受限路径（可能包含重解析点或循环符号链接）"
+    from .rule import secret_file_name
+
+    secret_label = secret_file_name(str(base))
+    if not secret_label and len(candidates) > 2:
+        secret_label = secret_file_name(str(candidates[-1]))
+    if secret_label:
+        return secret_label
     return None
 
 
@@ -523,16 +530,24 @@ class PermissionEngine:
             if tool == "get_weather"
             else {"focus", "intent"}
             if tool == "web_search"
-            else set()
+            else {"offset", "limit"}
         )
+        int_keys = {"offset", "limit"} if tool == "web_fetch" else set()
         if (
             key not in args
             or not set(args) <= {key} | optional
             or not isinstance(args[key], str)
             or not args[key].strip()
-            or any(not isinstance(item, str) for item in args.values())
+            or any(not isinstance(item, str) for name, item in args.items() if name not in int_keys)
         ):
             return PermissionDecision("deny", f"参数 {key} 必须为有效字符串", "invalid_arguments")
+        if tool == "web_fetch":
+            if "offset" in args and (type(args["offset"]) is not int or args["offset"] < 0):
+                return PermissionDecision("deny", "参数 offset 必须为非负整数", "invalid_arguments")
+            if "limit" in args:
+                from ..tool.web import MAX_PAGE_CHARS
+                if type(args["limit"]) is not int or not 500 <= args["limit"] <= MAX_PAGE_CHARS:
+                    return PermissionDecision("deny", f"参数 limit 必须为 500 到 {MAX_PAGE_CHARS} 之间的整数", "invalid_arguments")
         value = _content(tool, args)
         rule = self.rules.evaluate(tool, value)
         if rule:
@@ -674,9 +689,54 @@ class PermissionEngine:
             # A denied command cannot hide behind a different shell or a safe
             # first segment. All denies still precede mode and reusable grants.
             shell_only_value = command_identity(args["command"], shell=args.get("shell"))
-            raw_segments = [seg.lstrip(";&|\n \t") for seg in _split_unquoted(args["command"])]
-            segments = [args["command"], *parts, *(seg for seg in raw_segments if seg)]
             shell = args.get("shell") or native_shell()
+            split_modes = ((False, False), (True, True)) if shell == "cmd" else ((True, True),)
+            to_scan = [args["command"]]
+            seen_scan: set[str] = set()
+            segments: list[str] = [args["command"], *parts]
+            while to_scan and len(seen_scan) < 64:
+                cur = to_scan.pop()
+                if cur in seen_scan:
+                    continue
+                seen_scan.add(cur)
+                for allow_sq, allow_bs in split_modes:
+                    for seg in _split_unquoted(cur, allow_single_quote=allow_sq, allow_backslash_escape=allow_bs):
+                        cleaned = seg.lstrip(";&|\n \t").strip()
+                        if cleaned:
+                            segments.append(cleaned)
+                            stripped = cleaned.replace('"', "").replace("'", "")
+                            if stripped != cleaned:
+                                segments.append(stripped)
+                for _, _, inner in _find_balanced_substitutions(cur):
+                    to_scan.append(inner)
+                # Expand unquoted (...) subshells under the same quoting modes as splitting.
+                for allow_sq, allow_bs in split_modes:
+                    quote = ""
+                    depth = 0
+                    start = -1
+                    idx = 0
+                    while idx < len(cur):
+                        ch = cur[idx]
+                        if quote:
+                            if allow_bs and ch == "\\" and quote == '"' and idx + 1 < len(cur):
+                                idx += 2
+                                continue
+                            if ch == quote:
+                                quote = ""
+                        elif ch == '"' or (allow_sq and ch == "'"):
+                            quote = ch
+                        elif ch == "(":
+                            if depth == 0:
+                                start = idx + 1
+                            depth += 1
+                        elif ch == ")" and depth > 0:
+                            depth -= 1
+                            if depth == 0 and start >= 0:
+                                sub = cur[start:idx].strip()
+                                if sub:
+                                    to_scan.append(sub)
+                                start = -1
+                        idx += 1
             for part in dict.fromkeys([value, shell_only_value, *segments]):
                 part_rule = self.rules.evaluate(tool, part)
                 if part_rule and part_rule[0] == "deny":

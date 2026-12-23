@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from collections.abc import Sequence
 from typing import Any
@@ -14,6 +15,13 @@ from .base import Result
 # 按现有信息自行决定——这是提示词之外的硬兜底，模型读不懂提示词时也拦得住。
 MAX_QUESTION_CHAIN = 2
 _CHAIN_SCAN_LIMIT = 60
+_HUMAN_HANDOFF_RE = re.compile(
+    r'(?:请|需要|先|前往|在浏览器|到浏览器|去|自行).{0,18}'
+    r'(?:登录|登陆|完成.{0,6}验证|输入.{0,6}验证码|二次验证|2fa|mfa|passkey|系统授权|人工核对)'
+    r'|(?:please|complete|finish|need(?:s)?\s+you\s+to).{0,22}'
+    r'(?:log\s*in|sign\s*in|captcha|2fa|mfa|passkey|authoriz)',
+    re.I,
+)
 
 
 def _normalized(text: object) -> str:
@@ -126,7 +134,11 @@ class AskUser:
                                       'message': '这个问题在本任务里已经问过一次；按用户上次的选择继续，'
                                                  '不要再问同一件事。'},
                                      ensure_ascii=False), True, 'repeated_clarification')
-        if len(asked) >= MAX_QUESTION_CHAIN:
+        is_human_handoff = any(
+            _HUMAN_HANDOFF_RE.search(item.question + ' ' + item.missing_information + ' ' + item.reason)
+            for item in clarification.items
+        )
+        if len(asked) >= MAX_QUESTION_CHAIN and not is_human_handoff:
             return Result(json.dumps({'status': 'clarification_budget',
                                       'message': f'本任务已经连续追问 {len(asked)} 次；剩下的不确定项'
                                                  '按现有信息选合理默认值继续执行，并在回复里一句话说明假设，'

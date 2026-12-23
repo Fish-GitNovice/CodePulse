@@ -831,7 +831,6 @@ def run_plan(url, plan, output):
                             else:
                                 raise ValueError('断言需要 text、attribute/value 或 expression 条件')
                             checks.append({'name': step['name'], 'kind': 'interaction', 'passed': True})
-                            acted = False
                         elif action == 'screenshot':
                             if not isinstance(step.get('name'), str) or not step['name'].strip():
                                 raise ValueError('截图步骤需要具体名称')

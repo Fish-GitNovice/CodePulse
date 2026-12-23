@@ -63,7 +63,7 @@ class ReadFile(BaseTool):
         "outline": {"type": "boolean", "description": "代码文件结构大纲模式：仅返回类、函数、方法、接口与类型定义的签名及精确行号范围，适合大型源码文件快速定位。"},
         "count_rows": {"type": "boolean", "description": "CSV/TSV统计数据记录数（不含表头、忽略空行、支持引号内换行），先严格校验整个文件；最多16 MiB。此模式忽略offset/limit，始终统计全文件。"},
         "stat": {"type": "string", "enum": ["max", "min"], "description": "CSV/TSV数值列极值查询，须同时指定column；严格解析全文件并返回精确值、数据记录号与原始物理行号，最多16 MiB，不受分页限制。"},
-        "column": {"type": "string", "description": "stat查询的列名，必须与唯一的表头精确匹配；该列所有非空记录都必须是有限数值。"},
+        "column": {"type": "string", "description": "stat查询的列名，必须与唯一的表头精确匹配；该列每条记录都必须是非空有限数值。"},
     })
 
     def __init__(self, cwd: Path | str, sandbox: PathSandbox | None = None) -> None:

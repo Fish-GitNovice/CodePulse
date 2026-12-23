@@ -84,6 +84,11 @@ class SkillTool:
         stderr = redact_with_notice(stderr)
         output = truncate(stdout.strip())
         if captured.exit_code != 0:
-            error = truncate(stderr.strip())
-            return Result(f"exit {captured.exit_code}: {error or output or '(无输出)'}", True, "skill_tool_error")
+            err_text = truncate(stderr.strip())
+            out_text = truncate(stdout.strip())
+            if err_text and out_text:
+                detail = f"stderr:\n{err_text}\n\nstdout:\n{out_text}"
+            else:
+                detail = err_text or out_text or '(无输出)'
+            return Result(f"exit {captured.exit_code}: {detail}", True, "skill_tool_error")
         return Result(output or "(无输出)")

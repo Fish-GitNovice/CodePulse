@@ -214,11 +214,20 @@ class Writer:
 
 
 def guides(request):
+    import re
     env = request.system.environment
     marker = '## Active Skills\n'
     idx = env.find(marker)
     if idx < 0:
         return []
+    tail = env[idx + len(marker):]
+    if '<skill name="' in tail:
+        found = [
+            {'name': m.group(1), 'source': m.group(2), 'body': m.group(3)}
+            for m in re.finditer(r'<skill name="([^"]+)" source="([^"]+)">\n(.*?)\n</skill>', tail, re.DOTALL)
+        ]
+        if found:
+            return [found]
     block = env[idx:].split('\n\n', 1)[0]
     return [json.loads(block.split('\n', 2)[2])['active_skills']]
 
