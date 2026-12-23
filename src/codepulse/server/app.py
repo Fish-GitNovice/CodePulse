@@ -1,0 +1,1434 @@
+"""Loopback Starlette HTTP + SSE backend driving CodePulse's headless Core Agent."""
+from __future__ import annotations
+
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import hmac
+import json
+import logging
+import mimetypes
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+from typing import Any, AsyncIterator, Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import yaml
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from .. import bounded_yaml, config as cp_config, sessions, userdirs
+from ..agent.headless_runtime import CoreSessionService, _build_daemon_service, event_to_dict
+from ..agent.types import PlanMode
+from ..config import load_effective
+from ..llm import ImageBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
+from ..mutations import atomic_write, file_lock, win_long_path
+from ..permission.rule import secret_file_name
+from ..tool.search import IGNORED_DIRS
+from ..tool.static_preview import (
+    DESKTOP_PREVIEW_TOKEN,
+    previews,
+    register_desktop_frame_ancestor,
+    unregister_desktop_frame_ancestor,
+)
+from .terminal import TerminalManager
+
+_LOG = logging.getLogger(__name__)
+
+MAX_FILE_READ_BYTES = 512 * 1024
+MAX_FILE_WRITE_BYTES = 2 * 1024 * 1024
+MAX_IMAGES_PER_TURN = 6
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_DIR_ENTRIES = 500
+VALID_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan", "bypassPermissions"})
+VALID_PERMISSION_DECISIONS = frozenset({"allow_once", "allow_session", "allow_always", "deny"})
+STATIC_WEB_DIR = Path(__file__).resolve().parents[1] / "desktop_web"
+
+_SKIP_DIR_NAMES = frozenset(IGNORED_DIRS) | frozenset({
+    ".codepulse", ".pytest_cache", ".mypy_cache", ".ruff_cache", "__pycache__",
+})
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _valid_session_id(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    return bool(sid and _SESSION_ID_RE.match(sid) and ".." not in sid)
+
+
+def _mask_secret(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("${") and text.endswith("}"):
+        return text
+    if len(text) <= 8:
+        return "••••"
+    return f"{text[:3]}••••{text[-4:]}"
+
+
+def _read_ini_project_paths() -> list[Path]:
+    """Best-effort read of ``projects/paths`` from ``~/.codepulse/desktop.ini`` without importing Qt."""
+    ini_path = userdirs.path("desktop.ini")
+    if not ini_path.is_file():
+        return []
+    found: list[Path] = []
+    try:
+        text = ini_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    in_projects = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_projects = line[1:-1].strip().lower() == "projects"
+            continue
+        if not in_projects or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip().lower() != "paths":
+            continue
+        val = value.strip()
+        if val.startswith("@Variant("):
+            continue
+        if val.startswith('"') and val.endswith('"'):
+            val = val[1:-1]
+        for item in val.split(","):
+            cand = item.strip().strip('"').replace("\\\\", "\\")
+            if not cand:
+                continue
+            try:
+                p = Path(cand).expanduser().resolve()
+                if p.is_dir():
+                    found.append(p)
+            except (OSError, ValueError):
+                continue
+    return found
+
+
+def discover_projects(extra_roots: list[Path] | None = None) -> list[Path]:
+    """Discover CodePulse workspaces from explicit roots, ``~/.codepulse/spaces``, and ``chats``."""
+    ordered: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path | None) -> None:
+        if path is None:
+            return
+        try:
+            resolved = path.expanduser().resolve()
+        except (OSError, ValueError):
+            return
+        if not resolved.is_dir():
+            return
+        key = str(resolved).casefold()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(resolved)
+
+    for root in extra_roots or ():
+        _add(root)
+    for ini_p in _read_ini_project_paths():
+        _add(ini_p)
+    spaces_dir = userdirs.path("spaces")
+    if spaces_dir.is_dir():
+        try:
+            for child in sorted(spaces_dir.iterdir(), key=lambda p: p.name.casefold()):
+                if child.is_dir() and not child.name.startswith("."):
+                    _add(child)
+        except OSError:
+            pass
+    chats_dir = userdirs.path("chats")
+    if chats_dir.is_dir():
+        _add(chats_dir)
+    if not ordered:
+        _add(Path.cwd())
+    return ordered
+
+
+def _serialize_block(block: Any) -> dict[str, Any] | None:
+    if isinstance(block, str):
+        return {"type": "text", "text": block}
+    if isinstance(block, ThinkingBlock):
+        return {"type": "thinking", "text": block.thinking}
+    if isinstance(block, ToolUseBlock):
+        return {
+            "type": "tool_use",
+            "id": str(getattr(block, "tool_use_id", "")),
+            "name": str(getattr(block, "name", "")),
+            "arguments": dict(block.input) if isinstance(getattr(block, "input", None), dict) else {},
+        }
+    if isinstance(block, ToolResultBlock):
+        return {
+            "type": "tool_result",
+            "tool_use_id": block.tool_use_id,
+            "content": block.content,
+            "is_error": bool(block.is_error),
+        }
+    if isinstance(block, ImageBlock):
+        return {"type": "image", "media_type": block.media_type}
+    return None
+
+
+def serialize_message(message: Any) -> dict[str, Any]:
+    """Serialize one ``codepulse.llm.Message`` into JSON-friendly transcript blocks."""
+    blocks: list[dict[str, Any]] = []
+    for tb in getattr(message, "thinking_blocks", ()) or ():
+        text = getattr(tb, "thinking", "") or getattr(tb, "text", "")
+        if text:
+            blocks.append({"type": "thinking", "text": str(text)})
+    raw_content = getattr(message, "content", "")
+    if isinstance(raw_content, str):
+        if raw_content:
+            blocks.append({"type": "text", "text": raw_content})
+    elif isinstance(raw_content, (list, tuple)):
+        for raw in raw_content:
+            encoded = _serialize_block(raw)
+            if encoded is not None:
+                blocks.append(encoded)
+    for img in getattr(message, "images", ()) or ():
+        blocks.append({"type": "image", "media_type": str(getattr(img, "media_type", "image/png"))})
+    for tu in getattr(message, "tool_uses", ()) or ():
+        blocks.append({
+            "type": "tool_use",
+            "id": str(getattr(tu, "tool_use_id", "")),
+            "name": str(getattr(tu, "name", "")),
+            "arguments": dict(tu.input) if isinstance(getattr(tu, "input", None), dict) else {},
+        })
+    for tr in getattr(message, "tool_results", ()) or ():
+        blocks.append({
+            "type": "tool_result",
+            "tool_use_id": str(getattr(tr, "tool_use_id", "")),
+            "content": str(getattr(tr, "content", "")),
+            "is_error": bool(getattr(tr, "is_error", False)),
+        })
+    return {
+        "role": str(getattr(message, "role", "user")),
+        "content": blocks,
+    }
+
+
+def _find_chromium_executable() -> str | None:
+    """Locate system Edge or Chrome executable for standalone ``--app`` preview windows."""
+    candidates: list[str] = []
+    if os.name == "nt":
+        for env_key in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
+            base = os.environ.get(env_key, "")
+            if not base:
+                continue
+            candidates.extend([
+                str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"),
+                str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"),
+            ])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ])
+    else:
+        for name in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    return None
+
+
+def _sse_frame(event_name: str, payload: dict[str, Any]) -> bytes:
+    data = json.dumps(payload, ensure_ascii=False)
+    return f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
+
+
+def _run_git(project: Path, args: list[str], *, timeout: float = 5.0) -> tuple[int, str, str]:
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return 127, "", "git 未安装"
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            [git_exe, "-C", str(project), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=creationflags,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "git 命令超时"
+    except OSError as exc:
+        return 1, "", str(exc)
+
+
+def _read_raw_user_config(config_path: Path) -> dict[str, Any]:
+    if not config_path.is_file():
+        return {}
+    try:
+        data = bounded_yaml.load(config_path)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_raw_user_config(config_path: Path, data: dict[str, Any]) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(config_path):
+        atomic_write(
+            config_path,
+            yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+            mode=0o600,
+        )
+
+
+def _parse_image_attachments(raw_images: Any) -> list[ImageBlock]:
+    if not isinstance(raw_images, list):
+        return []
+    blocks: list[ImageBlock] = []
+    for item in raw_images[:MAX_IMAGES_PER_TURN]:
+        if not isinstance(item, dict):
+            continue
+        media_type = str(item.get("media_type") or "image/png").strip().lower()
+        if media_type not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+            continue
+        raw_b64 = str(item.get("data") or "").strip()
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        if not raw_b64 or len(raw_b64) > (MAX_IMAGE_BYTES * 4 // 3) + 16:
+            continue
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            continue
+        if not decoded or len(decoded) > MAX_IMAGE_BYTES:
+            continue
+        name = str(item.get("name") or "").strip()
+        canonical_b64 = base64.b64encode(decoded).decode("ascii")
+        blocks.append(ImageBlock(data=canonical_b64, media_type=media_type, name=name))
+    return blocks
+
+
+async def _read_json_dict(request: Request) -> tuple[dict[str, Any] | None, Response | None]:
+    try:
+        body = await request.json()
+    except ValueError:
+        return None, JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+    if not isinstance(body, dict):
+        return None, JSONResponse({"error": "请求体必须是 JSON 对象"}, status_code=400)
+    return body, None
+
+
+@dataclass
+class _ActiveTurn:
+    session_id: str
+    service: CoreSessionService | None
+    task: asyncio.Task[None] | None = None
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = field(default_factory=asyncio.Queue)
+    cancelled: bool = False
+
+
+class ServerState:
+    """Owns auth token, workspace registry, terminals, active turns, and pending permissions."""
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        extra_projects: list[Path] | None = None,
+        allowed_hosts: set[str] | None = None,
+        web_dir: Path | None = None,
+        user_config_file: Path | None = None,
+        service_builder: Callable[..., tuple[CoreSessionService, Callable[[], Any]]] | None = None,
+        shutdown_callback: Callable[[], None] | None = None,
+    ) -> None:
+        sessions.set_client(sessions.CLIENT_DESKTOP)
+        self.token = token or secrets.token_urlsafe(32)
+        self.extra_projects = [Path(p).resolve() for p in (extra_projects or ())]
+        self.allowed_hosts = set(allowed_hosts) if allowed_hosts is not None else None
+        self.web_dir = (web_dir or STATIC_WEB_DIR).resolve()
+        self.user_config_file = Path(user_config_file) if user_config_file is not None else cp_config.user_config_path()
+        self.service_builder = service_builder or _build_daemon_service
+        self.shutdown_callback = shutdown_callback
+        self.terminals = TerminalManager()
+        self._active_turns: dict[str, _ActiveTurn] = {}
+        self._pending_permissions: dict[str, tuple[str, asyncio.Future[str]]] = {}
+        self._registered_frame_ancestors: set[str] = set()
+        self._perm_seq = 0
+        self._lock = threading.Lock()
+        self._shutting_down = False
+
+    def register_frame_ancestor(self, origin: str) -> None:
+        register_desktop_frame_ancestor(origin)
+        with self._lock:
+            self._registered_frame_ancestors.add(origin)
+
+    def projects(self) -> list[Path]:
+        return discover_projects(self.extra_projects)
+
+    def resolve_project(self, raw: str | None) -> Path:
+        available = self.projects()
+        if not raw:
+            return available[0]
+        try:
+            target = Path(raw).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"无效的项目路径: {exc}") from exc
+        if not target.is_dir():
+            raise FileNotFoundError(f"项目目录不存在: {target}")
+        if any(str(p).casefold() == str(target).casefold() for p in available):
+            return target
+        raise PermissionError(f"项目目录不在已注册工作区范围内: {target}")
+
+    def resolve_sandbox_path(self, project: Path, rel: str) -> Path:
+        clean = (rel or "").replace("\\", "/").lstrip("/")
+        if "\x00" in clean:
+            raise ValueError("路径包含非法字符")
+        target = (project / clean).resolve() if clean else project.resolve()
+        if not target.is_relative_to(project.resolve()):
+            raise PermissionError("路径超出项目范围")
+        rel_parts = target.relative_to(project.resolve()).parts if target != project.resolve() else ()
+        if any(part.startswith(".") for part in rel_parts):
+            raise PermissionError("不允许访问隐藏文件或目录")
+        if rel_parts and secret_file_name(str(target)):
+            raise PermissionError("不允许访问敏感文件")
+        return target
+
+    def register_permission(
+        self,
+        session_id: str,
+        req: Any,
+        queue: asyncio.Queue[tuple[str, dict[str, Any]] | None],
+    ) -> asyncio.Future[str]:
+        self._perm_seq += 1
+        perm_id = f"perm-{self._perm_seq}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        self._pending_permissions[perm_id] = (session_id, fut)
+        raw_args = getattr(req, "arguments", None)
+        args_dict = raw_args if isinstance(raw_args, dict) else {}
+        queue.put_nowait((
+            "permission_request",
+            {
+                "permission_id": perm_id,
+                "session_id": session_id,
+                "tool": str(getattr(req, "tool_name", getattr(req, "name", ""))),
+                "reason": str(getattr(req, "reason", "")),
+                "command": str(getattr(req, "command", "") or args_dict.get("command") or ""),
+                "path": str(getattr(req, "path", "") or args_dict.get("path") or args_dict.get("file_path") or ""),
+                "arguments": dict(args_dict),
+                "options": list(getattr(req, "options", ("allow_once", "allow_session", "allow_always", "deny"))),
+            },
+        ))
+        return fut
+
+    def resolve_permission(self, perm_id: str, decision: str) -> bool:
+        entry = self._pending_permissions.pop(perm_id, None)
+        if entry is None:
+            return False
+        _sid, fut = entry
+        if fut.done():
+            return False
+        normalized = decision if decision in VALID_PERMISSION_DECISIONS else "deny"
+        fut.set_result(normalized)
+        return True
+
+    def cancel_permissions_for(self, session_id: str) -> None:
+        for perm_id, (sid, fut) in list(self._pending_permissions.items()):
+            if sid == session_id:
+                self._pending_permissions.pop(perm_id, None)
+                if not fut.done():
+                    fut.set_result("deny")
+
+    async def shutdown(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        for sid in list(self._active_turns):
+            turn = self._active_turns.pop(sid, None)
+            if turn is not None:
+                turn.cancelled = True
+                if turn.service is not None:
+                    turn.service.cancel()
+                self.cancel_permissions_for(sid)
+                if turn.task is not None and not turn.task.done():
+                    turn.task.cancel()
+                    await asyncio.gather(turn.task, return_exceptions=True)
+        self.terminals.close_all()
+        with self._lock:
+            ancestors = list(self._registered_frame_ancestors)
+            self._registered_frame_ancestors.clear()
+        for origin in ancestors:
+            unregister_desktop_frame_ancestor(origin)
+        previews.close()
+        if callable(self.shutdown_callback):
+            self.shutdown_callback()
+
+
+def _provider_summary(project: Path) -> list[dict[str, Any]]:
+    try:
+        cfg = load_effective(project)
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in getattr(cfg, "providers", ()):
+        out.append({
+            "name": str(getattr(item, "name", "")),
+            "model": str(getattr(item, "model", "")),
+            "protocol": str(getattr(item, "protocol", "")),
+            "context_window": int(getattr(item, "context_window", 0) or 0),
+        })
+    return out
+
+
+def _is_loopback_host(host_header: str, allowed_hosts: set[str] | None) -> bool:
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return False
+    if allowed_hosts is not None:
+        return raw in allowed_hosts
+    hostname = raw.split(":", 1)[0] if not raw.startswith("[") else raw.split("]", 1)[0].lstrip("[")
+    return hostname in {"127.0.0.1", "localhost", "::1"}
+
+
+def _origin_allowed(request: Request, allowed_hosts: set[str] | None) -> bool:
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    parsed = urlsplit(origin)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    return _is_loopback_host(parsed.netloc, allowed_hosts)
+
+
+def _auth_ok(request: Request, expected_token: str) -> bool:
+    header = (request.headers.get("authorization") or "").strip()
+    if header.lower().startswith("bearer "):
+        supplied = header[7:].strip()
+        if supplied and hmac.compare_digest(supplied, expected_token):
+            return True
+    query_tok = (request.query_params.get("token") or "").strip()
+    if query_tok and hmac.compare_digest(query_tok, expected_token):
+        return True
+    return False
+
+
+def create_app(state: ServerState) -> Starlette:
+    """Construct the Starlette ASGI app serving REST, SSE, PTY terminal, and the desktop Web SPA."""
+
+    def _guard(request: Request, *, require_auth: bool = True) -> Response | None:
+        if not _is_loopback_host(request.headers.get("host", ""), state.allowed_hosts):
+            return JSONResponse({"error": "host_not_allowed"}, status_code=403)
+        if not _origin_allowed(request, state.allowed_hosts):
+            return JSONResponse({"error": "origin_not_allowed"}, status_code=403)
+        if require_auth and not _auth_ok(request, state.token):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return None
+
+    async def health(request: Request) -> Response:
+        blocked = _guard(request, require_auth=False)
+        if blocked is not None:
+            return blocked
+        return JSONResponse({"status": "ok", "version": "0.1.0", "backend": "codepulse.server"})
+
+    async def bootstrap(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        projects = state.projects()
+        active = projects[0]
+        return JSONResponse({
+            "projects": [{"path": str(p), "name": p.name or str(p)} for p in projects],
+            "active_project": str(active),
+            "providers": _provider_summary(active),
+            "permission_modes": sorted(VALID_PERMISSION_MODES),
+            "has_chromium_app": _find_chromium_executable() is not None,
+        })
+
+    async def list_projects(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        projects = state.projects()
+        return JSONResponse({
+            "projects": [{"path": str(p), "name": p.name or str(p)} for p in projects],
+        })
+
+    async def list_providers(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"providers": _provider_summary(project)})
+
+    # ---------- Sessions ----------
+    async def list_sessions_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        metas = await asyncio.to_thread(sessions.list_sessions, str(project))
+        items = [
+            {
+                "session_id": m.session_id,
+                "title": m.title or m.preview or "未命名会话",
+                "updated_at": m.updated_at,
+                "message_count": m.message_count,
+                "model": m.model,
+                "provider": m.provider,
+                "size_bytes": m.size_bytes,
+                "preview": m.preview,
+            }
+            for m in metas
+        ]
+        return JSONResponse({"project": str(project), "sessions": items})
+
+    async def get_session_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        session_id = request.path_params["session_id"]
+        if not _valid_session_id(session_id):
+            return JSONResponse({"error": "无效的 session_id"}, status_code=400)
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            meta, conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
+        except Exception as exc:
+            return JSONResponse({"error": f"加载会话失败: {exc}"}, status_code=404)
+        return JSONResponse({
+            "project": str(project),
+            "session": {
+                "session_id": meta.session_id,
+                "title": meta.title or meta.preview or "未命名会话",
+                "updated_at": meta.updated_at,
+                "model": meta.model,
+                "provider": meta.provider,
+                "message_count": meta.message_count,
+            },
+            "messages": [serialize_message(m) for m in conv.messages()],
+            "running": session_id in state._active_turns,
+        })
+
+    async def create_session_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        try:
+            project = state.resolve_project(body.get("project") if isinstance(body, dict) else None)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        new_id = sessions.new_session_id()
+        return JSONResponse({"project": str(project), "session_id": new_id})
+
+    async def rename_session_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        session_id = request.path_params["session_id"]
+        if not _valid_session_id(session_id):
+            return JSONResponse({"error": "无效的 session_id"}, status_code=400)
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return JSONResponse({"error": "标题不能为空"}, status_code=400)
+        try:
+            project = state.resolve_project(body.get("project"))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
+            saved = await asyncio.to_thread(sessions.rename_session, str(project), session_id, title)
+        except Exception as exc:
+            return JSONResponse({"error": f"重命名失败: {exc}"}, status_code=400)
+        return JSONResponse({"ok": True, "session_id": session_id, "title": saved})
+
+    async def delete_session_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        session_id = request.path_params["session_id"]
+        if not _valid_session_id(session_id):
+            return JSONResponse({"error": "无效的 session_id"}, status_code=400)
+        if session_id in state._active_turns:
+            return JSONResponse({"error": "请先停止正在生成的会话再删除"}, status_code=409)
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        ok = await asyncio.to_thread(sessions.delete_session, str(project), session_id)
+        return JSONResponse({"ok": bool(ok), "session_id": session_id})
+
+    # ---------- Agent Turn SSE ----------
+    async def post_message_sse(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        session_id = request.path_params["session_id"]
+        if not _valid_session_id(session_id):
+            return JSONResponse({"error": "无效的 session_id"}, status_code=400)
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        prompt = str(body.get("prompt") or "").strip()
+        images = _parse_image_attachments(body.get("images"))
+        if not prompt and not images:
+            return JSONResponse({"error": "prompt 或附件不能为空"}, status_code=400)
+        try:
+            project = state.resolve_project(body.get("project"))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        model = str(body.get("model") or "").strip()
+        perm_mode = str(body.get("permission_mode") or "default").strip()
+        if perm_mode not in VALID_PERMISSION_MODES:
+            perm_mode = "default"
+        mode_raw = str(body.get("mode") or "normal").strip().lower()
+        plan_mode = PlanMode.PLAN if mode_raw == "plan" else PlanMode.NORMAL
+
+        queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+        placeholder = _ActiveTurn(session_id=session_id, service=None, queue=queue)
+        if session_id in state._active_turns:
+            return JSONResponse({"error": "该会话正在生成中，请先停止或使用插话"}, status_code=409)
+        state._active_turns[session_id] = placeholder
+
+        async def _permission_prompt(req: Any) -> str:
+            fut = state.register_permission(session_id, req, queue)
+            try:
+                return await asyncio.wait_for(fut, timeout=300.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                return "deny"
+
+        try:
+            service, cleanup = await asyncio.to_thread(
+                state.service_builder,
+                project,
+                model=model,
+                permission_mode=perm_mode,
+                permission_prompt=_permission_prompt,
+            )
+        except Exception as exc:
+            if state._active_turns.get(session_id) is placeholder:
+                state._active_turns.pop(session_id, None)
+            return JSONResponse({"error": f"初始化 Agent 失败: {exc}"}, status_code=500)
+
+        try:
+            _meta, existing_conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
+            if existing_conv.history:
+                service.conversation.history = list(existing_conv.history)
+        except Exception:
+            pass
+
+        if placeholder.cancelled:
+            if state._active_turns.get(session_id) is placeholder:
+                state._active_turns.pop(session_id, None)
+            try:
+                cleanup()
+            except Exception:
+                pass
+            return JSONResponse({"error": "回合已取消"}, status_code=409)
+        if images:
+            service.conversation.add_user(prompt or "请查看附件图片", images=images)
+        else:
+            service.conversation.add_user(prompt)
+        turn = _ActiveTurn(session_id=session_id, service=service, queue=queue)
+        state._active_turns[session_id] = turn
+
+        async def _run_turn() -> None:
+            writer = None
+            try:
+                queue.put_nowait(("ready", {"session_id": session_id, "project": str(project)}))
+                async for event in service.run_turn(plan_mode):
+                    data = event_to_dict(event)
+                    if data:
+                        queue.put_nowait(("agent", data))
+                if not turn.cancelled:
+                    try:
+                        writer = sessions.Writer(project, session_id, model=model)
+                        writer.replace_all(service.conversation.messages())
+                    except Exception:
+                        _LOG.debug("保存会话历史失败", exc_info=True)
+                queue.put_nowait(("done", {"session_id": session_id, "cancelled": turn.cancelled}))
+            except asyncio.CancelledError:
+                queue.put_nowait(("done", {"session_id": session_id, "cancelled": True}))
+            except Exception as exc:
+                queue.put_nowait(("error", {"type": type(exc).__name__, "message": str(exc)}))
+            finally:
+                state.cancel_permissions_for(session_id)
+                state._active_turns.pop(session_id, None)
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+                try:
+                    res = cleanup()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    _LOG.debug("清理 Agent 服务失败", exc_info=True)
+                queue.put_nowait(None)
+
+        turn.task = asyncio.create_task(_run_turn())
+
+        async def _event_stream() -> AsyncIterator[bytes]:
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    ev_name, payload = item
+                    yield _sse_frame(ev_name, payload)
+            except asyncio.CancelledError:
+                turn.cancelled = True
+                service.cancel()
+                state.cancel_permissions_for(session_id)
+                raise
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def cancel_turn(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        session_id = request.path_params["session_id"]
+        turn = state._active_turns.get(session_id)
+        if turn is None:
+            return JSONResponse({"ok": True, "cancelled": False})
+        turn.cancelled = True
+        state.cancel_permissions_for(session_id)
+        if turn.service is None:
+            return JSONResponse({"ok": True, "cancelled": True})
+        did = turn.service.cancel()
+        return JSONResponse({"ok": True, "cancelled": bool(did)})
+
+    async def steer_turn(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        session_id = request.path_params["session_id"]
+        turn = state._active_turns.get(session_id)
+        if turn is None:
+            return JSONResponse({"error": "当前没有运行中的任务"}, status_code=409)
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return JSONResponse({"error": "text 不能为空"}, status_code=400)
+        if turn.service is None:
+            return JSONResponse({"error": "会话正在初始化，请稍后重试"}, status_code=409)
+        result = turn.service.steer(text)
+        return JSONResponse({"ok": True, "result": str(result)})
+
+    async def reply_permission(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        perm_id = request.path_params["permission_id"]
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        decision = str(body.get("decision") or "deny").strip()
+        matched = state.resolve_permission(perm_id, decision)
+        return JSONResponse({"ok": matched, "permission_id": perm_id, "decision": decision})
+
+    # ---------- Files & Editor ----------
+    async def list_files_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+            target = state.resolve_sandbox_path(project, request.query_params.get("rel", ""))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if not target.is_dir():
+            return JSONResponse({"error": "目标不是目录"}, status_code=400)
+        entries: list[dict[str, Any]] = []
+        truncated = False
+        try:
+            children = sorted(
+                target.iterdir(),
+                key=lambda p: (not p.is_dir(), p.name.casefold()),
+            )
+            for child in children:
+                if child.name.startswith(".") or child.name in _SKIP_DIR_NAMES:
+                    continue
+                if child.is_file() and secret_file_name(str(child)):
+                    continue
+                if len(entries) >= MAX_DIR_ENTRIES:
+                    truncated = True
+                    break
+                try:
+                    rel = child.resolve().relative_to(project.resolve()).as_posix()
+                except ValueError:
+                    continue
+                try:
+                    size = child.stat().st_size if child.is_file() else 0
+                except OSError:
+                    size = 0
+                entries.append({
+                    "name": child.name,
+                    "rel": rel,
+                    "is_dir": child.is_dir(),
+                    "size": size,
+                    "ext": child.suffix.lower() if child.is_file() else "",
+                })
+        except OSError as exc:
+            return JSONResponse({"error": f"读取目录失败: {exc}"}, status_code=500)
+        return JSONResponse({
+            "project": str(project),
+            "rel": "" if target == project else target.relative_to(project).as_posix(),
+            "entries": entries,
+            "truncated": truncated,
+        })
+
+    async def read_file_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+            target = state.resolve_sandbox_path(project, request.query_params.get("rel", ""))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        io_target = win_long_path(target)
+        if not io_target.is_file():
+            return JSONResponse({"error": "文件不存在"}, status_code=404)
+        try:
+            size = io_target.stat().st_size
+            with io_target.open("rb") as fh:
+                raw = fh.read(MAX_FILE_READ_BYTES)
+        except OSError as exc:
+            return JSONResponse({"error": f"读取文件失败: {exc}"}, status_code=500)
+        if b"\x00" in raw[:4096]:
+            return JSONResponse({
+                "project": str(project),
+                "rel": target.relative_to(project).as_posix(),
+                "name": target.name,
+                "binary": True,
+                "size": size,
+                "ext": target.suffix.lower(),
+            })
+        text = raw.decode("utf-8", errors="replace")
+        return JSONResponse({
+            "project": str(project),
+            "rel": target.relative_to(project).as_posix(),
+            "name": target.name,
+            "binary": False,
+            "size": size,
+            "truncated": size > MAX_FILE_READ_BYTES,
+            "ext": target.suffix.lower(),
+            "content": text,
+        })
+
+    async def write_file_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        rel = str(body.get("rel") or "").strip()
+        if not rel:
+            return JSONResponse({"error": "rel 不能为空"}, status_code=400)
+        content = body.get("content")
+        if not isinstance(content, str):
+            return JSONResponse({"error": "content 必须是字符串"}, status_code=400)
+        encoded = content.encode("utf-8")
+        if len(encoded) > MAX_FILE_WRITE_BYTES:
+            return JSONResponse({"error": "文件超过 2MB 写入上限"}, status_code=413)
+        try:
+            project = state.resolve_project(body.get("project"))
+            target = state.resolve_sandbox_path(project, rel)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if target.is_dir():
+            return JSONResponse({"error": "目标路径是目录"}, status_code=400)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            win_long_path(tmp).write_bytes(encoded)
+            os.replace(win_long_path(tmp), win_long_path(target))
+        except OSError as exc:
+            try:
+                win_long_path(tmp).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return JSONResponse({"error": f"保存文件失败: {exc}"}, status_code=500)
+        return JSONResponse({
+            "ok": True,
+            "rel": target.relative_to(project).as_posix(),
+            "size": len(encoded),
+        })
+
+    # ---------- Git Status & Diff ----------
+    async def git_status_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        rc, out, err = await asyncio.to_thread(
+            _run_git, project, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-b"],
+        )
+        if rc != 0:
+            return JSONResponse({"is_repo": False, "branch": "", "files": [], "error": err.strip() or "非 Git 仓库"})
+        lines = out.splitlines()
+        branch = ""
+        files: list[dict[str, Any]] = []
+        for idx, line in enumerate(lines):
+            if idx == 0 and line.startswith("## "):
+                branch = line[3:].strip()
+                continue
+            if len(line) < 4:
+                continue
+            status = line[:2].strip() or "?"
+            path_part = line[3:].strip().strip('"')
+            if " -> " in path_part:
+                path_part = path_part.split(" -> ", 1)[1].strip('"')
+            files.append({"path": path_part, "status": status})
+        return JSONResponse({"is_repo": True, "branch": branch, "files": files})
+
+    async def git_diff_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            project = state.resolve_project(request.query_params.get("project"))
+            rel = (request.query_params.get("path") or "").strip()
+            if rel:
+                target = state.resolve_sandbox_path(project, rel)
+                rel = target.relative_to(project.resolve()).as_posix()
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if rel:
+            pathspecs = [rel]
+        else:
+            rc_names, out_names, _err_names = await asyncio.to_thread(
+                _run_git, project, ["-c", "core.quotepath=false", "diff", "--name-only", "HEAD"]
+            )
+            if rc_names != 0:
+                rc_names, out_names, _err_names = await asyncio.to_thread(
+                    _run_git, project, ["-c", "core.quotepath=false", "diff", "--name-only"]
+                )
+            pathspecs = [
+                name.strip()
+                for name in out_names.splitlines()
+                if name.strip() and not secret_file_name(str(project / name.strip()))
+            ]
+            if not pathspecs:
+                return JSONResponse({"path": rel, "diff": "", "truncated": False, "error": ""})
+        args = ["-c", "core.quotepath=false", "diff", "HEAD", "--", *pathspecs]
+        rc, out, err = await asyncio.to_thread(_run_git, project, args)
+        if rc != 0:
+            args_fallback = ["-c", "core.quotepath=false", "diff", "--", *pathspecs]
+            rc, out, err = await asyncio.to_thread(_run_git, project, args_fallback)
+        return JSONResponse({"path": rel, "diff": out[:MAX_FILE_READ_BYTES], "truncated": len(out) > MAX_FILE_READ_BYTES, "error": err.strip() if rc != 0 else ""})
+
+    # ---------- Safe Settings (Masked Secrets) ----------
+    async def get_settings_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        raw = await asyncio.to_thread(_read_raw_user_config, state.user_config_file)
+        providers_out: list[dict[str, Any]] = []
+        for item in raw.get("providers") or []:
+            if not isinstance(item, dict):
+                continue
+            key_val = item.get("api_key") or ""
+            providers_out.append({
+                "name": str(item.get("name") or ""),
+                "display_name": str(item.get("display_name") or ""),
+                "model": str(item.get("model") or ""),
+                "protocol": str(item.get("protocol") or ""),
+                "base_url": str(item.get("base_url") or ""),
+                "use": str(item.get("use") or ""),
+                "api_key_set": bool(str(key_val).strip()),
+                "api_key_masked": _mask_secret(key_val),
+            })
+        mcp_out: list[dict[str, Any]] = []
+        raw_mcp = raw.get("mcp_servers")
+        if isinstance(raw_mcp, dict):
+            for name, cfg in raw_mcp.items():
+                if not isinstance(cfg, dict):
+                    continue
+                mcp_out.append({
+                    "name": str(name),
+                    "type": str(cfg.get("type") or ("http" if cfg.get("url") else "stdio")),
+                    "enabled": bool(cfg.get("enabled", True)),
+                    "target": str(cfg.get("url") or cfg.get("command") or ""),
+                })
+        elif isinstance(raw_mcp, list):
+            for cfg in raw_mcp:
+                if not isinstance(cfg, dict):
+                    continue
+                mcp_out.append({
+                    "name": str(cfg.get("name") or ""),
+                    "type": str(cfg.get("type") or ("http" if cfg.get("url") else "stdio")),
+                    "enabled": bool(cfg.get("enabled", True)),
+                    "target": str(cfg.get("url") or cfg.get("command") or ""),
+                })
+        return JSONResponse({
+            "config_path": str(state.user_config_file),
+            "providers": providers_out,
+            "mcp_servers": mcp_out,
+        })
+
+    async def upsert_provider_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        name = str(body.get("name") or "").strip()
+        model = str(body.get("model") or "").strip()
+        if not name or not model:
+            return JSONResponse({"error": "name 和 model 不能为空"}, status_code=400)
+        protocol = str(body.get("protocol") or "").strip()
+        base_url = str(body.get("base_url") or "").strip()
+        display_name = str(body.get("display_name") or "").strip()
+        api_key = str(body.get("api_key") or "").strip()
+
+        raw = await asyncio.to_thread(_read_raw_user_config, state.user_config_file)
+        providers = raw.get("providers")
+        if not isinstance(providers, list):
+            providers = []
+        existing = next((p for p in providers if isinstance(p, dict) and str(p.get("name") or "") == name), None)
+        if existing is None:
+            entry: dict[str, Any] = {"name": name, "model": model}
+            if display_name:
+                entry["display_name"] = display_name
+            if protocol:
+                entry["protocol"] = protocol
+            if base_url:
+                entry["base_url"] = base_url
+            if api_key:
+                entry["api_key"] = api_key
+            providers.append(entry)
+        else:
+            existing["model"] = model
+            if display_name:
+                existing["display_name"] = display_name
+            if protocol:
+                existing["protocol"] = protocol
+            if base_url:
+                existing["base_url"] = base_url
+            # Preserve existing secret when user leaves api_key empty.
+            if api_key:
+                existing["api_key"] = api_key
+        raw["providers"] = providers
+        await asyncio.to_thread(_write_raw_user_config, state.user_config_file, raw)
+        return JSONResponse({"ok": True, "name": name, "model": model})
+
+    async def delete_provider_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        name = request.path_params["name"]
+        raw = await asyncio.to_thread(_read_raw_user_config, state.user_config_file)
+        providers = raw.get("providers")
+        if not isinstance(providers, list):
+            return JSONResponse({"ok": False, "error": "provider 不存在"}, status_code=404)
+        new_list = [p for p in providers if not (isinstance(p, dict) and str(p.get("name") or "") == name)]
+        if len(new_list) == len(providers):
+            return JSONResponse({"ok": False, "error": "provider 不存在"}, status_code=404)
+        raw["providers"] = new_list
+        await asyncio.to_thread(_write_raw_user_config, state.user_config_file, raw)
+        return JSONResponse({"ok": True, "name": name})
+
+    # ---------- Interactive PTY Terminal ----------
+    async def spawn_terminal_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        try:
+            cols = int(body.get("cols") or 100) if isinstance(body, dict) else 100
+            rows = int(body.get("rows") or 28) if isinstance(body, dict) else 28
+        except (ValueError, TypeError):
+            return JSONResponse({"error": "cols 和 rows 必须是整数"}, status_code=400)
+        try:
+            project = state.resolve_project(body.get("project") if isinstance(body, dict) else None)
+            info = state.terminals.spawn(project, cols=cols, rows=rows)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except Exception as exc:
+            return JSONResponse({"error": f"启动终端失败: {exc}"}, status_code=500)
+        return JSONResponse(info)
+
+    async def stream_terminal_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        tid = request.path_params["terminal_id"]
+        sub = state.terminals.subscribe(tid)
+        if sub is None:
+            return JSONResponse({"error": "终端不存在"}, status_code=404)
+        term_session, q, replay = sub
+
+        async def _term_stream() -> AsyncIterator[bytes]:
+            try:
+                from .terminal import strip_ansi
+                if replay:
+                    joined = "".join(replay)
+                    yield _sse_frame("output", {"data": joined, "plain": strip_ansi(joined)})
+                while True:
+                    event = await q.get()
+                    if event is None:
+                        break
+                    yield _sse_frame(event["type"], event)
+            finally:
+                state.terminals.unsubscribe(term_session, q)
+
+        return StreamingResponse(
+            _term_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+        )
+
+    async def terminal_input_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        tid = request.path_params["terminal_id"]
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        data = str(body.get("data") or "")
+        ok = state.terminals.write(tid, data)
+        return JSONResponse({"ok": ok})
+
+    async def terminal_resize_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        tid = request.path_params["terminal_id"]
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        try:
+            cols = int(body.get("cols") or 100)
+            rows = int(body.get("rows") or 28)
+        except (ValueError, TypeError):
+            return JSONResponse({"error": "cols 和 rows 必须是整数"}, status_code=400)
+        ok = state.terminals.resize(tid, cols, rows)
+        return JSONResponse({"ok": ok})
+
+    async def close_terminal_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        tid = request.path_params["terminal_id"]
+        ok = state.terminals.close(tid)
+        return JSONResponse({"ok": ok})
+
+    # ---------- Isolated Live Preview ----------
+    async def start_preview_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        try:
+            project = state.resolve_project(body.get("project"))
+            target = state.resolve_sandbox_path(project, str(body.get("rel") or ""))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if target.suffix.lower() not in {".html", ".htm"}:
+            return JSONResponse({"error": "仅支持预览 .html / .htm 文件"}, status_code=400)
+        if not target.is_file():
+            return JSONResponse({"error": "HTML 文件不存在"}, status_code=404)
+        try:
+            info = await asyncio.to_thread(previews.start, target)
+        except Exception as exc:
+            return JSONResponse({"error": f"启动预览服务失败: {exc}"}, status_code=500)
+        host_hdr = (request.headers.get("host") or "").strip()
+        if host_hdr:
+            state.register_frame_ancestor(f"http://{host_hdr}")
+        sep = "&" if "?" in info["url"] else "?"
+        iframe_url = f"{info['url']}{sep}_cp_preview={DESKTOP_PREVIEW_TOKEN}"
+        return JSONResponse({
+            "url": iframe_url,
+            "direct_url": info["url"],
+            "path": info["path"],
+            "rel": target.relative_to(project).as_posix(),
+            "reused": bool(info.get("reused")),
+        })
+
+    async def open_external_preview(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        body, err = await _read_json_dict(request)
+        if err is not None or body is None:
+            return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
+        url = str(body.get("url") or "").strip()
+        parsed = urlsplit(url)
+        if parsed.scheme != "http" or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost"}:
+            return JSONResponse({"error": "仅允许打开本机预览地址"}, status_code=400)
+        if not (parsed.port and previews.has_port(parsed.port)):
+            return JSONResponse({"error": "预览服务端口未注册"}, status_code=400)
+        exe = _find_chromium_executable()
+        if not exe:
+            return JSONResponse({"error": "未找到 Chrome 或 Edge 可执行文件"}, status_code=404)
+        # Always replace any existing/spoofed _cp_preview query param with the live token.
+        clean_params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "_cp_preview"]
+        clean_params.append(("_cp_preview", DESKTOP_PREVIEW_TOKEN))
+        launch_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(clean_params), parsed.fragment))
+        try:
+            subprocess.Popen(
+                [exe, f"--app={launch_url}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            return JSONResponse({"error": f"启动独立窗口失败: {exc}"}, status_code=500)
+        return JSONResponse({"ok": True, "url": launch_url})
+
+    async def shutdown_endpoint(request: Request) -> Response:
+        blocked = _guard(request)
+        if blocked is not None:
+            return blocked
+        asyncio.get_running_loop().call_later(0.05, lambda: asyncio.create_task(state.shutdown()))
+        return JSONResponse({"ok": True})
+
+    async def serve_spa(request: Request) -> Response:
+        blocked = _guard(request, require_auth=False)
+        if blocked is not None:
+            return blocked
+        rel = request.path_params.get("asset_path", "").lstrip("/")
+        if rel == "favicon.ico":
+            return Response(status_code=204)
+        if rel:
+            candidate = (state.web_dir / rel).resolve()
+            if not candidate.is_relative_to(state.web_dir) or not candidate.is_file():
+                return JSONResponse({"error": "not_found"}, status_code=404)
+            media, _ = mimetypes.guess_type(str(candidate))
+            return FileResponse(
+                candidate,
+                media_type=media or "application/octet-stream",
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
+        index_path = state.web_dir / "index.html"
+        if not index_path.is_file():
+            return JSONResponse({"error": "desktop_web/index.html missing"}, status_code=500)
+        return FileResponse(
+            index_path,
+            media_type="text/html; charset=utf-8",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        yield
+        await state.shutdown()
+
+    routes = [
+        Route("/api/health", health, methods=["GET"]),
+        Route("/api/bootstrap", bootstrap, methods=["GET"]),
+        Route("/api/projects", list_projects, methods=["GET"]),
+        Route("/api/providers", list_providers, methods=["GET"]),
+        Route("/api/sessions", list_sessions_endpoint, methods=["GET"]),
+        Route("/api/sessions", create_session_endpoint, methods=["POST"]),
+        Route("/api/sessions/{session_id}", get_session_endpoint, methods=["GET"]),
+        Route("/api/sessions/{session_id}", rename_session_endpoint, methods=["PATCH"]),
+        Route("/api/sessions/{session_id}", delete_session_endpoint, methods=["DELETE"]),
+        Route("/api/sessions/{session_id}/messages", post_message_sse, methods=["POST"]),
+        Route("/api/sessions/{session_id}/cancel", cancel_turn, methods=["POST"]),
+        Route("/api/sessions/{session_id}/steer", steer_turn, methods=["POST"]),
+        Route("/api/permissions/{permission_id}", reply_permission, methods=["POST"]),
+        Route("/api/files", list_files_endpoint, methods=["GET"]),
+        Route("/api/files/content", read_file_endpoint, methods=["GET"]),
+        Route("/api/files/content", write_file_endpoint, methods=["PUT"]),
+        Route("/api/git/status", git_status_endpoint, methods=["GET"]),
+        Route("/api/git/diff", git_diff_endpoint, methods=["GET"]),
+        Route("/api/settings", get_settings_endpoint, methods=["GET"]),
+        Route("/api/settings/provider", upsert_provider_endpoint, methods=["POST"]),
+        Route("/api/settings/provider/{name}", delete_provider_endpoint, methods=["DELETE"]),
+        Route("/api/terminal", spawn_terminal_endpoint, methods=["POST"]),
+        Route("/api/terminal/{terminal_id}/stream", stream_terminal_endpoint, methods=["GET"]),
+        Route("/api/terminal/{terminal_id}/input", terminal_input_endpoint, methods=["POST"]),
+        Route("/api/terminal/{terminal_id}/resize", terminal_resize_endpoint, methods=["POST"]),
+        Route("/api/terminal/{terminal_id}", close_terminal_endpoint, methods=["DELETE"]),
+        Route("/api/preview/start", start_preview_endpoint, methods=["POST"]),
+        Route("/api/preview/open-external", open_external_preview, methods=["POST"]),
+        Route("/api/shutdown", shutdown_endpoint, methods=["POST"]),
+        Route("/", serve_spa, methods=["GET"]),
+        Route("/{asset_path:path}", serve_spa, methods=["GET"]),
+    ]
+
+    return Starlette(debug=False, routes=routes, lifespan=lifespan)
