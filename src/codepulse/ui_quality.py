@@ -228,6 +228,22 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
                 + '若修改了源码须重跑 ui_test，全部就绪后调用 deliver 登记主入口 HTML（并可用 open_preview 展示）。\n'
                 + recreate_block
                 + compact_anchors)
+    plan_hint = (
+        ''
+        if figure and not game
+        else (
+            '计划格式：{"ready_expression":"window.__ready===true","offline":false,"steps":[{"action":"click","selector":"#start"},{"action":"wait","ms":300},'
+            '{"action":"wait_for","expression":"window.__sceneReady","timeout_ms":8000},'
+            '{"action":"eval","expression":"window.__enterCombat && window.__enterCombat()"},'
+            '{"action":"screenshot","name":"实战状态"},'
+            '{"action":"expect","selector":"#hud","attribute":"data-state","value":"playing","name":"进入对局"}],'
+            '"mobile_steps":[...],"screenshot_selectors":[...]}。'
+            '支持 click、fill(value)、press(key,duration_ms)、wait(ms)、wait_for(expression,timeout_ms)、eval(expression)、screenshot(name,selector 可选)、'
+            'expect(text / attribute+value / 只读 expression)；注意每条 expect 前必须先有 click/fill/press/eval（仅 wait/screenshot 不会置位交互；验动画请先 eval 记初值、wait 后再 expect 角度/坐标实质增量而非只判 !==）。'
+            'screenshot_selectors 仅在长页或细节未看清时选 1~2 个局部（勿重复列全屏画布/标题/小按钮），每视口保留 1~2 张关键 state 图，总截图控制在 6~10 张内。'
+            '画布占屏 ≥40%（含窄屏铺满宽度的横屏画布）自动附带 kind=visual 指标断言（"visual": true/false 开关）。'
+        )
+    )
     return ('【交互成品制作与验收】\n'
             '先定视觉方向、坐标层级与核心路径再直接实现，不把可逆设计选择变成问卷；简洁不等于只交演示骨架。'
             '同一工作目录/空间可能已有其他会话留下的无关成品（尤其是 index.html）；新建独立网页/动画/游戏作品时禁止直接覆盖无关同名文件，须按当前任务主题命名独立文件（如 island-cottage.html）或建独立子目录（如 island-cottage/index.html），仅在用户明确要求修改或替换已有文件时才原地改动。'
@@ -251,20 +267,12 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             + '已有开发服务先探活复用，连续失败先读日志定位原因。'
             + open_preview_line
             + '验收命令：python -m codepulse.ui_test <URL或本地HTML路径> [--plan plan.json | --plan-json JSON] --output 截图目录'
-            '（将其作为黑盒 CLI 直接调用，必要时仅看 --help，不要读取 CodePulse 的 ui_test.py / ui_metrics.py 等自身源码；'
+            '（若环境中“应用 Python”与“命令行 Python”不同，请优先用应用 Python 执行 codepulse.ui_test；'
+            '将其作为黑盒 CLI 直接调用，必要时仅看 --help，不要读取 CodePulse 的 ui_test.py / ui_metrics.py 等自身源码；'
             '若当前工具列表没有 read_image / review_ui / verify_task，不要用 discover_tools 反复搜索，直接按下方命令验收并说明未看图缺项）。'
             '（静态 HTML 省略 plan 时也会自动执行双视口布局/画质/报错冒烟测试并截首屏与整页；请勿在 verify_task 与交付收尾前删除截图目录，可输出到 .codepulse/ 下或待收尾后再清理）。'
-            '计划格式：{"ready_expression":"window.__ready===true","offline":false,"steps":[{"action":"click","selector":"#start"},{"action":"wait","ms":300},'
-            '{"action":"wait_for","expression":"window.__sceneReady","timeout_ms":8000},'
-            '{"action":"eval","expression":"window.__enterCombat && window.__enterCombat()"},'
-            '{"action":"screenshot","name":"实战状态"},'
-            '{"action":"expect","selector":"#hud","attribute":"data-state","value":"playing","name":"进入对局"}],'
-            '"mobile_steps":[...],"screenshot_selectors":[...]}。'
-            '支持 click、fill(value)、press(key,duration_ms)、wait(ms)、wait_for(expression,timeout_ms)、eval(expression)、screenshot(name,selector 可选)、'
-            'expect(text / attribute+value / 只读 expression)；注意每条 expect 前必须先有 click/fill/press/eval（仅 wait/screenshot 不会置位交互；验动画请先 eval 记初值、wait 后再 expect 角度/坐标实质增量而非只判 !==）。'
-            'screenshot_selectors 仅在长页或细节未看清时选 1~2 个局部（勿重复列全屏画布/标题/小按钮），每视口保留 1~2 张关键 state 图，总截图控制在 6~10 张内。'
-            '画布占屏 ≥40%（含窄屏铺满宽度的横屏画布）自动附带 kind=visual 指标断言（"visual": true/false 开关）。'
-            '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(checks=[{"kind":"ui","tool_id":"该 run ID"}]) 并读取截图。'
+            + plan_hint
+            + '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(checks=[{"kind":"ui","tool_id":"该 run ID"}]) 并读取截图。'
             '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。'
             '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。'
             + ('（角色/插画可直接跑 1 次 `ui_test` 看整屏与窄屏图确认，无需自写额外裁图脚本，无硬伤即 1 轮交付。）' if figure else ''))

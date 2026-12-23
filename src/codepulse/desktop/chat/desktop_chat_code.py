@@ -635,7 +635,11 @@ class CodeCardMixin:
                     if href and not is_safe_markdown_href(href):
                         unsafe.append((fragment.position(), fragment.length()))
                     if fmt.isImageFormat():
-                        unsafe_images.append((fragment.position(), fragment.length()))
+                        raw_alt = fmt.stringProperty(QTextFormat.Property.ImageAltText)
+                        alt = ''.join(ch if ch.isprintable() else ' ' for ch in str(raw_alt or '')).strip()
+                        alt = ' '.join(alt.split())[:80]
+                        label = f'[图片：{alt}（正文不支持内联显示，请在产物面板查看）]' if alt else '[图片（正文不支持内联显示，请在产物面板查看）]'
+                        unsafe_images.append((fragment.position(), fragment.length(), label))
                 it += 1
             block = block.next()
         cursor = QTextCursor(scratch)
@@ -646,10 +650,10 @@ class CodeCardMixin:
             fmt.setAnchor(False)
             fmt.setAnchorHref('')
             cursor.mergeCharFormat(fmt)
-        for position, length in reversed(unsafe_images):
+        for position, length, label in reversed(unsafe_images):
             cursor.setPosition(position)
             cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
-            cursor.removeSelectedText()
+            cursor.insertText(label, QTextCharFormat())
         # Everything per-run happens on this throwaway document: ink colour,
         # explicit font families and syntax colours. Merging formats run by run
         # into the *live* document makes Qt re-shape the text on each merge, and

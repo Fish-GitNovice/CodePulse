@@ -194,3 +194,16 @@ def test_acceptance_cancellation_stops_the_validation_worker(tmp_path, monkeypat
             await task
         assert await asyncio.to_thread(stopped.wait, 3)
     asyncio.run(cancel())
+
+
+def test_deliver_explains_disabled_validate_file_separately_from_permission(tmp_path):
+    path = tmp_path / 'chart.png'
+    path.write_bytes(b'png')
+    agent = agent_for(tmp_path, denied_tools=['validate_file'])
+    async def run_deliver():
+        with active_agent(agent, Conversation()):
+            return await agent.registry.execute('deliver', {'path': str(path)})
+    result = asyncio.run(run_deliver())
+    payload = json.loads(result.content)
+    assert payload['verification']['status'] == 'unverified'
+    assert 'validate_file 工具未启用' in payload['verification']['not_checked'][0]

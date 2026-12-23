@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from io import BytesIO
+import os
 import threading
 from typing import Any
 
@@ -14,7 +15,78 @@ from .base import BaseTool, Result, schema
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
+_SMALL_IMAGE_BYTES = 256 * 1024
+_SMALL_IMAGE_SIDE = 1600
+_DEFAULT_MAX_IMAGE_SIDE = 1920
+_REENCODE_MIN_BYTES = 512 * 1024
+_JPEG_QUALITY = 88
+_JPEG_MIN_SAVINGS_RATIO = 0.70
 _TRUNCATED_DECODE_LOCK = threading.Lock()
+
+
+def _configured_max_side() -> int:
+    raw = os.getenv("CODEPULSE_IMAGE_MAX_SIDE")
+    if raw is None or not raw.strip():
+        return _DEFAULT_MAX_IMAGE_SIDE
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return _DEFAULT_MAX_IMAGE_SIDE
+    return max(0, value)
+
+
+def _has_transparency(image: Any) -> bool:
+    return image.mode in ("RGBA", "LA", "PA") or "transparency" in (image.info or {})
+
+
+def _prepare_wire_image(
+    data: bytes, media_type: str, width: int, height: int, *, truncated: bool = False,
+) -> tuple[bytes, str, int, int, str]:
+    """Conservatively downscale/re-encode oversized images in memory only.
+
+    Small images, animated images, and disk originals are never modified.
+    Set CODEPULSE_IMAGE_MAX_SIDE=0 to bypass completely.
+    """
+    max_side = _configured_max_side()
+    if max_side <= 0 or truncated:
+        return data, media_type, width, height, ""
+    if len(data) <= _SMALL_IMAGE_BYTES and max(width, height) <= _SMALL_IMAGE_SIDE:
+        return data, media_type, width, height, ""
+    if max(width, height) <= max_side and len(data) <= _REENCODE_MIN_BYTES:
+        return data, media_type, width, height, ""
+    from PIL import Image, ImageOps
+
+    with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "GIF"]) as opened:
+        if getattr(opened, "is_animated", False) or getattr(opened, "n_frames", 1) > 1:
+            return data, media_type, width, height, ""
+        image = ImageOps.exif_transpose(opened)
+        resized = False
+        if max(image.width, image.height) > max_side:
+            image = image.copy()
+            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            resized = True
+        transparent = _has_transparency(image)
+        best_data, best_type = data, media_type
+        out_w, out_h = (image.width, image.height) if resized else (width, height)
+        if resized:
+            png_buf = BytesIO()
+            image.save(png_buf, format="PNG", optimize=True)
+            png_bytes = png_buf.getvalue()
+            if len(png_bytes) <= len(data):
+                best_data, best_type = png_bytes, "image/png"
+            elif transparent:
+                return data, media_type, width, height, ""
+        if not transparent and (len(best_data) > _REENCODE_MIN_BYTES or (resized and best_data is data)):
+            baseline = len(best_data) if resized else len(data)
+            jpg_buf = BytesIO()
+            image.convert("RGB").save(jpg_buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
+            jpg_bytes = jpg_buf.getvalue()
+            if len(jpg_bytes) < baseline * _JPEG_MIN_SAVINGS_RATIO:
+                best_data, best_type = jpg_bytes, "image/jpeg"
+        if best_data is data:
+            return data, media_type, width, height, ""
+        note = f"已为传输优化：{width}x{height}（{len(data)} 字节）→ {out_w}x{out_h}（{len(best_data)} 字节，{best_type}），原图未改动"
+        return best_data, best_type, out_w, out_h, note
 
 
 def _media_type(data: bytes) -> str | None:
@@ -76,8 +148,13 @@ class ReadImage(BaseTool):
                             return Result("图片损坏或数据不完整，无法解码画面", True, "invalid_image")
                     finally:
                         ImageFile.LOAD_TRUNCATED_IMAGES = previous
-            payload = ImageBlock(media_type, base64.b64encode(data).decode("ascii"), path.name)
+            wire_data, wire_type, wire_w, wire_h, resize_note = _prepare_wire_image(
+                data, media_type, width, height, truncated=truncated,
+            )
+            payload = ImageBlock(wire_type, base64.b64encode(wire_data).decode("ascii"), path.name)
             notes = []
+            if resize_note:
+                notes.append(resize_note)
             if truncated:
                 notes.append("画面可能不完整（数据流存在缺损，已按宽松模式解码）")
             if dark_ratio >= 0.65:
@@ -86,7 +163,7 @@ class ReadImage(BaseTool):
                     "若作为原版视觉参考图，请主动用 web_search / web_fetch 寻找更清晰无黑边原图"
                 )
             note = ("；" + "；".join(notes)) if notes else ""
-            return Result(f"已读取图片 {path.name}（{media_type}，{width}x{height}，{len(data)} 字节）{note}", image=payload)
+            return Result(f"已读取图片 {path.name}（{wire_type}，{wire_w}x{wire_h}，{len(wire_data)} 字节）{note}", image=payload)
 
         return await asyncio.to_thread(read)
 

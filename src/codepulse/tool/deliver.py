@@ -20,6 +20,7 @@ class Deliver(BaseTool):
     description = ("把本轮真正交付给用户的成品文件登记为产物（界面会在产物面板中展示简介并支持直接预览/打开）。"
                    "只登记用户要的最终成果，如作业、报告、文档、生成的表格、可打开的网页/HTML5 游戏主入口（如按主题命名的 *.html 或独立子目录的 index.html；"
                    "同工作目录已有其他任务的无关 index.html 时不得覆盖，应使用独立文件名或子目录，含交互或视觉修改后的最终可预览入口）或用户明确要保存的文件；"
+                   "严格按用户本轮明确要求的文件类型交付：若用户明确只要代码和图片等特定格式，仅登记这些目标文件，不要把为了渲染或截图而生成的中间 *.html 等未要求格式一并登记；"
                    "建议填写 summary（一句简洁中文，说明文件用途或主要内容）以便在产物面板中清晰介绍给用户；"
                    "登记时会在已有读取授权内自动重新打开文件检查格式与结构，返回检查证据及未检查项；"
                    "检查失败时先修复再交付，检查通过不代表事实、答案或完整排版正确。"
@@ -68,16 +69,21 @@ class Deliver(BaseTool):
             if str(path).startswith(("\\\\", "//")):
                 return Result("不支持交付网络共享路径", True, "invalid_arguments")
             can_validate = self.sandbox.contains(str(path)) and not secret_file_name(str(path))
+            unverified_reason = '当前读取授权不允许校验内容，仅登记路径；需授权后另行校验'
             if caller is not None:
                 # The engine is authoritative for approved outside paths too:
                 # full access, exact file rules and session grants must not be
                 # discarded by an additional project-only sandbox check.
                 # Without a caller, retain the sandbox-only fallback.
                 agent = caller[0]
-                can_validate = (agent.registry.get('validate_file') is not None
+                tool_enabled = (agent.registry.get('validate_file') is not None
                                 and agent._tool_allowed('validate_file')
-                                and (agent.tool_filter is None or agent.tool_filter('validate_file'))
-                                and agent.permission_engine.check('validate_file', {'path': str(path)}).effect == 'allow')
+                                and (agent.tool_filter is None or agent.tool_filter('validate_file')))
+                if not tool_enabled:
+                    can_validate = False
+                    unverified_reason = 'validate_file 工具未启用或不在当前允许范围内，仅登记路径；需启用该工具后另行校验'
+                else:
+                    can_validate = agent.permission_engine.check('validate_file', {'path': str(path)}).effect == 'allow'
             if can_validate or caller is None:
                 if not path.exists():
                     return Result(f"文件不存在，无法交付：{path}", True, "file_not_found")
@@ -85,7 +91,7 @@ class Deliver(BaseTool):
                     return Result(f"交付的必须是文件，不是目录：{path}", True, "not_a_file")
             if not can_validate:
                 report = {'status': 'unverified', 'path': str(path),
-                          'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
+                          'not_checked': [unverified_reason]}
             else:
                 from ..documents.document_validation import validate_file
                 from ..verification import file_verification

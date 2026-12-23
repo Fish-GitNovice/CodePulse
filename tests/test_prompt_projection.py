@@ -84,3 +84,27 @@ def test_fixed_modules_load_from_text_files_in_priority_order():
     assert [module.priority for module in modules] == sorted(module.priority for module in modules)
     assert all(module.content.strip() for module in modules)
     assert {module.name for module in modules} >= {'identity', 'tools', 'output'}
+
+
+def test_deliverable_and_multi_problem_safeguards_present():
+    from pathlib import Path
+
+    from codepulse.prompt.capabilities import render_capabilities
+    from codepulse.prompt.modules import fixed_modules
+    from codepulse.tool.deliver import Deliver
+
+    by_name = {module.name: module.content for module in fixed_modules()}
+    assert '按题拆分成各自文件' in by_name['general_work']
+    assert '不得正文拆开、落盘却合并成另一个版本' in by_name['output']
+
+    caps = render_capabilities(['deliver'])
+    assert '只 deliver 这些目标文件' in caps
+    assert '不内联渲染本地 Markdown 图片' in caps
+    assert '中间 *.html' in Deliver.description
+
+    homework_skill = (
+        Path(__file__).resolve().parents[1]
+        / 'src' / 'codepulse' / 'skills' / 'builtin' / 'homework' / 'SKILL.md'
+    ).read_text(encoding='utf-8')
+    assert '每题单独一个文件' in homework_skill
+    assert '与实际交付文件保持一致' in homework_skill
