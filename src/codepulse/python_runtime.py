@@ -5,6 +5,53 @@ import sys
 import shutil
 
 
+def _is_unrelated_app_venv(runtime: Path, cwd: str | Path) -> bool:
+    """True when runtime lives inside a virtualenv whose project does not contain cwd."""
+    venv_dir = runtime.parent.parent
+    if not (venv_dir / 'pyvenv.cfg').is_file():
+        return False
+    try:
+        project_root = venv_dir.parent.resolve(strict=False)
+        target = Path(cwd).resolve(strict=False)
+        target.relative_to(project_root)
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def _find_system_python(runtime: Path) -> Path | None:
+    excluded_dir = os.path.normcase(str(runtime.parent.resolve(strict=False)))
+    runtime_resolved = os.path.normcase(str(runtime.resolve(strict=False)))
+    search_dirs: list[str] = []
+    for entry in os.environ.get('PATH', '').split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            entry_resolved = os.path.normcase(str(Path(entry).resolve(strict=False)))
+        except OSError:
+            continue
+        if entry_resolved == excluded_dir:
+            continue
+        search_dirs.append(entry)
+    search_path = os.pathsep.join(search_dirs)
+    if not search_path:
+        return None
+    for name in ('python', 'python3'):
+        found = shutil.which(name, path=search_path)
+        if not found:
+            continue
+        candidate = Path(found)
+        if 'windowsapps' in str(candidate.parent).lower():
+            continue
+        try:
+            if os.path.normcase(str(candidate.resolve(strict=False))) == runtime_resolved:
+                continue
+        except OSError:
+            continue
+        return candidate.absolute()
+    return None
+
+
 def command_python(cwd: str | Path) -> Path | None:
     for relative in ('.venv/Scripts/python.exe', '.venv/bin/python', 'venv/Scripts/python.exe', 'venv/bin/python'):
         candidate = Path(cwd) / relative
@@ -19,6 +66,10 @@ def command_python(cwd: str | Path) -> Path | None:
             if found and Path(found) != runtime and 'windowsapps' not in Path(found).parent.name.lower():
                 return Path(found).absolute()
         return None
+    if _is_unrelated_app_venv(runtime, cwd):
+        system_python = _find_system_python(runtime)
+        if system_python is not None:
+            return system_python
     if runtime.name.lower() == 'pythonw.exe' and runtime.with_name('python.exe').is_file():
         runtime = runtime.with_name('python.exe')
     return runtime.absolute()

@@ -26,7 +26,38 @@ def test_run_uses_same_python_as_environment_without_global_activation(tmp_path)
     result = asyncio.run(registry.execute('run', {'command': 'python -c "import sys; print(sys.executable)"'}))
     assert not result.is_error
     observed = Path(json.loads(result.content)['stdout'].strip()).absolute()
-    assert observed == command_python(tmp_path) == Path(sys.executable).absolute()
+    assert observed == command_python(tmp_path)
+
+
+def test_unrelated_cwd_prefers_system_python_over_app_venv(tmp_path, monkeypatch):
+    from codepulse import python_runtime as runtime
+
+    app_root = tmp_path / 'app'
+    app_py = app_root / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    app_py.parent.mkdir(parents=True)
+    app_py.touch()
+    (app_py.parent.parent / 'pyvenv.cfg').touch()
+
+    sys_dir = tmp_path / 'sys_python'
+    sys_dir.mkdir()
+    sys_py = sys_dir / ('python.exe' if os.name == 'nt' else 'python')
+    sys_py.touch()
+
+    unrelated = tmp_path / 'chats'
+    unrelated.mkdir()
+    nested = app_root / 'src'
+    nested.mkdir()
+
+    monkeypatch.setattr(runtime.sys, 'executable', str(app_py))
+    monkeypatch.setattr(runtime.sys, 'frozen', False, raising=False)
+    monkeypatch.setenv('PATH', os.pathsep.join(['.', str(app_py.parent), str(sys_dir)]))
+    monkeypatch.setattr(runtime.shutil, 'which', lambda name, path=None: str(sys_py) if path and str(sys_dir) in path else str(app_py))
+
+    assert runtime.command_python(unrelated) == sys_py.absolute()
+    assert runtime.command_python(nested) == app_py.absolute()
+
+    monkeypatch.setattr(runtime.shutil, 'which', lambda name, path=None: None)
+    assert runtime.command_python(unrelated) == app_py.absolute()
 
 
 def test_project_python_symlink_is_not_resolved_out_of_venv(tmp_path):
