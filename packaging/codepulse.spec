@@ -67,7 +67,7 @@ a = Analysis(
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,
-    hookspath=[],
+    hookspath=[str(ROOT / "hooks")],
     hooksconfig={},
     runtime_hooks=[],
     # 开发期工具不参与运行，排除掉能明显减小体积
@@ -97,7 +97,7 @@ exe = EXE(
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
-    codesign_identity=None,
+    codesign_identity=os.environ.get("CODEPULSE_SIGN_IDENTITY") if sys.platform == "darwin" else None,
     entitlements_file=None,
     icon=_icon_path,
 )

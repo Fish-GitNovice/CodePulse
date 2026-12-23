@@ -12,14 +12,20 @@ on:
         default: "0.1.0"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  INPUT_VERSION: ${{ github.event.inputs.version }}
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'build-preview' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
@@ -29,8 +35,7 @@ jobs:
 
       - name: Install locked dependencies and PyInstaller
         run: |
-          uv sync --locked
-          uv pip install pyinstaller
+          uv sync --locked --extra release
 
       - name: Build CodePulse Windows bundle
         run: uv run --no-sync pyinstaller packaging/codepulse.spec --noconfirm
@@ -49,26 +54,52 @@ jobs:
             if (-not (Test-Path "$root/$rel")) { throw "Missing bundled resource: $root/$rel" }
           }
 
+      - name: Exercise bundled Windows workers
+        run: uv run --no-sync python scripts/smoke_frozen.py dist/CodePulse/CodePulse.exe
+
+      - name: Sign Windows application
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: ./scripts/sign_windows.ps1 -Path dist/CodePulse/CodePulse.exe
+
       - name: Compile Windows installer (CodePulse-Setup.exe)
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $ver = if ($tag -match '^v(.+)$') { $matches[1] } elseif ("${{ github.event.inputs.version }}") { "${{ github.event.inputs.version }}" } else { "0.1.0" }
+          $tag = $env:GITHUB_REF_NAME
+          $ver = if ($tag -match '^v(.+)$') { $matches[1] } elseif ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { "0.1.0" }
+          if ($ver -notmatch '^[0-9][0-9A-Za-z.+-]{0,63}$') { throw "Invalid version label" }
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { throw "Inno Setup 6 ISCC.exe not found at $iscc" }
           & $iscc "/DAppVersion=$ver" packaging\codepulse.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: actions/upload-artifact@v4
+      - name: Sign Windows installer
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: ./scripts/sign_windows.ps1 -Path dist/installer/CodePulse-Setup.exe
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: windows-installer
+          if-no-files-found: error
           path: dist/installer/CodePulse-Setup.exe
 
   build-macos:
     runs-on: macos-latest
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'build-preview' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
@@ -78,8 +109,7 @@ jobs:
 
       - name: Install locked dependencies, WebEngine and PyInstaller
         run: |
-          uv sync --locked
-          uv pip install "PySide6-WebEngine==6.12.0.140" pyinstaller
+          uv sync --locked --extra release
 
       - name: Generate macOS app icon (codepulse.icns)
         run: |
@@ -90,17 +120,45 @@ jobs:
           im.save('build/codepulse.icns', format='ICNS')
           "
 
+      - name: Import Developer ID for the tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          MAC_CERT_BASE64: ${{ secrets.MAC_CERT_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          MAC_IDENTITY: ${{ vars.MAC_IDENTITY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$MAC_IDENTITY" == "Developer ID Application: "* ]] || exit 1
+          [[ "$MAC_IDENTITY" != *$'\n'* && "$MAC_IDENTITY" != *$'\r'* ]] || exit 1
+          : "${MAC_CERT_PASSWORD:?Missing certificate password}"
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          cert="$RUNNER_TEMP/developer.p12"
+          trap 'rm -f "$cert"' EXIT
+          printf '%s' "${MAC_CERT_BASE64:?Missing certificate}" | base64 -D > "$cert"
+          pass="$(uuidgen)"
+          security create-keychain -p "$pass" "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security import "$cert" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          security find-identity -v -p codesigning "$keychain" | grep -F -- "$MAC_IDENTITY"
+          printf 'CODEPULSE_SIGN_IDENTITY=%s\n' "$MAC_IDENTITY" >> "$GITHUB_ENV"
+
       - name: Build CodePulse.app bundle
         shell: bash
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="$GITHUB_REF_NAME"
           if [[ "$TAG" =~ ^v(.+)$ ]]; then
             VER="${BASH_REMATCH[1]}"
-          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
-            VER="${{ github.event.inputs.version }}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            VER="$INPUT_VERSION"
           else
             VER="0.1.0"
           fi
+          [[ "$VER" =~ ^[0-9][0-9A-Za-z.+-]{0,63}$ ]] || exit 1
           CODEPULSE_VERSION="$VER" uv run --no-sync pyinstaller packaging/codepulse.spec --noconfirm
           for rel in \
             "assets/codepulse.ico" \
@@ -111,26 +169,68 @@ jobs:
             test -f "dist/CodePulse.app/Contents/Resources/codepulse/$rel" || test -f "dist/CodePulse.app/Contents/Frameworks/codepulse/$rel"
           done
 
-      - name: Ad-hoc sign and package CodePulse-macOS-arm64.dmg
+      - name: Verify and package CodePulse-macOS-arm64.dmg
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
-          codesign --force --deep --sign - dist/CodePulse.app
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" == true ]]; then
+            : "${CODEPULSE_SIGN_IDENTITY:?Missing Apple signing identity}"
+            codesign --verify --deep --strict --verbose=2 dist/CodePulse.app
+            codesign -dv --verbose=4 dist/CodePulse.app 2>&1 | grep -Fx "Authority=$CODEPULSE_SIGN_IDENTITY"
+          else
+            codesign --force --deep --sign - dist/CodePulse.app
+          fi
+          uv run --no-sync python scripts/smoke_frozen.py dist/CodePulse.app/Contents/MacOS/CodePulse
           mkdir -p dist/dmg-stage dist/installer
           cp -R dist/CodePulse.app dist/dmg-stage/
           ln -s /Applications dist/dmg-stage/Applications
           hdiutil create -volname "CodePulse" -srcfolder dist/dmg-stage -ov -format UDZO dist/installer/CodePulse-macOS-arm64.dmg
 
-      - uses: actions/upload-artifact@v4
+      - name: Sign and notarize disk image
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ vars.NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dmg=dist/installer/CodePulse-macOS-arm64.dmg
+          codesign --sign "$CODEPULSE_SIGN_IDENTITY" --timestamp "$dmg"
+          codesign --verify --strict "$dmg"
+          key="$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "${NOTARY_KEY_BASE64:?Missing notarization key}" | base64 -D > "$key"
+          xcrun notarytool submit "$dmg" --key "$key" --key-id "${NOTARY_KEY_ID:?}" --issuer "${NOTARY_ISSUER:?}" --wait --output-format json > "$RUNNER_TEMP/notary.json"
+          python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("status") != "Accepted")' < "$RUNNER_TEMP/notary.json"
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+
+      - name: Remove release keychain
+        if: always() && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          if test -f "$RUNNER_TEMP/release.keychain-db"; then
+            security delete-keychain "$RUNNER_TEMP/release.keychain-db"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: macos-installer
+          if-no-files-found: error
           path: dist/installer/CodePulse-macOS-arm64.dmg
 
   publish:
+    permissions:
+      contents: write
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Download Windows & macOS installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           path: release-artifacts
           merge-multiple: true
@@ -140,7 +240,7 @@ jobs:
         run: sha256sum CodePulse-Setup.exe CodePulse-macOS-arm64.dmg > SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
         with:
           generate_release_notes: true
           files: |

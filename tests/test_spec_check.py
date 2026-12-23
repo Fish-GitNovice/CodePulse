@@ -120,8 +120,21 @@ def test_unfixed_violation_is_stated_instead_of_passing_silently(tmp_path):
 
     assert len(provider.requests) == 2
     final = conversation.history[-1].content
-    assert '规格核对' in final and '超过上限 3' in final
-    assert any(event.notice_kind == 'verification' for event in events)
+    assert '规格核对' not in final
+    spec_notices = [event.notice for event in events if event.notice_kind == 'verification']
+    assert any('规格核对' in note and '超过上限 3' in note for note in spec_notices)
+
+
+def test_reply_review_closes_text_only_after_spec_suffix(tmp_path):
+    answer = '- a\n- b\n- c\n- d\n- e\n'
+    main = Provider([[TextDelta(answer), StreamEnd()], [TextDelta(answer), StreamEnd()]])
+    review = Provider([[TextDelta('{"suffix":""}'), StreamEnd()]])
+    conversation = Conversation()
+    conversation.add_user('总结要点，最多 3 条。')
+    events = collect(Agent(main, new_default_registry(tmp_path), reply_review_provider=review), conversation)
+    assert any(event.notice_kind == 'verification' and '规格核对' in (event.notice or '') for event in events)
+    assert not any('规格核对' in (event.text or '') for event in events)
+    assert any(event.text_done for event in events)
 
 
 def test_negated_file_and_require_clauses_are_not_extracted():

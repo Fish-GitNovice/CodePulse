@@ -24,7 +24,9 @@ def check(directory: Path) -> None:
         'codepulse/desktop/settings/quota_picker.py',
     }
     required = {'pyproject.toml', 'uv.lock', 'src/codepulse/cli.py', 'tests/conftest.py',
-                'evals/selftest.py', 'scripts/check_distributions.py'}
+                'evals/selftest.py', 'evals/harness/runner.py', 'evals/harness/tasks.py',
+                'evals/harness/verdict.py', 'packaging/codepulse.spec', 'scripts/check_distributions.py',
+                'packaging/hooks/hook-PySide6.QtQml.py', 'packaging/hooks/hook-sqlalchemy.py'}
     required.update(f'src/{module}' for module in quota_modules)
     if missing := required - names:
         raise ValueError(f'Source archive is missing: {sorted(missing)}')

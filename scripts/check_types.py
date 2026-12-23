@@ -1,9 +1,7 @@
 """Type gate: `mypy --strict` on the typed core packages, as a ratchet.
 
-Scope is deliberately narrow (``agent/``, ``tool/``, ``permission/``,
-``compact/``) and deliberately excludes the desktop shell: Qt widgets talk to
-mypy through stub-less dynamic attributes, so a strict run there would be all
-noise, and the four packages are where the request pipeline lives.
+The type-check targets come from [tool.mypy].files in pyproject.toml.
+The desktop shell is excluded because Qt uses dynamic attributes.
 
 Why a ratchet instead of "zero errors": the four packages are ~9 000 lines that
 were written before this gate existed, so a strict run starts at a few hundred
@@ -26,12 +24,15 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "scripts" / "type-baseline.json"
-PACKAGES = ("agent", "tool", "permission", "compact", "llm", "stream", "session", "config.py", "sessions.py", "headless.py")
+with (ROOT / "pyproject.toml").open("rb") as config:
+    PACKAGES = tuple(Path(item).relative_to("src/codepulse").as_posix()
+                     for item in tomllib.load(config)["tool"]["mypy"]["files"])
 
 # ``path:line: error: message  [code]``; notes and "Found N errors" are ignored.
 ERROR_LINE = re.compile(r"^(?P<path>.+?):(?P<line>\d+): error: (?P<message>.*?)(?:  \[(?P<code>[\w-]+)\])?$")
@@ -93,7 +94,7 @@ def read_baseline() -> dict:
 
 def write_baseline(counts: Counter[str], total: int) -> None:
     payload = {
-        "_comment": "只许变小：mypy --strict 在 agent/ tool/ permission/ compact/ 上的存量问题。"
+        "_comment": "只许变小：mypy --strict 在 pyproject.toml 所列目标上的存量问题。"
                     "清理后用 `python scripts/check_types.py --update` 收紧基线。",
         "command": "mypy --strict（配置见 pyproject.toml 的 [tool.mypy]）",
         "packages": list(PACKAGES),
@@ -119,6 +120,8 @@ def main() -> int:
         return 0
 
     baseline = read_baseline()
+    if baseline.get("packages") != list(PACKAGES):
+        raise SystemExit("类型基线的检查范围与 pyproject.toml 不一致，请核对差异后更新基线")
     slots = baseline.get("slots", {})
     regressions = []
     for slot, count in sorted(counts.items()):

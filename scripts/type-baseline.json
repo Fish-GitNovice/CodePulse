@@ -1,5 +1,5 @@
 {
-  "_comment": "只许变小：mypy --strict 在 agent/ tool/ permission/ compact/ 上的存量问题。清理后用 `python scripts/check_types.py --update` 收紧基线。",
+  "_comment": "只许变小：mypy --strict 在 pyproject.toml 所列目标上的存量问题。清理后用 `python scripts/check_types.py --update` 收紧基线。",
   "command": "mypy --strict（配置见 pyproject.toml 的 [tool.mypy]）",
   "packages": [
     "agent",
@@ -11,6 +11,7 @@
     "session",
     "config.py",
     "sessions.py",
+    "sessions_codec.py",
     "headless.py"
   ],
   "total": 0,

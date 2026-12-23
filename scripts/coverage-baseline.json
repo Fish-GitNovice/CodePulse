@@ -9,5 +9,35 @@
   ],
   "modules": 123,
   "percent": 89.5,
+  "_package_note": "保留既有总基线。四个包的初始下限来自以下 core 子集的独立进程实测，完整 core 通过后可用 --update 收紧。",
+  "package_sample": [
+    "test_agent.py",
+    "test_agent_decision.py",
+    "test_agent_maturity.py",
+    "test_agent_permission.py",
+    "test_agent_steering_interrupt.py",
+    "test_tool.py",
+    "test_tool_loading.py",
+    "test_audit_bounded_tools.py",
+    "test_audit_tool_results.py",
+    "test_skills.py",
+    "test_subagent.py",
+    "test_permission.py",
+    "test_permission_modes.py",
+    "test_permission_persist.py",
+    "test_permission_scope.py",
+    "test_permission_trust.py",
+    "test_compact.py",
+    "test_compaction_strategy.py",
+    "test_audit_compaction.py",
+    "test_compact_archive_reread.py",
+    "test_context_management.py"
+  ],
+  "package_percent": {
+    "agent": 60.59,
+    "tool": 48.45,
+    "permission": 79.31,
+    "compact": 74.13
+  },
   "tolerance": 0.05
 }

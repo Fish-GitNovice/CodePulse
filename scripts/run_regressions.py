@@ -16,6 +16,43 @@ QT_IMPORT = re.compile(r"^\s*(?:from|import)\s+PySide6\b", re.MULTILINE)
 SIBLING_IMPORT = re.compile(r"^\s*(?:from|import)\s+(test_\w+)", re.MULTILINE)
 
 
+def _available_mib() -> int | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    status = MemoryStatus()
+    status.dwLength = ctypes.sizeof(status)
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPhys // (1024 * 1024)
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _launch_slots(requested: int, capacity: int, running: int) -> int:
+    """In auto mode, pace new launches without interrupting active test modules."""
+    free = capacity - running
+    if requested or free <= 0:
+        return free
+    available = _available_mib()
+    if available is None:
+        return free
+    # A desktop worker reached ~670 MiB of private memory on Windows.
+    # Leave 512 MiB for other work and always allow one module to make progress.
+    return min(free, max(int(running == 0), (available - 512) // 768))
+
+
 def _source(module: Path) -> str:
     try:
         return module.read_text(encoding="utf-8")
@@ -53,7 +90,7 @@ def main():
     parser.add_argument("--group", choices=("core", "desktop", "all"), default="all")
     parser.add_argument("--report", type=Path)
     parser.add_argument("--timeout", type=float, default=300)
-    parser.add_argument("--jobs", type=int, default=1, help="Parallel test subprocesses (0 = auto)")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel test subprocesses (0 = auto, memory-aware on Windows)")
     parser.add_argument("--skip-env-sensitive", action="store_true", help="Exclude tests marked env_sensitive")
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
@@ -108,8 +145,16 @@ def main():
     else:
         ordered: dict[str, dict] = {}
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {pool.submit(run_one, module, capture=True): module for module in modules}
-            for fut in as_completed(futures):
+            pending = iter(modules)
+            futures = set()
+            while len(ordered) < len(modules):
+                for _ in range(_launch_slots(args.jobs, jobs, len(futures))):
+                    module = next(pending, None)
+                    if module is None:
+                        break
+                    futures.add(pool.submit(run_one, module, capture=True))
+                fut = next(as_completed(futures))
+                futures.remove(fut)
                 res = fut.result()
                 ordered[res["module"]] = res
                 mark = "PASS" if res["exit_code"] == 0 else f"FAIL({res['exit_code']})"

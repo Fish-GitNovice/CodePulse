@@ -71,6 +71,32 @@ jobs:
       - name: Run regressions with isolated Qt lifetimes
         run: uv run --locked --extra test python scripts/run_regressions.py --group ${{ matrix.group }}
 
+  portable:
+    name: Portable core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.12.10"
+          python-version: "3.12"
+          enable-cache: true
+      - name: Exercise portable session, stream, tool and filesystem behavior
+        run: >-
+          uv run --locked --extra test python -m pytest -q -rs
+          tests/test_audit_compaction.py tests/test_compact.py
+          tests/test_compact_archive_reread.py tests/test_audit_stream_events.py
+          tests/test_audit_serial_tools.py
+          tests/test_search_efficiency.py::test_changed_symlink_never_uses_cached_authority
+
   distribution:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -85,3 +111,13 @@ jobs:
         run: uv build --out-dir dist
       - name: Check distribution contents
         run: uv run --no-project python scripts/check_distributions.py dist
+      - name: Run the evaluation self-test from the extracted sdist
+        shell: pwsh
+        run: |
+          uv sync --locked --extra test --no-install-project
+          $python = (Resolve-Path .venv/Scripts/python.exe).Path
+          $stage = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP "sdist-selftest")
+          tar -xf (Get-Item dist/*.tar.gz).FullName -C $stage.FullName
+          Set-Location (Get-Item "$stage/codepulse-*").FullName
+          $env:CODEPULSE_HOME = Join-Path $stage "home"
+          & $python -I evals/selftest.py
