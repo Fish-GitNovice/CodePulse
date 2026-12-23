@@ -371,6 +371,111 @@ def test_account_popup_stat_tiles_hug_usage_and_fit_model_name(qapp, tmp_path):
         QApplication.processEvents()
 
 
+def test_account_popup_stat_tiles_share_value_font_and_baseline(qapp, tmp_path):
+    store = AccountStore(account_dir=tmp_path / "acct", auto_refresh=False)
+    store.auth.set_session(_session("u-1", "fish", "Fish", "fish@example.com"))
+    controller = AccountController(store)
+    providers = [
+        SimpleNamespace(
+            name="silicon",
+            display_name="Sn-DeepSeek-V4-1-Flash",
+            model="sn-deepseek-v4-1-flash",
+            model_label="Sn-DeepSeek-V4-1-Flash",
+            provider="silicon",
+            protocol="openai-compat",
+        ),
+    ]
+    win = _FakeWindow(controller, providers=providers)
+    win._usage_page = SimpleNamespace(_dataset=SimpleNamespace(today_tokens=11_300_000, events=()))
+    chip = AccountChip(controller.current_account())
+    prev_size = typography._ui_font_size
+    try:
+        from PySide6.QtGui import QImage, QPainter
+
+        typography.set_ui_font_size(16)
+        popup = AccountPopup(chip, window=win)
+        popup.resize(popup.sizeHint())
+        QApplication.processEvents()
+        usage_tile = popup.findChild(QPushButton, "accountStatUsage")
+        model_tile = popup.findChild(QPushButton, "accountStatModel")
+        assert usage_tile is not None and model_tile is not None
+        assert model_tile._value_font_size < model_tile._VALUE_FONT_SIZE
+        assert usage_tile._value_font_size == model_tile._value_font_size
+
+        def _row_bounds(tile):
+            dpr = 1.5
+            img = QImage(round(tile.width() * dpr), round(tile.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(theme.token_color("sheet"))
+            with QPainter(img) as painter:
+                tile.render(painter, QPoint(0, 0))
+            raw = img.convertToFormat(QImage.Format.Format_RGB32)
+            bg = raw.pixelColor(raw.width() // 2, 4)
+            # Measure main body rows of the second line (ignore 1-2px descender stems).
+            y_start = int(raw.height() * 0.5)
+            rows = []
+            for y in range(y_start, raw.height()):
+                diff_cnt = 0
+                for x in range(raw.width()):
+                    c = raw.pixelColor(x, y)
+                    if (abs(c.red() - bg.red()) + abs(c.green() - bg.green()) + abs(c.blue() - bg.blue())) > 120:
+                        diff_cnt += 1
+                if diff_cnt > 12:
+                    rows.append(y)
+            return rows[0], rows[-1]
+
+        assert _row_bounds(usage_tile) == _row_bounds(model_tile)
+
+        def _value_x_pads(tile):
+            dpr = 1.5
+            img = QImage(round(tile.width() * dpr), round(tile.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(theme.token_color("sheet"))
+            with QPainter(img) as painter:
+                tile.render(painter, QPoint(0, 0))
+            raw = img.convertToFormat(QImage.Format.Format_RGB32)
+            bg = raw.pixelColor(raw.width() // 2, 4)
+            y_start = int(raw.height() * 0.5)
+            xs = []
+            for x in range(raw.width()):
+                for y in range(y_start, raw.height()):
+                    c = raw.pixelColor(x, y)
+                    if (abs(c.red() - bg.red()) + abs(c.green() - bg.green()) + abs(c.blue() - bg.blue())) > 120:
+                        xs.append(x)
+                        break
+            return xs[0], (raw.width() - 1) - xs[-1]
+
+        left_pad, right_pad = _value_x_pads(usage_tile)
+        assert abs(left_pad - right_pad) <= 1, (left_pad, right_pad)
+
+        # Switching to a wide sidebar lifts both tiles back to the full value font size.
+        class _WideSidebar(QFrame):
+            def is_collapsed(self) -> bool:
+                return False
+
+        wide = _WideSidebar()
+        wide.resize(360, 600)
+        win.navigation_sidebar = wide
+        popup_wide = AccountPopup(chip, window=win)
+        popup_wide.resize(popup_wide.sizeHint())
+        QApplication.processEvents()
+        u_wide = popup_wide.findChild(QPushButton, "accountStatUsage")
+        m_wide = popup_wide.findChild(QPushButton, "accountStatModel")
+        assert u_wide._value_font_size == m_wide._value_font_size == float(m_wide._VALUE_FONT_SIZE)
+        assert _row_bounds(u_wide) == _row_bounds(m_wide)
+
+        popup_wide.close()
+        popup.close()
+        wide.deleteLater()
+        QApplication.processEvents()
+    finally:
+        typography.set_ui_font_size(prev_size)
+        chip.deleteLater()
+        controller.close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
+
 def test_remembered_accounts_switch_and_encrypt(qapp, tmp_path):
     account_dir = tmp_path / "acct"
     store = AccountStore(account_dir=account_dir, auto_refresh=False)

@@ -38,6 +38,7 @@ from codepulse.desktop.theme.desktop_typography import (
     set_ui_height,
     set_ui_size,
     ui_px,
+    visual_centre_shift,
 )
 from codepulse.desktop.theme.desktop_ui import (
     KeyboardFocusMixin,
@@ -643,6 +644,7 @@ class _QuickStatTile(KeyboardFocusMixin, QPushButton):
         self._value = value
         self._align = align
         self._shrink_to_fit = bool(shrink_to_fit)
+        self._value_font_size: float | None = None
         self._hovered = False
         self.setObjectName(object_name)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -663,19 +665,30 @@ class _QuickStatTile(KeyboardFocusMixin, QPushButton):
             width = min(width, max(1, int(max_width)))
         return max(1, width)
 
-    def _fitted_value_font(self, avail: int, cap_font: QFont) -> QFont:
-        font = navigation_font(self._VALUE_FONT_SIZE, self._VALUE_FONT_WEIGHT)
+    def set_value_font_size(self, size: float | None) -> bool:
+        if self._value_font_size == size:
+            return False
+        self._value_font_size = size
+        self.update()
+        return True
+
+    def _fitted_value_size(self, avail: int, cap_font: QFont) -> float:
+        size = float(self._VALUE_FONT_SIZE)
+        font = navigation_font(size, self._VALUE_FONT_WEIGHT)
         if not self._shrink_to_fit or ceil(QFontMetricsF(font).horizontalAdvance(self._value)) <= avail:
-            return font
+            return size
         min_px = max(10, cap_font.pixelSize())
-        for size in self._SHRINK_STEPS:
-            candidate = navigation_font(size, self._VALUE_FONT_WEIGHT)
+        for step in self._SHRINK_STEPS:
+            candidate = navigation_font(step, self._VALUE_FONT_WEIGHT)
             if candidate.pixelSize() < min_px:
                 break
-            font = candidate
+            size = step
             if ceil(QFontMetricsF(candidate).horizontalAdvance(self._value)) <= avail:
                 break
-        return font
+        return size
+
+    def _fitted_value_font(self, avail: int, cap_font: QFont) -> QFont:
+        return navigation_font(self._fitted_value_size(avail, cap_font), self._VALUE_FONT_WEIGHT)
 
     def enterEvent(self, event) -> None:
         self._hovered = True
@@ -732,15 +745,20 @@ class _QuickStatTile(KeyboardFocusMixin, QPushButton):
                 flags,
             )
 
-            val_font = self._fitted_value_font(avail, cap_font)
+            val_font = (
+                navigation_font(self._value_font_size, self._VALUE_FONT_WEIGHT)
+                if self._value_font_size is not None
+                else self._fitted_value_font(avail, cap_font)
+            )
             painter.setFont(val_font)
             painter.setPen(theme.token_color("ink"))
-            draw_text_centred(
-                painter,
-                QRectF(pad_x, area.top() + pad_y + top_h, avail, bot_h),
-                elide(self._value, val_font, avail),
-                flags,
-            )
+            # Use one script-independent shift so adjacent tiles share a baseline across Latin/CJK values.
+            val_rect = QRectF(pad_x, area.top() + pad_y + top_h, avail, bot_h)
+            val_text = elide(self._value, val_font, avail)
+            painter.save()
+            painter.translate(0.0, -visual_centre_shift(val_font))
+            painter.drawText(val_rect, flags, val_text)
+            painter.restore()
 
 
 class _SavedAccountRow(KeyboardFocusMixin, QPushButton):
@@ -1172,6 +1190,7 @@ class AccountPopup(WhitePopup):
             usage_val,
             tooltip=usage_tip,
             object_name="accountStatUsage",
+            align=Qt.AlignmentFlag.AlignHCenter,
             parent=self,
         )
         model_tile = _QuickStatTile(
@@ -1316,10 +1335,20 @@ class AccountPopup(WhitePopup):
         inner_w = self._card_width - POPUP_INNER_PAD * 2 - margins.left() - margins.right()
         row_avail = max(1, inner_w - self._stats_row.spacing())
         usage_w = self._usage_tile.preferred_width(max_width=max(1, int(row_avail * 0.42)))
+        changed = False
         if self._usage_tile.width() != usage_w or self._usage_tile.minimumWidth() != usage_w or self._usage_tile.maximumWidth() != usage_w:
             self._usage_tile.setFixedWidth(usage_w)
-            return True
-        return False
+            changed = True
+        model_w = max(1, row_avail - usage_w)
+        cap_font = navigation_font(_QuickStatTile._CAPTION_FONT_SIZE, 400)
+        shared_size = min(
+            tile._fitted_value_size(max(1, int(tile_w - tile._PAD_X * 2)), cap_font)
+            for tile, tile_w in ((self._usage_tile, usage_w), (self._model_tile, model_w))
+        )
+        for tile in (self._usage_tile, self._model_tile):
+            if tile.set_value_font_size(shared_size):
+                changed = True
+        return changed
 
     def refresh_typography(self) -> bool:
         changed = super().refresh_typography()

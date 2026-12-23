@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import control_font, ui_px
+from codepulse.desktop.theme.desktop_typography import control_font, set_ui_height, ui_px
 from codepulse.glass.dialog import GlassDialog, ModalScrim, responsive_dialog_width, visible_dialog_area
 from codepulse.glass.surface import ASSETS_DIR, permission_icon
 
@@ -123,11 +123,12 @@ class FullAccessDialog(GlassDialog):
 
         self.cancel_button = QPushButton("取消")
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_button.setMinimumSize(78, 36)
+        self.cancel_button.setMinimumWidth(ui_px(72))
+        set_ui_height(self.cancel_button, 32)
         theme.style_widget(
             self.cancel_button,
             "QPushButton { background:transparent; color:@ink; font-size:13px; font-weight:500;"
-            " border:1px solid @border_strong; border-radius:10px; padding:0 18px 2px 18px; }"
+            " border:1px solid @border_strong; border-radius:10px; padding:0 16px 2px 16px; }"
             "QPushButton:hover { background:@hover; }",
         )
         self.cancel_button.clicked.connect(self.reject)
@@ -135,12 +136,12 @@ class FullAccessDialog(GlassDialog):
 
         self.allow_button = QPushButton("确认变更" if disable_sandbox else "允许完全访问")
         self.allow_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.allow_button.setMinimumHeight(36)
+        set_ui_height(self.allow_button, 32)
         self.allow_button.setEnabled(False)
         theme.style_widget(
             self.allow_button,
             "QPushButton { background:#df4052; color:#ffffff; font-size:13px; font-weight:500;"
-            " border:none; border-radius:10px; padding:0 20px 2px 20px; }"
+            " border:none; border-radius:10px; padding:0 18px 2px 18px; }"
             "QPushButton:hover { background:#e84c5e; }"
             "QPushButton:disabled { background:rgba(223, 64, 82, 0.35); color:rgba(255, 255, 255, 0.55); }",
         )

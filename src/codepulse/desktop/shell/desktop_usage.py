@@ -2090,9 +2090,17 @@ class _TableRowWidget(QWidget):
         super().__init__(parent)
         self._header = header
         self._hovered = False
+        self._round_bottom = False
         self.setFixedHeight(ui_px(34 if header else 44))
         if not header:
             self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def set_round_bottom(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        if flag != self._round_bottom:
+            self._round_bottom = flag
+            if self._hovered:
+                self.update()
 
     def event(self, event) -> bool:
         if not self._header:
@@ -2113,7 +2121,21 @@ class _TableRowWidget(QWidget):
         with QPainter(self) as painter:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(theme.token_color("hover"))
-            painter.drawRect(QRectF(self.rect()))
+            rect = QRectF(self.rect())
+            if self._round_bottom:
+                r = max(0.0, min(float(ui_px(12)) - 1.0, rect.width() / 2.0, rect.height()))
+                path = QPainterPath()
+                path.moveTo(rect.left(), rect.top())
+                path.lineTo(rect.right(), rect.top())
+                path.lineTo(rect.right(), rect.bottom() - r)
+                path.arcTo(QRectF(rect.right() - 2 * r, rect.bottom() - 2 * r, 2 * r, 2 * r), 0.0, -90.0)
+                path.lineTo(rect.left() + r, rect.bottom())
+                path.arcTo(QRectF(rect.left(), rect.bottom() - 2 * r, 2 * r, 2 * r), -90.0, -90.0)
+                path.closeSubpath()
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                painter.drawPath(path)
+            else:
+                painter.drawRect(rect)
 
 
 # ── Main PowerTools UsagePage ────────────────────────────────────────────────
@@ -2134,6 +2156,10 @@ class UsagePage(QWidget):
         super().__init__(window)
         self.host = window
         self.setObjectName("usagePage")
+        self.setProperty("_codepulseDeferredTheme", True)
+        self.setProperty("_codepulseStandaloneStyle", True)
+        self._rendered_theme_key = None
+        self._refreshing_theme = False
         self.setFont(control_font(14))
         self._dataset: UsageDataset | None = None
         self._dataset_fingerprint: tuple[object, ...] | None = None
@@ -2161,6 +2187,7 @@ class UsagePage(QWidget):
         self._closed = False
         self._layout_mode: tuple[bool, bool, bool] | None = None
         self._table_row_count = 0
+        self._last_table_row: _TableRowWidget | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -2342,7 +2369,7 @@ class UsagePage(QWidget):
             # ── Row 4: Model Performance Table with Edge-to-Edge Rules & Horizontal Scroll ──
             self.table_card = _SurfaceCard(self.inner)
             tb_col = QVBoxLayout(self.table_card)
-            tb_col.setContentsMargins(1, ui_px(16), 1, ui_px(4))
+            tb_col.setContentsMargins(1, ui_px(16), 1, 1)
             tb_col.setSpacing(ui_px(8))
 
             tb_head = QHBoxLayout()
@@ -2413,17 +2440,19 @@ class UsagePage(QWidget):
         col.addLayout(body, 1)
         return card, donut, legend
 
+    def _theme_key(self) -> tuple[bool, bool, float]:
+        return (theme.is_dark(), theme.animation_enabled(), round(float(ui_scale()), 3))
+
     def _apply_styles(self) -> None:
-        strong_ink = "@ink" if theme.is_dark() else "#18181b"
-        soft_muted = "@muted" if theme.is_dark() else "#71717a"
+        strong_ink = theme.token("ink") if theme.is_dark() else "#18181b"
+        soft_muted = theme.token("muted") if theme.is_dark() else "#71717a"
         hbar_bg = "#3f4453" if theme.is_dark() else "#c4c6cc"
         hbar_hover = "#5b6275" if theme.is_dark() else "#9ca3af"
         hbar_h = ui_px(14)
         hbar_pad_v = ui_px(4)
         hbar_pad_h = ui_px(12)
         hbar_radius = max(2, (hbar_h - hbar_pad_v * 2) // 2)
-        theme.style_widget(
-            self,
+        raw_qss = (
             "QWidget#usagePage, QWidget#usageCanvas { background:transparent; }"
             "QScrollArea#usageScroll, QScrollArea#usageTableScroll { background:transparent; border:0; }"
             "QScrollArea#usageTableScroll QScrollBar:horizontal {"
@@ -2444,22 +2473,36 @@ class UsagePage(QWidget):
             "QLabel#usageCellStrong { color:@ink; font-size:13px; font-weight:500; background:transparent; }"
             f"QLabel#usageProjectName {{ color:{strong_ink}; font-size:13px; font-weight:500; background:transparent; }}"
             f"QLabel#usageProjectValue {{ color:{strong_ink}; font-size:13px; font-weight:500; background:transparent; }}"
-            "QFrame#usageRowRule { background:@divider; border:0; }",
+            "QFrame#usageRowRule { background:@divider; border:0; }"
         )
+        # 不把随暗色三元式变化的字符串挂到 STYLE_TEMPLATE_PROPERTY 上，避免
+        # refresh_widgets 先套旧模板、_refresh_theme_palette 再重写触发双倍重抛光。
+        self.setProperty(theme.STYLE_TEMPLATE_PROPERTY, None)
+        theme.apply_stylesheet(self, theme.css(raw_qss))
+        self._rendered_theme_key = self._theme_key()
         self.range_menu.apply_theme()
         self.custom_popover.apply_theme()
 
     def _refresh_theme_palette(self) -> None:
-        self._apply_styles()
-        if self._dataset is not None:
-            self._render_summary()
-        self.update()
-        for child in self.findChildren(QWidget):
-            child.update()
+        if getattr(self, "_refreshing_theme", False):
+            return
+        self._refreshing_theme = True
+        try:
+            self._apply_styles()
+            theme.refresh_widgets(self)
+            if self._dataset is not None:
+                self._render_summary()
+            self.update()
+            for child in self.findChildren(QWidget):
+                child.update()
+        finally:
+            self._refreshing_theme = False
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         sync_deferred_typography_on_show(self)
+        if getattr(self, "_rendered_theme_key", None) != self._theme_key():
+            self._refresh_theme_palette()
         self._apply_responsive_layout()
         self.refresh()
 
@@ -2564,8 +2607,11 @@ class UsagePage(QWidget):
         else:
             rows_h = ui_px(64)
         needs_hbar = self.table_hscroll.viewport().width() < self.table_inner.minimumWidth()
-        extra = ui_px(16) if needs_hbar else ui_px(2)
+        extra = ui_px(16) if needs_hbar else 0
         self.table_hscroll.setFixedHeight(header_h + rows_h + extra)
+        last_row = getattr(self, "_last_table_row", None)
+        if last_row is not None and isValid(last_row):
+            last_row.set_round_bottom(not needs_hbar)
 
     def _cancel_pending_jobs(self) -> None:
         for job in self._jobs.values():
@@ -2629,6 +2675,7 @@ class UsagePage(QWidget):
         proj_lbl.setContentsMargins(0, ui_px(24), 0, ui_px(24))
         self.project_rows_layout.addWidget(proj_lbl)
         proj_lbl.show()
+        self._last_table_row = None
         self._clear_layout(self.table_container)
         self._add_model_table_row(
             ("模型", "请求次数", "Token", "缓存命中", "费用", "平均耗时", "平均速度", "峰值速度"),
@@ -3146,7 +3193,7 @@ class UsagePage(QWidget):
         green_col_idx: int = -1,
         tooltip: str = "",
         show_rule: bool = True,
-    ) -> None:
+    ) -> _TableRowWidget:
         num_widths, margin_h, spacing, _ = self._table_metrics()
         rw = _TableRowWidget(self.table_inner, header=header)
         if tooltip:
@@ -3201,8 +3248,10 @@ class UsagePage(QWidget):
             rule.setFixedHeight(1)
             self.table_container.addWidget(rule)
             rule.show()
+        return rw
 
     def _render_model_table(self, summary: UsageSummary) -> None:
+        self._last_table_row = None
         self._clear_layout(self.table_container)
         self._add_model_table_row(
             ("模型", "请求次数", "Token", "缓存命中", "费用", "平均耗时", "平均速度", "峰值速度"),
@@ -3233,7 +3282,7 @@ class UsagePage(QWidget):
                 f"请求：{m.requests:,} 次（错误 {m.error_requests:,} 次）· {m.sessions} 个会话\n"
                 f"平均速度：{avg_tps} · 峰值速度：{peak_tps}"
             )
-            self._add_model_table_row(
+            row = self._add_model_table_row(
                 (
                     m.display_name,
                     format_tokens_compact(m.requests),
@@ -3250,6 +3299,8 @@ class UsagePage(QWidget):
                 tooltip=tip,
                 show_rule=(idx < len(shown) - 1),
             )
+            if idx == len(shown) - 1:
+                self._last_table_row = row
         self._sync_table_scroll_height()
 
 

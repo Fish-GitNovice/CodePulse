@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
-from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
+from codepulse.desktop.theme.desktop_ui import font_css, mark_hover_passthrough
 from .controls import LiquidButton
 from .dialog import GlassDialog, ModalScrim
 from ..desktop.theme.svg_icon import render_svg, wrap_body
@@ -38,7 +38,10 @@ TITLE_SIZE = 15
 ROW_HEIGHT = 36
 CARD_RADIUS = 10
 FIELD_RADIUS = 8
-BUTTON_HEIGHT = 30
+BUTTON_HEIGHT = 28
+ACTION_FONT_SIZE = 13
+ACTION_PADDING_X = 14
+ACTION_MIN_WIDTH = 56
 ACTION_RADIUS = 8
 
 
@@ -204,9 +207,17 @@ class FormDialog(GlassDialog):
         item.setObjectName(names.get(kind, "formGhost"))
         # 业务可以重命名 objectName 来定位按钮，绘制角色仍须保留。
         item.setProperty("formActionRole", names.get(kind, "formGhost"))
+        # 字号必须写进样式表：GlassDialog 在窗口上压了一条 QWidget{font-size:15px}，
+        # 不显式覆盖的话底部按钮会继承正文 15px，看起来和标题一样大，比旁边的
+        # 12px 说明还抢眼。字族/字号/字重一起写，避免父级规则接手其中任何一项。
+        theme.style_widget(
+            item,
+            f"QPushButton {{ font-family:{font_css()}; font-size:{ACTION_FONT_SIZE}px;"
+            f" font-weight:500; padding:0 {ACTION_PADDING_X}px; }}",
+        )
         item.setCursor(Qt.CursorShape.PointingHandCursor)
         item.setFixedHeight(ui_px(BUTTON_HEIGHT))
-        item.setMinimumWidth(ui_px(74 if kind in {"danger", "dangerSolid"} else 62))
+        item.setMinimumWidth(ui_px(ACTION_MIN_WIDTH))
         # QDialog 里的 QPushButton 默认 autoDefault：焦点不在任何按钮上时，回车会
         # 落到布局里的**第一枚** autoDefault 按钮。第一枚恰好是「移除本地项目」，
         # 在输入框里敲回车就删项目——所以除主按钮外一律关掉。

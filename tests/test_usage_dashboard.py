@@ -884,3 +884,51 @@ def test_usage_page_first_open_loading_state_and_snapshot_instant_render(window,
     assert snap_page.kpi_tokens.value_label.text() == format_tokens_compact(5000)
     assert snap_page.health_timeline._loading is False
     snap_page.close()
+
+
+def test_usage_model_table_has_no_blank_bottom_strip(app):
+    """模型表无横向滚动条时底缘应紧贴最后一行与 1px 卡片边框，且悬停圆角随滚动条切换。"""
+    from codepulse.desktop.shell.desktop_usage import UsagePage
+    from codepulse.desktop.theme import desktop_scaling
+    from codepulse.usage_stats import ModelUsageRow, UsageSummary
+
+    try:
+        for font_size in (14, 18):
+            desktop_scaling.apply_font_size(None, font_size)
+            page = UsagePage(None)
+            page.refresh = lambda *a, **k: None
+            page.resize(1200, 900)
+            page.show()
+            row_data = ModelUsageRow(
+                model="qwen3.8-max", display_name="qwen3.8-max",
+                total_tokens=0, input_tokens=0, output_tokens=0,
+                cached_tokens=0, reasoning_tokens=0, requests=1, share=1.0,
+            )
+            summary = UsageSummary(
+                range_key="7d", total_tokens=0, input_tokens=0, output_tokens=0,
+                cached_tokens=0, reasoning_tokens=0, cache_hit_rate=0.0,
+                requests=1, sessions=1, active_days=1, avg_daily_tokens=0,
+                avg_elapsed_ms=0.0, models=(row_data,), daily=(),
+                trend_days=(), trend_is_hourly=False, projects=(), top_sessions=(),
+            )
+            page._summary = summary
+            page._render_model_table(summary)
+            app.processEvents()
+            page._sync_table_scroll_height()
+            app.processEvents()
+            last = page._last_table_row
+            assert last is not None
+            gap = page.table_card.height() - (page.table_hscroll.y() + last.y() + last.height())
+            assert gap == 1, (font_size, gap)
+            assert last._round_bottom is True
+
+            if font_size == 18:
+                page.resize(900, 900)
+                app.processEvents()
+                page._sync_table_scroll_height()
+                app.processEvents()
+                assert page.table_hscroll.horizontalScrollBar().isVisible()
+                assert last._round_bottom is False
+            page.close()
+    finally:
+        desktop_scaling.apply_font_size(None, 14)

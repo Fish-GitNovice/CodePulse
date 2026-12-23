@@ -410,7 +410,7 @@ class CreateProjectDialog(GlassDialog):
         self.cancel_button.setObjectName('createProjectCancelBtn')
         self.cancel_button.setFont(navigation_font(13, 500))
         self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        set_ui_height(self.cancel_button, 36)
+        set_ui_height(self.cancel_button, 32)
         self.cancel_button.clicked.connect(self.reject)
         footer.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -418,7 +418,7 @@ class CreateProjectDialog(GlassDialog):
         self.create_button.setObjectName('createProjectSubmitBtn')
         self.create_button.setFont(navigation_font(13, 600))
         self.create_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        set_ui_height(self.create_button, 36)
+        set_ui_height(self.create_button, 32)
         self.create_button.clicked.connect(self._submit)
         footer.addWidget(self.create_button, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(footer)
@@ -550,14 +550,15 @@ class CreateProjectDialog(GlassDialog):
         ''')
         theme.apply_stylesheet(self.cancel_button, f'''
             QPushButton {{
-                background:transparent; color:{ink_soft}; border:1px solid {border}; border-radius:10px; padding:0 16px 2px 16px; font-weight:500;
+                background:transparent; color:{ink_soft}; border:1px solid {border}; border-radius:10px;
+                padding:0 16px 2px 16px; font-size:13px; font-weight:500;
             }}
             QPushButton:hover {{ background:{hover}; color:{ink}; }}
         ''')
         theme.apply_stylesheet(self.create_button, f'''
             QPushButton {{
                 background:{submit_bg}; color:{submit_fg}; border:0; border-radius:10px;
-                padding:0 20px 2px 20px; font-weight:500;
+                padding:0 18px 2px 18px; font-size:13px; font-weight:500;
             }}
             QPushButton:hover {{ background:{submit_hover}; }}
             QPushButton:pressed {{ background:{submit_pressed}; }}

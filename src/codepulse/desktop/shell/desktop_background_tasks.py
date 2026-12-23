@@ -416,18 +416,22 @@ class CancelTaskDialog(GlassDialog):
         actions.setSpacing(10)
         actions.addStretch()
         self.keep_button = QPushButton("继续运行")
-        self.keep_button.setMinimumHeight(32)
+        set_ui_height(self.keep_button, 28)
+        # 与表单弹窗同口径：按钮字号显式写进样式表，不能继承 GlassDialog 压在
+        # 窗口上的 15px 正文规则，否则确认按钮会比旁边的 13px 说明大一圈。
         theme.style_widget(self.keep_button,
-            "QPushButton { background:@sheet; color:@ink; border:1px solid @border; border-radius:9px; padding:4px 14px 6px 14px; }"
+            "QPushButton { background:@sheet; color:@ink; border:1px solid @border; border-radius:9px;"
+            " padding:0 14px; font-size:13px; font-weight:500; }"
             "QPushButton:hover { background:@hover; }")
         self.keep_button.clicked.connect(self.reject)
         actions.addWidget(self.keep_button)
         self.stop_button = QPushButton("取消任务")
-        self.stop_button.setMinimumHeight(32)
+        set_ui_height(self.stop_button, 28)
         # 与「完全访问」确认框用同一档实心红：白字压在 @danger_ink（浅色档的
         # #f87171）上对比度不够，危险动作的按钮必须两边都看得清。
         theme.style_widget(self.stop_button,
-            "QPushButton { background:#df4052; color:#ffffff; border:none; border-radius:9px; padding:4px 14px 6px 14px; }"
+            "QPushButton { background:#df4052; color:#ffffff; border:none; border-radius:9px;"
+            " padding:0 14px; font-size:13px; font-weight:500; }"
             "QPushButton:hover { background:#ca3042; }")
         self.stop_button.clicked.connect(self.accept)
         actions.addWidget(self.stop_button)

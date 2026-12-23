@@ -197,6 +197,28 @@ def test_form_dialog_dims_its_host_while_open(qapp):
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def test_form_dialog_footer_actions_stay_compact(qapp):
+    """确认窗底部按钮不得继承窗口 QWidget 的 15px 正文规则，字号/高度按紧凑档走。"""
+    host = QWidget()
+    host.resize(1280, 820)
+    dialog = FormDialog(host, "删除会话", hint="删除会话「新任务」？此操作不可撤销。", width=408)
+    dialog.footer.addStretch(1)
+    cancel = dialog.add_footer("取消", dialog.reject, "outline")
+    confirm = dialog.add_footer("删除", dialog.accept, "dangerSolid")
+    dialog.show()
+    QApplication.processEvents()
+    try:
+        for button in (cancel, confirm):
+            assert button.font().pixelSize() == ui_px(13)
+            assert button.height() == ui_px(28)
+            assert button.width() == ui_px(56)
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        host.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def test_form_dialog_without_visible_host_skips_the_scrim(qapp, monkeypatch):
     """宿主还没显示过（或被最小化）时不造遮罩：没有窗口可压暗，只会多一个孤儿。"""
     from codepulse.glass.dialog import ModalScrim
