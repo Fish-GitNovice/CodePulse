@@ -246,8 +246,8 @@ def test_confirmation_context_tip_and_native_menus_scale_together(window, qapp):
         tip.ensurePolished()
         qapp.processEvents()
         tip.adjustSize()
-        assert tip.usage.font().pixelSize() == typography.ui_px(11)
-        assert tip._fraction.font().pixelSize() == typography.ui_px(11)
+        assert tip.usage.font().pixelSize() == typography.ui_px(13)
+        assert tip._fraction.font().pixelSize() == typography.ui_px(12)
         assert tip.height() >= tip.usage.fontMetrics().height()
         tip.deleteLater()
 

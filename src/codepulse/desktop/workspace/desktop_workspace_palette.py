@@ -60,7 +60,7 @@ def build_workspace_stylesheet(
             #fileWorkspace #workspaceTerminalMark {{ color:{muted}; }}
             #fileWorkspace #workspaceTerminalPrompt {{ background:transparent; border-top:1px solid {divider}; }}
             #fileWorkspace #workspaceTerminalInput {{ background:transparent; border:0; border-radius:0; padding:2px 0; }}
-            #fileWorkspace QPushButton#workspaceBrowserAction, #fileWorkspace QPushButton#workspaceTerminalAction {{ color:{theme.token('ink_soft')}; padding:4px 12px; border:1px solid {border}; border-radius:7px; background:{elevated}; }}
+            #fileWorkspace QPushButton#workspaceBrowserAction, #fileWorkspace QPushButton#workspaceTerminalAction {{ color:{theme.token('ink_soft')}; padding:4px 12px 6px 12px; border:1px solid {border}; border-radius:7px; background:{elevated}; }}
             #fileWorkspace QPushButton#workspaceBrowserAction:hover, #fileWorkspace QPushButton#workspaceTerminalAction:hover {{ background:{hover}; color:{ink}; }}
             #fileWorkspace QPushButton#workbenchEntry {{ text-align:left; color:{ink}; padding:7px 10px; border-bottom:1px solid {theme.token('hairline')}; border-radius:0; }}
             #fileWorkspace #workspaceBreadcrumb {{ color:{muted}; padding:8px 14px; font-size:12px; border-bottom:1px solid {divider}; }}
@@ -138,7 +138,7 @@ def build_workspace_stylesheet(
             #fileWorkspace #workspaceFindBar {{ background:transparent; border:0; }}
             #fileWorkspace #workspaceFindQuery {{ background:{elevated}; border:1px solid {border}; border-radius:8px; padding:4px 10px; font-size:12.5px; }}
             #fileWorkspace #workspaceFindQuery:focus {{ border-color:{theme.token('border_strong')}; background:{theme.token('sheet')}; }}
-            #fileWorkspace QPushButton#workspaceFindNext {{ background:{elevated}; border:1px solid {border}; border-radius:7px; padding:4px 10px; font-size:12px; color:{ink}; }}
+            #fileWorkspace QPushButton#workspaceFindNext {{ background:{elevated}; border:1px solid {border}; border-radius:7px; padding:4px 10px 6px 10px; font-size:12px; color:{ink}; }}
             #fileWorkspace QPushButton#workspaceFindNext:hover {{ background:{hover}; }}
             #fileWorkspace QPushButton#workspaceFindClose {{ background:transparent; border:0; border-radius:13px; padding:0; color:{muted}; }}
             #fileWorkspace QPushButton#workspaceFindClose:hover {{ background:{hover}; color:{ink}; }}

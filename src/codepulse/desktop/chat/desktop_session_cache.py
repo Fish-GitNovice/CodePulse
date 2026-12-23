@@ -3,6 +3,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 
 from codepulse import sessions
+from codepulse.conversation import UsageAnchor
 from codepulse.session.projects import resolved_path
 
 
@@ -10,6 +11,34 @@ def session_key(project, session_id):
     # 侧栏刷新会对每一行调一次；`Path.resolve()` 在 Windows 上是系统调用，
     # 走项目注册表那份缓存（见 `codepulse.session.projects.resolved_path`）。
     return resolved_path(project), session_id
+
+
+DRAFT_ATTACHMENT_BUDGET = 128 * 1024 * 1024
+
+
+def check_draft_budget(window, *, image=False, additional_bytes=192_000):
+    """Refuse additional attachments before allocation, never evict user drafts."""
+    from codepulse.desktop.chat.desktop_attachments import _MAX_PNG_BYTES
+
+    view = getattr(window, "conversation_view", None)
+    if view is None:
+        return
+    active = session_key(window.project, window.session_id)
+    image_limit = ((_MAX_PNG_BYTES + 2) // 3) * 4
+    # Reserve the maximum encoded size for pending images. Accessing their
+    # data property would block the UI waiting for compression.
+    def size(files, images):
+        return sum(len(value.encode("utf-8")) for value in files.values()) + sum(
+            image_limit if hasattr(block, "is_ready") else len(block.data)
+            for block in images.values())
+
+    total = size(window._attached_files, window._attached_images)
+    for states in (view.session_states, view._evicted_drafts):
+        for key, state in states.items():
+            if key != active and (state.files or state.images):
+                total += size(state.files, state.images)
+    if total + (image_limit if image else additional_bytes) > DRAFT_ATTACHMENT_BUDGET:
+        raise ValueError("草稿附件已达到窗口容量，请先发送或移除部分附件。已有草稿已保留。")
 
 
 def archive_version(project, session_id):
@@ -50,6 +79,14 @@ def page_cost(conversation, message_count: int) -> int:
     return total
 
 
+@dataclass(slots=True)
+class ComposerDraft:
+    draft: str
+    files: dict
+    images: dict
+    cursor: tuple
+
+
 @dataclass
 class SessionState:
     """Logical session state survives eviction of its expensive QWidget page."""
@@ -68,7 +105,7 @@ class SessionState:
     expanded_rows: tuple = ()
     context_signature: tuple = ()
     context_used: int | None = None
-    token_anchor: tuple = (None, 0)
+    token_anchor: UsageAnchor = field(default_factory=UsageAnchor)
     cursor: tuple = (0, 0)
     checkpoint: tuple | None = None
     activity_disclosures: tuple = ()

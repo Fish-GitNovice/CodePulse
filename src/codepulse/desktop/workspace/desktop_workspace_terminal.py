@@ -316,6 +316,15 @@ class TerminalScreen(pyte.HistoryScreen):
         super().reset_mode(*modes, **kwargs)
 
 
+# _flush understands Git Bash drive paths directly. Only MSYS mounts such as
+# /usr need a separate process to translate their physical location.
+_BASH_PROMPT = r'printf "\033]7;file://localhost%s\007" "$PWD"'
+_GIT_BASH_PROMPT = (
+    'case "$PWD" in /[a-zA-Z]/*) ' + _BASH_PROMPT +
+    r' ;; *) printf "\033]7;file://localhost/%s\007" "$(cygpath -m "$PWD")" ;; esac'
+)
+
+
 class PtyWorker(QObject):
     data = Signal(str)
     ready = Signal(object)
@@ -340,8 +349,7 @@ class PtyWorker(QObject):
             env = {**os.environ, 'TERM': 'xterm-256color', 'COLORTERM': 'truecolor',
                    'CHERE_INVOKING': '1', 'PYTHONIOENCODING': 'utf-8'}
             if 'bash' in Path(self.command[0]).name:
-                env['PROMPT_COMMAND'] = ('printf "\\033]7;file://localhost/%s\\007" "$(cygpath -m "$PWD")"'
-                                         if os.name == 'nt' else 'printf "\\033]7;file://localhost%s\\007" "$PWD"')
+                env['PROMPT_COMMAND'] = _GIT_BASH_PROMPT if os.name == 'nt' else _BASH_PROMPT
             if os.name == 'nt':
                 ensure_hidden_console()
                 from winpty import PtyProcess
@@ -598,7 +606,7 @@ class _TerminalSurfaceFrame(QFrame):
             if theme.animation_enabled():
                 fill = theme.token_color('table_bg')
             elif theme.is_dark():
-                fill = QColor('#151517')
+                fill = QColor('#0d0f14')
             else:
                 fill = theme.token_color('sheet_alt')
             theme.paint_surface(painter, QRectF(self.rect()), 12, fill=fill, border='border')

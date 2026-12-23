@@ -306,7 +306,7 @@ def find_git_root(project) -> Path | None:
     return None
 
 
-def git_uncommitted_changes(project, cancelled):
+def git_uncommitted_changes(project, cancelled, *, include_menu=False):
     """Collect staged, unstaged, and untracked Git workspace changes against HEAD."""
     import asyncio
     from codepulse.git_runtime import GitError, GitRepository, _decode
@@ -317,16 +317,19 @@ def git_uncommitted_changes(project, cancelled):
     sandbox_root = enclosing_repo if (enclosing_repo is not None and root.is_relative_to(enclosing_repo)) else root
 
     async def collect():
+        empty = ([], 0, {'root': str(root), 'is_repo': False}) if include_menu else ([], 0)
+        if cancelled.is_set():
+            return empty
         service = GitRepository(root, PathSandbox(sandbox_root))
         try:
             repo = await service.root('.')
         except GitError:
-            return [], 0
+            return empty
         if cancelled.is_set():
-            return [], 0
+            return empty
         state = await service.status(repo)
         if cancelled.is_set():
-            return [], 0
+            return empty
         sub_prefix = ''
         path_scope: tuple[str, ...] = ()
         if root != repo and root.is_relative_to(repo):
@@ -339,10 +342,15 @@ def git_uncommitted_changes(project, cancelled):
             if has_head else
             ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', *path_scope]
         )
-        res = await service.call(repo, *diff_args, limit=2 * 1024 * 1024)
-        rows, omitted = _parse_git_diff_sections(_decode(res.stdout))
-        if res.stdout_truncated:
-            omitted += 1
+        rows, omitted = [], 0
+        # Untracked files are read below. Git's diff would be empty.
+        if state['staged_count'] or state['unstaged_count'] or state['conflict_count']:
+            res = await service.call(repo, *diff_args, limit=2 * 1024 * 1024)
+            if cancelled.is_set():
+                return empty
+            rows, omitted = _parse_git_diff_sections(_decode(res.stdout))
+            if res.stdout_truncated:
+                omitted += 1
         omitted += int(state.get('omitted_files') or 0)
         if sub_prefix:
             trimmed = []
@@ -353,7 +361,7 @@ def git_uncommitted_changes(project, cancelled):
         seen = {row[0] for row in rows}
         for entry in state.get('files', []):
             if cancelled.is_set():
-                return [], 0
+                return empty
             raw_name = str(entry.get('path') or '')
             if sub_prefix:
                 if not raw_name.startswith(sub_prefix):
@@ -393,6 +401,15 @@ def git_uncommitted_changes(project, cancelled):
             rows.append((name, added, 0, patch_text))
             seen.add(name)
         rows.sort(key=lambda item: item[0].casefold())
+        if include_menu:
+            if cancelled.is_set():
+                return empty
+            try:
+                menu = await service.inspect_commit_actions(snapshot=(repo, state))
+            except GitError:
+                # A failed remote lookup must not discard the working tree diff.
+                menu = {'is_repo': True, 'branch': state.get('branch', '')}
+            return rows, omitted, {**menu, 'root': str(root)}
         return rows, omitted
 
     return asyncio.run(collect())

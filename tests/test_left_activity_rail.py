@@ -368,3 +368,65 @@ def test_inbox_reads_unseen_automation_runs_finished_column(tmp_path, monkeypatc
     assert items[0].title == "晨间巡检"
     assert items[0].subtitle == "一切正常"
     assert items[0].kind == "schedule"
+
+
+def test_usage_kit_tnum_kpi_typography_and_inbox_dynamic_rows(window, monkeypatch):
+    from PySide6.QtWidgets import QLabel
+    from codepulse.desktop.shell import desktop_inbox, desktop_runtime_panel
+    from codepulse.desktop.shell.desktop_usage_kit import UsageKpiCard, usage_tone_color, usage_ui_font
+    from codepulse.desktop.theme import desktop_typography as typo
+
+    # 1. tnum=True must preserve font_base so QStyleSheet polish never resets it to 14px.
+    f_tnum = usage_ui_font(11.5, 400, tnum=True)
+    assert typo.font_base(f_tnum) == 11.5
+
+    # 2. UsageKpiCard optically balances numeric values (15px bold) vs CJK status labels (13.5px medium)
+    #    and preserves dark-mode hex colors without luminance remapping.
+    window.apply_theme(theme.DARK, smooth=False)
+    settle(window)
+    window._open_runtime()
+    settle(window)
+    rt_page = window._runtime_page
+    kpis = rt_page.findChildren(UsageKpiCard)
+    assert len(kpis) == 4
+    num_card, cjk_card = kpis[0], kpis[3]
+    assert num_card._val_lbl.font().pixelSize() == typo.ui_px(15.0)
+    assert int(num_card._val_lbl.font().weight()) == 700
+    assert cjk_card._val_lbl.font().pixelSize() == typo.ui_px(13.5)
+    assert int(cjk_card._val_lbl.font().weight()) == 500
+    assert num_card._val_lbl.height() == cjk_card._val_lbl.height()
+    num_card.set_data("3", "活跃", tone="green")
+    assert usage_tone_color("green").name().lower() in num_card._val_lbl.styleSheet().lower()
+
+    # 3. Runtime request rows keep numeric cells smaller than model names.
+    sample = desktop_runtime_panel.RecentRequestSample(
+        "s1", "demo-model", "ok", "", 2700.0, 1500.0, 120, 88.0, 1700000000.0
+    )
+    monkeypatch.setattr(desktop_runtime_panel, "scan_recent_requests", lambda *_a, **_kw: ([sample], []))
+    rt_page.refresh()
+    settle(window)
+    req_rows = rt_page.findChildren(desktop_runtime_panel._RequestRow)
+    assert len(req_rows) == 1
+    row_labels = {lbl.text(): lbl for lbl in req_rows[0].findChildren(QLabel)}
+    assert row_labels["88 t/s"].font().pixelSize() < row_labels["demo-model"].font().pixelSize()
+    assert usage_tone_color("green").name().lower() in row_labels["88 t/s"].styleSheet().lower()
+
+    # 4. Inbox KPI strip (1-to-1 with filter tabs) + dynamic row refresh stays immediately visible.
+    window._open_inbox()
+    settle(window)
+    inbox_page = window._inbox_page
+    assert len(inbox_page._kpi_cards) == 4
+    item = desktop_inbox.InboxItem("k-vis", "waiting", "授权确认", "等待你的授权", "CodePulse", 1700000000.0, "去授权")
+    monkeypatch.setattr(desktop_inbox, "collect_inbox_items", lambda _w: [item])
+    inbox_page.refresh()
+    settle(window)
+    rows = inbox_page.findChildren(desktop_inbox._InboxRow)
+    assert len(rows) == 1 and rows[0].isVisible()
+    assert inbox_page._kpi_all._val_lbl.text() == "1"
+    assert inbox_page._kpi_waiting._val_lbl.text() == "1"
+
+    # 5. KPI subtitle elides cleanly when constrained rather than hard-clipping glyphs.
+    inbox_page._kpi_waiting.setFixedWidth(150)
+    inbox_page._kpi_waiting.set_data("1", "这是一段特别长的副标题文案用于验证省略号截断行为", tone="amber")
+    settle(window)
+    assert inbox_page._kpi_waiting._sub_lbl.text().endswith("…")

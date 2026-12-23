@@ -67,6 +67,9 @@ class _GlassWindowMixin:
         kind = event.type()
         if kind == QEvent.Type.WindowActivate:
             self._sync_appearance()
+            reconcile = getattr(self, "_reconcile_projects_on_activate", None)
+            if callable(reconcile) and self.isVisible():
+                reconcile()
         handled = super().event(event)
         if kind == QEvent.Type.WinIdChange:
             from codepulse.desktop.shell.desktop_launch import apply_windows_window_icon
@@ -595,7 +598,12 @@ class _GlassWindowMixin:
         if send.property("sendState") != state:
             send.setProperty("sendState", state)
             send.update()
-        tip = "解析附件中" if preparing else ("补充发送 · Enter" if self.busy else "发送 · Enter")
+        shortcut = (
+            "Ctrl+Enter"
+            if getattr(getattr(self, "input", None), "send_shortcut", "enter") == "ctrl_enter"
+            else "Enter"
+        )
+        tip = "解析附件中" if preparing else (f"补充发送 · {shortcut}" if self.busy else f"发送 · {shortcut}")
         if send.toolTip() != tip:
             send.setToolTip(tip)
 
@@ -800,7 +808,14 @@ class _GlassWindowMixin:
         close_account = getattr(self, "_close_account_controller", None)
         if callable(close_account):
             close_account()
-        for dialog_attr in ("_settings_dialog", "_automation_page", "_usage_page", "teams_dialog", "_create_project_dialog"):
+        for dialog_attr in (
+            "_settings_dialog",
+            "_command_palette",
+            "_automation_page",
+            "_usage_page",
+            "teams_dialog",
+            "_create_project_dialog",
+        ):
             dialog = getattr(self, dialog_attr, None)
             if dialog is not None and isValid(dialog):
                 dialog.close()
@@ -856,8 +871,9 @@ class _GlassWindowMixin:
             controller.detach(self)
             self._appearance_controller = None
         if self._system_scheme_signal is not None:
+            signal, self._system_scheme_signal = self._system_scheme_signal, None
             try:
-                self._system_scheme_signal.disconnect(self._on_system_scheme_changed)
+                signal.disconnect(self._on_system_scheme_changed)
             except (RuntimeError, TypeError):
                 pass
         super().closeEvent(event)

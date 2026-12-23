@@ -298,6 +298,14 @@ def _paint_card_surface(widget: QFrame, painter: QPainter, *, hovered: bool, hov
     painter.restore()
 
 
+def _template_tone(symbol: str, category: str) -> str:
+    if symbol in {'terminal', 'task_shield'}:
+        return 'green'
+    if symbol == 'browser' or category == '追踪':
+        return 'amber'
+    return 'blue'
+
+
 class TemplateCard(QFrame):
     """Usage-dashboard-styled scenario card with tinted rounded-square icon badge."""
 
@@ -317,33 +325,37 @@ class TemplateCard(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.setMinimumHeight(ui_px(96))
+        self.setMinimumHeight(ui_px(88))
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(ui_px(15), ui_px(13), ui_px(15), ui_px(11))
-        outer.setSpacing(ui_px(10))
+        outer.setContentsMargins(ui_px(14), ui_px(12), ui_px(14), ui_px(10))
+        outer.setSpacing(ui_px(8))
 
         row = QHBoxLayout()
-        row.setSpacing(ui_px(12))
+        row.setSpacing(ui_px(11))
 
-        row.addWidget(UsageAccentBadge(symbol, tone='blue', size=30, icon_size=15, radius=8.0, parent=self), 0, Qt.AlignmentFlag.AlignTop)
+        row.addWidget(
+            UsageAccentBadge(symbol, tone=_template_tone(symbol, category), size=28, icon_size=14, radius=7.0, parent=self),
+            0,
+            Qt.AlignmentFlag.AlignTop,
+        )
 
         text = QVBoxLayout()
         text.setSpacing(ui_px(3))
         top = QHBoxLayout()
         top.setSpacing(ui_px(8))
         title = QLabel(name, objectName='taskCardTitle')
-        title.setFont(usage_ui_font(13.5, 500))
+        title.setFont(usage_ui_font(13, 500))
         top.addWidget(title, 1)
 
         sched = QLabel(schedule_label, objectName='taskFaint')
         sched.setProperty('scheduleTag', True)
-        sched.setFont(usage_ui_font(11.5, 400, tnum=True))
+        sched.setFont(usage_ui_font(11, 400, tnum=True))
         top.addWidget(sched)
         text.addLayout(top)
 
         desc = QLabel(summary, objectName='taskCardSummary')
-        desc.setFont(usage_ui_font(12.5, 400))
+        desc.setFont(usage_ui_font(12, 400))
         desc.setWordWrap(True)
         text.addWidget(desc)
         row.addLayout(text, 1)
@@ -353,21 +365,31 @@ class TemplateCard(QFrame):
         foot.setContentsMargins(0, 0, 0, 0)
         foot.setSpacing(ui_px(8))
         cat_lbl = QLabel(category, objectName='taskCategoryTag')
-        cat_lbl.setFont(usage_ui_font(11.5, 400))
+        cat_lbl.setFont(usage_ui_font(11, 400))
         foot.addWidget(cat_lbl, 0)
         foot.addStretch(1)
-        cta_lbl = QLabel('使用模板 ›', objectName='taskCardCta')
-        cta_lbl.setFont(usage_ui_font(11.5, 500))
-        foot.addWidget(cta_lbl, 0)
+        self._cta_lbl = QLabel('使用模板 ›', objectName='taskCardCta')
+        self._cta_lbl.setFont(usage_ui_font(11.5, 500))
+        self._sync_cta_style()
+        foot.addWidget(self._cta_lbl, 0)
         outer.addLayout(foot)
 
         for child in self.findChildren(QLabel):
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.clicked.connect(lambda: choose(self.index))
 
+    def _sync_cta_style(self):
+        tok = '@link' if self._hovered else '@muted'
+        theme.style_widget(self._cta_lbl, f'QLabel {{ color:{tok}; font-size:11.5px; font-weight:500; background:transparent; }}')
+
+    def refresh_theme(self):
+        self._sync_cta_style()
+        self.update()
+
     def _set_hovered(self, hovered):
         if self._hovered != hovered:
             self._hovered = hovered
+            self._sync_cta_style()
             self.update()
 
     def enterEvent(self, event):
@@ -429,8 +451,8 @@ class TaskCard(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(ui_px(18), ui_px(15), ui_px(18), ui_px(13))
-        root.setSpacing(ui_px(8))
+        root.setContentsMargins(ui_px(15), ui_px(13), ui_px(15), ui_px(11))
+        root.setSpacing(ui_px(7))
 
         # Top row: Usage tinted icon badge + title + inline switch + more button
         from codepulse.desktop.shell.desktop_usage_kit import UsageAccentBadge, usage_ui_font
@@ -438,13 +460,13 @@ class TaskCard(QFrame):
         header.setSpacing(ui_px(10))
         badge_tone = 'green' if state == 'active' else ('amber' if state == 'paused' else 'muted')
         header.addWidget(
-            UsageAccentBadge('task_pulse' if is_agent else 'clock', tone=badge_tone, size=28, icon_size=14, radius=7.0, parent=self),
+            UsageAccentBadge('task_pulse' if is_agent else 'clock', tone=badge_tone, size=26, icon_size=13, radius=7.0, parent=self),
             0,
             Qt.AlignmentFlag.AlignVCenter,
         )
 
         self.title_label = QLabel(spec.get('name', ''), objectName='taskCardTitle')
-        self.title_label.setFont(usage_ui_font(13.5, 500))
+        self.title_label.setFont(usage_ui_font(13, 500))
         self.title_label.setMinimumWidth(0)
         self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header.addWidget(self.title_label, 1)
@@ -476,7 +498,7 @@ class TaskCard(QFrame):
 
         timing_text = f"{format_recurrence(spec)}  ·  {format_next_time(task)}"
         self.timing_label = QLabel(timing_text, objectName='taskMuted')
-        self.timing_label.setFont(ui_font(12, 400))
+        self.timing_label.setFont(usage_ui_font(11.5, 400, tnum=True))
         self.timing_label.setMinimumWidth(0)
         self.timing_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sched_row.addWidget(self.timing_label, 1)
@@ -487,9 +509,9 @@ class TaskCard(QFrame):
         if len(prompt_text) > 72:
             prompt_text = prompt_text[:69] + '…'
         self.prompt_label = QLabel(prompt_text, objectName='taskCardSummary')
-        self.prompt_label.setFont(ui_font(13, 400))
+        self.prompt_label.setFont(usage_ui_font(12, 400))
         self.prompt_label.setWordWrap(True)
-        self.prompt_label.setMinimumHeight(ui_px(38))
+        self.prompt_label.setMinimumHeight(ui_px(34))
         root.addWidget(self.prompt_label)
 
         # Subtle divider + footer
@@ -506,11 +528,11 @@ class TaskCard(QFrame):
         footer.addWidget(receipt, 1)
 
         self.run_btn = button('立即执行', lambda: self.on_run_now(self.task_id), 'taskCardAction')
-        self.run_btn.setFont(ui_font(12, 500))
+        self.run_btn.setFont(usage_ui_font(11.5, 500))
         footer.addWidget(self.run_btn)
 
         self.detail_btn = button('详情 ›', lambda: self.on_open(self.task_id), 'taskCardLinkBtn')
-        self.detail_btn.setFont(ui_font(12, 500))
+        self.detail_btn.setFont(usage_ui_font(11.5, 500))
         footer.addWidget(self.detail_btn)
         root.addLayout(footer)
 
@@ -523,9 +545,10 @@ class TaskCard(QFrame):
 
     @staticmethod
     def _build_receipt_label(runs):
+        from codepulse.desktop.shell.desktop_usage_kit import usage_ui_font
         if not runs:
             lbl = QLabel('等待首次执行', objectName='taskFaint')
-            lbl.setFont(ui_font(12, 400))
+            lbl.setFont(usage_ui_font(11.5, 400))
             return lbl, None
         latest = runs[0]
         status = latest.get('status', '')
@@ -549,14 +572,14 @@ class TaskCard(QFrame):
         if artifacts:
             parts.append(f'{len(artifacts)} 产物')
         lbl = QLabel(' · '.join(parts), objectName='taskReceipt')
-        lbl.setFont(ui_font(12, 400))
-        theme.style_widget(lbl, f'color:@{tone}; background:transparent; border:0;')
+        lbl.setFont(usage_ui_font(11.5, 400, tnum=True))
+        theme.style_widget(lbl, f'color:@{tone}; font-size:11.5px; font-weight:400; background:transparent; border:0;')
         return lbl, tone
 
     def refresh_theme(self):
         theme.style_widget(self.status_dot, f'color:@{self._dot_token}; background:transparent; border:0;')
         if self._receipt_tone:
-            theme.style_widget(self.receipt_label, f'color:@{self._receipt_tone}; background:transparent; border:0;')
+            theme.style_widget(self.receipt_label, f'color:@{self._receipt_tone}; font-size:11.5px; font-weight:400; background:transparent; border:0;')
         self.update()
 
     def _dismiss_menu(self):
@@ -585,11 +608,15 @@ class TaskCard(QFrame):
         menu.trigger = self.more_button
         self._action_popup = menu
         corner = self.more_button.mapToGlobal(QPoint(self.more_button.width(), self.more_button.height()))
-        bounds = self.more_button.screen().availableGeometry()
-        menu.move(
-            max(bounds.left(), min(corner.x() - menu.width() + POPUP_MARGIN, bounds.right() - menu.width() + 1)),
-            max(bounds.top(), min(corner.y() + 5 - POPUP_MARGIN, bounds.bottom() - menu.height() + 1)),
-        )
+        screen = self.more_button.screen()
+        if screen is not None:
+            bounds = screen.availableGeometry()
+            menu.move(
+                max(bounds.left(), min(corner.x() - menu.width() + POPUP_MARGIN, bounds.right() - menu.width() + 1)),
+                max(bounds.top(), min(corner.y() + 5 - POPUP_MARGIN, bounds.bottom() - menu.height() + 1)),
+            )
+        else:
+            menu.move(corner.x() - menu.width() + POPUP_MARGIN, corner.y() + 5 - POPUP_MARGIN)
         menu.show()
 
     def set_busy(self, busy):
@@ -701,7 +728,7 @@ class TaskHub(QWidget):
 
         col = QVBoxLayout(self.inner)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(ui_px(16))
+        col.setSpacing(ui_px(10))
 
         # Kept hidden: top window bar already displays "定时任务" (matches Usage dashboard)
         self.page_title = QLabel('定时任务', objectName='hubTitle')
@@ -721,12 +748,12 @@ class TaskHub(QWidget):
             self.filter_seg._row.addWidget(tab)
             self.filter_tabs[key] = tab
         self.filter_tabs['all'].setChecked(True)
-        self.filter_seg.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.filter_seg.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.filter_seg.hide()
         header.addWidget(self.filter_seg, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.tasks_heading = QLabel('正在加载定时任务…' if defer_empty else '暂无安排的任务', objectName='taskMuted')
-        self.tasks_heading.setFont(usage_ui_font(12, 400, tnum=True))
+        self.tasks_heading.setFont(usage_ui_font(11.5, 400, tnum=True))
         header.addWidget(self.tasks_heading, 0, Qt.AlignmentFlag.AlignVCenter)
         self._header_layout = header
         header.addStretch(1)
@@ -737,7 +764,9 @@ class TaskHub(QWidget):
         self.search.setClearButtonEnabled(True)
         self.search.setFont(usage_ui_font(12, 400))
         self.search.setFixedHeight(ui_px(34))
-        self.search.setFixedWidth(ui_px(150))
+        self.search.setMinimumWidth(ui_px(88))
+        self.search.setMaximumWidth(ui_px(150))
+        self.search.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.search.textChanged.connect(self._relayout)
         self.search.hide()
         header.addWidget(self.search, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -766,8 +795,8 @@ class TaskHub(QWidget):
         from codepulse.desktop.shell.desktop_usage_kit import UsageKpiCard
         self.kpi_row = QGridLayout()
         self.kpi_row.setContentsMargins(0, 0, 0, 0)
-        self.kpi_row.setHorizontalSpacing(ui_px(12))
-        self.kpi_row.setVerticalSpacing(ui_px(12))
+        self.kpi_row.setHorizontalSpacing(ui_px(10))
+        self.kpi_row.setVerticalSpacing(ui_px(10))
         self.kpi_total = UsageKpiCard(
             '已安排任务', '0', '可从下方工作流一键创建', 'clock', 'ink',
             on_click=lambda: self.filter_tabs['all'].click() if self._tasks else None,
@@ -791,29 +820,29 @@ class TaskHub(QWidget):
         # ── 2. Scheduled Tasks Section (when tasks exist) ─────────
         self.tasks_section = QWidget()
         tasks_box = QVBoxLayout(self.tasks_section)
-        tasks_box.setContentsMargins(0, 0, 0, 0)
-        tasks_box.setSpacing(ui_px(10))
+        tasks_box.setContentsMargins(0, ui_px(2), 0, 0)
+        tasks_box.setSpacing(ui_px(8))
 
         tasks_head = QHBoxLayout()
         tasks_sec_title = QLabel('任务列表', objectName='taskSectionTitle')
-        tasks_sec_title.setFont(usage_ui_font(14, 500))
+        tasks_sec_title.setFont(usage_ui_font(13, 500))
         tasks_head.addWidget(tasks_sec_title)
         tasks_head.addStretch(1)
         tasks_sec_hint = QLabel('点击卡片查看执行会话', objectName='taskMuted')
-        tasks_sec_hint.setFont(usage_ui_font(12, 400))
+        tasks_sec_hint.setFont(usage_ui_font(11.5, 400))
         tasks_head.addWidget(tasks_sec_hint)
         self._tasks_head_layout = tasks_head
         tasks_box.addLayout(tasks_head)
 
         self.task_grid = QGridLayout()
-        self.task_grid.setSpacing(ui_px(12))
+        self.task_grid.setSpacing(ui_px(10))
         tasks_box.addLayout(self.task_grid)
         self.task_cards: list[TaskCard] = []
 
         self.task_empty = QLabel('没有匹配的任务。', objectName='taskEmptyHint')
-        self.task_empty.setFont(usage_ui_font(12.5, 400))
+        self.task_empty.setFont(usage_ui_font(12, 400))
         self.task_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.task_empty.setContentsMargins(0, ui_px(28), 0, ui_px(28))
+        self.task_empty.setContentsMargins(0, ui_px(24), 0, ui_px(24))
         self.task_empty.hide()
         tasks_box.addWidget(self.task_empty)
 
@@ -823,21 +852,21 @@ class TaskHub(QWidget):
         # ── 3. Quiet Scenario Templates Section ───────────────────
         self.templates_section = QWidget()
         tpl_box = QVBoxLayout(self.templates_section)
-        tpl_box.setContentsMargins(0, 0, 0, 0)
-        tpl_box.setSpacing(ui_px(10))
+        tpl_box.setContentsMargins(0, ui_px(2), 0, 0)
+        tpl_box.setSpacing(ui_px(8))
 
         tpl_head = QHBoxLayout()
         self.tpl_heading = QLabel('常用工作流', objectName='taskSectionTitle')
-        self.tpl_heading.setFont(usage_ui_font(14, 500))
+        self.tpl_heading.setFont(usage_ui_font(13, 500))
         tpl_head.addWidget(self.tpl_heading)
         tpl_head.addStretch(1)
         tpl_hint = QLabel(f'{len(TEMPLATES)} 个预设 · 点击一键创建', objectName='taskMuted')
-        tpl_hint.setFont(usage_ui_font(12, 400, tnum=True))
+        tpl_hint.setFont(usage_ui_font(11.5, 400, tnum=True))
         tpl_head.addWidget(tpl_hint)
         tpl_box.addLayout(tpl_head)
 
         self.template_grid = QGridLayout()
-        self.template_grid.setSpacing(ui_px(12))
+        self.template_grid.setSpacing(ui_px(10))
         self.cards: list[TemplateCard] = []
         for index, spec in enumerate(TEMPLATES):
             card = TemplateCard(index, spec, on_choose_template, parent=self.templates_section)
@@ -1000,6 +1029,8 @@ class TaskHub(QWidget):
             kpi.refresh_theme()
         for card in self.task_cards:
             card.refresh_theme()
+        for card in self.cards:
+            card.refresh_theme()
 
     def _relayout(self, *_):
         self._relayout_tasks()
@@ -1099,7 +1130,7 @@ class TaskForm(QWidget):
         self.back_button.setAccessibleName('取消新建任务')
         self.back_button.setFont(ui_font(13, 500))
         heading.addWidget(self.back_button)
-        self.heading = label('新建定时任务', font_size=21)
+        self.heading = label('新建定时任务', font_size=16)
         heading.addWidget(self.heading)
         heading.addStretch()
         column.addLayout(heading)
@@ -1118,7 +1149,7 @@ class TaskForm(QWidget):
         self.name.setAccessibleName('任务名称')
         self.name.setMaxLength(120)
         self.name.setPlaceholderText('任务名称，例如：每日代码变更汇总')
-        self.name.setFont(ui_font(15, 600))
+        self.name.setFont(ui_font(14, 500))
         self.name.setMinimumHeight(ui_px(42))
         content_box.addWidget(self.name)
 
@@ -1259,6 +1290,9 @@ class TaskForm(QWidget):
                         self.kind, self.permission, self.model, self.effort):
             control.setMinimumWidth(0)
             control.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        for spin in (self.when, self.end_at, self.minutes):
+            if spin.lineEdit() is not None:
+                spin.lineEdit().setTextMargins(ui_px(6), 0, 0, 0)
         self.reflow()
         self.sync_trigger()
         self.sync_ready()
@@ -1286,7 +1320,7 @@ class TaskForm(QWidget):
         copy.setContentsMargins(0, 0, 0, 0)
         copy.setSpacing(ui_px(2))
         title_lbl = QLabel(title)
-        title_lbl.setFont(ui_font(14, 500))
+        title_lbl.setFont(ui_font(13, 500))
         copy.addWidget(title_lbl)
         if description:
             desc_lbl = QLabel(description, objectName='taskMuted')
@@ -1517,20 +1551,19 @@ def style_workspace(page):
         'QFrame#taskTemplateCard, QFrame#pulseTaskCard { background:transparent; border:0; }'
         'QFrame#taskCardDivider { background:@divider; border:0; }'
         'QLabel { color:@ink; background:transparent; border:0; }'
-        'QLabel#hubTitle { font-size:24px; font-weight:700; }'
-        'QLabel#taskSectionTitle { font-size:14px; font-weight:500; color:@ink; }'
-        'QLabel#taskCardTitle { font-size:13.5px; font-weight:500; }'
-        'QLabel#taskCardSummary { color:@ink_soft; font-size:12.5px; }'
-        'QLabel#taskScheduleTag, QLabel#taskFaint[scheduleTag="true"] { color:@muted; background:@hover; border-radius:6px; padding:1px 7px; font-size:11.5px; }'
-        'QLabel#taskCategoryTag { color:@ink_soft; background:@hover; border-radius:5px; padding:1px 7px; font-size:11.5px; }'
-        'QLabel#taskCardCta { color:@muted; font-size:11.5px; }'
-        'QFrame#taskTemplateCard:hover QLabel#taskCardCta { color:@accent; }'
-        'QLabel#taskMuted, QLabel#taskEmptyHint { color:@muted; font-size:12px; }'
-        'QLabel#taskFaint { color:@faint; }'
-        'QLabel#taskError { color:@danger; }'
-        'QLabel#hubStatusPill { background:@hover; color:@ink_soft; border-radius:10px; padding:2px 10px 4px 10px; font-size:12px; }'
+        'QLabel#hubTitle { font-size:20px; font-weight:700; }'
+        'QLabel#taskSectionTitle { font-size:13px; font-weight:500; color:@ink; }'
+        'QLabel#taskCardTitle { font-size:13px; font-weight:500; color:@ink; }'
+        'QLabel#taskCardSummary { color:@ink_soft; font-size:12px; font-weight:400; }'
+        'QLabel#taskScheduleTag, QLabel#taskFaint[scheduleTag="true"] { color:@muted; background:@hover; border-radius:5px; padding:1px 7px 3px 7px; font-size:11px; font-weight:400; }'
+        'QLabel#taskCategoryTag { color:@muted; background:@hover; border-radius:5px; padding:1px 7px 3px 7px; font-size:11px; font-weight:400; }'
+        'QLabel#taskCardCta { color:@muted; font-size:11.5px; font-weight:500; }'
+        'QLabel#taskMuted, QLabel#taskEmptyHint { color:@muted; font-size:11.5px; font-weight:400; }'
+        'QLabel#taskFaint { color:@faint; font-size:11.5px; font-weight:400; }'
+        'QLabel#taskError { color:@danger; font-weight:400; }'
+        'QLabel#hubStatusPill { background:@hover; color:@ink_soft; border-radius:10px; padding:2px 10px 4px 10px; font-size:11.5px; font-weight:400; }'
         f'QLineEdit#hubSearch {{ color:@ink; background:{"#131418" if dark else "#ffffff"}; border:1px solid {"#252832" if dark else "#dfe3eb"};'
-        ' border-radius:17px; padding:4px 14px; font-size:12px; }'
+        ' border-radius:16px; padding:4px 12px; font-size:12px; font-weight:400; }'
         'QLineEdit#hubSearch:focus { border-color:@focus; }'
         'QPushButton { background:transparent; color:@ink_soft; border:1px solid @border_strong;'
         ' border-radius:9px; padding:7px 12px; }'
@@ -1583,13 +1616,15 @@ def style_workspace(page):
         'QWidget#taskDetailHeader { border-bottom:1px solid @divider; }'
         'QScrollArea { background:transparent; border:0; }'
         'QScrollArea#taskHubScroll QScrollBar:vertical, QScrollArea#taskFormScroll QScrollBar:vertical {'
-        ' background:transparent; width:10px; margin:0; }'
+        ' background:transparent; width:10px; margin:4px 0 12px 0; padding:0; border:none; }'
         'QScrollArea#taskHubScroll QScrollBar::handle:vertical, QScrollArea#taskFormScroll QScrollBar::handle:vertical {'
-        ' background:@border_strong; border-radius:5px; min-height:24px; }'
+        ' background:@shell_scrollbar; border-radius:3px; min-height:30px; margin:0 2px; border:none; }'
+        'QScrollArea#taskHubScroll QScrollBar::handle:vertical:hover, QScrollArea#taskFormScroll QScrollBar::handle:vertical:hover {'
+        ' background:@muted; }'
         'QScrollArea#taskHubScroll QScrollBar::handle:vertical:disabled, QScrollArea#taskFormScroll QScrollBar::handle:vertical:disabled {'
         ' background:transparent; }'
         'QScrollArea#taskHubScroll QScrollBar::add-line:vertical, QScrollArea#taskHubScroll QScrollBar::sub-line:vertical,'
-        ' QScrollArea#taskFormScroll QScrollBar::add-line:vertical, QScrollArea#taskFormScroll QScrollBar::sub-line:vertical { height:0; }'
+        ' QScrollArea#taskFormScroll QScrollBar::add-line:vertical, QScrollArea#taskFormScroll QScrollBar::sub-line:vertical { height:0; border:none; }'
         'QScrollArea#taskHubScroll QScrollBar::add-page:vertical, QScrollArea#taskHubScroll QScrollBar::sub-page:vertical,'
         ' QScrollArea#taskFormScroll QScrollBar::add-page:vertical, QScrollArea#taskFormScroll QScrollBar::sub-page:vertical { background:transparent; }'
         'QScrollArea > QWidget > QWidget { background:transparent; }'

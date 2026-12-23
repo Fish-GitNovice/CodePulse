@@ -139,7 +139,9 @@ def test_automatic_guide_respects_tool_and_permission_restrictions(tmp_path, res
     assert references(writer.requests[0]) == []
 
 
-def test_catalog_trust_and_snapshot_apply_to_automatic_guide(tmp_path):
+def test_catalog_trust_and_snapshot_apply_to_automatic_guide(tmp_path, monkeypatch):
+    # A custom fallback still needs approval when the builtin guide is absent.
+    monkeypatch.setattr("codepulse.skills.catalog.BUILTIN_DIR", tmp_path / "no-builtins")
     directory = tmp_path / '.codepulse' / 'skills' / 'frontend'
     directory.mkdir(parents=True)
     path = directory / 'SKILL.md'

@@ -66,13 +66,14 @@
     scroll-behavior: smooth;
     scroll-padding-top: 84px;
     background: var(--bg);
-    scrollbar-width: thin;
-    scrollbar-color: rgba(243, 241, 235, 0.14) transparent;
   }
 
-  ::-webkit-scrollbar { width: 7px; height: 6px; }
-  ::-webkit-scrollbar-thumb { background: rgba(243, 241, 235, 0.14); border-radius: 999px; border: 2px solid var(--bg); }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(243, 241, 235, 0.24); }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(243, 241, 235, 0.16); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(243, 241, 235, 0.28); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }
   ::selection { background: rgba(110, 194, 149, 0.22); color: #ffffff; }
 
   body {
@@ -2860,7 +2861,7 @@
         <div class="metric-cell">
           <span class="metric-idx">03 / RECOVERY</span>
           <div class="metric-val">/rewind</div>
-          <div class="metric-label">文件修改前自动建立 <code>FileHistory</code> 检查点，支持对话与代码无损回退</div>
+          <div class="metric-label"><code>FileHistory</code> 检查点保存成功后，可恢复对话及已跟踪的文件</div>
         </div>
         <div class="metric-cell">
           <span class="metric-idx">04 / PROVIDERS</span>
@@ -2934,7 +2935,7 @@
           <div class="arch-points">
             <div class="arch-point">
               <strong>多模态文档管线</strong>
-              <span>原生解析 PDF、Word、Excel，支持 RapidOCR 本地扫描识别与 <code>validate_file</code> 校验。</span>
+              <span>原生解析 PDF、Word、Excel，可选 RapidOCR 本地扫描识别与 <code>validate_file</code> 校验。</span>
             </div>
             <div class="arch-point">
               <strong>九段式上下文压缩</strong>
@@ -2942,7 +2943,7 @@
             </div>
             <div class="arch-point">
               <strong>实时 Diff 与快照</strong>
-              <span><code>Ctrl+B</code> 切换右侧文件树、文档渲染与变更 Diff，<code>FileHistory</code> 支持 <code>/rewind</code> 无损还原。</span>
+              <span><code>Ctrl+B</code> 切换右侧文件树、文档渲染与变更 Diff，<code>/rewind</code> 可恢复检查点中的已跟踪文件。</span>
             </div>
           </div>
         </div>
@@ -2972,7 +2973,7 @@
             </div>
             <div class="arch-point">
               <strong>后台网页与 Cron</strong>
-              <span>内置 Playwright 浏览器控制与 APScheduler 定时任务，关窗后仍可后台运行并推送通知。</span>
+              <span>可选 Playwright 浏览器控制（需安装 Chromium），内置 APScheduler 定时任务，关窗后仍可后台运行并推送通知。</span>
             </div>
             <div class="arch-point">
               <strong>MCP · Skill · Hook</strong>
@@ -3151,7 +3152,7 @@
             <div class="dl-inline-tabs" data-cli-group="win">
               <button class="dl-inline-tab active" type="button" data-cmd="pip install git+https://github.com/Fish-GitNovice/CodePulse.git">pip</button>
               <button class="dl-inline-tab" type="button" data-cmd="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">uv</button>
-              <button class="dl-inline-tab" type="button" data-cmd="git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv venv --python 3.12 && uv pip install -e . --python .venv/Scripts/python.exe">源码</button>
+              <button class="dl-inline-tab" type="button" data-cmd="git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv sync --locked">源码</button>
               <button class="dl-inline-tab" type="button" data-cmd='pip install "codepulse[full] @ git+https://github.com/Fish-GitNovice/CodePulse.git"'>完整扩展</button>
             </div>
             <button class="dl-cmd-bar" type="button" data-cmd-target="win"
@@ -3187,7 +3188,7 @@
               <button class="dl-inline-tab active" type="button" data-cmd="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">uv</button>
               <button class="dl-inline-tab" type="button" data-cmd="brew install python@3.12 uv && uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">Homebrew</button>
               <button class="dl-inline-tab" type="button" data-cmd="python3 -m pip install git+https://github.com/Fish-GitNovice/CodePulse.git">pip</button>
-              <button class="dl-inline-tab" type="button" data-cmd='git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv venv --python 3.12 && uv pip install -e ".[full]"'>源码</button>
+              <button class="dl-inline-tab" type="button" data-cmd='git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv sync --locked --extra full && uv run --no-sync python -m playwright install chromium'>源码</button>
             </div>
             <button class="dl-cmd-bar" type="button" data-cmd-target="mac"
                     data-copy="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git"
@@ -3222,7 +3223,7 @@
           <div class="dl-cli">
             <div class="dl-inline-tabs" data-cli-group="linux">
               <button class="dl-inline-tab active" type="button" data-cmd="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git">uv 工具</button>
-              <button class="dl-inline-tab" type="button" data-cmd='git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv venv --python 3.12 && uv pip install -e ".[full]"'>源码与完整扩展</button>
+              <button class="dl-inline-tab" type="button" data-cmd='git clone https://github.com/Fish-GitNovice/CodePulse.git && cd CodePulse && uv sync --locked --extra full && uv run --no-sync python -m playwright install chromium'>源码与完整扩展</button>
             </div>
             <button class="dl-cmd-bar" type="button" data-cmd-target="linux"
                     data-copy="uv tool install --python 3.12 git+https://github.com/Fish-GitNovice/CodePulse.git"
@@ -3248,8 +3249,8 @@
           <div class="cli-item-top"><code>codepulse doctor</code><span class="copy-ind">COPY</span></div>
           <span>一键诊断环境、模型与 MCP 状态</span>
         </button>
-        <button class="cli-item" type="button" data-copy="codepulse automation" data-toast="已复制：codepulse automation">
-          <div class="cli-item-top"><code>codepulse automation</code><span class="copy-ind">COPY</span></div>
+        <button class="cli-item" type="button" data-copy="codepulse automation start" data-toast="已复制：codepulse automation start">
+          <div class="cli-item-top"><code>codepulse automation start</code><span class="copy-ind">COPY</span></div>
           <span>运行浏览器与 Cron 定时任务服务</span>
         </button>
       </div>
@@ -3629,7 +3630,7 @@
 
   document.getElementById('rw-apply')?.addEventListener('click', () => {
     const names = ['T-2 初始基线', 'T-1 拆分路由', 'T0 并发限流'];
-    showToast(`已执行 /rewind · 文件与对话已无损还原至 ${names[curRw]}`);
+    showToast(`已执行 /rewind · 已跟踪文件与对话已还原至 ${names[curRw]}`);
   });
 
   /* Tab 3 Dual Client Switch & Fallback Theme Preview */

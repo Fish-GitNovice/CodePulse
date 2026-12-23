@@ -41,7 +41,7 @@ from codepulse.desktop.theme.desktop_scaling import (
     sync_deferred_typography_on_show,
 )
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
-from codepulse.desktop.theme.desktop_typography import control_font, ui_px, ui_scale
+from codepulse.desktop.theme.desktop_typography import control_font, draw_text_centred, ui_px, ui_scale
 from codepulse.desktop.theme.desktop_ui import HoverTrackMixin, ui_font
 from codepulse.desktop.theme.svg_icon import REFRESH_ICON_SVG, render_svg, wrap_body
 from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
@@ -245,10 +245,11 @@ class _CustomDatePillButton(HoverTrackMixin, QPushButton):
             painter.setFont(ui_font(12.5, 500))
             painter.setPen(theme.token_color("ink"))
             left_x = float(ui_px(32))
-            painter.drawText(
-                QRectF(left_x, 0.0, rect.width() - left_x - ui_px(14), rect.height()),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            draw_text_centred(
+                painter,
+                QRectF(left_x, rect.y(), rect.width() - left_x - ui_px(14), rect.height()),
                 self.text(),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             )
 
 
@@ -441,10 +442,11 @@ class _SingleMonthCalendar(QWidget):
 
         painter.setFont(ui_font(12.5, 500))
         painter.setPen(theme.token_color("ink"))
-        painter.drawText(
+        draw_text_centred(
+            painter,
             QRectF(rect.x() + ui_px(11), rect.y(), rect.width() - ui_px(26), rect.height()),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             text,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         )
         cx = rect.right() - ui_px(12)
         cy = rect.center().y()
@@ -550,7 +552,12 @@ class _SingleMonthCalendar(QWidget):
                     else:
                         painter.setFont(ui_font(12.5, 400))
                         painter.setPen(ink_soft)
-                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+                    if label.endswith("月"):
+                        fm = QFontMetricsF(painter.font())
+                        dx = fm.horizontalAdvance(label) / 2.0 - fm.tightBoundingRect(label).center().x()
+                        draw_text_centred(painter, rect.translated(dx, 0.0), label, Qt.AlignmentFlag.AlignCenter)
+                    else:
+                        draw_text_centred(painter, rect, label, Qt.AlignmentFlag.AlignCenter)
                 return
 
             # Normal 6x7 Calendar Grid (with leading/trailing adjacent-month days)
@@ -776,10 +783,11 @@ class _RangeDropdownButton(HoverTrackMixin, QPushButton):
 
             painter.setFont(ui_font(12.5, 500))
             painter.setPen(theme.token_color("ink"))
-            painter.drawText(
-                QRectF(ui_px(14), 0.0, rect.width() - ui_px(34), rect.height()),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            draw_text_centred(
+                painter,
+                QRectF(ui_px(14), rect.y(), rect.width() - ui_px(34), rect.height()),
                 self.text(),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             )
 
             cx = self.width() - ui_px(15)
@@ -832,10 +840,11 @@ class _RangeMenuItem(HoverTrackMixin, QPushButton):
 
             painter.setFont(ui_font(12.5, 500 if checked else 400))
             painter.setPen(theme.token_color("ink" if (checked or hovered) else "muted"))
-            painter.drawText(
+            draw_text_centred(
+                painter,
                 QRectF(ui_px(12), 0.0, rect.width() - ui_px(34), rect.height()),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 self.text(),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             )
 
             if checked:
@@ -995,7 +1004,7 @@ class _PillSegmentButton(HoverTrackMixin, QPushButton):
 
             painter.setFont(ui_font(12, 500))
             painter.setPen(text_col)
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
+            draw_text_centred(painter, rect, self.text(), Qt.AlignmentFlag.AlignCenter)
 
 
 class _SegmentedTrack(QFrame):
@@ -1837,7 +1846,7 @@ class _DonutChartWidget(QWidget):
             pad = thickness / 2.0 + 3.0
             rect = QRectF(pad, pad, w - pad * 2.0, h - pad * 2.0)
 
-            track = QColor("#24252a") if theme.is_dark() else QColor("#eef0f4")
+            track = theme.token_color("border") if theme.is_dark() else QColor("#eef0f4")
             pen_track = QPen(track, thickness)
             pen_track.setCapStyle(Qt.PenCapStyle.FlatCap)
             painter.setPen(pen_track)
@@ -2164,7 +2173,7 @@ class UsagePage(QWidget):
             self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             self.scroll.viewport().setAutoFillBackground(False)
             self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            install_reveal_scrollbars(self.scroll, width=RevealScrollBar.HANDLE_WIDTH + 2)
+            install_reveal_scrollbars(self.scroll, width=RevealScrollBar.HANDLE_WIDTH + 2, bottom_inset=8)
             outer.addWidget(self.scroll, 1)
 
             canvas = QWidget()
@@ -2704,10 +2713,16 @@ class UsagePage(QWidget):
             ):
                 self._dataset = result.dataset
                 self._render_summary()
+                rail = getattr(self.host, "left_rail", None)
+                if rail is not None and hasattr(rail, "_refresh_badges"):
+                    rail._refresh_badges(force=True)
         elif isinstance(result, UsageDataset):
             self._scan_failed = False
             self._dataset = result
             self._render_summary()
+            rail = getattr(self.host, "left_rail", None)
+            if rail is not None and hasattr(rail, "_refresh_badges"):
+                rail._refresh_badges(force=True)
 
     def _sync_dropdown_open_state(self) -> None:
         self.range_dropdown_btn.set_open(self.range_menu.isVisible())

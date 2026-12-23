@@ -58,6 +58,8 @@ from ..session.controller import SessionController, SessionHost
 from ..session.hooks import HookBinding
 from ..compact import ContextCompactionError, ContextManager, new_session_runtime
 from ..compact.budget import compaction_threshold
+from ..compact.layer1 import meter_history
+from ..compact.manager import set_auto_compact_enabled
 from ..hook import Engine as HookEngine, Event as HookEvent
 from ..preferences import load_preferences, save_preferences
 from ..llm import Provider, ThinkingBlock, new_provider, summary_provider_for
@@ -69,7 +71,7 @@ from ..tool import Registry, new_default_registry
 from ..worktree import Manager as WorktreeManager
 from ..mcp import MCPManager
 from .. import history as prompt_history
-from ..memory import MemoryManager, MemoryExtractor, load_instructions
+from ..memory import MemoryManager, MemoryExtractor, context_trust
 from ..filehistory import FileHistory
 from .clipboard_image import (
     ClipboardImageError,
@@ -368,6 +370,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
             allow_permission_mode=False,
         )
         self.permission_engine.set_mode(self.preferences.permission_mode)
+        set_auto_compact_enabled(self.preferences.auto_compact_enabled)
         # 钳制到当前 providers 范围：preferences 里可能残留被删掉的 provider 序号
         # （config 从 3 条减到 1 条后旧 index=2 会在启动时 IndexError）。
         self.current_provider_index = (
@@ -382,6 +385,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         # 上下文占用可视化：只在 token 事件 / 回合边界重算，避免每帧遍历历史。
         self._context_tokens = 0
         self._context_window = 0
+        self._target_window = 0
         self._context_threshold = 0
         # 本轮写文件类工具的行数增减，回合结束时汇总成变更卡。
         self._turn_edits: list[tuple[str, int, int]] = []
@@ -459,7 +463,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         self._opening_history = False
         self.mcp_servers = list(mcp_servers or [])
         self.mcp_manager: MCPManager | None = MCPManager(self.mcp_servers) if self.mcp_servers else None
-        self.instruction_text = load_instructions(self.cwd)
+        self.instruction_text = context_trust.prompt_instructions(self.cwd)
         self.memory_manager = MemoryManager(self.cwd)
         self.memory_extractor: MemoryExtractor | None = None
         self.writer: sessions.Writer | None = None
@@ -516,12 +520,10 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
             automation_start.add_done_callback(self._background_tasks.discard)
         self.query_one("#input", InputArea).load_history(prompt_history.load(Path(self.cwd) / ".codepulse"))
         try:
-            self.memory_manager.rebuild_index()
+            self.memory_manager.rebuild_index(missing_only=True)
         except OSError as exc:
             print(f"[memory] warning: 无法重建记忆索引：{exc}", file=sys.stderr)
-        cleanup = asyncio.create_task(asyncio.to_thread(sessions.clean_expired_sessions, self.cwd, current_session=self.context_runtime.session_id))
-        self._background_tasks.add(cleanup)
-        cleanup.add_done_callback(self._background_tasks.discard)
+        # User archives and rollback data are never expired by startup.
         if self.worktree_mgr is not None:
             sweep = asyncio.create_task(self._sweep_stale_worktrees())
             self._background_tasks.add(sweep)
@@ -533,6 +535,8 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         self._apply_stream_animation()
         self.query_one("#topbar", Static).update(topbar_view(__version__))
         self.query_one("#log", Transcript).write(startup_block(self.cwd))
+        if context_trust.review(self.memory_manager).pending:
+            self.command_ui.println(context_trust.NOTICE)
         from ..permission.review import pending_notice
         notice = pending_notice(self.permission_engine.rules)
         if notice:
@@ -581,13 +585,17 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         return await fut
 
     @staticmethod
+    def _provider_targets(item):
+        inner = getattr(item, "provider", None)
+        return (item, inner, getattr(item, "_client", None), getattr(inner, "_client", None))
+
+    @staticmethod
     async def _close_provider_clients(*providers) -> None:
         seen: set[int] = set()
         for item in providers:
             if item is None:
                 continue
-            for target in (item, getattr(item, "provider", None), getattr(item, "_client", None),
-                           getattr(getattr(item, "provider", None), "_client", None)):
+            for target in CodePulseApp._provider_targets(item):
                 if target is None or id(target) in seen:
                     continue
                 seen.add(id(target))
@@ -624,8 +632,13 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         self.provider_config = cfg
         self.provider = new_provider(cfg)
         self.summary_provider = summary_provider_for(cfg)
-        if previous_provider is not self.provider or previous_summary is not self.summary_provider:
-            self._schedule_close_providers(previous_provider, previous_summary)
+        # 主模型和摘要模型可能复用同一客户端，关闭旧包装器也会关闭它。
+        active = {id(t) for p in (self.provider, self.summary_provider)
+                  for t in CodePulseApp._provider_targets(p) if t is not None}
+        retired = [p for p in (previous_provider, previous_summary) if p is not None
+                   and not any(id(t) in active for t in CodePulseApp._provider_targets(p))]
+        if retired:
+            self._schedule_close_providers(*retired)
         self.memory_extractor = MemoryExtractor(self.provider, self.memory_manager)
         if getattr(self, "skill_executor", None) is not None:
             self.skill_executor.config = cfg
@@ -935,10 +948,11 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         性能挡位（能力模式）的行为约束也拼进 instructions——与桌面端 desktop_loop
         同一份 CAPABILITY_DIRECTIVES，保证两端档位语义一致。
         """
+        self.instruction_text = context_trust.prompt_instructions(self.cwd)
         instructions = self.instruction_text
         directive = CAPABILITY_DIRECTIVES.get(self.capability_mode, "")
         if directive:
-            instructions = f"{instructions}\n\n{directive}".strip()
+            instructions = f"{directive}\n\n{instructions}".strip()
         return prompt.build_system_prompt(
             self.cwd,
             self.provider.model if self.provider else "",
@@ -1184,9 +1198,43 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
 
     def _memory_command(self, arguments: str) -> None:
         log = self.query_one("#log", Transcript)
+        if arguments in {"review", "trust", "revoke"}:
+            manager = self.memory_manager
+            seen = context_trust.review(manager)
+
+            def complete(confirmed: bool) -> None:
+                if not confirmed or self.memory_manager is not manager:
+                    return
+                try:
+                    message = (context_trust.revoke(manager) if arguments == "revoke"
+                               else context_trust.accept(manager, seen))
+                    self.instruction_text = context_trust.prompt_instructions(self.cwd)
+                except (ValueError, OSError) as exc:
+                    message = str(exc)
+                log.write(assistant_block(message))
+
+            if arguments != "revoke":
+                log.write(assistant_block(seen.preview()))
+            if arguments == "trust" and seen.pending:
+                self.push_screen(ConfirmScreen(seen.question()), complete)
+            elif arguments == "revoke":
+                complete(True)
+            return
         if arguments in {"", "list"}:
-            self.memory_manager.rebuild_index()
-            log.write(assistant_block(self.memory_manager.build_system_reminder() or "尚无长期记忆。"))
+            self.memory_manager.rebuild_index(missing_only=True)
+            log.write(assistant_block(self.memory_manager.build_system_reminder(preview=True) or "尚无长期记忆。"))
+        elif arguments == "prune":
+            manager = self.memory_manager
+            notes = manager.expired_notes()
+
+            def prune(confirmed: bool) -> None:
+                if confirmed and self.memory_manager is manager:
+                    log.write(assistant_block(f"已删除 {manager.prune_expired(notes)} 条过期记忆。"))
+
+            if notes:
+                self.push_screen(ConfirmScreen(context_trust.prune_question(notes)), prune)
+            else:
+                log.write(assistant_block("没有已过期的记忆。"))
         elif arguments == "rebuild":
             self.memory_manager.rebuild_index()
             log.write(assistant_block("已重建记忆索引。"))
@@ -1194,7 +1242,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
             scope = arguments.partition(" ")[2] or "project"
             self.push_screen(ConfirmScreen(f"清空 {scope} 范围的长期记忆？这会删除对应笔记文件。"), lambda confirmed: self._clear_memory(scope) if confirmed else None)
         else:
-            log.write(assistant_block("用法：/memory [list | rebuild | clear project | clear user | clear all]"))
+            log.write(assistant_block("用法：/memory [review | trust | revoke | list | rebuild | prune | clear project | clear user | clear all]"))
 
     def _clear_memory(self, scope: str) -> None:
         for task in self.memory_tasks:
@@ -1244,7 +1292,9 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         except (OSError, ValueError, IndexError, KeyError) as exc:
             self.query_one("#log", Transcript).write(error_block(exc))
         finally:
-            self.compacting = False
+            # 恢复会话可能已经启动自动压缩，繁忙状态交给新任务收尾。
+            if getattr(self, "stream_task", None) is None:
+                self.compacting = False
 
     async def action_cancel_turn(self) -> None:
         """取消当前 Agent Loop；待确认时 Esc 等价于拒绝该次请求；空闲时不做任何事。"""
@@ -1379,7 +1429,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
             model, provider, self.input_tokens, self.output_tokens,
             self.cache_read, self.cache_write, self.preferences.show_usage,
             self.preferences.permission_mode, self._context_tokens,
-            self._context_window, self._context_threshold,
+            self._context_window, self._context_threshold, self._target_window,
             self.capability_mode, self.size.width,
         )
         if key == self._last_statusbar_key:
@@ -1393,6 +1443,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
                     context_tokens=self._context_tokens,
                     context_window=self._context_window,
                     context_threshold=self._context_threshold,
+                    target_window=self._target_window,
                     capability=self.capability_mode,
                     width=self.size.width,
                 )
@@ -1423,14 +1474,31 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
     def _update_context_meter(self) -> None:
         """重算上下文窗口占用，只在 token 事件与回合边界调用。"""
         provider = self.provider
+        self._target_window = 0
         if provider is None:
             self._context_tokens = self._context_window = self._context_threshold = 0
             return
         window = int(getattr(provider, "context_window", 0) or 0)
         output_budget = int(getattr(provider, "_max_output_tokens", 0) or 0)
+        anchor_window = int(getattr(self.conversation, "_anchor_window_tokens", 0) or 0)
+        if (
+            self.conversation.history
+            and anchor_window > 0
+            and not self.conversation.anchor_matches(
+                str(getattr(provider, "model", "") or ""),
+                str(getattr(provider, "name", "") or ""),
+            )
+        ):
+            if window > 0:
+                self._target_window = window
+            window = anchor_window
+            output_budget = 0
         self._context_window = window
-        self._context_tokens = self.conversation.estimate_tokens() if window else 0
         self._context_threshold = int(compaction_threshold(window, output_budget if output_budget > 0 else None)) if window else 0
+        projected = None
+        if window and self.conversation._anchor_input_tokens is None:
+            projected = meter_history(self.conversation, self.context_runtime, threshold=self._context_threshold)
+        self._context_tokens = self.conversation.estimate_tokens(projected) if window else 0
 
     async def permission_prompt(self, request: PermissionRequest) -> str:
         """内联权限确认：挂在对话流当前工具行下方，答完即移除，不在会话中留痕。"""

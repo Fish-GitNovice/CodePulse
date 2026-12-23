@@ -517,6 +517,7 @@ class SilverDesktopApp(
         self._turn_started = self._started
         self._turn_stage = ""
         # 本轮已经切过段的补充（steering_id）：事件重放时不再切第二次。
+        self._compacting = False
         self._steering_segments: set[str] = set()
         # 提交那一刻就切好的那一段（steering_id → 消息行）：事件到达时直接认领，
         # 不再另起一行——插话当下还在跑的工具行就挂在这一条上。
@@ -606,11 +607,15 @@ class SilverDesktopApp(
         if not self.messages.empty():
             self._drain_timer.start(0)
         QTimer.singleShot(0, self, self._resume_automation_if_configured)
+        if getattr(self.preferences, "provider_quota_enabled", False):
+            from codepulse.desktop.plugins.builtin_quota import resume_scnet_sync
+            QTimer.singleShot(1500, self, lambda: resume_scnet_sync(self))
         # No ambient window repaint timer: task progress starts it when needed.
         self._light_timer = QTimer(self)
         self._light_timer.timeout.connect(self._refresh_light)
         self.shortcut_open_settings = QShortcut(QKeySequence("Ctrl+,"), self, activated=self.open_settings)
         self.shortcut_new_chat = QShortcut(QKeySequence("Ctrl+N"), self, activated=self.sidebar_navigation.new_chat)
+        self.shortcut_command_palette = QShortcut(QKeySequence("Ctrl+K"), self, activated=self._open_command_palette)
         self.shortcut_stop_gen = QShortcut(QKeySequence("Esc"), self, activated=self._handle_stop_shortcut)
         self.shortcut_stop_gen.setContext(Qt.ShortcutContext.WindowShortcut)
         self._sync_stop_shortcut_enabled()
@@ -858,6 +863,17 @@ class SilverDesktopApp(
     def _open_home(self):
         self._show_chat()
 
+    def is_command_palette_open(self) -> bool:
+        from shiboken6 import isValid
+
+        dlg = getattr(self, "_command_palette", None)
+        return bool(dlg is not None and isValid(dlg) and dlg.isVisible())
+
+    def _open_command_palette(self, *, initial_query: str = ""):
+        from codepulse.desktop.shell.desktop_command_palette import open_command_palette
+
+        open_command_palette(self, initial_query=initial_query)
+
     def _open_inbox(self):
         if self._inbox_active and self.main_stack.currentWidget() is getattr(self, "_inbox_page", None):
             self._show_chat()
@@ -1004,6 +1020,8 @@ class SilverDesktopApp(
             try:
                 if path.is_dir():
                     raise ValueError("暂不支持文件夹，请选择文件")
+                from codepulse.desktop.chat.desktop_session_cache import check_draft_budget
+                check_draft_budget(self, image=path.suffix.lower() in IMAGE_SUFFIXES)
                 if path.suffix.lower() in IMAGE_SUFFIXES:
                     if len(self._attached_images) >= MAX_IMAGES:
                         raise ValueError("最多添加 4 张图片")
@@ -1066,12 +1084,27 @@ class SilverDesktopApp(
     def _on_image_encoded(self, key: str, pending, resolved, error):
         if self._closing:
             return
+        # An encoding can finish after switching away. Update only copies
+        # of that exact pending image, even if a later draft reuses its path.
+        view = getattr(self, "conversation_view", None)
+        cached_failure = False
+        if view is not None:
+            for states in (view.session_states, view._evicted_drafts):
+                for state in states.values():
+                    if state.images.get(key) is pending:
+                        if error is not None:
+                            state.images.pop(key)
+                            cached_failure = True
+                        elif resolved is not None:
+                            state.images[key] = resolved
         if error is not None:
             if self._attached_images.get(key) is pending:
                 self._attached_images.pop(key, None)
                 self._popped_image_keys.discard(key)
                 self._refresh_attachments()
                 self._set_status(str(error), timeout_ms=3200)
+            elif cached_failure:
+                self._set_status(f"其他会话的草稿图片未能添加：{error}", timeout_ms=4200)
             return
         if resolved is not None:
             transfer_thumb_cache(pending, resolved)
@@ -1118,6 +1151,8 @@ class SilverDesktopApp(
                 raise ValueError("暂不支持损坏或无法识别的图片")
             snapshot, key = prepare_clipboard_image(image)
             if key not in self._attached_images:
+                from codepulse.desktop.chat.desktop_session_cache import check_draft_budget
+                check_draft_budget(self, image=True)
                 name = f"截图-{len(self._attached_images)+1}.png"
                 self._attached_images[key] = encode_image_async(
                     snapshot,
@@ -1141,6 +1176,10 @@ class SilverDesktopApp(
     def _provider_changed(self, index):
         if not 0 <= index < len(self.providers):
             return
+        if index != self.provider_index and not self.retry_notice.isHidden():
+            row = self._last_actionable_failure_row()
+            if row is not None and row.failure_card.provider_action:
+                self._dismiss_retry_notice()
         self.provider_index = index
         self._persist_preferences(provider_index=index)
         self._remember_session_model()
@@ -1154,16 +1193,6 @@ class SilverDesktopApp(
                              timeout_ms=3200)
             return
         self._sync_provider_runtime()
-        ring = getattr(self, "context_ring", None)
-        pressure = getattr(ring, "pressure", None) if ring is not None else None
-        if pressure is not None and pressure.is_overflow and ring.used > 0:
-            active_name = model_display_name(self.providers[index])
-            used_txt = desktop_panels._format_compact_tokens(ring.used)
-            win_txt = desktop_panels._format_compact_tokens(ring.window_tokens)
-            self._set_status(
-                f"当前上下文约 {used_txt} 已超出 {active_name} 窗口（{win_txt}），下轮将先自动压缩，也可点用量胶囊手动压缩",
-                timeout_ms=5200,
-            )
 
     def _remember_session_model(self):
         """把当前模型记到当前会话上：下次打开这个会话还用它。
@@ -1175,20 +1204,31 @@ class SilverDesktopApp(
         if not self.providers or not self.session_id:
             return
         provider = self.providers[min(max(self.provider_index, 0), len(self.providers) - 1)]
+        view = getattr(self, "conversation_view", None)
+        def _sync_view_metadata() -> None:
+            if view is not None and view._view_conversation is self.conversation and view._view_metadata is not None:
+                if view._view_metadata.model != provider.model or view._view_metadata.provider != provider.name:
+                    from dataclasses import replace as _replace
+                    view._view_metadata = _replace(
+                        view._view_metadata, model=provider.model, provider=provider.name
+                    )
+
         writer = getattr(getattr(self, "session_controller", None), "writer", None)
         if writer is not None:
             # 正在进行的会话已有 writer：直接改内存里的字段，只追加一条 metadata。
             if writer.model == provider.model and writer.provider == provider.name:
+                _sync_view_metadata()
                 return
             try:
                 writer.model, writer.provider = provider.model, provider.name
                 writer.save_metadata()
+                _sync_view_metadata()
             except (OSError, ValueError):
                 pass
             return
         record_session_model(self.project, self.session_id,
                              model=provider.model, provider=provider.name)
-        view = getattr(self, "conversation_view", None)
+        _sync_view_metadata()
         if view is not None and view._view_conversation is self.conversation:
             from codepulse.desktop.chat.desktop_session_cache import archive_version
             try:
@@ -1457,6 +1497,9 @@ class SilverDesktopApp(
         controller = getattr(self, "session_controller", None)
         if controller is None or controller.conversation is not self.conversation:
             return
+        general = getattr(self, "_general_project", None)
+        if (general is None or controller.project != general) and not controller.project.is_dir():
+            return
         usage = (self.total_input_tokens, self.total_output_tokens,
                  self.cache_read_tokens, self.cache_write_tokens)
         compactions = max(0, int(getattr(self.conversation, "compactions", 0) or 0))
@@ -1502,7 +1545,7 @@ class SilverDesktopApp(
             # 卡片正开着就当场重画：压缩刚发生，标题右侧的次数和上面的用量都变了，
             # 等用户重新悬停才更新会让人以为没压成功。
             ring = self.context_ring
-            if ring is not None and ring.popup.isVisible():
+            if getattr(ring, "popup", None) is not None and ring.popup.isVisible():
                 ring.show_popup()
             summary = f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens"
             self._notice(summary)
@@ -1659,6 +1702,8 @@ class SilverDesktopApp(
     def _prepare_new_workspace_session(self): return self._project_switch._prepare_new_workspace_session()
     def _select_workspace(self, project): return self._project_switch._select_workspace(project)
     def _add_workspace(self): return self._project_switch._add_workspace()
+    def _reconcile_projects(self, *, refresh_ui: bool = False): return self._project_switch.reconcile_projects(refresh_ui=refresh_ui)
+    def _reconcile_projects_on_activate(self): return self._project_switch.reconcile_projects_on_activate()
     def _refresh_projects(self): return self._project_switch._refresh_projects()
     @staticmethod
     def _project_session_key(project): return ProjectSwitchController._project_session_key(project)

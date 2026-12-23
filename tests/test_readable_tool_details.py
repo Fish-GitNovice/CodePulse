@@ -45,7 +45,7 @@ def test_uncertain_nonzero_exit_stays_visible_without_restating_the_exit_code(re
     assert record.failed and not record.quiet_failure and record.state == 'uncertain'
     assert record.execution_status == 'uncertain'
     assert not record.isHidden()
-    assert record.toggle.verb.startswith('结果不确定 · 运行')
+    assert record.toggle.verb == '尝试运行'
     assert record.failure_reason() == ''
     assert '退出码' not in record.toggle.text() and 'assertion failed' not in record.toggle.text()
     assert [label.text() for label in record._card.findChildren(QLabel)] == ['Shell']
@@ -179,7 +179,8 @@ def test_search_result_uses_a_scrollable_gray_surface_without_repeated_fields(re
     assert not card.findChildren(QLabel)
     assert text.toPlainText() == output
     assert text.height() <= text.MAX_HEIGHT and text.verticalScrollBar().maximum() > 0
-    assert text.verticalScrollBar().width() == 9
+    from codepulse.preferences import Preferences
+    assert text.verticalScrollBar().width() == Preferences().scrollbar_width
     assert 'border-left' not in record.details.styleSheet()
     assert theme.token('shell_bg') in record._card.styleSheet()
     text.selectAll()

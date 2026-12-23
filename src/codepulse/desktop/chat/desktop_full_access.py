@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
@@ -12,16 +12,30 @@ from codepulse.glass.surface import ASSETS_DIR, permission_icon
 DIALOG_WIDTH = 460
 
 
+def confirm_access_change(parent, *, full_access=True, disable_sandbox=False, scheduled=False):
+    dialog = FullAccessDialog(parent, full_access=full_access, disable_sandbox=disable_sandbox, scheduled=scheduled)
+    try:
+        return dialog.exec() == QDialog.DialogCode.Accepted
+    finally:
+        dialog.deleteLater()
+
+
 class FullAccessDialog(GlassDialog):
     """「确认允许完全访问？」极简紧凑确认窗。"""
 
     corner_radius = 20
     native_border = False
 
-    def __init__(self, parent):
+    def __init__(self, parent, *, full_access=True, disable_sandbox=False, scheduled=False):
         super().__init__(parent)
         self.setObjectName("fullAccessConfirmation")
-        self.setWindowTitle("确认允许完全访问？")
+        changes = []
+        if full_access:
+            changes.append("允许完全访问")
+        if disable_sandbox:
+            changes.append("关闭命令沙箱")
+        heading = "确认" + "并".join(changes) + "？"
+        self.setWindowTitle(heading)
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._scrim = None
@@ -52,7 +66,7 @@ class FullAccessDialog(GlassDialog):
         badge_layout.addWidget(warning)
         header.addWidget(warning_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        title = self._label("确认允许完全访问？", 17, "ink", weight=700)
+        title = self._label(heading, 17, "ink", weight=700)
         header.addWidget(title, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self.close_button = QPushButton("×")
@@ -71,12 +85,12 @@ class FullAccessDialog(GlassDialog):
         layout.addSpacing(14)
 
         # ── Concise Body Copy ─────────────────────────────────────────
-        body = self._label(
-            "开启完全访问后，将减少确认步骤并直接在本机读写文件、执行终端命令及访问互联网；"
-            "命令以当前系统账号运行，非系统级隔离。仅建议在信任当前任务时开启。",
-            13,
-            "ink_soft",
-        )
+        detail = "定时任务将按此权限在后台运行。" if scheduled else ""
+        if full_access:
+            detail += "开启完全访问后，助手可减少确认步骤，直接读写文件、执行终端命令及访问互联网。"
+        if disable_sandbox:
+            detail += "关闭命令沙箱后，子进程将失去沙箱提供的额外限制。"
+        body = self._label(detail + "命令以当前系统账号运行。仅在信任当前任务时继续。", 13, "ink_soft")
         layout.addWidget(body)
         layout.addSpacing(16)
 
@@ -113,20 +127,20 @@ class FullAccessDialog(GlassDialog):
         theme.style_widget(
             self.cancel_button,
             "QPushButton { background:transparent; color:@ink; font-size:13px; font-weight:500;"
-            " border:1px solid @border_strong; border-radius:10px; padding:0 18px; }"
+            " border:1px solid @border_strong; border-radius:10px; padding:0 18px 2px 18px; }"
             "QPushButton:hover { background:@hover; }",
         )
         self.cancel_button.clicked.connect(self.reject)
         actions.addWidget(self.cancel_button)
 
-        self.allow_button = QPushButton("允许完全访问")
+        self.allow_button = QPushButton("确认变更" if disable_sandbox else "允许完全访问")
         self.allow_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.allow_button.setMinimumHeight(36)
         self.allow_button.setEnabled(False)
         theme.style_widget(
             self.allow_button,
             "QPushButton { background:#df4052; color:#ffffff; font-size:13px; font-weight:500;"
-            " border:none; border-radius:10px; padding:0 20px; }"
+            " border:none; border-radius:10px; padding:0 20px 2px 20px; }"
             "QPushButton:hover { background:#e84c5e; }"
             "QPushButton:disabled { background:rgba(223, 64, 82, 0.35); color:rgba(255, 255, 255, 0.55); }",
         )

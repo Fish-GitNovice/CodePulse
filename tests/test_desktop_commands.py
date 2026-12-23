@@ -123,7 +123,13 @@ def test_status_command_reports_mode_usage_and_directory(window):
     assert str(window.project) in output
 
 
-def test_permission_command_switches_the_selector(window):
+def test_permission_command_switches_the_selector(window, monkeypatch):
+    gate = "codepulse.desktop.chat.desktop_full_access.confirm_access_change"
+    window.confirm_full_access = True
+    monkeypatch.setattr(gate, lambda *_a, **_kw: False)
+    run(window, "/permission mode bypassPermissions")
+    assert window.permission_mode == window.permission_menu.currentData() == "default"
+    monkeypatch.setattr(gate, lambda *_a, **_kw: True)
     run(window, "/permission mode bypassPermissions")
     assert window.permission_mode == "bypassPermissions"
     assert window.permission_menu.currentData() == "bypassPermissions"
@@ -698,6 +704,37 @@ def test_hooks_command_lists_project_rules(window, tmp_path):
     assert "记录工具" in transcript(window)
     assert "未确认" in transcript(window)
     assert "将执行命令：echo done" in transcript(window)
+
+
+def test_hooks_allow_rejects_changed_command_before_success(window, tmp_path):
+    _install_project_hooks(window, tmp_path)
+    config = tmp_path / ".codepulse" / "hooks.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace("echo done", "echo changed"),
+                      encoding="utf-8")
+    run(window, "/hooks allow 记录工具")
+    assert "已确认并激活" not in transcript(window)
+    assert "重新查看 /hooks" in transcript(window)
+    assert not window.hook_trust_path.exists()
+    assert not window.hook_engine.rules
+    assert window.pending_hook_rules[0].action.shell.command == "echo changed"
+
+
+def test_queued_hook_confirmation_rejects_new_pending_rule(window, tmp_path, monkeypatch):
+    from codepulse.desktop.chat.desktop_commands import DesktopCommandUI
+
+    _install_project_hooks(window, tmp_path)
+    ui = DesktopCommandUI(window)
+    intents = []
+    monkeypatch.setattr(ui, "extension", lambda name, args: intents.append(args))
+    assert ui.allow_hook("记录工具") == ""
+    config = tmp_path / ".codepulse" / "hooks.yaml"
+    config.write_text(config.read_text(encoding="utf-8").replace("echo done", "echo changed"),
+                      encoding="utf-8")
+    window.hook_engine, window.pending_hook_rules = window._load_session_hooks()
+    window._hooks_allow_command(intents[0])
+    assert "重新查看 /hooks" in transcript(window)
+    assert not window.hook_trust_path.exists()
+    assert not window.hook_engine.rules
 
 
 def test_hooks_allow_activates_project_rule(window, tmp_path):

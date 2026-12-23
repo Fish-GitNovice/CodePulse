@@ -16,17 +16,31 @@ from codepulse.desktop.shell.desktop_usage import (
     _red_accent as red_accent,
 )
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import apply_font_weight, control_font, ui_px
+from codepulse.desktop.theme.desktop_typography import (
+    apply_font_weight,
+    control_font,
+    draw_text_centred,
+    remember_font,
+    ui_px,
+)
 
 
-USAGE_MARGIN_H = 28
-USAGE_MARGIN_TOP = 18
-USAGE_MARGIN_BOTTOM = 24
+USAGE_MARGIN_H = 26
+USAGE_MARGIN_TOP = 12
+USAGE_MARGIN_BOTTOM = 18
 USAGE_MAX_WIDTH = 1280
 
 
 def usage_max_width() -> int:
     return min(1520, ui_px(USAGE_MAX_WIDTH))
+
+
+def _has_cjk(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF:
+            return True
+    return False
 
 
 def usage_ui_font(size: float, weight: int = 400, *, tnum: bool = False):
@@ -38,7 +52,31 @@ def usage_ui_font(size: float, weight: int = 400, *, tnum: bool = False):
             font.setFeature(font.Tag.fromString("tnum"), 1)
         except Exception:
             pass
-    return font
+    # Re-register after setFeature/apply_font_weight so font.key() stays mapped
+    # to its design size and never collapses to app default (14px) on polish.
+    return remember_font(font, size)
+
+
+def style_usage_label(
+    widget: QLabel,
+    size: float,
+    weight: int = 400,
+    *,
+    color: str = "@ink",
+    tnum: bool = False,
+    extra_css: str = "",
+) -> QLabel:
+    """Apply scaled typography + explicit QSS size/weight so window QSS cannot clobber weight."""
+    widget.setFont(usage_ui_font(size, weight, tnum=tnum))
+    extra = f" {extra_css.strip()}" if extra_css and extra_css.strip() else ""
+    sheet = f"QLabel {{ color:{color}; font-size:{size}px; font-weight:{weight}; background:transparent;{extra} }}"
+    if color.startswith("@"):
+        theme.style_widget(widget, sheet)
+    else:
+        # Pre-resolved theme hex colors (from usage_tone_color / accents) must
+        # bypass theme.css() luminance remapping while still scaling font-size.
+        theme.apply_stylesheet(widget, sheet)
+    return widget
 
 
 def amber_accent() -> QColor:
@@ -115,23 +153,36 @@ def ensure_kit_icons() -> None:
             ICONS[key] = body
 
 
-def paint_usage_card(widget: QWidget, painter: QPainter, *, radius: int = 12, hovered: bool = False) -> None:
-    """Paint exact Usage card surface, with subtle hover border elevation and animation-theme support."""
+def paint_usage_card(
+    widget: QWidget,
+    painter: QPainter,
+    *,
+    radius: int = 12,
+    hovered: bool = False,
+    selected: bool = False,
+) -> None:
+    """Paint exact Usage card surface, with subtle hover/selected elevation and animation-theme support."""
     if theme.animation_enabled():
-        if theme.paint_animation_surface(widget, painter, widget.rect(), ui_px(radius), hover=hovered):
+        if theme.paint_animation_surface(widget, painter, widget.rect(), ui_px(radius), hover=hovered or selected):
             return
-    if not hovered:
+    if not hovered and not selected:
         paint_card(widget, painter, radius=radius)
         return
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     dark = theme.is_dark()
-    fill = QColor("#181a21") if dark else QColor("#fafbfc")
-    border = QColor("#323642") if dark else QColor("#cfd5e0")
+    if selected:
+        fill = QColor("#171a24") if dark else QColor("#f5f8ff")
+        border = QColor(blue_accent())
+        border.setAlpha(135 if dark else 120)
+    else:
+        fill = QColor("#181a21") if dark else QColor("#fafbfc")
+        border = QColor("#323642") if dark else QColor("#cfd5e0")
     rect = QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+    r = float(ui_px(radius))
     painter.setBrush(fill)
     painter.setPen(QPen(border, 1.0))
-    painter.drawRoundedRect(rect, float(radius), float(radius))
+    painter.drawRoundedRect(rect, r, r)
     painter.restore()
 
 
@@ -143,10 +194,17 @@ class UsageCard(QFrame):
         self._radius = radius
         self._hoverable = hoverable
         self._hovered = False
+        self._selected = False
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         if hoverable:
             self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def set_selected(self, selected: bool) -> None:
+        flag = bool(selected)
+        if self._selected != flag:
+            self._selected = flag
+            self.update()
 
     def enterEvent(self, event) -> None:
         if self._hoverable:
@@ -162,12 +220,52 @@ class UsageCard(QFrame):
 
     def paintEvent(self, event) -> None:
         with QPainter(self) as p:
-            paint_usage_card(self, p, radius=self._radius, hovered=self._hoverable and self._hovered)
+            paint_usage_card(
+                self,
+                p,
+                radius=self._radius,
+                hovered=self._hoverable and self._hovered,
+                selected=self._selected,
+            )
         super().paintEvent(event)
 
 
+class _ElidedLabel(QLabel):
+    """Single-line QLabel that cleanly elides with '…' instead of hard-clipping glyphs."""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self._full_text = text
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full_text = str(text or "")
+        self._apply_elide()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (event.Type.FontChange, event.Type.StyleChange):
+            self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        avail = self.contentsRect().width()
+        if avail <= 4 or not self._full_text:
+            if super().text() != self._full_text:
+                super().setText(self._full_text)
+            return
+        elided = QFontMetricsF(self.font()).elidedText(self._full_text, Qt.TextElideMode.ElideRight, float(avail))
+        if super().text() != elided:
+            super().setText(elided)
+
+
 class UsageKpiCard(UsageCard):
-    """Shared Usage-dashboard-grade KPI card with top-right tinted rounded-square icon badge."""
+    """Shared compact KPI card with optical balance between numeric metrics and CJK statuses."""
 
     def __init__(
         self,
@@ -188,42 +286,59 @@ class UsageKpiCard(UsageCard):
             self.setToolTip(tooltip)
 
         col = QVBoxLayout(self)
-        col.setContentsMargins(ui_px(14), ui_px(10), ui_px(12), ui_px(9))
-        col.setSpacing(ui_px(1))
+        col.setContentsMargins(ui_px(14), ui_px(10), ui_px(13), ui_px(10))
+        col.setSpacing(ui_px(3))
+        self._col = col
 
         top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(ui_px(6))
         self._key_lbl = QLabel(label, self)
-        self._key_lbl.setFont(usage_ui_font(12, 400))
-        theme.style_widget(self._key_lbl, "QLabel { color:@muted; background:transparent; }")
+        style_usage_label(self._key_lbl, 11.5, 400, color="@muted")
         top.addWidget(self._key_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
         self._badge = UsageAccentBadge(
             symbol,
             tone=tone if tone not in {"ink", "ink_soft", "muted"} else "blue",
-            size=24,
-            icon_size=13,
+            size=22,
+            icon_size=12,
             radius=6.0,
             parent=self,
         )
-        top.addWidget(self._badge, 0)
+        top.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignVCenter)
         col.addLayout(top)
 
         self._val_lbl = QLabel(value, self)
-        self._val_lbl.setFont(usage_ui_font(18, 700, tnum=True))
+        self._val_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._val_lbl.setMinimumHeight(ui_px(22))
+        self._val_lbl.setMinimumWidth(0)
+        self._val_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._val_tone = tone
-        self._sync_val_color()
+        self._sync_val_style()
         col.addWidget(self._val_lbl)
 
-        self._sub_lbl = QLabel(sub, self)
-        self._sub_lbl.setFont(usage_ui_font(11.5, 400, tnum=True))
-        theme.style_widget(self._sub_lbl, "QLabel { color:@muted; background:transparent; }")
+        self._sub_lbl = _ElidedLabel(sub, self)
+        self._sub_lbl.setMinimumWidth(0)
+        self._sub_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        style_usage_label(self._sub_lbl, 10.5, 400, color="@muted", tnum=True)
         col.addWidget(self._sub_lbl)
 
         for child in (self._key_lbl, self._val_lbl, self._sub_lbl):
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
-    def _sync_val_color(self) -> None:
-        self._val_lbl.setStyleSheet(f"QLabel {{ color:{usage_tone_color(self._val_tone).name()}; background:transparent; }}")
+    def _sync_val_style(self) -> None:
+        text = self._val_lbl.text()
+        is_cjk = _has_cjk(text)
+        size = 13.5 if is_cjk else 15.0
+        weight = 500 if is_cjk else 700
+        extra = "" if is_cjk else "letter-spacing:-0.2px;"
+        style_usage_label(
+            self._val_lbl,
+            size,
+            weight,
+            color=usage_tone_color(self._val_tone).name(),
+            tnum=True,
+            extra_css=extra,
+        )
 
     def set_data(self, value: str, sub: str, *, tone: str | None = None, symbol: str | None = None) -> None:
         self._val_lbl.setText(value)
@@ -231,12 +346,21 @@ class UsageKpiCard(UsageCard):
         if tone is not None:
             self._val_tone = tone
             self._badge.set_tone(tone if tone not in {"ink", "ink_soft", "muted"} else "blue")
-            self._sync_val_color()
+        self._sync_val_style()
         if symbol is not None:
             self._badge.set_symbol(symbol)
 
+    def refresh_typography(self) -> None:
+        self._col.setContentsMargins(ui_px(14), ui_px(10), ui_px(13), ui_px(10))
+        self._col.setSpacing(ui_px(3))
+        self._val_lbl.setMinimumHeight(ui_px(22))
+        self._badge.refresh_typography()
+        self._sync_val_style()
+        self._sub_lbl._apply_elide()
+        self.update()
+
     def refresh_theme(self) -> None:
-        self._sync_val_color()
+        self._sync_val_style()
         self._badge.update()
         self.update()
 
@@ -263,11 +387,17 @@ class UsageAccentBadge(QWidget):
         super().__init__(parent)
         self._symbol = symbol
         self._tone = tone
+        self._base_size = size
         self._icon_size = icon_size
         self._radius = radius
         px = ui_px(size)
         self.setFixedSize(px, px)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def refresh_typography(self) -> None:
+        px = ui_px(self._base_size)
+        self.setFixedSize(px, px)
+        self.update()
 
     def set_tone(self, tone: str) -> None:
         if self._tone != tone:
@@ -316,10 +446,15 @@ class UsagePillButton(QPushButton):
     def _sync_metrics(self) -> None:
         font = usage_ui_font(12, 500)
         self.setFont(font)
+        self.setProperty("_typographyControlHeight", self._base_h)
         self.setFixedHeight(ui_px(self._base_h))
         fm = QFontMetricsF(font)
-        pad = ui_px(26) if self._base_h >= 32 else ui_px(22)
-        self.setFixedWidth(max(ui_px(56), int(round(fm.horizontalAdvance(self.text()))) + pad))
+        pad = ui_px(24) if self._base_h >= 30 else ui_px(20)
+        self.setFixedWidth(max(ui_px(54), int(round(fm.horizontalAdvance(self.text()))) + pad))
+
+    def refresh_typography(self) -> None:
+        self._sync_metrics()
+        self.update()
 
     def setText(self, text: str) -> None:
         super().setText(text)
@@ -360,9 +495,39 @@ class UsagePillButton(QPushButton):
             p.setBrush(fill)
             p.setPen(QPen(border, 1.0))
             p.drawRoundedRect(rect, r, r)
-            p.setFont(usage_ui_font(12, 500))
             p.setPen(col)
-            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
+            draw_text_centred(p, rect, self.text(), Qt.AlignmentFlag.AlignCenter, font=usage_ui_font(12, 500))
+
+
+def usage_card_header(
+    title: str,
+    right_text: str,
+    parent: QWidget,
+    *,
+    right_action=None,
+    middle_widget: QWidget | None = None,
+) -> QWidget:
+    """Shared crisp section card header (13px Medium title + optional middle widget + 11.5px Regular meta/action)."""
+    wrap = QWidget(parent)
+    wrap.setMinimumHeight(ui_px(36))
+    hl = QHBoxLayout(wrap)
+    hl.setContentsMargins(ui_px(16), ui_px(8), ui_px(16), ui_px(6))
+    hl.setSpacing(ui_px(10))
+    t = QLabel(title, wrap)
+    style_usage_label(t, 13, 500, color="@ink")
+    hl.addWidget(t)
+    hl.addStretch(1)
+    if middle_widget is not None:
+        hl.addWidget(middle_widget, 0, Qt.AlignmentFlag.AlignVCenter)
+    if callable(right_action):
+        btn = UsagePillButton(right_text, height=24, parent=wrap)
+        btn.clicked.connect(lambda _c=False: right_action())
+        hl.addWidget(btn)
+    elif right_text:
+        r = QLabel(right_text, wrap)
+        style_usage_label(r, 11.5, 400, color="@muted", tnum=True)
+        hl.addWidget(r)
+    return wrap
 
 
 class UsageStatusDot(QWidget):

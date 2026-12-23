@@ -80,7 +80,7 @@ def choose_theme(window, chosen):
     return page
 
 
-def assert_appearance(window, chosen, size=14):
+def assert_appearance(window, chosen, size=Preferences().chat_font_size):
     assert window.preferences.theme == chosen
     assert window._appearance_preferences.theme == chosen
     assert window._appearance_preferences.chat_font_size == size

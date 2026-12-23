@@ -514,7 +514,7 @@ class SpeedMeter(QWidget):
 
         hide_active_tooltip()
         ring = getattr(self.app_window, "context_ring", None)
-        if ring is not None and ring.popup.isVisible():
+        if getattr(ring, "popup", None) is not None and ring.popup.isVisible():
             ring.hide_popup()
         self.popup.set_summary(self._current_summary())
         self.popup.show_at(self._popup_anchor())

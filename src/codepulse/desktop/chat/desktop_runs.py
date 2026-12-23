@@ -13,12 +13,11 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
-from types import MethodType
+from types import MethodType, SimpleNamespace
 
 from PySide6.QtCore import QSignalBlocker, QTimer
 
 from codepulse.agent.contracts import ToolPhase
-from codepulse.conversation import Conversation
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.shell.desktop_loop import TurnRunner
 from codepulse.desktop.chat.desktop_session_cache import history_version, session_key
@@ -67,7 +66,7 @@ SESSION_FIELDS = (
     "_turn_stage", "_turn_outcome", "_last_error", "_stopped", "_input_locked",
     "_session_hooks_started", "_session_ended", "_turn_attachment_context",
     "_turn_started", "_turn_finished", "_turn_provider_config", "_provider_sync_pending",
-    "_pending_team_messages", "_pending_prompt",
+    "_pending_team_messages", "_pending_prompt", "_compacting",
     # 忙时排队与其乐观引导行：跨 park/restore 保留，切会话不打断用户排好的队。
     "_pending_prompt_queue",
     "_steering_segments", "_steering_rows", "_steering_cut",
@@ -162,7 +161,7 @@ class SessionTurn(SessionHost, TurnRunner):
 
 @dataclass
 class SessionRun:
-    runner: SessionTurn
+    runner: SessionTurn | None
     title: str
     running: bool = True
     thread: object = None
@@ -179,11 +178,14 @@ class SessionRun:
     released: bool = False
     needs_input: bool = False
     blocked: bool = False
+    partial: bool = False
     finalized_status: tuple[str, bool, str] | None = None
+    model_selection: tuple[str, str] = ("", "")
+    _released_controller: SessionController | None = field(default=None, init=False, repr=False)
 
     @property
     def controller(self):
-        return self.runner.session_controller
+        return self.runner.session_controller if self.runner is not None else self._released_controller
 
 
 class DesktopRuns:
@@ -200,7 +202,7 @@ class DesktopRuns:
 
     def current(self):
         controller = self.window.session_controller
-        run = self.runs.get(session_key(controller.project, controller.session_id))
+        run = self.find(controller.project, controller.session_id)
         return run if run is not None and run.controller is controller else None
 
     def _any_running(self):
@@ -234,33 +236,77 @@ class DesktopRuns:
             run.page = None
         run.pending.clear()
         controller = run.controller
-        controller.close()
-        # 整段对话从内存里让出来；会话身份（project / session_id）留着给收件箱用。
-        controller.conversation = Conversation()
+        controller.release_finished()
+        run._released_controller = controller
+        run.runner = run.thread = run.gate = None
         run.fields.clear()
         run.state = None
         run.released = True
 
-    def release(self, project, session_id):
-        """丢弃一个**已结束**的运行轮，并关掉它攥着的会话档案句柄。
+    def release(self, project, session_id, *, force=False):
+        """丢弃运行轮，并关掉它攥着的会话档案句柄。
 
         被切走（park）的会话即使这一轮早就 Finished，仍留在 ``runs`` 里：它的
         controller 还拿着 ``conversation.jsonl`` 的 "ab" 句柄。Windows 上只要
         这个句柄在，删除会话目录就必然 WinError 32，所以删除前必须先放掉它。
-        还在跑的轮不归这里管：返回 False，让调用方提示"先停止任务"。
+        默认（``force=False``）只放行已结束的轮；``force=True`` 用于用户确认
+        删除正在运行的会话：先取消任务、拒绝挂起请求、废弃 controller（阻止
+        取消收尾重新建档写盘）、终止后台命令并短暂等待退出。
         """
         key = session_key(project, session_id)
         run = self.runs.get(key)
         if run is None:
             return True
-        if run.running:
+        if run.running and not force:
             return False
         self.runs.pop(key, None)
-        run.controller.close()
-        if run.page is not None:
-            run.page.transcript.deleteLater()
+        controller = run.controller
+        if run.running:
+            runner = getattr(run, "runner", None)
+            cancel = getattr(runner, "cancel", None)
+            if callable(cancel):
+                cancel()
+            w = self.window
+            if controller is not None and controller is getattr(w, "session_controller", None):
+                cancel_ev = getattr(w, "_cancel_requested", None)
+                if cancel_ev is not None:
+                    cancel_ev.set()
+                w._stopped = True
+                approvals = getattr(w, "_approvals", None)
+                if approvals is not None:
+                    approvals.cancel_all()
+            for item in list(getattr(run, "pending", ()) or ()):
+                reject = getattr(item, "reject", None)
+                if callable(reject):
+                    reject()
+            discard = getattr(controller, "discard", None)
+            if callable(discard):
+                discard()
+            elif controller is not None:
+                controller.close()
+            from codepulse.background import background_hub, scope_key
+            background_hub().kill_scope(scope_key(project, session_id))
+            thread = getattr(run, "thread", None)
+            is_alive = getattr(thread, "is_alive", None)
+            join = getattr(thread, "join", None)
+            if (callable(is_alive) and is_alive() and callable(join)
+                    and thread is not threading.current_thread()):
+                join(timeout=0.5)
+            ident = getattr(controller, "identity", None) if controller is not None else None
+            if ident is not None and self.replay:
+                self.replay = deque(
+                    item for item in self.replay
+                    if not (item.scope is not None and item.scope.accepts(ident))
+                )
+        elif controller is not None:
+            controller.close()
+        page = getattr(run, "page", None)
+        if page is not None:
+            page.transcript.deleteLater()
             run.page = None
-        run.pending.clear()
+        pending = getattr(run, "pending", None)
+        if pending is not None:
+            pending.clear()
         return True
 
     def steer(self, text, **payload):
@@ -276,16 +322,67 @@ class DesktopRuns:
         withdraw = getattr(agent, 'unsteer', None)
         return bool(withdraw(identity)) if callable(withdraw) else False
 
+    @staticmethod
+    def _capture_active_model(window) -> tuple[str, str]:
+        """Return ``(model, provider)`` for the window's active turn or selection."""
+        turn_cfg = getattr(window, "_turn_provider_config", None)
+        turn_model = str(getattr(turn_cfg, "model", "") or "")
+        if turn_model:
+            return (turn_model, str(getattr(turn_cfg, "name", "") or ""))
+        providers = getattr(window, "providers", None) or ()
+        if providers:
+            index = min(max(int(getattr(window, "provider_index", 0) or 0), 0), len(providers) - 1)
+            active = providers[index]
+            return (str(getattr(active, "model", "") or ""), str(getattr(active, "name", "") or ""))
+        return ("", "")
+
+    @staticmethod
+    def _run_model_selection(run) -> tuple[str, str]:
+        """Resolve the session-owned ``(model, provider)`` for a parked or active run."""
+        writer = getattr(getattr(run, "controller", None), "writer", None)
+        writer_model = str(getattr(writer, "model", "") or "")
+        if writer_model:
+            return (writer_model, str(getattr(writer, "provider", "") or ""))
+        saved = getattr(run, "model_selection", ("", ""))
+        if isinstance(saved, tuple) and len(saved) == 2 and saved[0]:
+            return (str(saved[0]), str(saved[1] or ""))
+        turn_cfg = (getattr(run, "fields", None) or {}).get("_turn_provider_config")
+        turn_model = str(getattr(turn_cfg, "model", "") or "")
+        if turn_model:
+            return (turn_model, str(getattr(turn_cfg, "name", "") or ""))
+        meta = getattr(getattr(run, "page", None), "metadata", None)
+        meta_model = str(getattr(meta, "model", "") or "")
+        if meta_model:
+            return (meta_model, str(getattr(meta, "provider", "") or ""))
+        return ("", "")
+
+    @staticmethod
+    def _record_writer_model(writer, model: str, provider: str) -> None:
+        if writer is None or not model:
+            return
+        if writer.model == model and writer.provider == provider:
+            return
+        try:
+            writer.model, writer.provider = model, provider
+            writer.save_metadata()
+        except (OSError, ValueError):
+            pass
+
     def start(self, target="_run_turn", args=()):
         w = self.window
         view = w.conversation_view
         if view._view_conversation is not w.conversation:
             view._view_conversation = w.conversation
             view._view_key = session_key(w.project, w.session_id)
+            view._view_metadata = None
             view._view_archive_version = None
             view._view_history_version = history_version(w.conversation)
         runner = SessionTurn(w)
-        run = SessionRun(runner, w._current_session_title())
+        selected = self._capture_active_model(w)
+        run = SessionRun(runner, w._current_session_title(), model_selection=selected)
+        writer = getattr(w.session_controller, "writer", None)
+        if writer is not None and not writer.local_write_busy():
+            self._record_writer_model(writer, *selected)
         self.runs[session_key(w.project, w.session_id)] = run
         w._cancel_requested = runner._cancel_requested
         # Preserve explicit embedder/test overrides without binding production
@@ -335,11 +432,19 @@ class DesktopRuns:
             return None
         if w.session_id is None:
             w.session_id = w.context_runtime.session_id
-        w.session_controller.ensure_writer().mark_created()
+        writer = w.session_controller.ensure_writer()
+        wait_for_writer = writer.local_write_busy()
+        if not wait_for_writer and hook_events:
+            writer.mark_created()
         w.session_controller.prepare_turn()
         w._turn_provider_config = w._effective_provider_config(w.providers[w.provider_index])
+        selected = self._capture_active_model(w)
+        if not wait_for_writer:
+            self._record_writer_model(writer, *selected)
         runner = SessionTurn(w)
         view = w.conversation_view
+        if view._view_conversation is not w.conversation:
+            view._view_metadata = None
         view._view_conversation = w.conversation
         view._view_key = session_key(w.project, w.session_id)
         view._view_history_version = history_version(w.conversation)
@@ -351,13 +456,14 @@ class DesktopRuns:
         held_images = pending[5] if pending and len(pending) > 5 else w._attached_images
         run = SessionRun(runner, w._current_session_title(), gate={
             "prompt": prompt, "draft": draft,
+            "archive_wait": wait_for_writer,
             "include_attachments": include_attachments,
             "extra_context": extra_context,
             "files": dict(held_files) if include_attachments else {},
             "images": list(held_images.values()) if include_attachments else [],
             "goal": w.goal_text,
             "edit": w._editing_message.history_index if w._editing_message is not None else None,
-        })
+        }, model_selection=selected)
         self.runs[session_key(w.project, w.session_id)] = run
         w._cancel_requested = runner._cancel_requested
         runtime_setup = getattr(w, "_runtime_setup", None)
@@ -370,6 +476,17 @@ class DesktopRuns:
 
         async def check():
             try:
+                if wait_for_writer:
+                    # Wait only on the existing gate worker. Never submit or
+                    # amend history here, including after cancellation.
+                    try:
+                        ready = await asyncio.to_thread(writer.wait_for_local_write, runner._cancel_requested)
+                    except Exception:
+                        logging.getLogger(__name__).warning("archive wait failed", exc_info=True)
+                        ready = False
+                    if not ready:
+                        sink.put(events.PromptGateDone(events.ArchiveWaitStopped(runner._cancel_requested.is_set())))
+                        return
                 blocked = None
                 for event, payload in steps:
                     result = await binding.dispatch(event, payload)
@@ -378,8 +495,11 @@ class DesktopRuns:
                         break
                 sink.put(events.PromptGateDone(blocked))
             except asyncio.CancelledError:
-                sink.put(events.Cancelled())
-                sink.put(events.Finished())
+                if wait_for_writer:
+                    sink.put(events.PromptGateDone(events.ArchiveWaitStopped(cancelled=True)))
+                else:
+                    sink.put(events.Cancelled())
+                    sink.put(events.Finished())
                 raise
             except Exception:
                 logging.getLogger(__name__).warning("prompt gate failed", exc_info=True)
@@ -542,6 +662,20 @@ class DesktopRuns:
         run.page = view.session_cache.pages.pop(key, None) or run.page
         run.state = view.session_states.get(key)
         run.fields = {name: getattr(w, name) for name in SESSION_FIELDS if hasattr(w, name)}
+        writer = getattr(run.controller, "writer", None)
+        if writer is not None and getattr(writer, "model", ""):
+            run.model_selection = (str(writer.model), str(getattr(writer, "provider", "") or ""))
+        elif getattr(getattr(run.page, "metadata", None), "model", ""):
+            meta = run.page.metadata
+            run.model_selection = (str(meta.model), str(getattr(meta, "provider", "") or ""))
+        else:
+            providers = getattr(w, "providers", None) or ()
+            if providers:
+                chosen = providers[min(max(int(getattr(w, "provider_index", 0) or 0), 0), len(providers) - 1)]
+                run.model_selection = (
+                    str(getattr(chosen, "model", "") or ""),
+                    str(getattr(chosen, "name", "") or ""),
+                )
         approvals = getattr(w, "_approvals", None)
         if approvals is not None:
             for request, future, loop in approvals.suspend():
@@ -558,7 +692,8 @@ class DesktopRuns:
         # 队列与乐观行属于被切走的会话（快照已存进 run.fields）；窗口回到干净态。
         w._pending_prompt_queue = deque()
         w._pending_guidance_rows = []
-        w._steering_segments = {}
+        w._compacting = False
+        w._steering_segments = set()
         w._steering_rows = {}
         w._steering_cut = set()
         if hasattr(w, "_deferred_message_action"):
@@ -655,6 +790,9 @@ class DesktopRuns:
             item.reject('preview_session_inactive', '发起操作的会话当前未显示，请切回该会话后打开右侧预览。')
             return True
         if isinstance(item, events.PromptGateDone) and run.gate is not None:
+            if (item.decision is None and run.gate.get("archive_wait")
+                    and run.runner._cancel_requested.is_set()):
+                item = replace(item, decision=events.ArchiveWaitStopped(cancelled=True))
             if item.decision is None:
                 self._accept_background_prompt(run)
                 return True
@@ -663,7 +801,9 @@ class DesktopRuns:
             view = getattr(self.window, "conversation_view", None)
             if view is not None:
                 view._sync_running_rows()
-            self.window._set_status(f"会话的提示词被策略拦截：{run.title}", timeout_ms=5000)
+            reason = (item.decision.blocked_result() if isinstance(item.decision, events.ArchiveWaitStopped)
+                      else "会话的提示词被策略拦截")
+            self.window._set_status(f"{reason}：{run.title}", timeout_ms=5000)
         if isinstance(item, events.Failure):
             run.had_error = True
         elif isinstance(item, events.Cancelled):
@@ -676,8 +816,12 @@ class DesktopRuns:
                 run.was_cancelled = True
             if getattr(ev, "outcome", "") == "needs_input" or getattr(ev, "stop_reason", "") == "needs_input":
                 run.needs_input = True
-            if getattr(ev, "outcome", "") == "blocked":
+            from codepulse.verification import display_outcome
+            disp = display_outcome(ev)
+            if disp == "blocked":
                 run.blocked = True
+            elif disp == "partial":
+                run.partial = True
         self._append_pending(run, item)
         if isinstance(item, events.PermissionNeeded) and not run.waiting:
             run.waiting = True
@@ -706,6 +850,8 @@ class DesktopRuns:
                 self.window._set_status(f"会话已停止：{run.title}", timeout_ms=3500)
             elif run.blocked:
                 self.window._set_status(f"会话任务未完成：{run.title}", timeout_ms=5000)
+            elif run.partial:
+                self.window._set_status(f"会话任务部分完成：{run.title}", timeout_ms=5000)
             elif run.needs_input:
                 self.window._set_status(f"会话等待你补充信息：{run.title}", timeout_ms=5000)
             else:
@@ -791,6 +937,21 @@ class DesktopRuns:
         w.session_controller = run.controller
         for name, value in run.fields.items():
             setattr(w, name, value)
+        # 模型选择是会话级的：从后台运行/保留轮切回时必须选回这个会话自己的模型，
+        # 否则下拉框会停留在新会话刚选过的模型上。
+        selected_model, selected_provider = self._run_model_selection(run)
+        if selected_model and hasattr(w, "_select_session_model"):
+            pending_sync = bool(getattr(w, "_provider_sync_pending", False))
+            w._select_session_model(
+                SimpleNamespace(model=selected_model, provider=selected_provider),
+                refresh_ring=False,
+            )
+            w._provider_sync_pending = pending_sync
+            current_meta = getattr(view, "_view_metadata", None)
+            if current_meta is not None and (
+                current_meta.model != selected_model or current_meta.provider != selected_provider
+            ):
+                view._view_metadata = replace(current_meta, model=selected_model, provider=selected_provider)
         if page is None:
             # 切走时未保留原页（如 Hook 门期间或压缩重写后）：在当前新页重建最新历史，
             # 并保持末尾助手行处于运行态，绝不以“已完成页脚”冻结一个仍在跑的回合。
@@ -878,6 +1039,8 @@ class DesktopRuns:
 
     def cancel_all(self):
         for run in self.runs.values():
+            if getattr(run, "released", False):
+                continue
             run.runner.cancel()
             for item in run.pending:
                 if isinstance(item, (events.PermissionNeeded, events.PreviewRequested)):

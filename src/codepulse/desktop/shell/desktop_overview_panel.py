@@ -607,6 +607,9 @@ class OverviewPanelContent(QWidget):
         done_prefix = {
             "failed": "已失败",
             "cancelled": "已停止",
+            "blocked": "未完成",
+            "partial": "部分完成",
+            "needs_input": "等待你补充",
         }.get(snap.last_turn_status, "已完成")
         done_badge = f"{done_prefix} {snap.turn_elapsed_text}" if snap.turn_elapsed_sec > 0 else done_prefix
 

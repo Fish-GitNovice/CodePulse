@@ -47,7 +47,7 @@ def test_added_model_reuses_connection_and_is_available_to_chat_and_images(qapp,
         "providerKey": first.get("providerKey", ""),
         "providerId": first.get("id", ""),
         "displayName": first["name"],
-        "url": "https://gateway.example/v1",
+        "url": first["url"],
         "protocol": first["protocol"],
         "apiKey": "",
         "models": [{"id": "deepseek-chat"}, {"id": "offline-image-model"}],
@@ -109,7 +109,7 @@ def test_invalid_draft_keeps_working_configuration(qapp, window):
         "displayName": first["name"],
         "url": "https://images.example/v1",
         "protocol": first["protocol"],
-        "apiKey": "",
+        "apiKey": "new-image-test-key",
         "models": [{"id": "deepseek-chat"}],
     })))
     assert ok["ok"] is True, ok

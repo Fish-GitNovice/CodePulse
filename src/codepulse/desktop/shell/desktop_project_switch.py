@@ -5,6 +5,7 @@ from dataclasses import replace
 import logging
 from pathlib import Path
 import threading
+import time
 
 from PySide6.QtCore import QSignalBlocker, QTimer, Qt
 from PySide6.QtWidgets import QDialog, QFileDialog
@@ -13,7 +14,7 @@ from codepulse import model_scope
 from codepulse.config import ConfigError
 from codepulse.desktop.shell import desktop_panels
 from codepulse.hook import Event as HookEvent
-from codepulse.memory.instructions import load_instructions
+from codepulse.memory.context_trust import prompt_instructions
 from codepulse.memory.manager import MemoryManager
 from codepulse.session.projects import ProjectRegistry, ProjectView
 from codepulse.sessions import delete_session
@@ -24,6 +25,8 @@ class ProjectSwitchController:
 
     def __init__(self, app) -> None:
         self._app = app
+        self._reconciling_projects = False
+        self._last_activate_reconcile = 0.0
 
     def _is_sidebar_collapsed(self) -> bool:
         sidebar = self._app.navigation_sidebar
@@ -226,6 +229,8 @@ class ProjectSwitchController:
 
     def _workspace_entries(self):
         """菜单项：已登记的空间 + 默认工作区。`None` 代表默认工作区。"""
+        if self.reconcile_projects():
+            QTimer.singleShot(0, self._app, self._app._refresh_sessions)
         entries = [(path, self._app.project_registry.display_name(path))
                    for path in self._app.project_registry.ordered_projects()]
         entries.append((None, "默认工作区"))
@@ -264,9 +269,85 @@ class ProjectSwitchController:
     def _add_workspace(self):
         self.open_create_project_dialog(prepare_new_session=True)
 
+    def reconcile_projects(self, *, refresh_ui: bool = False) -> list[Path]:
+        """Prune vanished/externally removed spaces and release their UI caches/handles."""
+        app = self._app
+        if self._reconciling_projects or getattr(app, "_closing", False):
+            return []
+        registry = getattr(app, "project_registry", None)
+        if registry is None:
+            return []
+        self._reconciling_projects = True
+        pruned: list[Path] = []
+        try:
+            keep: list[Path] = []
+            current_project = getattr(app, "project", None)
+            if getattr(app, "busy", False) and current_project is not None:
+                keep.append(current_project)
+            runs = getattr(app, "session_runs", None)
+            if runs is not None:
+                for run in runs.runs.values():
+                    run_ctrl = getattr(run, "controller", None)
+                    run_project = getattr(run_ctrl, "project", None)
+                    if getattr(run, "running", False) and run_project is not None:
+                        keep.append(run_project)
+            pruned = registry.prune_missing(keep=keep, sync_external=True)
+            if not pruned:
+                return []
+            conv_view = getattr(app, "conversation_view", None)
+            meta_cache = getattr(conv_view, "_project_metas_cache", None)
+            if meta_cache is not None:
+                for project in pruned:
+                    meta_cache.pop(project, None)
+            navigation = getattr(app, "sidebar_navigation", None)
+            if navigation is not None:
+                expanded_changed = False
+                for project in pruned:
+                    if project in navigation.expanded:
+                        navigation.expanded.discard(project)
+                        expanded_changed = True
+                    navigation.show_all.discard(project)
+                    navigation.collapsed_projects.discard(project)
+                if expanded_changed:
+                    navigation.save_expanded()
+                navigation._project_snapshot = None
+            from codepulse.tool.static_preview import previews
+            monitor = getattr(app, "_model_config_watch", None)
+            for project in pruned:
+                try:
+                    previews.close_project(project)
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).debug("关闭已移除空间的预览失败：%s", project, exc_info=True)
+                if monitor is not None and hasattr(monitor, "unwatch_project"):
+                    monitor.unwatch_project(project)
+        finally:
+            self._reconciling_projects = False
+        if refresh_ui:
+            if getattr(app, "conversation_view", None) is not None:
+                app._refresh_sessions()
+            else:
+                self._refresh_projects()
+        return pruned
+
+    def reconcile_projects_on_activate(self, *, min_interval: float = 1.0) -> list[Path]:
+        """Throttled reconciliation when the window regains focus from Explorer/terminal."""
+        app = self._app
+        if (
+            getattr(app, "_closing", False)
+            or getattr(app, "_applying_theme", False)
+            or getattr(app, "sidebar_navigation", None) is None
+        ):
+            return []
+        now = time.monotonic()
+        if now - self._last_activate_reconcile < min_interval:
+            return []
+        self._last_activate_reconcile = now
+        return self.reconcile_projects(refresh_ui=True)
+
     def _refresh_projects(self):
         # 侧栏空间树由 SidebarNavigation 全权重建（一行一空间 + 展开的会话子列表）；
         # 原先的总览页平铺列表已随总览页一起删除。
+        self.reconcile_projects()
         navigation = getattr(self._app, "sidebar_navigation", None)
         if navigation is not None:
             navigation.refresh(self._app._iter_recent_sessions())
@@ -327,7 +408,10 @@ class ProjectSwitchController:
         if (self._app.session_id is None
                 and self._app.conversation is getattr(self._app, "_startup_home_conversation", None)):
             return
-        if save:
+        project = self._app.project
+        general = getattr(self._app, "_general_project", None)
+        project_exists = (general is not None and project == general) or project.is_dir()
+        if save and project_exists:
             self._app._flush_persistence()
             self._app.session_controller.save()
             # 切项目/关会话前把累计用量一并落盘：它不在消息流里，
@@ -335,7 +419,10 @@ class ProjectSwitchController:
             self._app._persist_usage()
         if hasattr(self._app, "conversation_view"):
             self._app.conversation_view.remember_current_state()
-        self._app.project_registry.remember(self._app.project, ProjectView(
+        if not project_exists:
+            self._app.project_registry.views.pop(project, None)
+            return
+        self._app.project_registry.remember(project, ProjectView(
             self._app.conversation, self._app.session_id,
             self._app.chat_title.toolTip() or self._app.chat_title.text(), self._app.input.toPlainText(),
             dict(self._app._attached_files), dict(self._app._attached_images),
@@ -478,7 +565,7 @@ class ProjectSwitchController:
         self._app._end_session_hooks_for_switch()
         self._app._cancel_message_edit(restore=False)
         self._app.memory_manager = MemoryManager(self._app.project)
-        self._app.instruction_text = load_instructions(self._app.project)
+        self._app.instruction_text = prompt_instructions(self._app.project)
         self._app.session_id = None
         self._app._session_ended = False
         self._app._session_hooks_started = False
@@ -508,6 +595,7 @@ class ProjectSwitchController:
         # 参数现在不再影响界面；保留签名是因为调用点很多（侧栏 / 顶部菜单 / 测试）。
         project = project.resolve()
         if not project.is_dir():
+            self.reconcile_projects(refresh_ui=True)
             self._app._set_status(f"项目目录不可用：{project}")
             return
         changed = project != self._app.project

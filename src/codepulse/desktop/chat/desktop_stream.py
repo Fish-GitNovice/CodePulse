@@ -13,14 +13,23 @@ from PySide6.QtGui import QTextDocument, QTextFormat
 
 from codepulse.stream_contract import initialState, reduce
 from codepulse.stream_markdown import (
-    UTF8Stream, _is_nested_fence_closer, _match_nested_fence_opener, ensure_table_blank_line,
-    stream_tail, has_link_reference_definition, prepare_cjk_markdown, prepare_table_line_breaks,
+    UTF8Stream, _is_nested_fence_closer, _match_fence_opener, _match_nested_fence_opener, ensure_table_blank_line,
+    fence_tail, stream_tail, has_link_reference_definition, prepare_cjk_markdown, prepare_table_line_breaks,
 )
 from codepulse.stream.adapt import adapt
 from codepulse.render.batcher import FrameBatcher
 from codepulse.render.typewriter import advance
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, chat_line_height, list_indent_width
-from codepulse.desktop.desktop_tools import tool_display, tool_summary
+from codepulse.desktop.desktop_tools import quiet_tool_activity, tool_display, tool_summary
+from codepulse.toolnames import canonical_tool_name
+
+
+def is_non_sealing_tool(name: str, arguments: dict | None = None) -> bool:
+    """`ask_user` and hidden quiet tools must not seal user-facing prose into the activity timeline."""
+    canonical = canonical_tool_name(name or '')
+    if canonical == 'ask_user':
+        return True
+    return quiet_tool_activity(canonical, arguments if isinstance(arguments, dict) else {}, 'requested')
 
 
 def set_prepared_markdown(document: QTextDocument, source: str, features=None) -> None:
@@ -133,9 +142,10 @@ class StreamAdapter:
         if event.approval_status:
             prefix = {'awaiting_approval': '等待你的授权 · ', 'approved': '已授权 · ', 'denied': '已拒绝 · '}.get(event.approval_status, '')
             title = prefix + event.name
+            # A denial describes the approval decision. Only the END receipt
+            # can seal the block, or the reducer will discard its error text.
             events.append({'t': 'tool.update', 'id': key, 'title': title,
-                           'status': 'pending' if event.approval_status == 'awaiting_approval' else
-                                     'failed' if event.approval_status == 'denied' else 'in_progress'})
+                           'status': 'in_progress' if event.approval_status == 'approved' else 'pending'})
         return events
 
     def notice(self, text, name='meta'):
@@ -180,6 +190,8 @@ class MarkdownStream:
         self.tail_position = 0
         self.parses = 0
         self._ref_done_source = None
+        self.highlighted_until = None
+        self.code_revision = None
 
     def reset_document(self):
         if self.start_pos == 0:
@@ -195,6 +207,8 @@ class MarkdownStream:
         self.end = self.start_pos
         self.tail = ''
         self.code = None
+        self.highlighted_until = None
+        self.code_revision = None
         self.tail_position = self.start_pos
         self._ref_done_source = None
         for attr in ('_code_ranges_scan', '_code_ranges_cache'):
@@ -251,8 +265,179 @@ class MarkdownStream:
         formatted.setBlockFormat(layout)
         formatted.setBlockCharFormat(marker)
 
-    def render(self, source, *, done=False, live=False):
+    def _highlight_tail(self, cursor, *, closed, newline=False, previous_revision=None, inserted=None):
+        """Colour complete lines once. The unfinished line can still change."""
         row = self.row
+        doc = row.body.document()
+        finish = cursor.position() + 1 if closed or newline else cursor.block().position()
+        begin = self.highlighted_until if self.highlighted_until is not None else self.tail_position
+        cached = row._code_ranges_cache.get(id(doc))
+        reuse = cached is not None and cached[0] is doc and cached[1] == previous_revision
+        if finish > begin:
+            # A provider may send a whole file in the first delta. Keep the
+            # initial burst of syntax work bounded, then drain at closure.
+            if not closed:
+                limit = doc.findBlock(begin).blockNumber() + 512
+                if cursor.blockNumber() >= limit:
+                    finish = doc.findBlockByNumber(limit).position()
+            need_ink = False
+            if closed and inserted is None and self.code is not None and begin >= self.tail_position:
+                code_body = self.code[1]
+                if (len(code_body) == finish - self.tail_position - 1
+                        and not any(ch in code_body for ch in ('\r', '\u2028', '\u2029'))):
+                    inserted = code_body[begin - self.tail_position:finish - self.tail_position - 1]
+                    need_ink = True
+            if (closed and inserted is not None and len(inserted) >= 4096
+                    and len(inserted) == finish - begin - 1
+                    and not any(ch in inserted for ch in ('\r', '\u2028', '\u2029'))):
+                if need_ink:
+                    from codepulse.desktop.theme import desktop_theme as theme
+                    from codepulse.desktop.theme.desktop_typography import text_brush
+                    ink = QTextCharFormat()
+                    ink.setForeground(text_brush(theme.token_color('code_ink')))
+                    paint = QTextCursor(doc)
+                    paint.setPosition(begin)
+                    paint.setPosition(finish - 1, QTextCursor.MoveMode.KeepAnchor)
+                    paint.mergeCharFormat(ink)
+                # Only fresh literal text with a uniform code format. Qt uses
+                # UTF-16 positions, so a length mismatch needs the block path.
+                row._highlight_code_blocks([(begin, finish)], literal=inserted)
+            else:
+                row._highlight_code_blocks([(begin, finish)])
+            self.highlighted_until = finish
+        if reuse:
+            row._code_ranges_cache[id(doc)] = (doc, doc.revision(), cached[2])
+
+    def _split_closed_code_suffix(self, segment):
+        """Return trailing Markdown after a live fence closes in the same segment."""
+        if (not self.code or self.code[2] or self.highlighted_until is None
+                or '\n' not in self.code[1] or not self.tail.endswith('\n')
+                or not segment.startswith(self.tail)):
+            return None
+        added = segment[len(self.tail):]
+        closer_line, sep, after = added.partition('\n')
+        if not sep or '\r' in closer_line:
+            return None
+        marker = self.tail.lstrip(' ')[:3]
+        if marker not in ('```', '~~~') or not closer_line.lstrip(' ').startswith(marker):
+            return None
+        closed = fence_tail(self.tail + closer_line + sep)
+        if closed != (self.code[0], self.code[1], True):
+            return None
+        # Only reuse the live card when it already matches normal Markdown import.
+        if not self._literal_matches_import(self.code[1]):
+            return None
+        return after
+
+    def _can_freeze_code(self, segment):
+        # A newline can freeze several *different* Markdown blocks at once.
+        # Reuse only a standalone, unchanged, multiline code card for which
+        # the additional input completes just the closing delimiter line.
+        if (not self.code or self.highlighted_until is None or '\n' not in self.code[1]
+                or not segment.startswith(self.tail)):
+            return False
+        added = segment[len(self.tail):].strip(' \t\r\n')
+        if not segment.endswith('\n') or '\n' in added or '\r' in added or (self.code[2] and added):
+            return False
+        closed = fence_tail(segment)
+        return closed == (self.code[0], self.code[1], True)
+
+    @staticmethod
+    def _single_closed_card(source):
+        """Recognize an unambiguous whole card without two per-line fence scans."""
+        marker = source[:3]
+        if marker not in ('```', '~~~'):
+            return None
+        closer = '\n' + marker + ('\n' if source.endswith('\n') else '')
+        if not source.endswith(closer):
+            return None
+        header, _, rest = source.partition('\n')
+        opened = _match_fence_opener(header)
+        if not opened or opened[0] != marker:
+            return None
+        # With no internal marker there cannot be an earlier closer. Leave
+        # non-LF line endings and ambiguous or single-line cards to stream_tail.
+        if any(ch in source for ch in '\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'):
+            return None
+        body = rest[:-len(closer)]
+        if marker in body:
+            return None
+        first, _, remaining = body.partition('\n')
+        if not first.strip() or not remaining.strip():
+            return None
+        return opened[1], body, True
+
+    @staticmethod
+    def _standalone_fence(source):
+        # A complete card in a single delta should take the same literal-text
+        # path as a card whose last newline arrives in a separate delta.
+        marker = source[:3]
+        if marker not in ('```', '~~~') or not source.endswith(marker + '\n'):
+            return None
+        parsed = fence_tail(source)
+        if not parsed or not parsed[2]:
+            return None
+        first, _, rest = parsed[1].partition('\n')
+        if not first.strip() or not rest.strip():
+            return None
+        # fence_tail stops at the first closer. Do not lose trailing prose,
+        # another card, or a paragraph that needs the normal Markdown parser.
+        if source.partition('\n')[2] != parsed[1] + '\n' + marker + '\n':
+            return None
+        return parsed
+
+    @staticmethod
+    def _literal_matches_import(body):
+        # The Markdown importer expands tabs and gives blank paragraphs
+        # their own character format. Preserve that path for mixed content.
+        return (not any(ch in body for ch in ('\t', '\r', '\x00', '\u2028', '\u2029'))
+                and all(line.strip() for line in body.split('\n')))
+
+    def _can_append_paragraph(self, segment):
+        if (self.frozen or self.start_pos or not self.code or not self.code[2]
+                or not self.tail.endswith('\n') or not segment.startswith(self.tail)):
+            return False
+        # Only split off ordinary paragraphs. A divider, list, second fence
+        # or reference definition can depend on the surrounding Markdown.
+        extra = segment[len(self.tail):].strip('\n')
+        return (bool(extra) and all(line.removeprefix('**')[:1].isalnum() for line in extra.split('\n'))
+                and self._literal_matches_import(self.code[1]) and self._can_freeze_code(self.tail))
+
+    def _insert_fence(self, cursor, fence, *, stream_code, newline):
+        row = self.row
+        # Native code metrics are identical while pending and done.
+        style = row._plain_stream_format(code=True)
+        cursor.setCharFormat(style)
+        block = QTextBlockFormat()
+        block.setProperty(QTextFormat.Property.BlockCodeLanguage, fence[0])
+        height_type = (QTextBlockFormat.LineHeightTypes.MinimumHeight if stream_code
+                       else QTextBlockFormat.LineHeightTypes.FixedHeight)
+        block.setLineHeight(row.font_size+10, height_type.value)
+        block.setLeftMargin(14)
+        block.setRightMargin(14)
+        card = stream_code and '\n' in fence[1] and bool(fence[1].strip())
+        if not card:
+            block.setTopMargin(30)
+            block.setBottomMargin(12)
+        cursor.setBlockFormat(block)
+        if stream_code and fence[2] and len(fence[1]) >= 4096:
+            # Use the final grayscale brush from the first insert.
+            # Reformatting every gap after insertion splits the run.
+            from codepulse.desktop.theme import desktop_theme as theme
+            from codepulse.desktop.theme.desktop_typography import text_brush
+            style.setForeground(text_brush(theme.token_color('code_ink')))
+        cursor.insertText(fence[1], style)
+        if card:
+            row._pad_stream_card(self.tail_position, cursor)
+        if stream_code:
+            self._highlight_tail(cursor, closed=fence[2], newline=newline,
+                                 inserted=fence[1])
+        elif fence[2]:
+            row._highlight_code_blocks([(self.tail_position, cursor.position()+1)])
+
+    def render(self, source, *, done=False, live=False, previous_revision=None):
+        row = self.row
+        stream_code = getattr(row, 'role', None) == 'assistant'
         if done and has_link_reference_definition(source):
             if self._ref_done_source == source:
                 return False
@@ -273,17 +458,81 @@ class MarkdownStream:
             row._md_end = row.body.document().characterCount() - 1
             return False
         self._ref_done_source = None
-        advance_by, fence = stream_tail(source[self.frozen:], self.tail, self.code)
+        initial = stream_code and not self.frozen and not self.tail and not self.start_pos
+        fence = self._single_closed_card(source) if initial and len(source) >= 4096 else None
+        if fence is None:
+            advance_by, fence = stream_tail(source[self.frozen:], self.tail, self.code)
+        else:
+            advance_by = 0
+        initial_card = None
+        introduction = ''
+        if initial and advance_by >= 4096:
+            # Only inspect the stable prefix. Trailing blank lines belong to
+            # the source offsets, but not to the code copied from the card.
+            prefix = source[:advance_by]
+            if prefix.endswith('\n\n'):
+                prefix = prefix.rstrip('\n') + '\n'
+            # A single introductory paragraph separated by a blank line is
+            # independent of the top-level fence. Keep the Markdown importer
+            # for that paragraph, including link and image filtering.
+            if prefix.removeprefix('**')[:1].isalpha():
+                intro, separator, rest = prefix.partition('\n\n')
+                if (separator and '\n' not in intro and '\r' not in intro
+                        and rest.startswith(('```', '~~~')) and len(rest) >= 4096):
+                    introduction = intro + separator
+                    prefix = rest
+            initial_card = self._standalone_fence(prefix)
+            if (initial_card is not None and prefix != source
+                    and not self._literal_matches_import(initial_card[1])):
+                initial_card = None
+            if initial_card is not None and not introduction and advance_by == len(source):
+                advance_by, fence = 0, initial_card
         cut = self.frozen + advance_by
         froze = cut > self.frozen
         if froze:
-            cursor = self._remove_tail()
-            self._separate(cursor)
-            self._rich(cursor, source[self.frozen:cut])
+            segment = source[self.frozen:cut]
+            if initial_card is not None:
+                cursor = self._remove_tail()
+                if introduction:
+                    self._rich(cursor, introduction)
+                    self._separate(cursor)
+                    self.tail_position = cursor.position()
+                self._insert_fence(cursor, initial_card, stream_code=True, newline=True)
+            elif self._can_freeze_code(segment):
+                cursor = self._cursor()
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                self._highlight_tail(cursor, closed=True, previous_revision=previous_revision)
+            elif stream_code and (suffix_md := self._split_closed_code_suffix(segment)) is not None:
+                # Reuse the already rendered & highlighted live card when the
+                # closing delimiter arrives in the same chunk as following prose.
+                cursor = self._cursor()
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                has_suffix = bool(suffix_md.strip())
+                self._highlight_tail(
+                    cursor, closed=True,
+                    previous_revision=None if has_suffix else previous_revision,
+                )
+                if has_suffix:
+                    row._code_ranges_cache.pop(id(row.body.document()), None)
+                    self._separate(cursor)
+                    self._rich(cursor, suffix_md)
+            elif stream_code and self._can_append_paragraph(segment):
+                # A one-shot card with a closing newline was already rendered.
+                # stable_cut can include later paragraphs in the same segment.
+                # Keep the complete card and import only the new Markdown.
+                cursor = self._cursor()
+                cursor.movePosition(QTextCursor.MoveOperation.End)
+                self._separate(cursor)
+                self._rich(cursor, segment[len(self.tail):])
+            else:
+                cursor = self._remove_tail()
+                self._separate(cursor)
+                self._rich(cursor, segment)
             self.end = cursor.position()
             self.frozen = cut
             self.tail = ''
             self.code = None
+            self.highlighted_until = None
         tail = source[self.frozen:]
         # Plain append never reparses any existing content, including long
         # unterminated paragraphs. Code closure changes ink only, not geometry.
@@ -292,35 +541,39 @@ class MarkdownStream:
                        and fence[0] == self.code[0] and fence[1].startswith(self.code[1]))
         plain_tail = False
         if incremental and self.tail:
-            cursor = self._cursor()
-            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor = row.body.textCursor()
+            end = row.body.document().characterCount() - 1
+            if cursor.hasSelection() or cursor.position() != end:
+                cursor.setPosition(end)
             cursor.insertText(tail[len(self.tail):], row._plain_stream_format())
             plain_tail = not froze
         elif code_append:
             cursor = self._cursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
-            cursor.insertText(fence[1][len(self.code[1]):], row._plain_stream_format(code=True))
-            if fence[2] and not self.code[2]:
-                row._highlight_code_blocks([(self.tail_position, cursor.position()+1)])
+            suffix = fence[1][len(self.code[1]):]
+            if suffix:
+                # insertText inherits the old tail block's bottom margin for
+                # every new line. Move the card padding to the new last line.
+                padding = cursor.blockFormat().bottomMargin() if stream_code and '\n' in suffix else 0
+                if padding:
+                    layout = QTextBlockFormat()
+                    layout.setBottomMargin(0)
+                    cursor.mergeBlockFormat(layout)
+                cursor.insertText(suffix, row._plain_stream_format(code=True))
+                if padding:
+                    layout.setBottomMargin(padding)
+                    cursor.mergeBlockFormat(layout)
+            if stream_code and not self.code[2]:
+                self._highlight_tail(cursor, closed=fence[2], newline=tail.endswith('\n'),
+                                     previous_revision=None if suffix else previous_revision)
         else:
+            self.highlighted_until = None
             cursor = self._remove_tail()
             if tail:
                 self._separate(cursor)
                 self.tail_position = cursor.position()
                 if fence:
-                    # Native code metrics are identical while pending and done.
-                    cursor.setCharFormat(row._plain_stream_format(code=True))
-                    block = QTextBlockFormat()
-                    block.setProperty(QTextFormat.Property.BlockCodeLanguage, fence[0])
-                    block.setLineHeight(row.font_size+10, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
-                    block.setLeftMargin(14)
-                    block.setRightMargin(14)
-                    block.setTopMargin(30)
-                    block.setBottomMargin(12)
-                    cursor.setBlockFormat(block)
-                    cursor.insertText(fence[1], row._plain_stream_format(code=True))
-                    if fence[2]:
-                        row._highlight_code_blocks([(self.tail_position, cursor.position()+1)])
+                    self._insert_fence(cursor, fence, stream_code=stream_code, newline=tail.endswith('\n'))
                 elif live and not done:
                     layout = QTextBlockFormat()
                     layout.setLineHeight(chat_line_height(row.font_size), QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
@@ -426,6 +679,8 @@ class ReasoningMarkdown:
         # 在这里只为与 `ChatMessage._markdown_fragment` 保持同一签名：`MarkdownStream._rich`
         # 对两种宿主都传这个关键字，漏收就是整帧渲染抛 TypeError、正文再也画不出来。
         document = QTextDocument()
+        document.setUndoRedoEnabled(False)
+        document.setLayoutEnabled(False)
         document.setDefaultFont(self.font)
         document.setIndentWidth(list_indent_width(self.font_size))
         set_prepared_markdown(document, source)
@@ -514,6 +769,7 @@ class StreamRenderer(QObject):
         self.flushes = 0
         self.timer = FrameBatcher(self, self.flush)
         self.native_tools = {}
+        self._full_sealed_texts = {}
         self.decoders = {}
         self.presented = None
         self.animated = False
@@ -742,6 +998,7 @@ class StreamRenderer(QObject):
         self.marker = False
         self.presented = None
         self.native_tools.clear()
+        self._full_sealed_texts.clear()
         self.decoders.clear()
         self.requesting.stop()
         self.finish_timer.stop()
@@ -759,8 +1016,12 @@ class StreamRenderer(QObject):
             or '请求失败'
         ) if outcome == '请求失败' else ''
         if activity is not None:
+            task_outcome = 'blocked' if outcome == '未完成' else 'partial' if outcome == '部分完成' else ''
             activity.finish(error=error_message,
-                            stopped=outcome == '已停止', needs_input=paused or outcome == '等待你回答',
+                            stopped=outcome == '已停止',
+                            needs_input=paused or outcome == '等待你回答',
+                            blocked=task_outcome == 'blocked',
+                            task_outcome=task_outcome,
                             elapsed_seconds=elapsed)
             activity._deferred_stream = None
             activity._sync_turn_resolutions()
@@ -833,6 +1094,96 @@ class StreamRenderer(QObject):
         finally:
             self._hydrating = False
 
+    def record_full_sealed_text(self, full_text: str) -> None:
+        """Remember the untruncated text for the active pre-tool block during deferred history restore."""
+        block_id = self.adapter.channels.get('text')
+        if block_id and full_text:
+            self._full_sealed_texts[block_id] = full_text
+
+    def _seal_before_tool(self):
+        full_sealed = self._full_sealed_texts.get(self.active_text) if self.active_text else None
+        if full_sealed is not None:
+            self.row._pending_seal_text = full_sealed
+        self.row.seal_before_tool()
+
+    def _block_tool_name(self, block) -> str:
+        if block.kind == 'tool':
+            native = self.native_tools.get(block.id)
+            if native is not None and native.name:
+                return native.name
+            return self.adapter.tools.get(block.id) or block.name or block.title
+        if block.kind == 'tool_use':
+            return block.name or ''
+        return ''
+
+    def _block_tool_args(self, block) -> dict:
+        if block.kind == 'tool':
+            native = self.native_tools.get(block.id)
+            if native is not None and isinstance(native.arguments, dict):
+                return native.arguments
+        if block.kind == 'tool_use' and block.done and block.buf:
+            try:
+                parsed = json.loads(block.buf)
+                if isinstance(parsed, dict):
+                    return parsed
+            except (ValueError, TypeError):
+                pass
+        return {}
+
+    def _seals_preceding_text(self, block) -> bool:
+        """`ask_user` and hidden quiet tools must not seal user-facing prose into the activity timeline."""
+        if block.kind not in {'tool', 'tool_use'}:
+            return False
+        return not is_non_sealing_tool(self._block_tool_name(block), self._block_tool_args(block))
+
+    def _last_sealing_tool_index(self) -> int:
+        return max(
+            (i for i, block in enumerate(self.state.blocks) if self._seals_preceding_text(block)),
+            default=-1,
+        )
+
+    def discard_unsealed_text(self):
+        """Reset the active unsealed prose attempt without wiping earlier tool history in this row."""
+        if self._pending_events and not self.replaying_history:
+            self._drain_pending(track_deliveries=False)
+        last_tool = self._last_sealing_tool_index()
+        if last_tool < 0 and not any(b.kind in {'tool', 'tool_use', 'tool_result'} for b in self.state.blocks):
+            self.row.reset_body()
+            return
+        kept = []
+        dropped = set()
+        for i, block in enumerate(self.state.blocks):
+            if i > last_tool and block.kind in {'text', 'thinking'}:
+                dropped.add(block.id)
+                continue
+            kept.append(block)
+        if dropped:
+            self.state = replace(self.state, blocks=tuple(kept), error=None)
+            for block_id in dropped:
+                self.rendered.pop(block_id, None)
+        self.active_text = None
+        self.adapter.channels.pop('text', None)
+        self.adapter.channels.pop('thinking', None)
+        self.timer.stop()
+        self.row.reset_body(keep_stream=True)
+
+    def _reveal_fence(self, buf, previous_length, shown):
+        """Keep a buffered closing fence together so a partial marker
+        doesn't become literal code and force a full card rebuild.
+        """
+        stream = getattr(self.row, '_markdown_stream', None)
+        if not stream or not stream.code or stream.code[2]:
+            return shown
+        marker = stream.tail[:3]
+        if marker not in ('```', '~~~') or stream.tail[3:4] == marker[0]:
+            return shown
+        start = buf.rfind('\n', max(0, shown - 3), shown) + 1
+        end = start + 3
+        if (start >= previous_length and start > 0 and start < shown < end
+                and buf.startswith(marker, start) and (end == len(buf) or buf[end] == '\n')):
+            return end
+        return shown
+
     def flush(self, *, animate=False, max_blocks=None):
         if self.replaying_history:
             return
@@ -841,8 +1192,7 @@ class StreamRenderer(QObject):
         row = self.row
         hidden = set()
         if self.defer_history_details:
-            last_tool = max((i for i, block in enumerate(self.state.blocks)
-                             if block.kind in {'tool', 'tool_use'}), default=-1)
+            last_tool = self._last_sealing_tool_index()
             hidden = {block.id for i, block in enumerate(self.state.blocks)
                       if block.kind in {'thinking', 'tool', 'tool_use', 'tool_result'}
                       or (block.kind == 'text' and i < last_tool)}
@@ -913,6 +1263,9 @@ class StreamRenderer(QObject):
                 full_len = len(block.buf)
                 if animate and self.animation and self.animated and block.kind in {'text', 'thinking'} and self.state.phase not in {'error', 'cancelled'}:
                     shown = advance(len(previous.buf) if previous else 0, len(block.buf))
+                    if (block.kind == 'text' and previous and self.active_text == block.id
+                            and shown < full_len and block.buf[shown] in ('`', '~')):
+                        shown = self._reveal_fence(block.buf, len(previous.buf), shown)
                     block = replace(block, buf=block.buf[:shown], done=block.done and shown == len(block.buf))
                 if block.kind == 'text':
                     tag = self.adapter.notices.get(block.id, block.name)
@@ -943,12 +1296,12 @@ class StreamRenderer(QObject):
                         if thought is not None:
                             thought.set_completed()
                 elif block.kind == 'tool':
-                    if previous is None:
-                        row.seal_before_tool()
+                    if previous is None and self._seals_preceding_text(block):
+                        self._seal_before_tool()
                     self._canonical_tool(block, previous)
                 else:
-                    if previous is None and block.kind == 'tool_use':
-                        row.seal_before_tool()
+                    if previous is None and block.kind == 'tool_use' and self._seals_preceding_text(block):
+                        self._seal_before_tool()
                     self._tool(block, previous)
                 self.rendered[block.id] = block
                 if animate and block.kind in {'text', 'thinking'} and len(block.buf) >= full_len:

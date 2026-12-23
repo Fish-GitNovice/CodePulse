@@ -126,9 +126,10 @@ class BrowserToolDetail(QFrame):
             text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             theme.style_widget(text, 'QPlainTextEdit { background:transparent; border:0; color:@ink_soft; '
                                f'font-family:{typography.font_css()}; font-size:{DETAIL_SIZE}px; }}'
-                               'QScrollBar:vertical { background:transparent; width:9px; margin:2px 0; }'
-                               'QScrollBar::handle:vertical { background:@shell_scrollbar; border-radius:4px; min-height:36px; }'
-                               'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }'
+                               'QScrollBar:vertical { background:transparent; width:10px; margin:2px 0; padding:0; border:none; }'
+                               'QScrollBar::handle:vertical { background:@shell_scrollbar; border-radius:3px; min-height:36px; margin:0 2px; border:none; }'
+                               'QScrollBar::handle:vertical:hover { background:@faint; }'
+                               'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; border:none; }'
                                'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }')
             text.setPlainText(snapshot)
             text.document().documentLayout().documentSizeChanged.connect(text.sync_height)

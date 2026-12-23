@@ -11,6 +11,7 @@ from __future__ import annotations
 from codepulse.desktop import desktop_events as events
 
 import asyncio
+import json
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -223,18 +224,12 @@ class DesktopCommandUI:
         return list(getattr(self.window, "pending_hook_rules", []) or [])
 
     def allow_hook(self, name: str) -> "str | None":
-        """确认一条待信任的项目 hook；成功返回回显文案，名称无效返回 None。
-
-        确认动作（写信任库、重载引擎、重绑 controller）必须落在 GUI 线程，
-        这里只投递意图；回显文案由 /hooks 命令统一输出。
-        """
-        from codepulse.command.builtin_hook import _describe
-
+        """将此次确认的规则身份一起排队，由 GUI 线程在重载后报告结果。"""
         rule = next((item for item in self.pending_hook_rules() if item.name == name), None)
         if rule is None:
             return None
-        self.extension("hooks_allow", name)
-        return _describe(rule)
+        self.extension("hooks_allow", json.dumps([name, rule.source, rule.pending_digest]))
+        return ""
 
     # ── Skill 信任门 ──────────────────────────────────────────
     def pending_skills(self) -> list:

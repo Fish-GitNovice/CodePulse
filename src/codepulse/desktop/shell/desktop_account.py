@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
+from datetime import date
+from math import ceil
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -16,22 +20,31 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from codepulse.account import AuthAccount
 from codepulse.desktop.shell.desktop_activity_rail import CARD_LEFT, CARD_RIGHT, RAIL_WIDTH
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, WhitePopup
+from codepulse.desktop.theme.desktop_popup import (
+    PopupToggle,
+    WhitePopup,
+    paint_popup_shadow,
+    popup_open,
+    register_hover_popup,
+)
+from codepulse.desktop.theme.desktop_typography import (
+    control_font,
+    draw_text_centred,
+    set_ui_height,
+    set_ui_size,
+    ui_px,
+)
 from codepulse.desktop.theme.desktop_ui import (
     KeyboardFocusMixin,
     elide,
     navigation_font,
 )
-from codepulse.desktop.theme.desktop_typography import (
-    control_font,
-    set_ui_height,
-    set_ui_size,
-    ui_px,
-)
+from codepulse.desktop.theme.svg_icon import svg_pixmap
 
 FOOTER_ACCOUNT_HEIGHT = 36
 FOOTER_AVATAR_MAX = 30.0
@@ -266,10 +279,11 @@ class AccountChip(KeyboardFocusMixin, QPushButton):
             font = navigation_font(13, 500)
             painter.setFont(font)
             painter.setPen(theme.token_color(ink_token))
-            painter.drawText(
+            draw_text_centred(
+                painter,
                 QRectF(text_left, area.top(), avail, area.height()),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 elide(label, font, avail),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             )
 
 
@@ -388,42 +402,672 @@ class GearSettingsButton(KeyboardFocusMixin, QPushButton):
             )
 
 
-class _PopupMenuRow(QPushButton):
-    """Compact single-line action row used by the account popups."""
+POPUP_CARD_INSET = CARD_LEFT
+POPUP_DEFAULT_CARD_WIDTH = 242
+POPUP_MAX_CARD_WIDTH = 384
+POPUP_MIN_CARD_WIDTH = 196
+POPUP_INNER_PAD = 6
+POPUP_ROW_HEIGHT = 28
+POPUP_ACCOUNT_ROW_HEIGHT = 26
+POPUP_STAT_HEIGHT = 39
+
+_POPUP_ICONS: dict[str, str] = {
+    "user": (
+        '<circle cx="12" cy="8.5" r="3.6"/>'
+        '<path d="M5.2 19.2a6.8 6.8 0 0 1 13.6 0"/>'
+    ),
+    "switch": (
+        '<path d="M7 7h11m0 0-3-3m3 3-3 3"/>'
+        '<path d="M17 17H6m0 0 3-3m-3 3 3 3"/>'
+    ),
+    "theme_light": (
+        '<circle cx="12" cy="12" r="4"/>'
+        '<path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4'
+        'M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'
+    ),
+    "theme_dark": (
+        '<path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10Z"/>'
+    ),
+    "keyboard": (
+        '<rect x="3" y="6" width="18" height="12" rx="2.5"/>'
+        '<path d="M7 10h.01M10.5 10h.01M14 10h.01M17 10h.01M8 14h8"/>'
+    ),
+    "login": (
+        '<path d="M14 4.5h3.5a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H14"/>'
+        '<path d="M10 8.5 13.5 12 10 15.5M4.5 12h9"/>'
+    ),
+    "logout": (
+        '<path d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H10"/>'
+        '<path d="M15.5 8.5 19 12l-3.5 3.5M10 12h9"/>'
+    ),
+    "cancel": (
+        '<circle cx="12" cy="12" r="8"/>'
+        '<path d="m9.2 9.2 5.6 5.6m0-5.6-5.6 5.6"/>'
+    ),
+}
+
+
+def _resolve_sidebar(anchor: QWidget | None, window) -> QWidget | None:
+    sidebar = getattr(window, "navigation_sidebar", None)
+    if isinstance(sidebar, QWidget) and isValid(sidebar):
+        return sidebar
+    current = anchor.parentWidget() if isinstance(anchor, QWidget) and isValid(anchor) else None
+    while current is not None and isValid(current):
+        if current.objectName() == "aetherSidebar" or hasattr(current, "is_collapsed"):
+            return current
+        current = current.parentWidget()
+    return None
+
+
+def _is_sidebar_collapsed(sidebar: QWidget | None) -> bool:
+    if sidebar is None or not isValid(sidebar):
+        return True
+    checker = getattr(sidebar, "is_collapsed", None)
+    if callable(checker):
+        return bool(checker())
+    return bool(sidebar.isHidden() or sidebar.width() <= RAIL_WIDTH + 20)
+
+
+def _compute_card_width(anchor: QWidget | None, window) -> int:
+    """Keep AccountPopup aligned to the left rail and inside the expanded sidebar."""
+    sidebar = _resolve_sidebar(anchor, window)
+    if sidebar is not None and not _is_sidebar_collapsed(sidebar) and sidebar.width() > 140:
+        avail = sidebar.width() - POPUP_CARD_INSET * 2
+        return max(POPUP_MIN_CARD_WIDTH, min(POPUP_MAX_CARD_WIDTH, avail))
+    return POPUP_DEFAULT_CARD_WIDTH
+
+
+def _active_model_info(window) -> tuple[str, str]:
+    """Return concise ``(label, tooltip)`` for the currently selected model."""
+    providers = list(getattr(window, "providers", None) or ())
+    if not providers:
+        return "未配置", "尚未配置模型 · 点击打开模型设置"
+    idx = getattr(window, "provider_index", None)
+    if not isinstance(idx, int) or not (0 <= idx < len(providers)):
+        prefs = getattr(window, "preferences", None)
+        if prefs is not None:
+            try:
+                from codepulse.desktop.chat.desktop_model_selection import model_index
+
+                idx = model_index(providers, prefs)
+            except Exception:
+                idx = 0
+        else:
+            idx = 0
+    idx = min(max(int(idx), 0), len(providers) - 1)
+    provider = providers[idx]
+    label = ""
+    full_label = ""
+    try:
+        from codepulse.provider_catalog import model_display_name
+
+        full_label = str(model_display_name(provider) or "").strip()
+        label = str(model_display_name(provider, compact=True) or "").strip()
+    except Exception:
+        label = ""
+        full_label = ""
+    if not full_label:
+        full_label = str(
+            getattr(provider, "display_name", "")
+            or getattr(provider, "model", "")
+            or getattr(provider, "name", "")
+            or "已配置"
+        ).strip()
+    if not label:
+        label = full_label
+    provider_name = str(getattr(provider, "name", "") or "").strip()
+    if provider_name and provider_name != full_label:
+        tip = f"当前模型：{full_label}（{provider_name}）· 点击管理模型"
+    else:
+        tip = f"当前模型：{full_label} · 点击管理模型"
+    return label, tip
+
+
+def _today_usage_info(window) -> tuple[str, str]:
+    """Return concise ``(value, tooltip)`` for today's cached usage (zero network I/O)."""
+    try:
+        from codepulse.desktop.shell.desktop_activity_rail import _cached_usage_dataset
+        from codepulse.usage_stats import format_cost_usd, format_tokens_compact
+
+        rail = getattr(window, "left_rail", None)
+        dataset = _cached_usage_dataset(window, rail)
+        today_tokens = int(getattr(dataset, "today_tokens", 0) or 0) if dataset is not None else 0
+        if today_tokens > 0:
+            tok_txt = format_tokens_compact(today_tokens)
+            today_str = date.today().isoformat()
+            today_cost = sum(
+                float(getattr(ev, "cost_usd", 0.0) or 0.0)
+                for ev in getattr(dataset, "events", ())
+                if getattr(ev, "day", "") == today_str
+            )
+            if today_cost > 0.0:
+                return tok_txt, f"今日用量：{tok_txt} tokens（{format_cost_usd(today_cost)}）· 点击查看统计"
+            return tok_txt, f"今日用量：{tok_txt} tokens · 点击查看统计"
+    except Exception:
+        pass
+    return "0", "今日暂无用量 · 点击查看用量统计"
+
+
+def _shortcuts_hint(window) -> str:
+    try:
+        from codepulse.desktop.shell.desktop_shortcuts import shortcut_map
+
+        return shortcut_map(getattr(window, "_settings", None)).get("openShortcuts", "Ctrl+/")
+    except Exception:
+        return "Ctrl+/"
+
+
+def _open_shortcuts(window) -> None:
+    bar = getattr(window, "window_bar", None)
+    shortcuts_fn = getattr(bar, "shortcuts", None) if bar is not None else None
+    if callable(shortcuts_fn):
+        shortcuts_fn()
+        return
+    open_settings = getattr(window, "open_settings", None)
+    if callable(open_settings):
+        open_settings("shortcuts")
+
+
+def _open_usage(window) -> None:
+    open_usage = getattr(window, "_open_usage", None)
+    if callable(open_usage):
+        open_usage()
+        return
+    open_settings = getattr(window, "open_settings", None)
+    if callable(open_settings):
+        open_settings("account")
+
+
+def _switch_theme(window, target: str) -> None:
+    if target not in (theme.LIGHT, theme.DARK) or theme.current() == target:
+        return
+    prefs = getattr(window, "preferences", None)
+    apply_settings = getattr(window, "_apply_settings", None)
+    dismiss_topbar = getattr(window, "_dismiss_topbar_menu", None)
+    if prefs is not None and callable(apply_settings) and callable(dismiss_topbar):
+        try:
+            from codepulse.desktop.theme.desktop_theme_transition import toggle_theme
+
+            if (target == theme.LIGHT) == theme.is_dark():
+                toggle_theme(window)
+                return
+            apply_settings(replace(prefs, theme=target), changed_fields={"theme"}, announce=False)
+            return
+        except Exception:
+            pass
+    apply_theme = getattr(window, "apply_theme", None)
+    if callable(apply_theme):
+        apply_theme(target)
+        return
+    theme.set_theme(target, app=QApplication.instance())
+
+
+def _paint_icon(painter: QPainter, name: str, color: str, rect: QRectF, dpr: float, size: int = 14) -> None:
+    body = _POPUP_ICONS.get(name)
+    if not body:
+        return
+    ratio = max(1.0, float(dpr) or 1.0)
+    pm = svg_pixmap(body, color, dpr=ratio, width=size, height=size)
+    w = pm.width() / ratio
+    h = pm.height() / ratio
+    x = round((rect.left() + (rect.width() - w) / 2.0) * ratio) / ratio
+    y = round((rect.top() + (rect.height() - h) / 2.0) * ratio) / ratio
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+    painter.drawPixmap(QPointF(x, y), pm)
+    painter.restore()
+
+
+class _QuickStatTile(KeyboardFocusMixin, QPushButton):
+    """Compact clickable 2-line metric tile (今日用量 / 当前模型)."""
+
+    _PAD_X = 8.0
+    _VALUE_FONT_SIZE = 12
+    _VALUE_FONT_WEIGHT = 500
+    _CAPTION_FONT_SIZE = 10
+    _SHRINK_STEPS = (11.5, 11.0, 10.5, 10.0)
+
+    def __init__(
+        self,
+        caption: str,
+        value: str,
+        *,
+        tooltip: str = "",
+        object_name: str = "accountStatTile",
+        align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft,
+        shrink_to_fit: bool = False,
+        parent: QWidget | None = None,
+    ):
+        super().__init__(caption, parent)
+        self._caption = caption
+        self._value = value
+        self._align = align
+        self._shrink_to_fit = bool(shrink_to_fit)
+        self._hovered = False
+        self.setObjectName(object_name)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        set_ui_height(self, POPUP_STAT_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setAccessibleName(f"{caption}：{value}")
+        if tooltip:
+            self.setToolTip(tooltip)
+
+    def preferred_width(self, *, max_width: int | None = None) -> int:
+        cap_w = QFontMetricsF(navigation_font(self._CAPTION_FONT_SIZE, 400)).horizontalAdvance(self._caption)
+        val_w = QFontMetricsF(navigation_font(self._VALUE_FONT_SIZE, self._VALUE_FONT_WEIGHT)).horizontalAdvance(self._value)
+        width = ceil(max(cap_w, val_w)) + ceil(self._PAD_X * 2)
+        if max_width is not None:
+            width = min(width, max(1, int(max_width)))
+        return max(1, width)
+
+    def _fitted_value_font(self, avail: int, cap_font: QFont) -> QFont:
+        font = navigation_font(self._VALUE_FONT_SIZE, self._VALUE_FONT_WEIGHT)
+        if not self._shrink_to_fit or ceil(QFontMetricsF(font).horizontalAdvance(self._value)) <= avail:
+            return font
+        min_px = max(10, cap_font.pixelSize())
+        for size in self._SHRINK_STEPS:
+            candidate = navigation_font(size, self._VALUE_FONT_WEIGHT)
+            if candidate.pixelSize() < min_px:
+                break
+            font = candidate
+            if ceil(QFontMetricsF(candidate).horizontalAdvance(self._value)) <= avail:
+                break
+        return font
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def event(self, event) -> bool:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
+            self._hovered = True
+            self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.update()
+        return super().event(event)
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            hovered = self._hovered or self.underMouse() or self.paints_keyboard_focus()
+            area = QRectF(self.rect())
+            if theme.is_dark():
+                fill_token = (
+                    "sidebar_action_pressed" if self.isDown()
+                    else ("artifact_pill_hover" if hovered else "sidebar_hover")
+                )
+            else:
+                fill_token = (
+                    "artifact_pill_bg" if self.isDown()
+                    else ("hover" if hovered else "sheet_alt")
+                )
+            theme.paint_surface(painter, area, 8, fill=theme.token_color(fill_token), border=None)
+
+            pad_x = self._PAD_X
+            avail = max(1, int(area.width() - pad_x * 2))
+            pad_y = 3.5
+            inner_h = max(1.0, area.height() - pad_y * 2)
+            top_h = inner_h * 0.44
+            bot_h = inner_h - top_h
+            flags = self._align | Qt.AlignmentFlag.AlignVCenter
+
+            cap_font = navigation_font(self._CAPTION_FONT_SIZE, 400)
+            painter.setFont(cap_font)
+            painter.setPen(theme.token_color("muted" if theme.is_dark() else "session_meta"))
+            draw_text_centred(
+                painter,
+                QRectF(pad_x, area.top() + pad_y, avail, top_h),
+                elide(self._caption, cap_font, avail),
+                flags,
+            )
+
+            val_font = self._fitted_value_font(avail, cap_font)
+            painter.setFont(val_font)
+            painter.setPen(theme.token_color("ink"))
+            draw_text_centred(
+                painter,
+                QRectF(pad_x, area.top() + pad_y + top_h, avail, bot_h),
+                elide(self._value, val_font, avail),
+                flags,
+            )
+
+
+class _SavedAccountRow(KeyboardFocusMixin, QPushButton):
+    """Compact one-click switcher row for a remembered local account."""
+
+    def __init__(self, account: AuthAccount, parent: QWidget | None = None):
+        super().__init__(account.display_name, parent)
+        self._account = account
+        self._pixmap = _decode_avatar_pixmap(account.avatar_url)
+        self._hovered = False
+        self.setObjectName("accountQuickSwitchRow")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        set_ui_height(self, POPUP_ACCOUNT_ROW_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setAccessibleName(f"切换到 {account.display_name}")
+        sub = account.email or f"@{account.username}"
+        self.setToolTip(f"切换到 {account.display_name}（{sub}）")
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def event(self, event) -> bool:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
+            self._hovered = True
+            self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.update()
+        return super().event(event)
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            hovered = self._hovered or self.underMouse() or self.paints_keyboard_focus()
+            area = QRectF(self.rect())
+            if hovered or self.isDown():
+                fill = theme.token_color("selected" if self.isDown() else "sidebar_hover")
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(fill)
+                painter.drawRoundedRect(area, 7, 7)
+
+            av_size = 18.0
+            av_rect = QRectF(8.0, area.center().y() - av_size / 2.0, av_size, av_size)
+            paint_avatar(painter, av_rect, self._account, pixmap=self._pixmap)
+
+            hint_text = "切换"
+            hint_font = navigation_font(10, 400)
+            hint_w = round(QFontMetricsF(hint_font).horizontalAdvance(hint_text)) + 6
+            text_left = av_rect.right() + 7.0
+            avail = max(1, int(area.width() - text_left - hint_w - 8.0))
+
+            name_font = navigation_font(12, 500)
+            painter.setFont(name_font)
+            painter.setPen(theme.token_color("ink"))
+            draw_text_centred(
+                painter,
+                QRectF(text_left, area.top(), avail, area.height()),
+                elide(self._account.display_name, name_font, avail),
+            )
+
+            painter.setFont(hint_font)
+            painter.setPen(theme.token_color("ink_soft" if hovered else "faint"))
+            draw_text_centred(
+                painter,
+                QRectF(area.right() - hint_w - 8.0, area.top(), hint_w, area.height()),
+                hint_text,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            )
+
+
+class _PopupMenuRow(KeyboardFocusMixin, QPushButton):
+    """Compact icon + label + optional trailing-hint action row."""
 
     def __init__(
         self,
         text: str,
         *,
+        icon_name: str = "",
+        trailing: str = "",
         danger: bool = False,
+        accent: bool = False,
         muted: bool = False,
         parent: QWidget | None = None,
     ):
         super().__init__(text, parent)
+        self._icon_name = icon_name
+        self._trailing = trailing
         self._danger = danger
+        self._accent = accent
+        self._muted = muted
+        self._hovered = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
-        set_ui_height(self, 34)
-        # 样式表里写设计态字号：全局 TypographyController 会按当前字号档统一缩放一次，
-        # 这里若先 ui_px() 再交给样式表会被二次放大。
-        self.setFont(control_font(12))
-        if danger:
-            ink = "#ef4444"
-        elif muted:
-            ink = theme.token("muted")
-        else:
-            ink = theme.token("ink")
-        hover_bg = "rgba(239,68,68,0.12)" if danger else theme.token("sidebar_hover")
-        self.setStyleSheet(
-            f"QPushButton {{ text-align:left; padding:0 10px; border:0; border-radius:7px;"
-            f" font-size:12px; font-weight:500;"
-            f" background:transparent; color:{ink}; }}"
-            f"QPushButton:hover {{ background:{hover_bg}; }}"
-        )
+        set_ui_height(self, POPUP_ROW_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setAccessibleName(f"{text} ({trailing})" if trailing else text)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def event(self, event) -> bool:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
+            self._hovered = True
+            self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
+            self._hovered = False
+            self.update()
+        return super().event(event)
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            hovered = self._hovered or self.underMouse() or self.paints_keyboard_focus()
+            area = QRectF(self.rect())
+
+            if hovered or self.isDown():
+                painter.setPen(Qt.PenStyle.NoPen)
+                if self._danger:
+                    if self.isDown():
+                        fill = QColor(theme.token_color("danger_ink"))
+                        fill.setAlpha(44 if theme.is_dark() else 36)
+                    else:
+                        fill = theme.token_color("danger_soft")
+                elif self._accent:
+                    accent_col = theme.token_color("accent")
+                    fill = QColor(accent_col)
+                    fill.setAlpha(40 if self.isDown() else 24)
+                else:
+                    fill = theme.token_color("selected" if self.isDown() else "sidebar_hover")
+                painter.setBrush(fill)
+                painter.drawRoundedRect(area, 7, 7)
+
+            if self._danger:
+                if hovered or self.isDown():
+                    ink_hex = theme.token("danger_ink")
+                    icon_hex = ink_hex
+                else:
+                    ink_hex = theme.token("ink_soft")
+                    icon_hex = theme.token("muted")
+            elif self._accent:
+                ink_hex = theme.token("accent")
+                icon_hex = ink_hex
+            elif self._muted:
+                ink_hex = theme.token("muted")
+                icon_hex = ink_hex
+            else:
+                ink_hex = theme.token("ink")
+                icon_hex = theme.token("ink" if hovered else "muted")
+
+            left = 8.0
+            if self._icon_name:
+                icon_box = QRectF(left, area.top(), 16.0, area.height())
+                _paint_icon(painter, self._icon_name, icon_hex, icon_box, self.devicePixelRatioF(), size=14)
+                left += 22.0
+
+            right_reserve = 8.0
+            if self._trailing:
+                hint_font = navigation_font(10, 400)
+                hint_w = round(QFontMetricsF(hint_font).horizontalAdvance(self._trailing)) + 8
+                painter.setFont(hint_font)
+                painter.setPen(theme.token_color("faint"))
+                draw_text_centred(
+                    painter,
+                    QRectF(area.right() - hint_w - 8.0, area.top(), hint_w, area.height()),
+                    self._trailing,
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                )
+                right_reserve += hint_w + 4.0
+
+            avail = max(1, int(area.width() - left - right_reserve))
+            label_font = navigation_font(12, 500)
+            painter.setFont(label_font)
+            painter.setPen(QColor(ink_hex))
+            draw_text_centred(
+                painter,
+                QRectF(left, area.top(), avail, area.height()),
+                elide(self.text(), label_font, avail),
+            )
+
+
+class _ThemeSegmentTrack(QWidget):
+    """Crisp custom-painted rounded track hosting Light / Dark segments."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setObjectName("accountThemeTrack")
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            track_fill = theme.token_color("canvas" if theme.is_dark() else "sheet_alt")
+            theme.paint_surface(
+                painter,
+                QRectF(self.rect()),
+                7,
+                fill=track_fill,
+                border=None,
+            )
+
+
+class _ThemeSegmentButton(KeyboardFocusMixin, QPushButton):
+    """Single compact Light/Dark pill segment inside _ThemeSwitchRow."""
+
+    def __init__(self, label: str, *, active: bool, parent: QWidget | None = None):
+        super().__init__(label, parent)
+        self._active = bool(active)
+        self._hovered = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFlat(True)
+        self.setCheckable(True)
+        self.setChecked(self._active)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumSize(0, 0)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setAccessibleName(f"切换到{label}主题")
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        super().enterEvent(event)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        super().leaveEvent(event)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(self.rect())
+            if self._active:
+                if theme.is_dark():
+                    fill = theme.token_color("artifact_pill_hover")
+                    border = theme.token_color("border_strong")
+                else:
+                    fill = theme.token_color("sheet")
+                    border = QColor(0, 0, 0, 12)
+                theme.paint_surface(painter, rect, 5, fill=fill, border=border)
+            elif self._hovered or self.underMouse() or self.paints_keyboard_focus():
+                painter.setPen(Qt.PenStyle.NoPen)
+                hover_fill = theme.token_color("hover") if theme.is_dark() else QColor(0, 0, 0, 8)
+                painter.setBrush(hover_fill)
+                painter.drawRoundedRect(rect, 5, 5)
+            font = navigation_font(10, 500 if self._active else 400)
+            painter.setFont(font)
+            if self._active or self._hovered:
+                text_color = theme.token_color("ink")
+            else:
+                text_color = theme.token_color("muted" if theme.is_dark() else "session_meta")
+            painter.setPen(text_color)
+            draw_text_centred(painter, rect, self.text(), Qt.AlignmentFlag.AlignCenter)
+
+
+class _ThemeSwitchRow(QWidget):
+    """Compact inline appearance row with Light / Dark segmented pill."""
+
+    def __init__(self, on_pick: Callable[[str], None], parent: QWidget | None = None):
+        super().__init__(parent)
+        self._is_dark = theme.is_dark()
+        set_ui_height(self, POPUP_ROW_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setSpacing(6)
+        layout.addStretch(1)
+
+        self._track = _ThemeSegmentTrack(self)
+        self._track.setFixedSize(ui_px(80), ui_px(24))
+        track_layout = QHBoxLayout(self._track)
+        track_layout.setContentsMargins(2, 2, 2, 2)
+        track_layout.setSpacing(0)
+
+        light_btn = _ThemeSegmentButton("浅色", active=not self._is_dark, parent=self._track)
+        dark_btn = _ThemeSegmentButton("深色", active=self._is_dark, parent=self._track)
+        light_btn.setObjectName("accountThemeLight")
+        dark_btn.setObjectName("accountThemeDark")
+        light_btn.clicked.connect(lambda _checked=False: on_pick(theme.LIGHT))
+        dark_btn.clicked.connect(lambda _checked=False: on_pick(theme.DARK))
+        track_layout.addWidget(light_btn, 1)
+        track_layout.addWidget(dark_btn, 1)
+        layout.addWidget(self._track, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            area = QRectF(self.rect())
+            icon_box = QRectF(8.0, area.top(), 16.0, area.height())
+            icon_name = "theme_dark" if self._is_dark else "theme_light"
+            _paint_icon(painter, icon_name, theme.token("muted"), icon_box, self.devicePixelRatioF(), size=14)
+            text_left = 30.0
+            track_left = float(self._track.x()) if self._track.x() > 0 else area.right() - self._track.width() - 6.0
+            avail = max(1, int(track_left - text_left - 6.0))
+            label_font = navigation_font(12, 500)
+            painter.setFont(label_font)
+            painter.setPen(theme.token_color("ink"))
+            draw_text_centred(
+                painter,
+                QRectF(text_left, area.top(), avail, area.height()),
+                elide("外观主题", label_font, avail),
+            )
 
 
 class AccountPopup(WhitePopup):
-    """Compact popup anchored above AccountChip (User management / Login or Sign out)."""
+    """Compact sidebar-contained popup anchored above AccountChip."""
 
     corner_radius = 12
 
@@ -437,106 +1081,287 @@ class AccountPopup(WhitePopup):
         super().__init__(anchor)
         self._window = window
         self._anchor = anchor
+        self._shown_anchor: QWidget | None = None
         self._on_close = on_close
         self.setObjectName("accountPopup")
 
         controller = window.account_controller()
         snap = controller.snapshot()
         account = controller.current_account()
+        self._card_width = _compute_card_width(anchor, window)
 
         root = QVBoxLayout(self)
-        inner_pad = 10
-        pad = POPUP_MARGIN + inner_pad
+        inner_pad = POPUP_INNER_PAD
+        pad = POPUP_CARD_INSET + inner_pad
         root.setContentsMargins(pad, pad, pad, pad)
-        root.setSpacing(4)
+        root.setSpacing(1)
 
-        # Header with avatar + display name + subtitle
+        def _add_divider() -> None:
+            wrap = QHBoxLayout()
+            wrap.setContentsMargins(8, 3, 8, 3)
+            sep = QFrame(self)
+            sep.setFrameShape(QFrame.Shape.HLine)
+            sep.setFixedHeight(1)
+            sep.setStyleSheet(f"background:{theme.token('divider')}; border:0;")
+            wrap.addWidget(sep)
+            root.addLayout(wrap)
+
+        # 1. Compact identity header (avatar + name, optional email)
         header = QHBoxLayout()
-        header_pad_x = 6
-        header.setContentsMargins(header_pad_x, 4, header_pad_x, 8)
-        header_gap = 10
+        header_pad_x = 8
+        header.setContentsMargins(header_pad_x, 3, header_pad_x, 5)
+        header_gap = 9
         header.setSpacing(header_gap)
-        avatar_size = 34
-        header.addWidget(AvatarBadge(account, size=avatar_size, parent=self))
+        avatar_size = 30
+        header.addWidget(AvatarBadge(account, size=avatar_size, parent=self), 0, Qt.AlignmentFlag.AlignVCenter)
 
-        meta = QVBoxLayout()
-        meta.setSpacing(1)
-        meta.addStretch(1)
-        card_w = max(224, ui_px(232))
-        text_w = max(60, card_w - inner_pad * 2 - header_pad_x * 2 - ui_px(avatar_size) - header_gap)
-        # 样式表字号保持设计态（13/11px），缩放由全局排版控制器统一完成一次。
-        name_label = QLabel()
-        name_label.setFont(navigation_font(13, 600))
+        content_w = max(80, self._card_width - inner_pad * 2 - header_pad_x * 2 - ui_px(avatar_size) - header_gap)
+        display_name = account.display_name if account else "未登录"
+        email_text = account.email.strip() if account is not None else ""
+
+        name_label = QLabel(self)
+        name_label.setFont(navigation_font(14, 600))
         name_label.setStyleSheet(
-            f"color:{theme.token('ink')}; font-size:13px; font-weight:500; background:transparent;"
+            f"color:{theme.token('ink')}; font-size:14px; font-weight:600; background:transparent;"
         )
-        # 账号没有邮箱时不显示 @username 副标题行，避免重复昵称
-        sub_text = (account.email or "") if account else "本地游客模式"
-        name_label.setText(elide(account.display_name if account else "未登录", name_label.font(), text_w))
-        meta.addWidget(name_label)
-        if sub_text:
-            sub_label = QLabel()
+        name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        name_label.setText(elide(display_name, name_label.font(), content_w))
+        name_label.setToolTip(display_name)
+
+        if email_text and email_text.casefold() != display_name.casefold():
+            meta = QVBoxLayout()
+            meta.setContentsMargins(0, 0, 0, 0)
+            meta.setSpacing(1)
+            meta.addWidget(name_label)
+
+            sub_label = QLabel(self)
             sub_label.setFont(control_font(11))
             sub_label.setStyleSheet(
                 f"color:{theme.token('muted')}; font-size:11px; font-weight:400; background:transparent;"
             )
-            sub_label.setText(elide(sub_text, sub_label.font(), text_w))
+            sub_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            sub_label.setText(elide(email_text, sub_label.font(), content_w))
+            sub_label.setToolTip(email_text)
             meta.addWidget(sub_label)
-        meta.addStretch(1)
-        header.addLayout(meta, 1)
+            header.addLayout(meta, 1)
+        else:
+            header.addWidget(name_label, 1, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(header)
 
         # Show concise in-flight login status only; errors are surfaced via status
         # notifications and the Account settings page rather than cluttering this menu.
         if snap["loggingIn"]:
-            status_lbl = QLabel(snap["statusText"] or "正在等待浏览器授权…")
+            status_lbl = QLabel(snap["statusText"] or "正在等待浏览器授权…", self)
             status_lbl.setFont(control_font(11))
             status_lbl.setWordWrap(True)
             status_lbl.setStyleSheet(
                 f"color:{theme.token('accent')}; font-size:11px; font-weight:400;"
-                f" padding:1px 6px; background:transparent;"
+                f" padding:1px 8px 3px 8px; background:transparent;"
             )
             root.addWidget(status_lbl)
 
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setFixedHeight(1)
-        sep.setStyleSheet(f"background:{theme.token('hairline')}; border:0;")
-        root.addWidget(sep)
-        root.addSpacing(2)
+        # 2. Compact 2-cell live status tiles (Today's usage | Active model)
+        stats_row = QHBoxLayout()
+        stats_row.setContentsMargins(0, 2, 0, 4)
+        stats_row.setSpacing(6)
+        usage_val, usage_tip = _today_usage_info(window)
+        model_val, model_tip = _active_model_info(window)
 
-        def _add(label: str, cb: Callable[[], None], *, danger: bool = False) -> QPushButton:
-            btn = _PopupMenuRow(label, danger=danger, parent=self)
-            def _fire(_checked=False):
+        usage_tile = _QuickStatTile(
+            "今日用量",
+            usage_val,
+            tooltip=usage_tip,
+            object_name="accountStatUsage",
+            parent=self,
+        )
+        model_tile = _QuickStatTile(
+            "当前模型",
+            model_val,
+            tooltip=model_tip,
+            object_name="accountStatModel",
+            shrink_to_fit=True,
+            parent=self,
+        )
+
+        def _fire_action(cb: Callable[[], None]):
+            def _run(_checked=False):
                 self.close()
                 cb()
-            btn.clicked.connect(_fire)
+            return _run
+
+        usage_tile.clicked.connect(_fire_action(lambda: _open_usage(self._window)))
+        model_tile.clicked.connect(_fire_action(lambda: self._window.open_settings("models")))
+        usage_tile.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._stats_row = stats_row
+        self._usage_tile = usage_tile
+        self._model_tile = model_tile
+        stats_row.addWidget(usage_tile, 0)
+        stats_row.addWidget(model_tile, 1)
+        self._update_stat_tile_widths()
+        root.addLayout(stats_row)
+
+        # 3. Remembered accounts one-click quick-switch (only when other accounts exist)
+        other_accounts = [
+            item for item in controller.saved_accounts()
+            if account is None or item.uid != account.uid
+        ][:3]
+        if other_accounts and not snap["loggingIn"]:
+            _add_divider()
+            cap = QLabel("快速切换", self)
+            cap.setFont(control_font(10))
+            cap.setStyleSheet(
+                f"color:{theme.token('faint')}; font-size:10px; font-weight:500;"
+                f" padding:1px 8px; background:transparent;"
+            )
+            root.addWidget(cap)
+            for saved in other_accounts:
+                row = _SavedAccountRow(saved, parent=self)
+                row.clicked.connect(_fire_action(lambda uid=saved.uid: controller.switch_account(uid)))
+                root.addWidget(row)
+
+        def _add(
+            label: str,
+            cb: Callable[[], None],
+            *,
+            icon_name: str = "",
+            trailing: str = "",
+            danger: bool = False,
+            accent: bool = False,
+        ) -> QPushButton:
+            btn = _PopupMenuRow(
+                label,
+                icon_name=icon_name,
+                trailing=trailing,
+                danger=danger,
+                accent=accent,
+                parent=self,
+            )
+            btn.clicked.connect(_fire_action(cb))
             root.addWidget(btn)
             return btn
 
-        _add("用户管理", lambda: self._window.open_settings("account"))
+        # 4. Account management actions
+        _add_divider()
+        _add("用户管理", lambda: self._window.open_settings("account"), icon_name="user")
+        if account is not None and not snap["loggingIn"]:
+            _add("切换账号", lambda: controller.start_login(switch=True), icon_name="switch")
 
+        # 5. Quick workspace utilities (Theme segmented switch + Keyboard shortcuts)
+        _add_divider()
+
+        def _on_pick_theme(target: str) -> None:
+            if target == theme.current():
+                return
+            win_ref = self._window
+            self.close()
+            QTimer.singleShot(0, lambda t=target, w=win_ref: _switch_theme(w, t))
+
+        root.addWidget(_ThemeSwitchRow(_on_pick_theme, parent=self))
+        _add("快捷键", lambda: _open_shortcuts(self._window), icon_name="keyboard", trailing=_shortcuts_hint(window))
+
+        # 6. Primary auth action
+        _add_divider()
         if snap["loggingIn"]:
-            _add("取消登录", controller.cancel_login)
+            _add("取消登录", controller.cancel_login, icon_name="cancel")
         elif account is None:
-            _add("登录 / 注册", lambda: controller.start_login(switch=False))
+            _add("登录 / 注册", lambda: controller.start_login(switch=False), icon_name="login", accent=True)
         else:
-            _add("退出登录", controller.sign_out, danger=True)
+            _add("退出登录", controller.sign_out, icon_name="logout", danger=True)
 
-        self.setFixedWidth(POPUP_MARGIN * 2 + card_w)
+        self.setFixedWidth(POPUP_CARD_INSET * 2 + self._card_width)
         self.adjustSize()
 
-    def show_above(self, anchor: QWidget) -> None:
+    @property
+    def card_width(self) -> int:
+        return self._card_width
+
+    def _card_rect(self) -> QRectF:
+        return QRectF(self.rect()).adjusted(
+            POPUP_CARD_INSET, POPUP_CARD_INSET, -POPUP_CARD_INSET, -POPUP_CARD_INSET,
+        )
+
+    def _press_on_trigger(self, event) -> bool:
+        if self._card_rect().toRect().contains(event.position().toPoint()):
+            return False
+        trigger = self.trigger
+        try:
+            if not isinstance(trigger, QWidget):
+                return False
+            return trigger.rect().contains(trigger.mapFromGlobal(event.globalPosition().toPoint()))
+        except RuntimeError:
+            return False
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.windowType() == Qt.WindowType.Popup:
+            register_hover_popup(self, inset=POPUP_CARD_INSET)
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            surface = self._card_rect()
+            paint_popup_shadow(painter, surface, self.corner_radius, ring=POPUP_CARD_INSET)
+            if theme.paint_animation_surface(self, painter, surface, self.corner_radius, backdrop=True):
+                return
+            theme.paint_surface(
+                painter,
+                surface,
+                self.corner_radius,
+                fill=theme.token_color("sheet"),
+                border=self._card_border(),
+            )
+
+    def _update_stat_tile_widths(self) -> bool:
+        margins = self._stats_row.contentsMargins()
+        inner_w = self._card_width - POPUP_INNER_PAD * 2 - margins.left() - margins.right()
+        row_avail = max(1, inner_w - self._stats_row.spacing())
+        usage_w = self._usage_tile.preferred_width(max_width=max(1, int(row_avail * 0.42)))
+        if self._usage_tile.width() != usage_w or self._usage_tile.minimumWidth() != usage_w or self._usage_tile.maximumWidth() != usage_w:
+            self._usage_tile.setFixedWidth(usage_w)
+            return True
+        return False
+
+    def refresh_typography(self) -> bool:
+        changed = super().refresh_typography()
+        if self._anchor is not None and isValid(self._anchor):
+            self._card_width = _compute_card_width(self._anchor, self._window)
+        if self._update_stat_tile_widths():
+            changed = True
+        target_w = POPUP_CARD_INSET * 2 + self._card_width
+        if self.width() != target_w or self.minimumWidth() != target_w or self.maximumWidth() != target_w:
+            self.setFixedWidth(target_w)
+            changed = True
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+            self.adjustSize()
+        if self._shown_anchor is not None and isValid(self._shown_anchor) and self.isVisible():
+            self._position_above(self._shown_anchor)
+        return changed
+
+    def _position_above(self, anchor: QWidget) -> None:
         self.adjustSize()
-        top_left = anchor.mapToGlobal(QPoint(0, 0))
-        x = top_left.x() - POPUP_MARGIN
-        y = top_left.y() - self.height() + POPUP_MARGIN - 6
-        screen = anchor.screen()
+        anchor_top_left = anchor.mapToGlobal(QPoint(0, 0))
+        sidebar = _resolve_sidebar(anchor, self._window)
+        if sidebar is not None and not _is_sidebar_collapsed(sidebar) and sidebar.width() > 140:
+            sb_left = sidebar.mapToGlobal(QPoint(0, 0)).x()
+            # Keep the outer popup flush with the sidebar so the card aligns left
+            # with CARD_LEFT (rail/AccountChip edge) and stays inside the sidebar right edge.
+            x = sb_left
+        else:
+            x = anchor_top_left.x() - POPUP_CARD_INSET
+        y = anchor_top_left.y() - self.height() + POPUP_CARD_INSET - 6
+        screen = anchor.screen() or QApplication.primaryScreen()
         if screen is not None:
             geom = screen.availableGeometry()
-            x = max(geom.left(), min(x, geom.right() - self.width()))
-            y = max(geom.top(), min(y, geom.bottom() - self.height()))
+            x = max(geom.left(), min(x, geom.right() + 1 - self.width()))
+            y = max(geom.top(), min(y, geom.bottom() + 1 - self.height()))
         self.move(x, y)
+
+    def show_above(self, anchor: QWidget) -> None:
+        self._shown_anchor = anchor
+        self._position_above(anchor)
         self.show()
         self.raise_()
 
@@ -559,6 +1384,17 @@ def open_account_menu(anchor: QWidget, window) -> AccountPopup:
 
     def _clear():
         window._account_popup = None
+
+    def _close_current():
+        cur = getattr(window, "_account_popup", None)
+        if popup_open(cur):
+            cur.close()
+
+    PopupToggle.attach(
+        anchor,
+        lambda: popup_open(getattr(window, "_account_popup", None)),
+        _close_current,
+    )
 
     popup = AccountPopup(anchor, window=window, on_close=_clear)
     window._account_popup = popup

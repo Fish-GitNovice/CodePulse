@@ -312,6 +312,9 @@ class AutomationPage(QWidget):
             return
         if arguments['kind'] == 'agent':
             arguments['_execution'] = self.form.execution_policy(self.host)
+            previous = self.editing_spec.get('execution', {}) if self.editing_id else {}
+            if not self._confirm_permission(previous, arguments['_execution'].get('permission_mode')):
+                return
         if self.editing_id:
             original = self.editing_spec
             arguments.update(action='update', task_id=self.editing_id, timezone=original['timezone'])
@@ -359,6 +362,12 @@ class AutomationPage(QWidget):
         self.detail.sync_ready()
         self.hub.set_busy(busy)
 
+    def _confirm_permission(self, policy, mode):
+        if mode != 'bypassPermissions' or policy.get('permission_mode') == mode:
+            return True
+        from codepulse.desktop.chat.desktop_full_access import confirm_access_change
+        return confirm_access_change(self.host, scheduled=True)
+
     def change_permission(self, mode):
         task = self.details.get(self.selected_id())
         if not task or self._is_mutating() or task['spec'].get('kind') != 'agent':
@@ -366,6 +375,9 @@ class AutomationPage(QWidget):
             return
         policy = dict(task['spec'].get('execution', {}))
         if policy.get('permission_mode', 'default') == mode:
+            return
+        if not self._confirm_permission(policy, mode):
+            self.show_result()
             return
         policy['permission_mode'] = mode
         arguments = {'action': 'update', 'task_id': task['id'], '_execution': policy}

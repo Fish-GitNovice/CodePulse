@@ -368,13 +368,13 @@ class CommitDialog(GlassDialog):
         text_selection_ink = theme.token('text_selection_ink')
         faint = theme.token('faint')
         danger_ink = theme.token('danger_ink')
-        field_bg = '#17171a' if dark else '#f7f7f7'
-        field_border = 'rgba(255, 255, 255, 0.10)' if dark else '#dfdfdf'
-        field_focus = 'rgba(76, 154, 255, 0.55)' if dark else 'rgba(47, 117, 195, 0.62)'
-        pill_bg = 'rgba(255, 255, 255, 0.055)' if dark else '#f3f3f3'
-        pill_border = 'rgba(255, 255, 255, 0.08)' if dark else '#e4e4e4'
-        cancel_bg = 'rgba(255, 255, 255, 0.06)' if dark else '#f3f3f3'
-        cancel_hover = 'rgba(255, 255, 255, 0.11)' if dark else '#ececec'
+        field_bg = theme.token('sheet_alt') if dark else '#f7f7f7'
+        field_border = theme.token('border_strong') if dark else '#dfdfdf'
+        field_focus = 'rgba(91, 141, 239, 0.58)' if dark else 'rgba(47, 117, 195, 0.62)'
+        pill_bg = theme.token('hover') if dark else '#f3f3f3'
+        pill_border = theme.token('border') if dark else '#e4e4e4'
+        cancel_bg = theme.token('hover') if dark else '#f3f3f3'
+        cancel_hover = theme.token('sidebar_action_hover') if dark else '#ececec'
         ui_sans_css = UI_FONT_STACK_CSS
         theme.apply_stylesheet(self, f'''
             QDialog#commitDialog {{ background:{sheet}; border:1px solid {border}; border-radius:16px; font-family:{ui_sans_css}; }}
@@ -394,11 +394,11 @@ class CommitDialog(GlassDialog):
                 border:1px solid {field_focus};
             }}
             #commitDialog QPushButton#commitCancelBtn {{
-                background:{cancel_bg}; color:{ink_soft}; border:1px solid {pill_border}; border-radius:9px; padding:0 14px;
+                background:{cancel_bg}; color:{ink_soft}; border:1px solid {pill_border}; border-radius:9px; padding:0 14px 2px 14px;
             }}
             #commitDialog QPushButton#commitCancelBtn:hover {{ background:{cancel_hover}; color:{ink}; }}
             #commitDialog QPushButton#commitSubmitBtn {{
-                background:{_COMMIT_BLUE}; color:#ffffff; border:0; border-radius:9px; padding:0 16px; font-weight:500;
+                background:{_COMMIT_BLUE}; color:#ffffff; border:0; border-radius:9px; padding:0 16px 2px 16px; font-weight:500;
             }}
             #commitDialog QPushButton#commitSubmitBtn:hover {{ background:{_COMMIT_BLUE_HOVER}; }}
             #commitDialog QPushButton#commitSubmitBtn:pressed {{ background:{_COMMIT_BLUE_PRESSED}; }}

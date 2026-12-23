@@ -215,3 +215,128 @@ def test_reveal_scrollbar_draws_and_clicks_end_arrows(qapp):
         assert bar.value() > before
         QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=up.center())
         assert bar.value() == before
+
+
+def test_scrollbar_overlay_bottom_inset_clears_rounded_panel_corner(qapp):
+    from PySide6.QtWidgets import QScrollArea
+    from codepulse.desktop.theme.desktop_scrollbars import install_reveal_scrollbars
+
+    area = QScrollArea()
+    area.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    area.resize(300, 240)
+    content = QWidget()
+    content.setFixedSize(260, 1200)
+    area.setWidget(content)
+    install_reveal_scrollbars(area, width=10, bottom_inset=8)
+    area.show()
+    qapp.processEvents()
+    area._scrollbar_overlay.sync()
+    try:
+        vbar = area.verticalScrollBar()
+        assert vbar.isVisible()
+        assert vbar.geometry().bottom() == area.rect().bottom() - 8
+
+        # Horizontal-only scrollbar also respects bottom_inset at the bottom-right corner.
+        content.setFixedSize(1200, 180)
+        qapp.processEvents()
+        area._scrollbar_overlay.sync()
+        hbar = area.horizontalScrollBar()
+        assert hbar.isVisible()
+        assert not vbar.isVisible()
+        assert hbar.geometry().right() == area.rect().right() - 8
+    finally:
+        area.close()
+        area.deleteLater()
+
+
+def test_scoped_scrollbars_resist_surface_margin_cascade_and_clear_tracks(window, qapp):
+    import asyncio
+    from pathlib import Path
+    from types import SimpleNamespace
+    from codepulse.desktop.automation.desktop_automation import open_automation
+    from codepulse.desktop.chat.desktop_approval import ApprovalCard
+    from codepulse.desktop.chat.desktop_tool_details import shell_tool_card
+    from codepulse.desktop.settings.desktop_plugins import open_plugins
+    from codepulse.desktop.settings.quota_picker import QuotaPicker
+    from codepulse.desktop.shell.desktop_usage import open_usage
+    from codepulse.glass import surface
+
+    # 1. Global glass surface defines matching horizontal scrollbar & corner rules.
+    assert "QScrollBar:horizontal" in surface.STYLE
+    assert "QAbstractScrollArea::corner" in surface.STYLE
+
+    # 2. ApprovalCard & ShellOutput reset handle margin so glass surface's `margin: 0 3px` never crushes 6px bars to 0px.
+    req = SimpleNamespace(
+        tool_name="run_shell",
+        content="\n".join(f"line {i}: echo hello" for i in range(40)),
+        arguments={"command": "echo"},
+        reason="long command",
+    )
+    loop = asyncio.new_event_loop()
+    card = ApprovalCard(window, req, loop.create_future(), loop, lambda _: None)
+    try:
+        if hasattr(card, "_animation"):
+            card._animation.stop()
+        card.progress = 1.0
+        card.relayout()
+        card.show()
+        card.details.verticalScrollBar().setValue(card.details.verticalScrollBar().maximum() // 2)
+        qapp.processEvents()
+        vbar = card.details.verticalScrollBar()
+        assert vbar.isVisible()
+        assert "margin:0;" in card.details.styleSheet()
+        assert "add-page:vertical" in card.details.styleSheet()
+        img = vbar.grab().toImage()
+        cx = img.width() // 2
+        assert any(img.pixelColor(cx, y).alpha() > 0 and img.pixelColor(cx, y) != theme.token_color("canvas")
+                   for y in range(img.height()))
+    finally:
+        card.close()
+        card.deleteLater()
+        loop.close()
+
+    sc = shell_tool_card({"command": "echo hi"}, "\n".join(f"out {i} " + "x" * 120 for i in range(40)),
+                         failed=False, state="done", parent=window)
+    try:
+        sc.resize(500, 240)
+        sc.show()
+        qapp.processEvents()
+        editor = sc.findChild(type(card.details))
+        assert editor is not None
+        assert "margin:0;" in editor.styleSheet()
+    finally:
+        sc.close()
+        sc.deleteLater()
+
+    # 3. QuotaPicker clears add-page/sub-page track background (no Win95 checkerboard dither).
+    picker = QuotaPicker("gpt-4o")
+    try:
+        assert "add-page:vertical" in picker.styleSheet()
+        assert "sub-page:vertical" in picker.styleSheet()
+        assert "handle:vertical:hover" in picker.styleSheet()
+    finally:
+        picker.close()
+        picker.deleteLater()
+
+    # 4. Full-panel hub pages clear main_card's bottom-right rounded corner.
+    open_usage(window)
+    qapp.processEvents()
+    usage = window.main_stack.currentWidget()
+    assert usage.scroll._scrollbar_overlay._bottom_inset == 8
+
+    open_plugins(window)
+    qapp.processEvents()
+    plugins = window.main_stack.currentWidget()
+    assert plugins.catalog.scroll._scrollbar_overlay._bottom_inset == 8
+
+    open_automation(window)
+    qapp.processEvents()
+    auto = window.main_stack.currentWidget()
+    assert "margin:4px 0 12px 0;" in auto.styleSheet()
+    assert "margin:0 2px;" in auto.styleSheet()
+
+    # 5. site/index.html does not override ::-webkit-scrollbar with standard scrollbar-width/color on html.
+    site_html = (Path(__file__).resolve().parent.parent / "site" / "index.html").read_text(encoding="utf-8")
+    html_block = site_html.split("html {", 1)[1].split("}", 1)[0]
+    assert "scrollbar-width:" not in html_block
+    assert "scrollbar-color:" not in html_block

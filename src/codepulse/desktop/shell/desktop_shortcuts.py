@@ -28,6 +28,7 @@ SHORTCUTS_SETTINGS_KEY = "shortcuts/custom_json"
 # 桌面上真实接线的可自定义快捷键清单（单一事实源，供设置页、主窗运行时与速查表共用）。
 CUSTOMIZABLE_SHORTCUTS: tuple[dict[str, Any], ...] = (
     {"group": "常用与导航", "id": "newChat", "label": "新建对话", "keys": ["Ctrl", "N"]},
+    {"group": "常用与导航", "id": "commandPalette", "label": "全局搜索与命令面板", "keys": ["Ctrl", "K"]},
     {"group": "常用与导航", "id": "openPrefs", "label": "打开偏好设置", "keys": ["Ctrl", ","]},
     {"group": "常用与导航", "id": "searchPrefs", "label": "查找 / 搜索设置", "keys": ["Ctrl", "F"]},
     {"group": "常用与导航", "id": "openShortcuts", "label": "打开键盘快捷键", "keys": ["Ctrl", "/"]},
@@ -117,10 +118,17 @@ def apply_window_shortcuts(window) -> dict[str, str]:
             shortcut_obj.setKey(QKeySequence(seq))
 
     _rebind(getattr(window, "shortcut_new_chat", None), mapping["newChat"])
+    _rebind(getattr(window, "shortcut_command_palette", None), mapping["commandPalette"])
     _rebind(getattr(window, "shortcut_open_settings", None), mapping["openPrefs"])
     _rebind(getattr(window, "shortcut_help", None), mapping["openShortcuts"])
     _rebind(getattr(window, "shortcut_toggle_sidebar", None), mapping["toggleLeftSide"])
     _rebind(getattr(window, "shortcut_stop_gen", None), mapping["stopGen"])
+    palette_dlg = getattr(window, "_command_palette", None)
+    if palette_dlg is not None and isValid(palette_dlg) and hasattr(palette_dlg, "set_toggle_shortcut"):
+        palette_dlg.set_toggle_shortcut(mapping["commandPalette"])
+    rail = getattr(window, "left_rail", None)
+    if rail is not None and isValid(rail) and hasattr(rail, "set_search_shortcut"):
+        rail.set_search_shortcut(mapping["commandPalette"])
     sync_stop = getattr(window, "_sync_stop_shortcut_enabled", None)
     if callable(sync_stop):
         sync_stop()
@@ -169,6 +177,8 @@ def apply_window_shortcuts(window) -> dict[str, str]:
             bar.navigation_action.setText(f"项目与会话栏\t{mapping['toggleLeftSide']}")
         if getattr(bar, "files_action", None) is not None:
             bar.files_action.setText(f"右侧栏\t{mapping['toggleSide']}")
+        if getattr(bar, "command_palette_action", None) is not None:
+            bar.command_palette_action.setText(f"搜索与命令…\t{mapping['commandPalette']}")
         if getattr(bar, "shortcuts_action", None) is not None:
             bar.shortcuts_action.setText(f"键盘快捷键\t{mapping['openShortcuts']}")
 
@@ -189,6 +199,7 @@ def sections_for_settings(settings) -> tuple[tuple[str, tuple[tuple[str, tuple[s
         )),
         ("导航", (
             ("新建对话", (m["newChat"],)),
+            ("全局搜索与命令面板", (m["commandPalette"],)),
             ("打开键盘快捷键", (m["openShortcuts"],)),
             ("打开设置", (m["openPrefs"],)),
             ("显示 / 收起项目栏", (m["toggleLeftSide"],)),
@@ -326,7 +337,7 @@ class ShortcutsDialog(GlassDialog):
         title.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(title,
             "QLabel { background:transparent; border:none; color:@ink;"
-            " font-size:17px; font-weight:700; }")
+            " font-size:15px; font-weight:600; }")
         header.addWidget(title)
         header.addStretch(1)
         self.close_button = QPushButton("×")

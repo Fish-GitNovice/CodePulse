@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import logging
 import queue
@@ -24,7 +25,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse import sessions
 from codepulse.agent.contracts import CANCELLED_NOTICE, ToolPhase
 from codepulse.desktop.chat.desktop_session_cache import (
-    SessionPage, SessionPageCache, SessionState, archive_version, history_version, page_cost, session_key,
+    ComposerDraft, SessionPage, SessionPageCache, SessionState, archive_version, history_version, page_cost, session_key,
 )
 from codepulse.desktop.chat.desktop_session_loader import LatestSessionLoader
 from codepulse.desktop.theme.desktop_scaling import controller as scaling_controller
@@ -247,6 +248,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._view_archive_version = None
         self._view_history_version = None
         self.session_states = OrderedDict()
+        # Keep only unsent composer content when heavyweight runtime state expires.
+        self._evicted_drafts = {}
         self._max_session_states = 48
         self._loader = LatestSessionLoader()
         self._navigation_timer = QTimer(self._session_load_bridge)
@@ -307,6 +310,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._cancel_tail_restore()
         self.session_cache.clear()
         self.session_states.clear()
+        self._evicted_drafts.clear()
 
     @staticmethod
     def _context_signature(conversation):
@@ -361,12 +365,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             {name: getattr(w, name) for name in _SKILL_WINDOW_ATTRS if hasattr(w, name)},
             tuple(expanded), signature,
             ring.used if ring is not None and getattr(ring, "conversation_signature", None) == signature else None,
-            (
-                conversation._anchor_input_tokens,
-                conversation._anchor_units,
-                getattr(conversation, "_anchor_model", ""),
-                getattr(conversation, "_anchor_provider", ""),
-            ),
+            conversation.usage_anchor(),
             (w.input.textCursor().position(), w.input.textCursor().anchor()), checkpoint,
             activity_disclosures=tuple(activity_disclosures), pending_messages=tuple(w._pending_prompt_queue),
             last_input=getattr(w, "last_input_tokens", None),
@@ -381,7 +380,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 runs = getattr(w, "session_runs", None)
                 active_run = runs.find(*candidate_key) if runs is not None else None
                 if not self.session_states[candidate_key].pending_messages and active_run is None:
-                    self.session_states.pop(candidate_key, None)
+                    evicted = self.session_states.pop(candidate_key)
+                    if evicted.draft or evicted.files or evicted.images:
+                        self._evicted_drafts[candidate_key] = ComposerDraft(
+                            evicted.draft, evicted.files, evicted.images, evicted.cursor)
 
     def _restore_session_state(self, state, *, rebuilt=False, layout=True):
         w = self.window
@@ -415,11 +417,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 pass
         if valid:
             w.session_controller.restore_runtime(state.runtime)
-            anchor = state.token_anchor
-            w.conversation._anchor_input_tokens = anchor[0]
-            w.conversation._anchor_units = anchor[1]
-            w.conversation._anchor_model = anchor[2] if len(anchor) > 2 else ""
-            w.conversation._anchor_provider = anchor[3] if len(anchor) > 3 else ""
+            w.conversation.restore_usage_anchor(state.token_anchor)
             if state.checkpoint is not None:
                 history = state.checkpoint[0]()
                 if history is not None:
@@ -476,16 +474,22 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             # 而拦截类事件按拒绝处理——所有工具调用都会变成 hook_blocked。
             w.hook_engine, w.pending_hook_rules = w._load_session_hooks()
             w.context_runtime.hook_engine = w.hook_engine
-        if state is not None:
+        draft = state
+        if w.session_id:
+            saved = self._evicted_drafts.pop(session_key(w.project, w.session_id), None)
+            if draft is None:
+                draft = saved
+        if draft is not None:
             with QSignalBlocker(w.input):
-                w.input.setPlainText(state.draft)
+                w.input.setPlainText(draft.draft)
                 cursor = w.input.textCursor()
                 limit = w.input.document().characterCount()-1
-                cursor.setPosition(min(state.cursor[1], limit))
-                cursor.setPosition(min(state.cursor[0], limit), QTextCursor.MoveMode.KeepAnchor)
+                cursor.setPosition(min(draft.cursor[1], limit))
+                cursor.setPosition(min(draft.cursor[0], limit), QTextCursor.MoveMode.KeepAnchor)
                 w.input.setTextCursor(cursor)
-            w._attached_files = dict(state.files)
-            w._attached_images = dict(state.images)
+            w._attached_files = dict(draft.files)
+            w._attached_images = dict(draft.images)
+        if state is not None:
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = state.usage if stats_valid else _archived_usage(w)
             w.last_input_tokens = state.last_input if stats_valid else _archived_last_input(w)
@@ -524,10 +528,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         else:
             # 首次打开该会话（含侧栏分阶段恢复 cached=prepared）：必须清空上一会话
             # 遗留在共用输入框里的草稿文本与图片/文件附件，避免串台。
-            with QSignalBlocker(w.input):
-                w.input.clear()
-            w._attached_files.clear()
-            w._attached_images.clear()
+            if draft is None:
+                with QSignalBlocker(w.input):
+                    w.input.clear()
+                w._attached_files.clear()
+                w._attached_images.clear()
             w._popped_image_keys.clear()
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w)
@@ -537,6 +542,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._overview_last_elapsed_sec = 0.0
             self._hydrate_archived_telemetry()
             w._refresh_attachments()
+        self._seed_restored_anchor_window(w.conversation, getattr(self, "_view_metadata", None))
         ring = getattr(w, "context_ring", None)
         if ring is not None:
             used = state.context_used if valid and state.context_signature == self._context_signature(w.conversation) else None
@@ -583,9 +589,27 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         state = self.session_states.get(key)
         history = state.checkpoint[0]() if state is not None and state.checkpoint is not None else None
         w.transcript._session_file_history = history
-        metadata = self._view_metadata or sessions.SessionMeta(
-            key[1], w.chat_title.toolTip() or w.chat_title.text(), 0,
-            len(conversation.history), "", "", size)
+        metadata = self._view_metadata
+        model = str(getattr(metadata, "model", "") or "")
+        provider = str(getattr(metadata, "provider", "") or "")
+        controller = getattr(w, "session_controller", None)
+        writer = getattr(controller, "writer", None) if (
+            controller is not None and controller.conversation is conversation
+        ) else None
+        if writer is not None and getattr(writer, "model", ""):
+            model = str(writer.model)
+            provider = str(getattr(writer, "provider", "") or "")
+        elif not model and conversation is w.conversation:
+            turn_cfg = getattr(w, "_turn_provider_config", None)
+            if getattr(turn_cfg, "model", ""):
+                model = str(turn_cfg.model)
+                provider = str(getattr(turn_cfg, "name", "") or "")
+        if metadata is None:
+            metadata = sessions.SessionMeta(
+                key[1], w.chat_title.toolTip() or w.chat_title.text(), 0,
+                len(conversation.history), model, provider, size)
+        elif model and (metadata.model != model or metadata.provider != provider):
+            metadata = replace(metadata, model=model, provider=provider)
         page = SessionPage(
             key, conversation, w.transcript, metadata, version, history_version(conversation),
             self._history_start, w.transcript.verticalScrollBar().value(), w.transcript.follow_bottom,
@@ -1067,7 +1091,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         if getattr(event, 'user_message', ''):
             self._handle_steered_user_message(event)
         if getattr(event, 'outcome', ''):
-            w._turn_outcome = event.outcome
+            from codepulse.verification import display_outcome
+            w._turn_outcome = display_outcome(event)
         elif getattr(event, 'stop_reason', '') == 'needs_input':
             w._turn_outcome = 'needs_input'
         if getattr(event, 'plan', None) is not None:
@@ -1119,6 +1144,20 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 ttft_ms=float(getattr(event, "ttft_ms", 0.0) or 0.0),
             )
             w._refresh_usage()
+        if getattr(event, "context_size", 0):
+            # 装配只更新目标容量。实测用量及其来源由 update_usage 一起更新。
+            turn_cfg = getattr(w, "_turn_provider_config", None)
+            if turn_cfg is None:
+                providers = getattr(w, "providers", None) or ()
+                p_idx = int(getattr(w, "provider_index", 0) or 0)
+                turn_cfg = providers[p_idx] if 0 <= p_idx < len(providers) else None
+            w.context_window = int(event.context_size)
+            if w.conversation is not None:
+                w.conversation.seed_usage_window(
+                    event.context_size, getattr(turn_cfg, "model", ""), getattr(turn_cfg, "name", ""))
+            ring = getattr(w, "context_ring", None)
+            if ring is not None:
+                ring.refresh()
         if getattr(event, "compact", None) is not None:
             w._show_compact(event.compact)
         if getattr(event, "iteration", 0):
@@ -1133,7 +1172,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             telemetry.reset_active_step()
             if hasattr(w, "_refresh_speed_meter"):
                 w._refresh_speed_meter()
-            w.transcript.current.reset_body()
+            w.transcript.current.stream.discard_unsealed_text()
             w.transcript.current.body.hide()
             activity = w.transcript.activity()
             if activity is not None:
@@ -1202,20 +1241,30 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.file_workspace.present_tool_output(event.tool)
             w._stage("正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果")
             if event.tool.approval_status:
-                w._stage({'awaiting_approval': '等待你的授权', 'approved': '正在执行工具', 'denied': '授权已拒绝'}[event.tool.approval_status])
+                stage = {'awaiting_approval': '等待你的授权', 'approved': '正在执行工具',
+                         'denied': '授权已拒绝'}.get(event.tool.approval_status)
+                if stage:
+                    w._stage(stage)
             if event.tool.phase == ToolPhase.END:
                 if telemetry.note_tool_end(event.tool.tool_id, getattr(event.tool, "duration_ms", None)):
                     meter = getattr(w, "speed_meter", None)
-                    if meter is not None and meter.popup.isVisible():
+                    if getattr(meter, "popup", None) is not None and meter.popup.isVisible():
                         meter.refresh()
             overview = getattr(w, "overview_store", None)
             if overview is not None:
                 overview.on_tool_event(event.tool)
         if event.notice and getattr(event, 'retry', None) is None:
-            if getattr(event, 'notice_kind', '') == 'steering':
+            notice_kind = getattr(event, 'notice_kind', '')
+            if notice_kind == 'steering':
                 w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
-            w._append("\n" + event.notice + "\n", "meta")
-            w._stage_status(event.notice)
+            if notice_kind in {'repair_retry', 'verification', 'task_scope', 'reply_review'}:
+                activity = w.transcript.activity()
+                if activity is not None:
+                    activity.add_notice(event.notice)
+                w._stage_status(event.notice)
+            else:
+                w._append("\n" + event.notice + "\n", "meta")
+                w._stage_status(event.notice)
         if getattr(event, 'retry', None) is not None:
             activity = w.transcript.activity()
             if activity is not None:
@@ -1252,7 +1301,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             run = runs.current() if runs is not None else None
             if run is not None:
                 run.finalized_status = (w._turn_outcome, w._stopped, w._last_error)
-            if not w._stopped and not w._last_error and w._turn_outcome not in {'blocked', 'needs_input'}:
+            if not w._stopped and not w._last_error and w._turn_outcome not in {'blocked', 'partial', 'needs_input'}:
                 w._stage('正在收尾')
                 w._set_status('回复已结束，正在收尾')
 
@@ -1314,7 +1363,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         w.send_controls.setCurrentWidget(w.send_button)
         w._input_changed()
         status = ("请求失败" if w._last_error else "已停止" if w._stopped else
-                  "任务未完成，请查看回复中的原因" if w._turn_outcome == 'blocked' else "")
+                  "任务未完成，请查看回复中的原因" if w._turn_outcome == 'blocked' else
+                  "任务部分完成，请核对验收结果" if w._turn_outcome == 'partial' else "")
         w._set_status(status or w._usage_text(), timeout_ms=4000 if status else 0)
         self.schedule_turn_end_refresh()
         ring = getattr(w, "context_ring", None)
@@ -1338,7 +1388,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w._set_status('等待你补充信息，提交后继续执行', timeout_ms=4000)
             show_question(w)
         w._continue_pending_guidance()
-        if w._turn_outcome not in {'needs_input', 'blocked'}:
+        if w._turn_outcome not in {'needs_input', 'blocked', 'partial'}:
             w._flush_team_messages()
         w._flush_queued_prompts()
 
@@ -1347,7 +1397,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._sync_reply_timestamp()
         tail = w.transcript.current
         needs_input = w._turn_outcome == 'needs_input'
-        blocked = w._turn_outcome == 'blocked'
+        task_outcome = w._turn_outcome if w._turn_outcome in {'blocked', 'partial'} else ''
+        blocked = task_outcome == 'blocked'
         if tail is not None and tail.role == 'assistant':
             head = tail.turn_head or tail
             end_time = getattr(w, '_turn_finished', None)
@@ -1360,7 +1411,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 seg.suppress_footer = seg is not tail
                 if seg.activity is not None:
                     seg.activity.finish(w._last_error, w._stopped,
-                                        elapsed_seconds=elapsed, needs_input=needs_input, blocked=blocked)
+                                        elapsed_seconds=elapsed, needs_input=needs_input,
+                                        blocked=blocked, task_outcome=task_outcome)
                 seg.set_generating(False)
                 seg.stream.finish('cancel' if w._stopped and seg is tail else 'end')
                 seg.stream.flush()
@@ -1369,7 +1421,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         else:
             activity = w.transcript.activity()
             if activity is not None:
-                activity.finish(w._last_error, w._stopped, needs_input=needs_input, blocked=blocked)
+                activity.finish(w._last_error, w._stopped, needs_input=needs_input,
+                                blocked=blocked, task_outcome=task_outcome)
             if tail is not None:
                 tail.set_generating(False)
                 tail.stream.flush()
@@ -1425,6 +1478,9 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             return False  # Let load_session report the invalid ID normally.
         from codepulse.mutations import win_long_path
         try:
+            timeline = win_long_path(archive.with_name("requests.jsonl"))
+            if timeline.is_file() and timeline.stat().st_size >= 256 * 1024:
+                return True
             if win_long_path(archive).stat().st_size >= SYNC_LOAD_BYTES:
                 return True
         except OSError:

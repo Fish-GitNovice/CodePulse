@@ -139,9 +139,36 @@ class DesktopCommandHandlers:
     def memory_command(self, arguments: str) -> None:
         w = self.window
         manager = w.memory_manager
+        if arguments in {"review", "trust", "revoke"}:
+            from codepulse.memory import context_trust
+            try:
+                if arguments == "revoke":
+                    message = context_trust.revoke(manager)
+                else:
+                    seen = context_trust.review(manager)
+                    w._command_output(seen.preview())
+                    if arguments == "review" or not seen.pending:
+                        return
+                    if not w._confirm("确认项目指令和记忆", seen.question(), "确认加载"):
+                        return
+                    if manager is not w.memory_manager:
+                        return
+                    message = context_trust.accept(manager, seen)
+                w.instruction_text = context_trust.prompt_instructions(manager.project_root)
+                w._command_output(message)
+            except (ValueError, OSError) as exc:
+                w._command_output(str(exc), True)
+            return
         if arguments in {"", "list"}:
-            manager.rebuild_index()
-            w._command_output(manager.build_system_reminder() or "尚无长期记忆。")
+            manager.rebuild_index(missing_only=True)
+            w._command_output(manager.build_system_reminder(preview=True) or "尚无长期记忆。")
+        elif arguments == "prune":
+            from codepulse.memory.context_trust import prune_question
+            notes = manager.expired_notes()
+            if not notes:
+                w._command_output("没有已过期的记忆。")
+            elif w._confirm("清理过期记忆", prune_question(notes), "删除过期记忆") and w.memory_manager is manager:
+                w._command_output(f"已删除 {manager.prune_expired(notes)} 条过期记忆。")
         elif arguments == "rebuild":
             manager.rebuild_index()
             w._command_output("已重建记忆索引。")
@@ -151,7 +178,7 @@ class DesktopCommandHandlers:
                 manager.clear(scope)
                 w._command_output(f"已清空 {scope} 范围的长期记忆。")
         else:
-            w._command_output("用法：/memory [list | rebuild | clear project | clear user | clear all]", True)
+            w._command_output("用法：/memory [review | trust | revoke | list | rebuild | prune | clear project | clear user | clear all]", True)
 
     @staticmethod
     def backup_text(history, backup_name) -> str:

@@ -96,9 +96,11 @@ class ApprovalCard(QWidget):
         self.details.setAccessibleName('请求内容与授权原因')
         theme.style_widget(self.details,
             f'QPlainTextEdit {{ color:@muted; background:transparent; border:none; padding:0; font-size:{DETAILS_SIZE}px; }}'
-            'QScrollBar:vertical { width:6px; background:transparent; }'
-            'QScrollBar::handle:vertical { background:@border_strong; min-height:20px; border-radius:3px; }'
-            'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }')
+            'QScrollBar:vertical { width:6px; background:transparent; margin:0; padding:0; border:none; }'
+            'QScrollBar::handle:vertical { background:@shell_scrollbar; min-height:20px; border-radius:3px; margin:0; border:none; }'
+            'QScrollBar::handle:vertical:hover { background:@muted; }'
+            'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; border:none; }'
+            'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }')
         layout.addWidget(self.details, 1)
         row = QHBoxLayout()
         row.setContentsMargins(0, ui_px(DETAILS_TO_ACTIONS - TITLE_TO_DETAILS), 0, 0)

@@ -38,6 +38,15 @@ class PermissionNeeded(UiEvent):
 
 
 @dataclass(frozen=True)
+class ArchiveWaitStopped:
+    """A local archive wait ended without permission to submit the draft."""
+    cancelled: bool = False
+
+    def blocked_result(self) -> str:
+        return "已取消发送。" if self.cancelled else "未能等到会话写入完成，消息尚未发送。"
+
+
+@dataclass(frozen=True)
 class PromptGateDone(UiEvent):
     decision: object
 

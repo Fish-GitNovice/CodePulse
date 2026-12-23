@@ -1363,6 +1363,10 @@ class SidebarNavigation:
 
     def new_chat(self):
         w = self.w
+        if w.project != w._general_project and not w.project.is_dir():
+            w.clear_project_selection(restore_view=False)
+            if w.project != w._general_project:
+                return
         # 空白页没有"当前会话"可指了，先把各列表里上一次点击的高亮收掉。
         self.clear_session_selections()
         try:
@@ -1410,6 +1414,9 @@ class SidebarNavigation:
 
     def select_project_menu(self):
         w = self.w
+        reconcile = getattr(w, "_reconcile_projects", None)
+        if callable(reconcile) and reconcile():
+            QTimer.singleShot(0, w, w._refresh_sessions)
         actions = [(w.project_registry.display_name(p), lambda _=False, p=p: w._set_project(p, opened=True))
                    for p in w.project_registry.ordered_projects()]
         if w.selected_project is not None:

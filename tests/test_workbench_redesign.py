@@ -166,6 +166,27 @@ def test_terminal_first_prompt_starts_at_the_top_with_matching_insets(window):
     assert [line.rstrip() for line in terminal.output.toPlainText().splitlines()] == ['first', '', 'second']
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='Git Bash prompt paths on Windows')
+def test_git_bash_prompt_converts_only_non_drive_mounts():
+    import subprocess
+    from codepulse.desktop.workspace.desktop_workspace_terminal import _GIT_BASH_PROMPT, shell_command
+
+    bash = shell_command('git_bash')[0]
+    if Path(bash).name.lower() != 'bash.exe':
+        pytest.skip('Git Bash unavailable')
+    script = (
+        'cygpath() { printf "D:/Git/usr/bin"; }\n'
+        'PWD="/c/Work Space/中文"\n' + _GIT_BASH_PROMPT + '\n'
+        'PWD="/usr/bin"\n' + _GIT_BASH_PROMPT
+    )
+    result = subprocess.run([bash, '--noprofile', '--norc', '-c', script], check=True,
+                            capture_output=True, timeout=10)
+    assert result.stdout.decode('utf-8') == (
+        '\x1b]7;file://localhost/c/Work Space/中文\x07'
+        '\x1b]7;file://localhost/D:/Git/usr/bin\x07'
+    )
+
+
 def test_terminal_keeps_shell_state_handles_input_and_shutdown(window):
     if os.name != 'nt':
         pytest.importorskip('ptyprocess')

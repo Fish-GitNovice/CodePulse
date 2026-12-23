@@ -8,7 +8,7 @@ from typing import Callable
 
 from PySide6.QtCore import QSignalBlocker
 
-from codepulse import model_scope
+from codepulse import config_trust, model_scope
 from codepulse.config import ConfigChangedError, ConfigError, user_config_path
 from codepulse.desktop.chat.desktop_model_selection import (
     filter_enabled_providers,
@@ -181,6 +181,11 @@ class ModelRuntimeController:
     def sync_provider_runtime(self, close_popup: bool = True, *, refresh_ring: bool = True) -> None:
         host = self.host
         if not host.providers:
+            executor = getattr(host, "skill_executor", None)
+            if executor is not None:
+                executor.config = None
+            if not getattr(host, "busy", False):
+                host.live_provider = None
             return
         index = min(max(host.provider_index, 0), len(host.providers) - 1)
         active = host.providers[index]
@@ -207,8 +212,20 @@ class ModelRuntimeController:
         ring = host.context_ring
         if ring is not None:
             ring.refresh()
-            if ring.popup.isVisible():
+            if getattr(ring, "popup", None) is not None and ring.popup.isVisible():
                 ring.show_popup()
+
+    @staticmethod
+    def _resolve_reloaded_index(providers, preferences, previous, *, preserve_session: bool) -> tuple[int, bool]:
+        """Keep an open session's model across catalogue reloads when it still exists."""
+        if not providers:
+            return 0, False
+        if preserve_session and previous is not None:
+            prev_key = model_key(previous)
+            matched = next((i for i, item in enumerate(providers) if model_key(item) == prev_key), None)
+            if matched is not None:
+                return matched, True
+        return model_index(providers, preferences), False
 
     def persist_provider_changes(self, builder) -> Path | None:
         host = self.host
@@ -337,8 +354,12 @@ class ModelRuntimeController:
         except (OSError, ConfigError) as exc:
             host._set_status(f"保存模型配置失败：{exc}")
             return None
+        previous = host.providers[host.provider_index] if host.providers and 0 <= host.provider_index < len(host.providers) else None
         host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
-        host.provider_index = model_index(host.providers, host.preferences)
+        host.provider_index, _preserved = self._resolve_reloaded_index(
+            host.providers, host.preferences, previous,
+            preserve_session=bool(getattr(host, "session_id", None)),
+        )
         self.rebuild_provider_menu()
         with QSignalBlocker(host.provider_menu):
             if host.providers:
@@ -387,7 +408,7 @@ class ModelRuntimeController:
     def _stat_token(self, p: Path):
         try:
             st = p.stat()
-            return (os.path.normcase(str(p)), st.st_mtime_ns, st.st_size)
+            return (os.path.normcase(str(p)), st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
             return None
 
@@ -410,8 +431,8 @@ class ModelRuntimeController:
             (target.parent.parent if target.parent.name == ".codepulse" and target.name == "config.yaml" else None)
         )
         trust_stat = (
-            self._stat_token(Path(host.config_trust_path))
-            if project is not None and host.config_trust_path is not None
+            self._stat_token(Path(host.config_trust_path or config_trust.default_path()))
+            if project is not None
             else None
         )
         include_magpie = True if apply_magpie is None else bool(apply_magpie)
@@ -542,15 +563,19 @@ class ModelRuntimeController:
             if self.source_override else loaded
         )
         host.providers = filter_enabled_providers(host.config.providers, getattr(host, "_settings", None))
-        host.provider_index = model_index(host.providers, host.preferences)
+        host.provider_index, preserved = self._resolve_reloaded_index(
+            host.providers, host.preferences, previous,
+            preserve_session=bool(getattr(host, "session_id", None)),
+        )
         same_connection = False
-        if previous is not None and not any(model_key(item) == preferred for item in host.providers):
+        if not preserved and previous is not None and not any(model_key(item) == preferred for item in host.providers):
             for index, item in enumerate(host.providers):
                 if item.name == previous.name:
                     host.provider_index = index
                     same_connection = preferred == model_key(previous)
                     break
-        host.preferences.provider_index = host.provider_index
+        if not preserved:
+            host.preferences.provider_index = host.provider_index
         self.rebuild_provider_menu()
         with QSignalBlocker(host.provider_menu):
             if host.providers:
@@ -666,9 +691,13 @@ class ModelRuntimeController:
         all_configured = list(getattr(getattr(host, "config", None), "providers", None) or ())
         if not all_configured and getattr(host, "providers", None):
             all_configured = list(host.providers)
+        previous = host.providers[host.provider_index] if host.providers and 0 <= host.provider_index < len(host.providers) else None
         host.providers = filter_enabled_providers(all_configured, getattr(host, "_settings", None))
-        host.provider_index = model_index(host.providers, host.preferences) if host.providers else 0
-        if getattr(host, "preferences", None) is not None:
+        host.provider_index, preserved = self._resolve_reloaded_index(
+            host.providers, host.preferences, previous,
+            preserve_session=bool(getattr(host, "session_id", None)),
+        )
+        if not preserved and getattr(host, "preferences", None) is not None:
             host.preferences.provider_index = host.provider_index
         self.rebuild_provider_menu()
         menu = getattr(host, "provider_menu", None)
@@ -676,9 +705,8 @@ class ModelRuntimeController:
             with QSignalBlocker(menu):
                 if host.providers and 0 <= host.provider_index < menu.count():
                     menu.setCurrentIndex(host.provider_index)
-        if host.providers:
-            self.sync_provider_runtime()
-        else:
+        self.sync_provider_runtime()
+        if not host.providers:
             from codepulse.llm.validator import DEFAULT_CONTEXT_WINDOW
 
             host.context_window = DEFAULT_CONTEXT_WINDOW

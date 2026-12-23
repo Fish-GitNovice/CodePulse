@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -12,8 +13,7 @@ TEAM_POLL_SECONDS = 0.5
 from codepulse import __version__
 from codepulse.desktop import desktop_events as events
 from codepulse.hook import DispatchResult, Event as HookEvent
-from codepulse.hook.loader import load_with_pending as load_hooks_with_pending
-from codepulse.hook.trust import remember_trust as remember_hook_trust, rule_fingerprint
+from codepulse.hook.loader import activated_pending, approve_pending, load_with_pending as load_hooks_with_pending
 from codepulse.permission import PermissionEngine
 from codepulse.runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
 from codepulse.session.backends import ProjectBackend
@@ -88,28 +88,29 @@ class RuntimeSetupController:
         self.bind_hook_subagent_runner(engine)
         return engine, pending
 
-    def _hooks_allow_command(self, name):
-        """`/hooks allow <名称>` 的 GUI 线程落地：写信任库并重载 hooks 引擎。
+    def _hooks_allow_command(self, arguments):
+        """拒绝排队期间切换项目或同名规则被替换的确认请求。"""
+        from codepulse.command.builtin_hook import _describe
 
-        `/hooks` 命令本体在 worker 线程跑（Kind.LOCAL），它经
-        `DesktopCommandUI.allow_hook` 投递意图到这里；列表与「已确认」回显都由
-        命令层负责，这里只做真正的状态变更。确认入口刻意做成显式命令而不是
-        弹窗：用户看过 allow 回显的完整命令后亲手敲下规则名，等同 /mcp add 的
-        "亲手写下启动命令"语义。
-        """
+        try:
+            identity = json.loads(arguments)
+        except (TypeError, ValueError, RecursionError):
+            identity = None
         rule = next((item for item in getattr(self._app, "pending_hook_rules", [])
-                     if item.name == name), None)
+                     if [item.name, item.source, item.pending_digest] == identity), None)
         if rule is None:
-            # 意图排队期间规则可能已随项目切换消失：静默作废，只提示不落地。
-            self._app._command_output(f"没有待确认的 hook「{name}」。", True)
+            self._app._command_output("待确认的项目或规则已变更，请重新查看 /hooks。", True)
             return
-        remember_hook_trust(self._app.hook_trust_path, str(Path(self._app.project).resolve()),
-                            rule.name, rule_fingerprint(rule))
+        approved = approve_pending(rule, self._app.project, self._app.hook_trust_path)
         # 重载引擎：被挡下的规则此刻转正，其余状态不变。只把新引擎挂到当前
         # runtime 上——bind() 会重置会话身份（新 session_id、丢 writer），
         # 确认一条 hook 不该让用户丢掉正在进行的会话。
         self._app.hook_engine, self._app.pending_hook_rules = self._load_session_hooks()
         self._app.context_runtime.hook_engine = self._app.hook_engine
+        if approved and activated_pending(self._app.hook_engine, rule):
+            self._app._command_output(f"已确认并激活 hook「{rule.name}」。{_describe(rule)}")
+        else:
+            self._app._command_output("无法确认当前规则，请重新查看 /hooks 并检查信任文件。", True)
 
     def _skills_allow_command(self, name):
         """`/skill allow <名称>` 的 GUI 线程落地：写信任库并重扫 Skill 目录。

@@ -91,10 +91,10 @@ class TextContextRow(QPushButton):
             if active:
                 dark = theme.is_dark()
                 if self.isDown():
-                    fill = QColor(255, 255, 255, 30) if dark else QColor(theme.token_color("selected"))
+                    fill = theme.token_color("selected")
                 else:
-                    fill = QColor(255, 255, 255, 20) if dark else QColor(theme.token_color("hover"))
-                border = QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 6)
+                    fill = theme.token_color("hover")
+                border = theme.token_color("border") if dark else QColor(0, 0, 0, 6)
                 theme.paint_surface(painter, QRectF(self.rect()), float(typography.ui_px(7)), fill=fill, border=border)
             inset = typography.ui_px(8)
             painter.setFont(typography.text_font(13))

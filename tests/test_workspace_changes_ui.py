@@ -351,7 +351,7 @@ def test_change_scope_switcher_and_overflow_menu_end_to_end(window, qapp, monkey
     assert 'extra.txt' in [row[0] for row in workspace.change_rows]
 
 
-def test_format_diff_stats_find_git_root_and_empty_untracked(tmp_path):
+def test_format_diff_stats_find_git_root_and_empty_untracked(tmp_path, monkeypatch):
     import subprocess
     import threading
     from codepulse.desktop.workspace.desktop_diff import format_diff_stats
@@ -390,6 +390,31 @@ def test_format_diff_stats_find_git_root_and_empty_untracked(tmp_path):
     assert by_name['empty.py'][:2] == (0, 0)
     assert '+++ b/empty.py' in by_name['empty.py'][2]
 
+    from codepulse.git_runtime import GitRepository
+
+    calls = []
+    original_call = GitRepository.call
+
+    async def record_call(service, root, command, *args, **kwargs):
+        calls.append(command)
+        return await original_call(service, root, command, *args, **kwargs)
+
+    monkeypatch.setattr(GitRepository, 'call', record_call)
+    combined, skipped, menu = git_uncommitted_changes(sub, threading.Event(), include_menu=True)
+    assert (combined, skipped) == (rows, omitted)
+    assert menu['branch'] == 'main' and menu['can_amend'] and menu['root'] == str(sub.resolve())
+    assert calls == ['rev-parse', 'status', 'diff', 'remote']
+    base_file.write_text('a = 1\n', encoding='utf-8')
+    calls.clear()
+    untracked, _ = git_uncommitted_changes(sub, threading.Event())
+    assert [row[0] for row in untracked] == ['empty.py']
+    assert calls == ['rev-parse', 'status']
+    calls.clear()
+    cancelled = threading.Event()
+    cancelled.set()
+    assert git_uncommitted_changes(sub, cancelled) == ([], 0)
+    assert not calls
+
 
 def test_scope_pipeline_cache_selection_and_git_mutation_invalidation(window, qapp, monkeypatch):
     import subprocess
@@ -422,6 +447,20 @@ def test_scope_pipeline_cache_selection_and_git_mutation_invalidation(window, qa
     assert '-0' not in workspace.change_totals.text()
     assert 'main' in workspace.change_scope_bar.buttons['git'].toolTip()
 
+    submitted = []
+    submit = workspace._submit
+
+    def record_submit(kind, fn):
+        submitted.append(kind)
+        return submit(kind, fn)
+
+    monkeypatch.setattr(workspace, '_submit', record_submit)
+    workspace.refresh()
+    wait_until(lambda: not workspace._pending('changes'), timeout=6)
+    assert submitted.count('changes') == 1 and 'commit_menu' not in submitted
+    assert workspace._commit_menu_state['branch'] == 'main'
+    assert workspace._commit_menu_state['can_amend']
+
     # Selecting beta.py in git scope must be restored after round-tripping through turn scope.
     beta_idx = [r[0] for r in workspace.change_rows].index('beta.py')
     workspace.change_list.setCurrentRow(beta_idx)
@@ -443,6 +482,9 @@ def test_scope_pipeline_cache_selection_and_git_mutation_invalidation(window, qa
 
     # Stale async payload from another scope ticket must be ignored.
     stale_ticket = workspace._tickets['changes']
+    workspace._change_ticket_scopes[stale_ticket - 1] = 'git'
+    workspace._completed(('changes', stale_ticket - 1, None, ''))
+    assert stale_ticket - 1 not in workspace._change_ticket_scopes
     workspace._change_ticket_scopes[stale_ticket] = 'session'
     workspace._completed(('changes', stale_ticket, ([('stale.py', 9, 9, '')], 0), ''))
     assert [r[0] for r in workspace.change_rows] == ['alpha.py', 'beta.py']

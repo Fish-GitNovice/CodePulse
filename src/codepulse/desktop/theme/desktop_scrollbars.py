@@ -652,9 +652,10 @@ class ScrollBarOverlay(QObject):
     its child widgets. Geometry is refreshed on layout/range changes, never polled.
     """
 
-    def __init__(self, area):
+    def __init__(self, area, *, bottom_inset: int = 0):
         super().__init__(area)
         self.area = area
+        self._bottom_inset = max(0, int(bottom_inset))
         self._syncing = False
         self._geometry_key = None
         self._layout = QTimer(self)
@@ -671,6 +672,12 @@ class ScrollBarOverlay(QObject):
             bar.updateGeometry()
             bar.rangeChanged.connect(self.schedule)
         self.schedule()
+
+    def set_bottom_inset(self, bottom_inset: int) -> None:
+        inset = max(0, int(bottom_inset))
+        if inset != self._bottom_inset:
+            self._bottom_inset = inset
+            self.schedule()
 
     def schedule(self, *_):
         if not self._layout.isActive():
@@ -700,14 +707,16 @@ class ScrollBarOverlay(QObject):
             width = max(0, min(bounds.width(), vertical.overlay_extent()))
             height = max(0, min(bounds.height(), horizontal.overlay_extent()))
             h_left = max(bounds.left(), viewport.left())
-            h_width = max(0, bounds.right() - h_left + 1 - (width if show_vertical else 0))
+            v_bottom = max(height if show_horizontal else 0, self._bottom_inset)
+            h_right = max(width if show_vertical else 0, self._bottom_inset)
+            h_width = max(0, bounds.right() - h_left + 1 - h_right)
             key = (bounds.x(), bounds.y(), bounds.width(), bounds.height(),
-                   h_left, width, height, show_vertical, show_horizontal)
+                   h_left, width, height, show_vertical, show_horizontal, self._bottom_inset)
             if key == self._geometry_key:
                 return
             self._geometry_key = key
             vertical.setGeometry(bounds.right() - width + 1, bounds.top(), width,
-                                 max(0, bounds.height() - (height if show_horizontal else 0)))
+                                 max(0, bounds.height() - v_bottom))
             horizontal.setGeometry(h_left, bounds.bottom() - height + 1, h_width, height)
             vertical.setVisible(show_vertical)
             horizontal.setVisible(show_horizontal)
@@ -717,7 +726,7 @@ class ScrollBarOverlay(QObject):
             self._syncing = False
 
 
-def install_reveal_scrollbars(area, width=10, *, handle_width=None, always_visible_vertical=False):
+def install_reveal_scrollbars(area, width=10, *, handle_width=None, always_visible_vertical=False, bottom_inset=0):
     """Install before connecting application signals to an area's scrollbars."""
     for orientation, getter, setter in (
             (Qt.Orientation.Vertical, area.verticalScrollBar, area.setVerticalScrollBar),
@@ -734,8 +743,10 @@ def install_reveal_scrollbars(area, width=10, *, handle_width=None, always_visib
         if bar.styleSheet() != style:
             theme.style_widget(bar, style)
     if not hasattr(area, '_scrollbar_overlay'):
-        area._scrollbar_overlay = ScrollBarOverlay(area)
+        area._scrollbar_overlay = ScrollBarOverlay(area, bottom_inset=bottom_inset)
     else:
+        if bottom_inset:
+            area._scrollbar_overlay.set_bottom_inset(bottom_inset)
         area._scrollbar_overlay.schedule()
 
 
@@ -810,9 +821,9 @@ class ContainWheelMixin:
 
 
 class RevealScrollAreaMixin:
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, bottom_inset: int = 0, **kwargs):
         super().__init__(*args, **kwargs)
-        install_reveal_scrollbars(self)
+        install_reveal_scrollbars(self, bottom_inset=bottom_inset)
         if isinstance(self, QAbstractItemView):
             self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         if not isinstance(self, QPlainTextEdit):

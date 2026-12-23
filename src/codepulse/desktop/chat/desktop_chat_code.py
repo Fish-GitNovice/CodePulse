@@ -98,6 +98,9 @@ CODE_TOKEN_RE = re.compile(
     r'|(?P<number>\b\d+(?:\.\d+)?\b)'
     r'|(?P<word>[A-Za-z_]\w*)'
 )
+_KEY_SUFFIX = re.compile(r'\s*:')
+_CALL_SUFFIX = re.compile(r'\s*\(')
+_DIGIT_SHAPE = bytes.maketrans(b'123456789', b'000000000')
 
 
 def _isolated_emphasis(text, paragraph, *, between_code=False):
@@ -491,6 +494,23 @@ class CodeCardMixin:
         # formatting. Publish them together so Qt never lays out the temporary
         # empty paragraph and leaves the final text with no paintable lines.
         self._in_md_append = True
+        fit_deferred = False
+        # beginEditBlock itself can advance the QTextDocument revision.
+        document = self.body.document()
+        previous_revision = document.revision()
+        if self._markdown_stream.code is not None and self._markdown_stream.code_revision != (
+                self.body.document(), previous_revision, theme.current()):
+            self._markdown_stream.highlighted_until = None
+        # In a single large initial fence, setting root padding and finishing
+        # the edit can both force a full layout. Measure only the final state.
+        batch_layout = (self.role == 'assistant' and len(text) >= 4096 and text == self._md_text
+                        and document.isEmpty() and document.isLayoutEnabled()
+                        and ('```' in text or '~~~' in text))
+        if batch_layout:
+            # Polishing a populated browser later changes its font metrics
+            # and schedules a second complete layout on the next event pass.
+            self.body.ensurePolished()
+            document.setLayoutEnabled(False)
         cursor.beginEditBlock()
         try:
             if self.role == 'assistant':
@@ -510,17 +530,40 @@ class CodeCardMixin:
                     self._card_cache = None
             else:
                 source = self._md_text
-            plain_tail = self._markdown_stream.render(source, done=done, live=live)
+            plain_tail = self._markdown_stream.render(
+                source, done=done, live=live, previous_revision=previous_revision)
             if not plain_tail:
-                reflow_tables(self.body.document(), self.body.lineWrapColumnOrWidth(), self._body_font())
+                if len(text) < 4096 or text != self._md_text or not self._record_native_card():
+                    reflow_tables(self.body.document(), self.body.lineWrapColumnOrWidth(), self._body_font())
                 self._style_markdown(self._md_start, self._md_end)
+                if self._markdown_stream.code is not None or batch_layout:
+                    self._pad_code_first_message()
         finally:
-            cursor.endEditBlock()
-            self._in_md_append = False
-        cursor.setPosition(self._md_end)
-        self.body.setTextCursor(cursor)
+            try:
+                cursor.endEditBlock()
+            finally:
+                if batch_layout:
+                    document.setLayoutEnabled(True)
+                self._in_md_append = False
+                if not self._defer_depth and self._body_fit_dirty:
+                    fit_deferred = True
+        if fit_deferred:
+            self._body_fit_dirty = False
+            self._fit_body()
+        # Qt advances an end cursor on insertion. Reinstalling it forces a
+        # second layout of a long paragraph and also cancels a user's selection.
+        visible = self.body.textCursor()
+        move_to_end = not plain_tail if visible.hasSelection() else visible.position() != self._md_end
+        if move_to_end:
+            cursor.setPosition(self._md_end)
+            self.body.setTextCursor(cursor)
         if not plain_tail or not self._generating:
             self._refresh_code_overlays()
+        # Padding and wrapping can advance the revision after render().
+        # Only this exact document state may reuse the coloured prefix.
+        if self._markdown_stream.code is not None:
+            document = self.body.document()
+            self._markdown_stream.code_revision = (document, document.revision(), theme.current())
 
     _LIST_START_RE = re.compile(r'^([ \t]*)(?:[-*+]|(\d+)[.)])[ \t]+')
     _ATX_HEADING_RE = re.compile(r'^[ \t]{0,3}#{1,6}[ \t]+')
@@ -569,6 +612,8 @@ class CodeCardMixin:
 
     def _markdown_fragment(self, text, *, highlight=True, with_formats=False, at_start=True):
         scratch = QTextDocument()
+        scratch.setUndoRedoEnabled(False)
+        scratch.setLayoutEnabled(False)
         scratch.setDefaultFont(self._body_font())
         scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
         set_prepared_markdown(scratch, text)
@@ -618,16 +663,16 @@ class CodeCardMixin:
         ink = QTextCharFormat()
         ink.setForeground(text_brush(theme.color(typography.INK)))
         cursor.mergeCharFormat(ink)
-        self._normalize_text_fonts(0, end, document=scratch)
+        self._normalize_text_fonts(0, end, document=scratch, imported=True)
         code_ranges = self._code_block_ranges(document=scratch)
         self._format_markdown_blocks(scratch, 0, end, at_start=at_start, code_ranges=code_ranges)
         if highlight and code_ranges:
             self._highlight_code_blocks(code_ranges, document=scratch)
         if '`' in text:
             important_code = self._important_code_occurrences(text)
-            self._style_inline_code(scratch, important=important_code)
+            self._style_inline_code(scratch, important=important_code, code_ranges=code_ranges)
         # 链接最后收口：行内代码芯片会重写前景色，先上链接色就会被压回代码色。
-        self._annotate_links(scratch)
+        self._annotate_links(scratch, code_ranges=code_ranges)
         source = QTextCursor(scratch)
         source.select(QTextCursor.SelectionType.Document)
         if with_formats:
@@ -682,13 +727,23 @@ class CodeCardMixin:
         number_gutters = {}
         if code_ranges is None:
             code_ranges = self._code_block_ranges(document=document)
+        code_idx = 0
+        code_len = len(code_ranges)
         block = document.findBlock(start)
         while block.isValid() and block.position() <= end:
             cursor = QTextCursor(block)
             layout = block.blockFormat()
             # Hidden thematic breaks and their empty separator blocks must not
             # retain body-height lines. Keep blank lines inside fences intact.
-            in_code = any(begin <= block.position() < finish for begin, finish in code_ranges)
+            pos = block.position()
+            while code_idx < code_len and code_ranges[code_idx][1] <= pos:
+                code_idx += 1
+            code_end = (
+                code_ranges[code_idx][1]
+                if code_idx < code_len and code_ranges[code_idx][0] <= pos
+                else None
+            )
+            in_code = code_end is not None
             in_table = cursor.currentTable() is not None
             if in_table:
                 seen_table = True
@@ -859,6 +914,17 @@ class CodeCardMixin:
             layout.setLineHeight(line_height, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
             cursor.clearSelection()
             cursor.setPosition(block.position())
+            # Consecutive paragraphs in a top-level fence have identical
+            # spacing. Stop at the actual code range or any change in format.
+            if (code_end is not None and not in_table and listing is None and not quote_level and not level
+                    and layout.hasProperty(QTextFormat.Property.BlockCodeFence)):
+                original = block.blockFormat()
+                probe = block.next()
+                while (probe.isValid() and probe.position() < code_end and probe.position() <= end
+                       and probe.blockFormat() == original):
+                    block = probe
+                    probe = block.next()
+                cursor.setPosition(block.position(), QTextCursor.MoveMode.KeepAnchor)
             cursor.setBlockFormat(layout)
             block = block.next()
 
@@ -904,15 +970,33 @@ class CodeCardMixin:
                     result.add((inner, idx))
         return result
 
-    def _style_inline_code(self, document, *, important=()):
+    def _style_inline_code(self, document, *, important=(), code_ranges=None):
         """Give a few reference points blue emphasis; keep ordinary code neutral."""
         spans = []
         occ_counts: dict[str, int] = {}
+        fences = iter(code_ranges) if code_ranges is not None else None
+        fence = next(fences, None) if fences is not None else None
         block = document.firstBlock()
         while block.isValid():
             fmt = block.blockFormat()
-            if not (fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
-                    or fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
+            is_fenced = (fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
+                         or fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage))
+            if is_fenced:
+                if fences is not None:
+                    pos = block.position()
+                    while fence is not None and fence[1] <= pos:
+                        fence = next(fences, None)
+                    if fence is not None and fence[0] == pos and fence[1] > pos:
+                        end_block = document.findBlock(fence[1] - 1)
+                        if end_block.isValid() and (
+                            end_block.blockFormat().hasProperty(QTextFormat.Property.BlockCodeFence)
+                            or end_block.blockFormat().hasProperty(QTextFormat.Property.BlockCodeLanguage)
+                        ):
+                            block = end_block.next()
+                            continue
+                block = block.next()
+                continue
+            if True:
                 iterator = block.begin()
                 while not iterator.atEnd():
                     fragment = iterator.fragment()
@@ -1087,7 +1171,7 @@ class CodeCardMixin:
         if found_any and hasattr(self, 'body'):
             self._annotate_links(self.body.document())
 
-    def _annotate_links(self, document):
+    def _annotate_links(self, document, *, code_ranges=None):
         """正文里的网址与文件路径变成能点的链接，并统一锚点字色。
 
         Qt 的 Markdown 导入会给 `[文字](地址)` 建锚点，但正文墨色随即把它们的
@@ -1116,12 +1200,29 @@ class CodeCardMixin:
         """
         resolve = self._relative_link
         spans = []
+        fences = iter(code_ranges) if code_ranges is not None else None
+        fence = next(fences, None) if fences is not None else None
         block = document.firstBlock()
         while block.isValid():
             style = block.blockFormat()
             fenced = (style.hasProperty(QTextFormat.Property.BlockCodeFence)
                       or style.hasProperty(QTextFormat.Property.BlockCodeLanguage))
-            if not fenced:
+            if fenced:
+                if fences is not None:
+                    pos = block.position()
+                    while fence is not None and fence[1] <= pos:
+                        fence = next(fences, None)
+                    if fence is not None and fence[0] == pos and fence[1] > pos:
+                        end_block = document.findBlock(fence[1] - 1)
+                        if end_block.isValid() and (
+                            end_block.blockFormat().hasProperty(QTextFormat.Property.BlockCodeFence)
+                            or end_block.blockFormat().hasProperty(QTextFormat.Property.BlockCodeLanguage)
+                        ):
+                            block = end_block.next()
+                            continue
+                block = block.next()
+                continue
+            if True:
                 chip = None
                 iterator = block.begin()
                 while not iterator.atEnd():
@@ -1168,7 +1269,7 @@ class CodeCardMixin:
                 link_style.setForeground(color)
                 cursor.mergeCharFormat(link_style)
 
-    def _normalize_text_fonts(self, start, end, *, document=None):
+    def _normalize_text_fonts(self, start, end, *, document=None, imported=False):
         """Give every imported run explicit families, including after code.
 
         A Markdown fragment doesn't carry its document's default font. Runs
@@ -1186,6 +1287,15 @@ class CodeCardMixin:
             # 只有夹在正文里的行内芯片按 INLINE_CODE_SCALE 缩一档。
             fenced = (block_style.hasProperty(QTextFormat.Property.BlockCodeFence)
                       or block_style.hasProperty(QTextFormat.Property.BlockCodeLanguage))
+            if imported and block_style.hasProperty(QTextFormat.Property.BlockCodeFence):
+                # Imported fenced text uses one fixed-pitch font. Preserve the
+                # paragraph marker's original format between consecutive lines.
+                first = max(start, block.position())
+                stop = min(end, block.position() + block.length() - 1)
+                if first < stop:
+                    ranges.append((first, stop, True, 400, True, False, False, False, ''))
+                block = block.next()
+                continue
             in_quote = bool(block_style.intProperty(QTextFormat.Property.BlockQuoteLevel))
             block_frags = []
             iterator = block.begin()
@@ -1261,6 +1371,30 @@ class CodeCardMixin:
                 cursor.setPosition(begin)
                 cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
                 cursor.mergeCharFormat(strong_style)
+
+    def _record_native_card(self):
+        """Record the literal range just inserted, without scanning its fragments."""
+        stream = self._markdown_stream
+        if (not stream.code or stream.tail_position or stream.frozen or self._sealed_md_sources
+                or self.role != 'assistant' or self._md_text != stream.tail):
+            return False
+        language, body, _closed = stream.code
+        first_line, _, rest = body.partition('\n')
+        if not first_line.strip() or not rest.strip():
+            return False
+        doc = self.body.document()
+        first = doc.firstBlock().blockFormat()
+        if not first.hasProperty(QTextFormat.Property.BlockCodeLanguage):
+            return False
+        if doc.toPlainText() != body:
+            return False
+        end = doc.characterCount()
+        revision = doc.revision()
+        ranges = [(0, end)]
+        self._code_ranges_cache[id(doc)] = (doc, revision, ranges)
+        key = (doc, revision, len(self._md_text), (), tuple(ranges))
+        self._framed_blocks_cache = (key, [(0, end, language or 'text')])
+        return True
 
     def _code_block_ranges(self, *, document=None):
         """找出围栏代码块：连续整行都是等宽字体的段落。
@@ -1352,16 +1486,21 @@ class CodeCardMixin:
                 continue
             # 标题、列表项和表格单元格都不是围栏里的代码行，哪怕整行只有一个 code span：
             # `#### \`disconnect(name)\``、`- \`backend/run.py\`` 与 `| \`pytest\` |` 不得被算进代码块。
-            code_line = not block.blockFormat().headingLevel() and block.textList() is None
-            iterator = block.begin()
-            while code_line and not iterator.atEnd():
-                fragment = iterator.fragment()
-                if (fragment.isValid() and fragment.text().strip()
-                        and not fragment.charFormat().fontFixedPitch()):
-                    code_line = False
-                iterator += 1
+            layout = block.blockFormat()
+            code_line = not layout.headingLevel() and block.textList() is None
+            # A native fenced block carries its own marker. Syntax colouring
+            # can split a single line into dozens of otherwise identical runs.
+            if code_line and not layout.hasProperty(QTextFormat.Property.BlockCodeLanguage):
+                iterator = block.begin()
+                while not iterator.atEnd():
+                    fragment = iterator.fragment()
+                    if (fragment.isValid() and fragment.text().strip()
+                            and not fragment.charFormat().fontFixedPitch()):
+                        code_line = False
+                        break
+                    iterator += 1
             if code_line and (
-                block.blockFormat().boolProperty(TABLE_CELL_BLOCK)
+                layout.boolProperty(TABLE_CELL_BLOCK)
                 or QTextCursor(block).currentTable() is not None
             ):
                 code_line = False
@@ -1583,6 +1722,18 @@ class CodeCardMixin:
         """
         return [(begin, finish) for begin, finish, _language in self._framed_code_blocks(ranges)]
 
+    def _pad_stream_card(self, begin, cursor):
+        # The newly inserted paragraphs share the unpadded body format.
+        # Only the two outside edges need special margins.
+        head = QTextCursor(self.body.document().findBlock(begin))
+        top = QTextBlockFormat()
+        top.setRightMargin(48)
+        top.setTopMargin(CODE_VERTICAL_PADDING)
+        head.mergeBlockFormat(top)
+        bottom = QTextBlockFormat()
+        bottom.setBottomMargin(CODE_VERTICAL_PADDING)
+        cursor.mergeBlockFormat(bottom)
+
     def _wrap_code_blocks(self, ranges):
         """代码块留出卡片内边距；圆角底色由 ChatTextBrowser.paintEvent 绘制。
 
@@ -1603,6 +1754,31 @@ class CodeCardMixin:
         document = self.body.document()
         for begin, finish in ranges:
             if self._range_has_card_padding(document, begin, finish):
+                continue
+            # Merge the common margins in one edit, without rewriting the
+            # language, alignment, list or quote properties of each block.
+            first = document.findBlock(begin)
+            last = document.findBlock(finish - 1)
+            if first.isValid() and last.isValid() and last.blockNumber() - first.blockNumber() >= 64:
+                span = QTextCursor(first)
+                span.setPosition(last.position(), QTextCursor.MoveMode.KeepAnchor)
+                common = QTextBlockFormat()
+                common.setLeftMargin(14)
+                common.setRightMargin(14)
+                common.setTextIndent(0)
+                common.setTopMargin(0)
+                common.setBottomMargin(0)
+                common.setNonBreakableLines(False)
+                span.mergeBlockFormat(common)
+                self._pad_stream_card(begin, QTextCursor(last))
+                code_fmt = None
+                probe = first
+                while probe.isValid() and probe.position() < finish:
+                    if probe.length() == 1 and not probe.charFormat().fontFixedPitch():
+                        if code_fmt is None:
+                            code_fmt = self._plain_stream_format(code=True)
+                        QTextCursor(probe).mergeBlockCharFormat(code_fmt)
+                    probe = probe.next()
                 continue
             blocks = []
             probe = document.findBlock(begin)
@@ -1655,63 +1831,139 @@ class CodeCardMixin:
         if finish <= begin:
             return round(head.bottomMargin()) == CODE_VERTICAL_PADDING
         tail = document.findBlock(finish - 1)
-        if not tail.isValid() or not tail.text():
+        if not tail.isValid():
+            return False
+        if first.position() == tail.position():
+            return round(head.bottomMargin()) == CODE_VERTICAL_PADDING
+        if round(head.bottomMargin()) != 0:
+            return False
+        # Closed blocks can end with a blank line inside the fence. Once
+        # _wrap_code_blocks marks empty blocks fixed-pitch and sets margins,
+        # keep skipping the whole block on subsequent streaming frames.
+        if not tail.text() and not tail.charFormat().fontFixedPitch():
             return False
         end = tail.blockFormat()
         return (round(end.leftMargin()) == 14 and round(end.rightMargin()) == 14
+                and round(end.topMargin()) == 0
                 and round(end.bottomMargin()) == CODE_VERTICAL_PADDING
+                and round(end.textIndent()) == 0
                 and not end.nonBreakableLines())
 
-    def _highlight_code_blocks(self, ranges, *, document=None):
+    @staticmethod
+    def _code_lines(document, begin, finish, literal):
+        if literal is not None:
+            for line in literal.split('\n'):
+                yield begin, line
+                begin += len(line) + 1
+            return
+        block = document.findBlock(begin)
+        while block.isValid() and block.position() < finish:
+            yield block.position(), block.text()
+            block = block.next()
+
+    def _highlight_code_blocks(self, ranges, *, document=None, literal=None):
         """轻量语法高亮：关键字/类型/方法/数字/字符串/键/注释，按块逐行上色。"""
         if not ranges:
             return
         if document is None:
             document = self.body.document()
         # 每次绘制都重新取色：主题可能在两次渲染之间被切换过。
+        # Fresh literal text uses one known font. Keep the same grayscale
+        # ink brush for gaps and preserve mixed rich-text styles elsewhere.
+        base = self._plain_stream_format(code=True) if literal is not None else QTextCharFormat()
         formats = {}
         for kind in ("comment", "key", "string", "number", "keyword", "method", "type"):
-            fmt = QTextCharFormat()
+            fmt = QTextCharFormat(base)
             fmt.setForeground(text_brush(theme.token_color("code_" + kind)))
             formats[kind] = fmt
-        ink = QTextCharFormat()
-        ink.setForeground(text_brush(theme.token_color("code_ink")))
         cursor = QTextCursor(document)
+        keep = QTextCursor.MoveMode.KeepAnchor
+        apply_format = cursor.setCharFormat if literal is not None else cursor.mergeCharFormat
+        set_position = cursor.setPosition
+        finditer = CODE_TOKEN_RE.finditer
+        key_match = _KEY_SUFFIX.match
+        call_match = _CALL_SUFFIX.match
+        keywords = CODE_KEYWORDS
+        digit_shape = _DIGIT_SHAPE
+        fmt_comment = formats["comment"]
+        fmt_key = formats["key"]
+        fmt_string = formats["string"]
+        fmt_number = formats["number"]
+        fmt_keyword = formats["keyword"]
+        fmt_method = formats["method"]
+        fmt_type = formats["type"]
+        if literal is None:
+            ink = QTextCharFormat()
+            ink.setForeground(text_brush(theme.token_color("code_ink")))
         for begin, finish in ranges:
-            cursor.setPosition(begin)
-            cursor.setPosition(finish-1, QTextCursor.MoveMode.KeepAnchor)
-            cursor.mergeCharFormat(ink)
-            block = document.findBlock(begin)
-            while block.isValid() and block.position() < finish:
-                text = block.text()
-                offset = block.position()
-                for match in CODE_TOKEN_RE.finditer(text):
+            if literal is None:
+                set_position(begin)
+                set_position(finish-1, keep)
+                cursor.mergeCharFormat(ink)
+            previous_shape = None
+            previous_length = 0
+            spans = []
+            for offset, text in self._code_lines(document, begin, finish, literal):
+                # Generated rows often differ only in numeric values. ASCII
+                # digit substitutions preserve token boundaries, suffixes and
+                # keyword membership. Keep offsets for just the preceding line
+                # in this block, never document text or styles across frames.
+                shape = None
+                text_len = len(text)
+                repeated_width = text_len == previous_length
+                previous_length = text_len
+                if repeated_width and 0 < text_len <= 512 and text.isascii():
+                    shape = text.encode('ascii').translate(digit_shape)
+                    if shape == previous_shape:
+                        for start, end, style in spans:
+                            set_position(offset + start)
+                            set_position(offset + end, keep)
+                            apply_format(style)
+                        continue
+                previous_shape = shape
+                spans.clear()
+                for match in finditer(text):
                     kind = match.lastgroup
                     style = None
                     if kind == "comment":
-                        style = formats["comment"]
+                        style = fmt_comment
                     elif kind == "string":
                         # A quoted token followed by ':' is a JSON / dict key;
                         # keep values green and keys rose, as in the reference.
-                        rest = text[match.end():].lstrip()
-                        style = formats["key"] if rest.startswith(":") else formats["string"]
+                        # Check just the suffix delimiter. Copying the entire
+                        # remainder for every token is quadratic on long lines.
+                        m_end = match.end()
+                        if m_end < text_len:
+                            nxt = text[m_end]
+                            is_key = nxt == ':' or (nxt.isspace() and key_match(text, m_end))
+                        else:
+                            is_key = False
+                        style = fmt_key if is_key else fmt_string
                     elif kind == "number":
-                        style = formats["number"]
+                        style = fmt_number
                     else:
                         word = match.group("word")
-                        rest = text[match.end():].lstrip()
-                        if word in CODE_KEYWORDS:
-                            style = formats["keyword"]
-                        elif rest.startswith("("):
-                            style = formats["method"]
-                        elif word[0].isupper():
-                            style = formats["type"]
+                        if word in keywords:
+                            style = fmt_keyword
+                        else:
+                            m_end = match.end()
+                            if m_end < text_len:
+                                nxt = text[m_end]
+                                is_call = nxt == '(' or (nxt.isspace() and call_match(text, m_end))
+                            else:
+                                is_call = False
+                            if is_call:
+                                style = fmt_method
+                            elif word[0].isupper():
+                                style = fmt_type
                     if style is None:
                         continue
-                    cursor.setPosition(offset + match.start())
-                    cursor.setPosition(offset + match.end(), QTextCursor.MoveMode.KeepAnchor)
-                    cursor.mergeCharFormat(style)
-                block = block.next()
+                    start, end = match.span()
+                    if shape is not None:
+                        spans.append((start, end, style))
+                    set_position(offset + start)
+                    set_position(offset + end, keep)
+                    apply_format(style)
 
     def _apply_code_reveal(self, *, focused_button=None, unfocused_button=None):
         """Show a card's copy icon only while that card is hovered or focused."""
@@ -1953,28 +2205,26 @@ class CodeCardMixin:
         # 卡片范围直接作为"不是行内代码"的判据：早前用文本回比围栏源，代码块
         # 多粘一行时判不出来，芯片会叠在卡片上。
         fenced = ranges
-        # 围栏范围与块对齐：先把落在围栏里的块位置收集成集合，逐块判一次归属，
-        # 不再对每个等宽 fragment 跑线性 any()（45KB 正文每帧百万次级）。
-        fenced_blocks = set()
-        for first, last in fenced:
-            if last <= start:
-                continue
-            walker = document.findBlock(max(first, start))
-            while walker.isValid() and walker.position() < last:
-                fenced_blocks.add(walker.position())
-                walker = walker.next()
+        # Fences are ordered, block-aligned, half-open ranges. Jump over the
+        # entire card rather than walking every highlighted token inside it.
+        fences = iter(fenced)
+        fence = next(fences, None)
         block = document.findBlock(start)
         while block.isValid():
+            position = block.position()
+            while fence is not None and fence[1] <= position:
+                fence = next(fences, None)
+            if fence is not None and fence[0] <= position:
+                block = document.findBlock(fence[1])
+                continue
             # 语法高亮按 token 上色，会把一段行内代码切成多个相邻 fragment。
             # 逐个 fragment 画芯片会让 `manager.tools_of("x")` 变成 5 个碎块，
             # 所以同一段里首尾相接的等宽 fragment 要合回一个区间。
-            in_fenced = block.position() in fenced_blocks
             span = None
             iterator = block.begin()
             while not iterator.atEnd():
                 fragment = iterator.fragment()
-                inside = (fragment.isValid() and fragment.charFormat().fontFixedPitch()
-                          and not in_fenced)
+                inside = fragment.isValid() and fragment.charFormat().fontFixedPitch()
                 if not inside:
                     if span:
                         inline.append(span)

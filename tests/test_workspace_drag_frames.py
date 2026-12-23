@@ -260,8 +260,8 @@ def test_headers_and_toolbar_controls_share_vertical_centers_at_every_font_size(
     workspace.new_tab()
     original = window.preferences
     try:
-        window._preview_appearance(replace(original, theme=mode, chat_font_size=size),
-                                   {'theme', 'chat_font_size'})
+        window._preview_appearance(replace(original, theme=mode, ui_font_size=size),
+                                   {'theme', 'ui_font_size'})
         settle(window)
         assert theme.current() == mode
         assert typography.ui_px(14) == size

@@ -119,9 +119,11 @@ async def consume_stream(app) -> None:
                             app.output_tokens += event.output_tokens
                         app.total_output_tokens += event.output_tokens
                         app.turn_output_tokens += event.output_tokens
-                    if event.cache_read and not review_usage:
+                    # 仅在收到模型用量时替换缓存计数，包含明确为零的计数。
+                    if not review_usage and (event.input_tokens or event.output_tokens
+                                             or event.cache_read or event.cache_write
+                                             or (event.stop_reason and not event.done)):
                         app.cache_read = event.cache_read
-                    if event.cache_write and not review_usage:
                         app.cache_write = event.cache_write
                     if getattr(event, "thinking", ""):
                         app.append_thinking(event.thinking)
@@ -147,11 +149,15 @@ async def consume_stream(app) -> None:
             if terminal.err:
                 app.finish_with_error(terminal.err)
             else:
+                waiting = getattr(terminal, 'outcome', '') == 'needs_input'
+                # finish_with_success 提交并清空 cur_reply，必须在它之前判断是否需要补显。
+                if waiting and agent.pending_clarification is not None and not app.cur_reply:
+                    app.append_reply(agent.pending_clarification.render())
                 app.finish_with_success(animate=terminal.stop_reason != "cancelled")
-                if getattr(terminal, 'outcome', '') == 'needs_input':
-                    if agent.pending_clarification is not None and not app.cur_reply:
-                        app.append_reply(agent.pending_clarification.render())
-                        app.commit_reply()
+                if getattr(terminal, 'task_status', '') in {'partial', 'blocked'}:
+                    app.show_notice('任务部分完成，请核对验收结果。' if terminal.task_status == 'partial'
+                                    else '任务受阻，请查看回复中的原因。')
+                if waiting:
                     app.show_notice('等待补充信息，请直接输入答复继续。')
     except asyncio.CancelledError:
         # Agent.run normally converts cancellation into a balanced terminal event.

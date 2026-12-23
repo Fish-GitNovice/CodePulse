@@ -180,7 +180,7 @@ def test_context_popup_matches_the_reference_layout(window):
     window.context_ring.show_popup()
     assert popup.isVisible()
     assert popup.usage.text().startswith("已使用 ") and "%" in popup.usage.text()
-    assert "/ 258.0k" in popup._fraction.text()
+    assert "/ 258K" in popup._fraction.text()
     assert "\n" not in popup.usage.text()
     window.context_ring.hide_popup()
     assert not popup.isVisible()
@@ -211,8 +211,8 @@ def test_context_popup_uses_crisp_regular_fonts(window):
     from PySide6.QtGui import QFont
     assert popup.usage.font().weight() < QFont.Weight.Bold
     assert popup.usage.font().families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
-    assert popup.usage.font().pixelSize() == 11
-    assert popup._fraction.font().pixelSize() == 11
+    assert popup.usage.font().pixelSize() == 16
+    assert popup._fraction.font().pixelSize() == 13
 
 
 def _body_pixel(popup):
@@ -295,7 +295,7 @@ def test_context_window_comes_from_the_provider_config(window):
     # 容量体现在气泡的分母上；空会话不弹气泡，所以先有一条消息再悬停。
     window.conversation.add_user("你好")
     window.context_ring.show_popup()
-    assert "/ 258.0k" in window.context_ring.popup._fraction.text()
+    assert "/ 258K" in window.context_ring.popup._fraction.text()
     window.context_ring.hide_popup()
 
 
@@ -323,7 +323,7 @@ def test_config_is_used_by_the_meter_and_agent_threshold(window, tmp_path, capac
     ring = window.context_ring
     ring.show_popup()
     assert "已使用 18.2%" in ring.popup.usage.text()
-    assert f'{used/1000:.1f}k / {capacity/1000:.1f}k' == ring.popup._fraction.text()
+    assert f'{desktop_panels.tokens_text(used)} / {desktop_panels.tokens_text(capacity)}' == ring.popup._fraction.text()
     manager = ContextManager(
         NS(context_window=window.context_window, _max_output_tokens=output_budget(window.providers[0])),
         new_session_runtime(tmp_path),
@@ -343,12 +343,12 @@ def test_context_popup_marks_the_adaptive_boundary(window, capacity, threshold):
     window.show_usage = True
     window.conversation.update_usage(threshold - 1)
     window.context_ring.show_popup()
-    assert '已达压缩阈值' not in window.context_ring.popup.usage.text()
+    assert window.context_ring.popup._headroom.text() == '距阈值还有 1'
     window.context_ring.hide_popup()
     window.conversation.update_usage(threshold)
     window.context_ring.show_popup()
-    assert f'{threshold/1000:.1f}k / {capacity/1000:.1f}k' == window.context_ring.popup._fraction.text()
-    assert '已达压缩阈值' in window.context_ring.popup.usage.text()
+    assert f'{desktop_panels.tokens_text(threshold)} / {desktop_panels.tokens_text(capacity)}' == window.context_ring.popup._fraction.text()
+    assert window.context_ring.popup._headroom.text() == '已达压缩阈值'
     window.context_ring.hide_popup()
 
 
@@ -1227,7 +1227,7 @@ def test_metric_swatches_sit_on_whole_pixels():
 
 
 def test_context_cache_breakdown_uses_single_step_uncached_input(window):
-    """「本步新增输入」按最近一次请求口径统计，不把全会话累计输入和单步缓存混算。"""
+    """「未复用缓存」按最近一次请求口径统计，不把全会话累计输入和单步缓存混算。"""
     from codepulse import sessions as sessions_module
     from codepulse.agent import Event
     from codepulse.desktop import desktop_events as events
@@ -1251,8 +1251,8 @@ def test_context_cache_breakdown_uses_single_step_uncached_input(window):
     assert window.last_input_tokens == 3_900
     _, cache_rows = _context_breakdown(window, 97_000, 200_000)
     assert cache_rows == [
-        ("缓存复用上下文", 93_000, "#5B8DEF"),
-        ("本步新增输入", 3_900, "#E69B5C"),
+        ("已复用缓存", 93_000, "#5B8DEF"),
+        ("未复用缓存", 3_900, "#E69B5C"),
     ]
     assert window.context_ring.hit == 96
 
@@ -1273,14 +1273,14 @@ def test_context_cache_breakdown_uses_single_step_uncached_input(window):
     assert window.cache_read_tokens == 0
     assert window.last_input_tokens == 3_200
 
-    # 3. 历史老档案缺少 last_input_tokens 时，不把 > 窗口容量的全会话累计 input 误显示为本步新增输入
+    # 3. 历史老档案缺少 last_input_tokens 时，不把 > 窗口容量的全会话累计 input 误显示为未复用缓存
     window.last_input_tokens = None
     window.total_input_tokens = 2_907_800
     window.cache_read_tokens = 132_200
     _, legacy_rows = _context_breakdown(window, 136_000, 200_000)
     assert legacy_rows == [
-        ("缓存复用上下文", 132_200, "#5B8DEF"),
-        ("本步新增输入", 3_800, "#E69B5C"),
+        ("已复用缓存", 132_200, "#5B8DEF"),
+        ("未复用缓存", 3_800, "#E69B5C"),
     ]
 
 

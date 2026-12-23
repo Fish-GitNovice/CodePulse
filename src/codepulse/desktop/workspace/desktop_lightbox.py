@@ -25,6 +25,7 @@ from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.chat.desktop_attachments import image_pixmap
 from codepulse.font_catalog import UI_FONT_STACK
+from codepulse.glass.surface import surface_has_curves, window_surface_path
 
 # 原图完整展示，不切圆角（避免小图或贴边内容被圆角裁掉）。
 CARD_RADIUS = 0
@@ -151,6 +152,7 @@ class ImageLightbox(QWidget):
     def __init__(self, host: QWidget, pixmap: QPixmap):
         super().__init__(host)
         self.setObjectName("imageLightbox")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -266,21 +268,52 @@ class ImageLightbox(QWidget):
 
     # ---------------------------------------------------------------- 绘制
 
+    def _surface_path(self) -> QPainterPath:
+        """与宿主窗口圆角廓形一致的绘制路径（最大化/直角窗口退回矩形）。"""
+        host = self._host or self.parentWidget()
+        if host is not None and callable(getattr(host, "_window_path", None)):
+            return window_surface_path(self)
+        path = QPainterPath()
+        rect = QRectF(self.rect())
+        radius = 0
+        if (
+            host is not None
+            and host.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            and not (host.isMaximized() or host.isFullScreen())
+        ):
+            radius = int(getattr(host, "corner_radius", 0) or 0)
+        if radius > 0:
+            path.addRoundedRect(rect, radius, radius)
+        else:
+            path.addRect(rect)
+        return path
+
     def paintEvent(self, event):
         card = self.card_rect()
         key = theme.DARK if theme.is_dark() else theme.LIGHT
+        host = self._host or self.parentWidget()
+        surface = self._surface_path()
+        translucent_host = (
+            host is not None and host.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        )
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.fillRect(self.rect(), QColor(0, 0, 0, VEIL_ALPHA[key]))
+            # 按宿主圆角廓形压暗背景：避免首帧或无 WindowBorder 的圆角宿主在四角露出直角黑边。
+            if translucent_host:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+            painter.fillPath(surface, QColor(0, 0, 0, VEIL_ALPHA[key]))
             if card.isEmpty():
                 return
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            if surface_has_curves(surface):
+                painter.setClipPath(surface)
             self._paint_shadow(painter, card)
             scaled = self._scaled_pixmap(card)
             path = QPainterPath()
             path.addRoundedRect(card, CARD_RADIUS, CARD_RADIUS)
             painter.save()
-            painter.setClipPath(path)
+            painter.setClipPath(path, Qt.ClipOperation.IntersectClip)
             painter.fillRect(card, theme.token_color("sheet", "#ffffff"))
             painter.drawPixmap(card, scaled, QRectF(scaled.rect()))
             painter.restore()

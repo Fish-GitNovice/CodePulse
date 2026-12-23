@@ -79,7 +79,7 @@ class _GlassTurnsMixin:
             self.input.setPlainText(draft)
             self._input_changed()
 
-    def _last_retryable_failure_row(self):
+    def _last_actionable_failure_row(self):
         transcript = getattr(self, "transcript", None)
         if transcript is None:
             return None
@@ -88,12 +88,25 @@ class _GlassTurnsMixin:
         if last is None or not hasattr(last, "failure_card"):
             return None
         card = last.failure_card
-        if card.isHidden() or not getattr(card, "retryable", False):
+        if card.isHidden() or not (card.retryable or card.provider_action):
             return None
         return last
 
+    def _activate_failure_notice(self):
+        row = self._last_actionable_failure_row()
+        if row is None or self.retry_notice.isHidden() or self.busy or self._input_locked:
+            return
+        action = row.failure_card.provider_action
+        if action == "switch_model" and len(self.provider_menu.items) > 1 and self.provider_menu.isEnabled():
+            if self.provider_menu.popup is None:
+                self.provider_menu.showPopup()
+        elif action:
+            self.open_settings("models")
+        elif row.failure_card.retryable:
+            self._retry_failed_reply(row)
+
     def _dismiss_retry_notice(self):
-        row = self._last_retryable_failure_row()
+        row = self._last_actionable_failure_row()
         self._dismissed_retry_message = row
         notice = getattr(self, "retry_notice", None)
         if notice is not None and not notice.isHidden():
@@ -107,7 +120,7 @@ class _GlassTurnsMixin:
             return
         if reset_dismissed:
             self._dismissed_retry_message = None
-        row = self._last_retryable_failure_row()
+        row = self._last_actionable_failure_row()
         blocked = (
             self.busy
             or self._input_locked
@@ -141,7 +154,7 @@ class _GlassTurnsMixin:
 
     def _retry_failed_reply(self, message=None):
         if message is None:
-            message = self._last_retryable_failure_row()
+            message = self._last_actionable_failure_row()
         last_fn = getattr(self.transcript, "_last_history_message", None)
         is_last = (last_fn() is message) if callable(last_fn) else (bool(self.transcript.messages) and self.transcript.messages[-1] is message)
         if (self.busy or self._input_locked or self._editing_message is not None
@@ -217,13 +230,11 @@ class _GlassTurnsMixin:
         raw_error_code = ""
         raw_error_text = str(getattr(last, "turn_error", "") or "")
         if tail_row is not None and hasattr(tail_row, "failure_card"):
-            diag = getattr(tail_row.failure_card, "diagnostic_view", None)
-            if diag is not None:
-                diag_text = diag.text()
-                if diag_text:
-                    raw_error_code = diag_text.splitlines()[0]
-                    if not raw_error_text:
-                        raw_error_text = diag_text
+            diag_text = getattr(tail_row.failure_card, "diagnostics", "")
+            if diag_text:
+                raw_error_code = diag_text.splitlines()[0]
+                if not raw_error_text:
+                    raw_error_text = diag_text
         self._retry_continuation_note = self._truncation_retry_note(raw_error_code, raw_error_text)
 
         from codepulse.agent.contracts import CANCELLED_NOTICE, ERROR_NOTICE
@@ -320,11 +331,13 @@ class _GlassTurnsMixin:
         if monitor is not None:
             monitor.check_now()
         events = self._prompt_gate_events()
-        if events:
+        writer = self.session_controller.writer
+        if events or (writer is not None and writer.local_write_busy()):
             from codepulse.desktop.chat.desktop_clarification import close_question
             close_question(self)
             self._hold_prompt_for_gate(
-                prompt, events, draft, include_attachments=include_attachments, extra_context=extra_context,
+                prompt, events, draft if events else (draft or prompt),
+                include_attachments=include_attachments, extra_context=extra_context,
             )
             return True
         return self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
@@ -355,6 +368,8 @@ class _GlassTurnsMixin:
             overview.on_turn_state_sync()
         if HookEvent.USER_PROMPT_SUBMIT in events:
             self._set_status("正在检查提示词策略…", timeout_ms=10000)
+        elif not events:
+            self._set_status("正在等待会话写入完成…", timeout_ms=10000)
         if HookEvent.SESSION_START in events:
             self._session_hooks_started = True
         queue_mgr = getattr(self, "_pending_queue", None)
@@ -395,11 +410,15 @@ class _GlassTurnsMixin:
         pending = self._pending_prompt
         run = self.session_runs.current()
         staged = run.gate.get('staged_message') if run is not None and run.gate else None
+        if (blocked is None and run is not None and run.gate and run.gate.get("archive_wait")
+                and run.runner._cancel_requested.is_set()):
+            blocked = events.ArchiveWaitStopped(cancelled=True)
         self.session_runs.finished()
         self._pending_prompt = None
         self.busy = False
         if hasattr(self, "_clear_transient_toast"):
             self._clear_transient_toast("正在检查提示词策略…")
+            self._clear_transient_toast("正在等待会话写入完成…")
         if hasattr(self, "_sync_sleep_guard"):
             self._sync_sleep_guard()
         if hasattr(self, "transcript"):
@@ -415,6 +434,15 @@ class _GlassTurnsMixin:
         extra_context = rest[0] if rest else ""
         held_files = rest[1] if len(rest) > 1 else {}
         held_images = rest[2] if len(rest) > 2 else {}
+        if isinstance(blocked, events.ArchiveWaitStopped) and blocked.cancelled:
+            if staged is None:
+                self._restore_gate_draft(draft, held_files, held_images)
+            else:
+                staged.kind = 'held'
+                self._pending_prompt_queue.appendleft(staged)
+                self._sync_pending_messages()
+            self._set_status(blocked.blocked_result(), timeout_ms=4000)
+            return
         if staged is not None:
             if blocked is not None:
                 staged.kind = 'held'
@@ -627,7 +655,7 @@ class _GlassTurnsMixin:
 
     def _flush_team_messages(self):
         if (self.busy or self._stopped or getattr(self, "_deferred_message_action", None) is not None
-                or self._turn_outcome in {'needs_input', 'blocked'} or not self._pending_team_messages):
+                or self._turn_outcome in {'needs_input', 'blocked', 'partial'} or not self._pending_team_messages):
             return
         text = "\n".join(self._pending_team_messages)
         self._pending_team_messages.clear()
@@ -638,7 +666,7 @@ class _GlassTurnsMixin:
             return
         self.session_id = self.session_id or self.context_runtime.session_id
         self._set_chat_mode(True)
-        self.conversation.add_user(text)
+        self.conversation.add_team_notification(text)
         self._start_message("assistant")
         self._launch_turn()
         self._stage_status("正在整理协作结果")
@@ -667,7 +695,7 @@ class _GlassTurnsMixin:
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(12)
-        layout.addWidget(label("Agent Teams", font_size=20))
+        layout.addWidget(label("Agent Teams", font_size=16))
         layout.addWidget(label("队员由模型通过 TeamCreate / SpawnTeammate 建立；这里只做查看与停止。", "muted"))
         listing = QListWidget(dialog)
         enable_item_view_hover(listing)

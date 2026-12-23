@@ -378,7 +378,8 @@ def test_header_actions_and_tab_pills_have_balanced_vertical_space(window, mode,
     image = workspace.header.grab().toImage()
     scale = image.devicePixelRatio()
     from codepulse.desktop.theme import desktop_theme as theme
-    selected = theme.token('selected')
+    from codepulse.desktop.workspace.desktop_workspace_panes import WorkbenchTabs
+    selected = theme.token('selected') if theme.is_dark() else WorkbenchTabs.LIGHT_SELECTED_FILL
     start = workspace.tabs.mapTo(workspace.header, tab.topLeft())
     rows = [y for y in range(image.height())
             if any(image.pixelColor(x, y).name() == selected

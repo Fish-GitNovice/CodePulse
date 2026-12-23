@@ -169,7 +169,9 @@ class ToolRecord(QFrame):
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(8)
+        # ToolGlyph(18) + spacing(2) + RowTitle.TEXT_LEFT(6) == 26，文字左对齐不变，
+        # 同时给 RowTitle 悬停底框留出左侧内边距。
+        header.setSpacing(max(0, 8 - RowTitle.TEXT_LEFT))
         self.setObjectName('streamToolRow')
         theme.style_widget(self, 'QFrame#streamToolRow { border:0; background:transparent; }')
         # One quiet icon and sentence; details open below the chronological row.
@@ -344,17 +346,21 @@ class ToolRecord(QFrame):
         # Tool state changes here; RowTitle handles clipping on resize itself.
         # Rebuilding this row on every divider move repolishes all tool icons.
         symbol = tool_icon(self.name)
+        # 只淡化已知的尝试结果。保留执行状态供详情、重试保护和最终摘要使用。
+        attempt = self.failed and (self.name, getattr(self.result, 'code', '')) in {
+            ('edit', 'match_count'), ('run', 'nonzero_exit'),
+        }
         self.dot.set_symbol(
             symbol,
-            'danger' if self.failed and not self.quiet_failure and not self._resolved_retry else 'activity_ink',
+            'danger' if self.failed and not (attempt or self.quiet_failure or self._resolved_retry) else 'activity_ink',
         )
         # 执行中让图标自己呼吸，替代原来"一行蓝点 + 静态图标"的双重状态提示。
         # 被切断的段落（seal）不再呼吸：它已经交出去了，动画留在原地就是假活。
         self.dot.set_pulsing(self.state in {"requested", "start", "waiting"} and not self._frozen)
         if self.kind.isVisible():
             self.kind.hide()
-        reason = self.failure_reason()
-        title = tool_activity_title(self.name, self.state, reason)
+        reason = '' if attempt else self.failure_reason()
+        title = '尝试' + tool_display(self.name)[0] if attempt else tool_activity_title(self.name, self.state, reason)
         summary, summary_hover = tool_row_summary(self.name, self.arguments)
         raw_path = str(self.arguments.get('path') or self.arguments.get('file_path') or '')
         file_path = str(self.arguments.get('path') or '') if self.name in EDIT_TOOLS else ''
@@ -461,7 +467,8 @@ class ToolRecord(QFrame):
         self.result = result
         self.execution_status = event.execution_status
         if event.approval_status:
-            self.state = {'awaiting_approval': 'waiting', 'approved': 'start', 'denied': 'notice'}[event.approval_status]
+            self.state = {'awaiting_approval': 'waiting', 'approved': 'start', 'denied': 'notice'}.get(
+                event.approval_status, self.state)
         self.failed = result is not None and result.is_error
         self.quiet_failure = False
         if result is not None:

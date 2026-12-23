@@ -17,6 +17,7 @@ from codepulse.desktop.chat.desktop_chat_widgets import _EDIT_PENCIL_SVG
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import control_font, ui_px
 from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
+from codepulse.glass.controls import composer_outline_brush
 
 
 @dataclass(eq=False)
@@ -41,13 +42,13 @@ class _QueueBadge(QWidget):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            theme.paint_surface(painter, self.rect(), ui_px(5), fill='sheet_alt', border='line_strong')
+            theme.paint_surface(painter, self.rect(), ui_px(5), fill='sheet_alt', border='border_strong')
             ratio = painter.device().devicePixelRatioF() or 1.0
             x = round((self.width() - ui_px(6.0)) * ratio) / ratio
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             painter.fillRect(QRectF(x, ui_px(3.0), 1.0 / ratio, max(0.0, self.height() - ui_px(6.0))),
-                             theme.token_color('line_strong'))
+                             theme.token_color('border_strong'))
             painter.restore()
 
 
@@ -232,5 +233,11 @@ class PendingMessageRow(QFrame):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             if not theme.paint_animation_surface(self, painter, self.rect(), ui_px(14)):
-                fill = 'wash' if theme.is_dark() else 'sheet'
-                theme.paint_surface(painter, self.rect(), ui_px(14), fill=fill, border='border')
+                fill = 'sidebar' if theme.is_dark() else 'sheet'
+                theme.paint_surface(
+                    painter,
+                    self.rect(),
+                    ui_px(14),
+                    fill=fill,
+                    border=composer_outline_brush(QRectF(self.rect())),
+                )

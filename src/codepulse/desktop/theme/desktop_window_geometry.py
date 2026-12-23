@@ -5,7 +5,7 @@ from functools import lru_cache
 from math import ceil, floor
 
 from PySide6.QtCore import QRect, QRectF, Qt
-from PySide6.QtGui import QCursor, QGuiApplication, QPainter, QPainterPath
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QPainter, QPainterPath
 
 from codepulse.desktop.theme.desktop_ui import snap_frame
 
@@ -186,6 +186,87 @@ def paint_crisp_card(painter, bounds, radius, *, fill=None, border=None,
         painter.drawRoundedRect(frame.adjusted(half, half, -half, -half), inner_r, inner_r)
     if border is not None:
         painter.fillPath(window_edge_path(frame, r, thickness, scale), border)
+    painter.restore()
+
+
+def paint_bevel_card(
+    painter,
+    bounds,
+    radius,
+    *,
+    fill=None,
+    border=None,
+    top_highlight=None,
+    shadow_bottom=None,
+    shadow_ambient=None,
+    clip_bounds=None,
+    thickness: float = 1.0,
+) -> None:
+    """绘制带顶边高光月牙与微弱外投影的浮起圆角按钮/卡片。
+
+    外轮廓先按设备像素网格对齐（`snap_device_rect`），再由内向外叠出三层材质：
+    1. 若 `clip_bounds` 外缘有留白，先在留白范围内铺贴边环境影与底缘微投影；
+    2. 铺主体面色与 `thickness` 逻辑像素宽的周身细描边；
+    3. 以 `outer - outer.translated(0, thickness)` 裁出顶边高光月牙，高光沿顶部
+       直线与上方左右圆角平滑收细到侧边，不会渗入左右直边或底边。
+    """
+    frame, scale = snap_device_rect(painter, bounds)
+    r = min(float(radius), frame.width() / 2.0, frame.height() / 2.0)
+    if r <= 0.0 or frame.isEmpty():
+        return
+    unit = max(1.0 / scale, float(thickness))
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+
+    outer = QPainterPath()
+    outer.addRoundedRect(frame, r, r)
+
+    if clip_bounds is not None and (shadow_bottom is not None or shadow_ambient is not None):
+        clip_r = QRectF(clip_bounds)
+        avail_bottom = max(0.0, clip_r.bottom() - frame.bottom())
+        avail_side = max(0.0, min(frame.left() - clip_r.left(), clip_r.right() - frame.right()))
+        avail_top = max(0.0, frame.top() - clip_r.top())
+        min_edge = 0.5 / scale
+        if shadow_ambient is not None and min(avail_side, avail_top, avail_bottom) >= min_edge:
+            spread = min(1.0 / scale, avail_side, avail_top, avail_bottom)
+            halo = QPainterPath()
+            halo.addRoundedRect(
+                frame.adjusted(-spread, -spread, spread, spread),
+                r + spread, r + spread,
+            )
+            painter.fillPath(halo.subtracted(outer), shadow_ambient)
+        if shadow_bottom is not None and avail_bottom >= min_edge:
+            d1 = min(1.0 / scale, avail_bottom)
+            s1 = min(0.5 / scale, avail_side)
+            sh1 = QPainterPath()
+            sh1.addRoundedRect(
+                frame.adjusted(-s1, 0.0, s1, d1),
+                r + s1 * 0.5, r + s1 * 0.5,
+            )
+            painter.fillPath(sh1.subtracted(outer), shadow_bottom)
+            max_d2 = min(1.0, avail_bottom)
+            if max_d2 > d1 + 0.1 / scale:
+                sh2 = QPainterPath()
+                sh2.addRoundedRect(frame.adjusted(0.0, 0.0, 0.0, max_d2), r, r)
+                fade = QColor(shadow_bottom)
+                fade.setAlpha(round(fade.alpha() * 0.55))
+                painter.fillPath(sh2.subtracted(sh1), fade)
+
+    if fill is not None:
+        painter.fillPath(outer, fill)
+
+    if border is not None:
+        inner = QPainterPath()
+        inner_r = max(0.0, r - unit)
+        inner.addRoundedRect(frame.adjusted(unit, unit, -unit, -unit), inner_r, inner_r)
+        painter.fillPath(outer.subtracted(inner), border)
+
+    if top_highlight is not None:
+        shifted = QPainterPath()
+        shifted.addRoundedRect(frame.translated(0.0, unit), r, r)
+        painter.fillPath(outer.subtracted(shifted), top_highlight)
+
     painter.restore()
 
 

@@ -26,7 +26,7 @@ from codepulse.desktop.theme.desktop_ui import (
 from codepulse.desktop.theme.desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
 from codepulse.desktop.theme.desktop_scrollbars import PillScrollBar, RevealScrollBar, install_reveal_scrollbars
 from codepulse.glass.surface import window_corner_radius, window_surface_path, paint_panel_surface
-from codepulse.desktop.shell.desktop_window_shape import paint_crisp_card
+from codepulse.desktop.shell.desktop_window_shape import paint_bevel_card
 
 
 SETTINGS_GEAR = (ASSETS / "settings-general.svg").read_text(encoding="utf-8").split("\n")[1]
@@ -387,16 +387,33 @@ class NavigationButton(QPushButton):
             color = theme.token_color(fill)
             if getattr(self.window(), "_wallpaper_effects_active", False):
                 color.setAlpha(65 if self.elevated or fill == "session_selected" else 0)
-            # 只有抬起的那一档有边线：按设备像素网格对齐控件原点后画 1 物理像素
-            # 填充环（`paint_crisp_card`），避免 150% 缩放下控件 y 落在半格时
-            # 上下边线被抗锯齿劈成两行，颜色取柔和细灰，避免生硬亮框。
+            # 只有抬起的那一档有边线：按设备像素网格对齐外轮廓，画 1px 周身细描边 +
+            # 顶部高光月牙（沿上方左右圆角平滑衰减到侧边）+ 贴边微投影，呈现柔和的
+            # 顶光立体按键质感，深浅色及壁纸半透态均通过半透明叠色自然适配。
             if self.elevated:
                 hover = self.underMouse() or self.hasFocus()
+                pressed = self.isDown()
                 if theme.is_dark():
-                    ring = "#3c3c42" if hover else "#2f2f34"
+                    border = QColor(255, 255, 255, 22 if hover else 16)
+                    top_hl = QColor(255, 255, 255, 14 if pressed else (24 if hover else 18))
+                    sh_bottom = QColor(0, 0, 0, 26 if pressed else (44 if hover else 38))
+                    sh_ambient = QColor(0, 0, 0, 14 if pressed else (18 if hover else 16))
                 else:
-                    ring = "#dcdce0" if hover else "#ececef"
-                paint_crisp_card(p, area.toRect() if self.compact else self.rect(), radius, fill=color, border=QColor(ring))
+                    border = QColor(0, 0, 0, 34 if hover else 24)
+                    top_hl = QColor(255, 255, 255, 90 if pressed else (110 if hover else 135))
+                    sh_bottom = QColor(0, 0, 0, 10 if pressed else (18 if hover else 15))
+                    sh_ambient = QColor(0, 0, 0, 4 if pressed else (7 if hover else 5))
+                paint_bevel_card(
+                    p,
+                    area if self.compact else self.rect(),
+                    radius,
+                    fill=color,
+                    border=border,
+                    top_highlight=top_hl,
+                    shadow_bottom=sh_bottom,
+                    shadow_ambient=sh_ambient,
+                    clip_bounds=self.rect() if self.compact else None,
+                )
             else:
                 theme.paint_surface(p, area, radius, fill=color, border=None)
             active = self.isChecked() or self.underMouse() or self.hasFocus()
@@ -870,32 +887,46 @@ class WorkspacePicker(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             area = theme.inside_stroke_rect(painter, self.rect(), 2.0)
             hover = not self._hover_suppressed and (self._hovered or self.underMouse())
             active = hover or self.paints_keyboard_focus() or self.popup is not None
-            painter.setPen(Qt.PenStyle.NoPen)
-            if active:
-                painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(area, area.height()/2, area.height()/2)
+            dark = theme.is_dark()
+            popup_open = self.popup is not None
+            if dark:
+                if active:
+                    fill = theme.token_color("sheet" if popup_open else "hover")
+                    edge = theme.token_color("border_strong" if popup_open else "border")
+                    theme.paint_surface(painter, area, area.height() / 2, fill=fill, border=edge)
+                icon_token = "ink_soft" if active else "muted"
+                text_token = "ink" if active else "ink_soft"
+                chevron_token = "ink_soft" if active else "muted"
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+                if active:
+                    painter.setBrush(theme.token_color("hover"))
+                    painter.drawRoundedRect(area, area.height()/2, area.height()/2)
+                icon_token = "muted"
+                text_token = "ink_soft"
+                chevron_token = "faint"
             if self._show_close():
                 # 叉号接管文件夹图标的位置（最左侧），而不是挂在胶囊右端。
-                pen = QPen(theme.token_color("muted"), 1.25)
+                pen = QPen(theme.token_color(icon_token), 1.25)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
                 cx, cy, arm = 16.5, self.height() / 2, 3.4
                 painter.drawLine(QPointF(cx-arm, cy-arm), QPointF(cx+arm, cy+arm))
                 painter.drawLine(QPointF(cx+arm, cy-arm), QPointF(cx-arm, cy+arm))
             else:
-                glyph('folder_closed', theme.token('muted'), self.devicePixelRatioF(),
+                glyph('folder_closed', theme.token(icon_token), self.devicePixelRatioF(),
                       size=self.ICON_SIZE).paint(
                     painter, self.ICON_LEFT, (self.height() - self.ICON_SIZE) // 2,
                     self.ICON_SIZE, self.ICON_SIZE)
             font = ui_font(14, 500)
             painter.setFont(font)
-            painter.setPen(theme.token_color("ink_soft"))
+            painter.setPen(theme.token_color(text_token))
             room = self._text_room()
             shown, _ = self._display_text_metrics()
             draw_text_centred(painter, QRectF(self.TEXT_LEFT, 0, room, self.height()), shown)
             draw_chevron(painter, QPointF(self._chevron_centre_x(), self.height()/2),
                          size=self.CHEVRON_HALF,
-                         color=theme.token_color("faint"), direction="down",
+                         color=theme.token_color(chevron_token), direction="down",
                          angle=self.chevron.angle)
 
     def _set_popup_open(self, is_open):
@@ -1714,6 +1745,8 @@ def build_navigation(n):
     w.session_search.textChanged.connect(n.set_search_query)
     w.session_search.activateFirst.connect(n.open_first_search_match)
     header_layout.addWidget(w.session_search)
+    w.chat_button = w.left_rail.chat_button
+    w.search_button = w.left_rail.search_button
     w.inbox_button = w.left_rail.inbox_button
     w.runtime_button = w.left_rail.runtime_button
     w.schedules_button = w.left_rail.schedules_button
@@ -1823,7 +1856,6 @@ def build_navigation(n):
     w.recent_box = SessionList()
     w.recent_box.setObjectName("sessionList")
     w.recent_box.setProperty("compactConversation", True)
-    w.recent_box.setProperty("runningIndicator", True)
     # 行标题不跟空间名（36）对齐，而是跟上面那行「最近 (N)」的文字左缘对齐：
     # 这一区是跨空间的扁平清单，头顶紧挨着的就是分区标题，缩进对不上就会看出
     # 整列往右偏了 24px。空间树里的会话行仍按 36 对齐空间名。

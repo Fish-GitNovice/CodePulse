@@ -1254,16 +1254,16 @@ class _FilterCapsule(QFrame):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if self._focused:
-                halo = QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 12)
+                halo = QColor(91, 141, 239, 28) if dark else QColor(0, 0, 0, 12)
                 theme.paint_surface(painter, outer, outer.height() / 2.0, fill=halo, border=None)
-                fill = QColor('#242428') if dark else QColor('#ffffff')
-                border = QColor(255, 255, 255, 76) if dark else QColor(0, 0, 0, 68)
+                fill = theme.token_color('hover') if dark else QColor('#ffffff')
+                border = QColor('#454b5c') if dark else QColor(0, 0, 0, 68)
             elif self._hovered:
-                fill = QColor(255, 255, 255, 19) if dark else QColor('#ededf0')
-                border = QColor(255, 255, 255, 40) if dark else QColor(0, 0, 0, 36)
+                fill = theme.token_color('hover') if dark else QColor('#ededf0')
+                border = theme.token_color('border_strong') if dark else QColor(0, 0, 0, 36)
             else:
-                fill = QColor(255, 255, 255, 13) if dark else QColor('#f4f4f6')
-                border = QColor(255, 255, 255, 24) if dark else QColor(0, 0, 0, 22)
+                fill = theme.token_color('sidebar') if dark else QColor('#f4f4f6')
+                border = theme.token_color('border') if dark else QColor(0, 0, 0, 22)
             theme.paint_surface(painter, pill, pill_r, fill=fill, border=border)
 
     def enterEvent(self, event):
@@ -1880,6 +1880,8 @@ class _TabStripViewport(QWidget):
 
 
 class WorkbenchTabs(QTabBar):
+    LIGHT_SELECTED_FILL = '#f3f3f5'
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._hovered_tab = -1
@@ -2036,10 +2038,15 @@ class WorkbenchTabs(QTabBar):
                 if selected or hovered:
                     if not theme.paint_animation_surface(self, painter, rect, radius,
                                                           hover=hovered, pressed=selected):
-                        painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(theme.token_color('selected')
-                                         if selected else theme.token_color('hover'))
-                        painter.drawRoundedRect(rect, radius, radius)
+                        if theme.is_dark():
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            painter.setBrush(theme.token_color('selected')
+                                             if selected else theme.token_color('hover'))
+                            painter.drawRoundedRect(rect, radius, radius)
+                        else:
+                            pill_fill = (QColor(self.LIGHT_SELECTED_FILL)
+                                         if selected else theme.token_color('rail_surface'))
+                            theme.paint_surface(painter, rect, radius, fill=pill_fill, border=None)
                 close = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
                 show_close = bool(close is not None and close.isVisible()) or hovered
                 if rect.width() < compact_min:

@@ -218,19 +218,19 @@ class _FolderDropCard(QWidget):
             dashed = True
         elif selected:
             if self._hovered:
-                bg = QColor(255, 255, 255, 14) if dark else QColor('#f0f0f2')
-                border_color = QColor(255, 255, 255, 72) if dark else QColor('#c4c4ca')
+                bg = theme.token_color('selected') if dark else QColor('#f0f0f2')
+                border_color = QColor('#454b5c') if dark else QColor('#c4c4ca')
             else:
-                bg = QColor(255, 255, 255, 9) if dark else QColor('#f5f5f7')
-                border_color = QColor(255, 255, 255, 44) if dark else QColor('#d4d4d8')
+                bg = theme.token_color('hover') if dark else QColor('#f5f5f7')
+                border_color = theme.token_color('border_strong') if dark else QColor('#d4d4d8')
             dashed = False
         elif self._hovered:
-            bg = QColor(255, 255, 255, 12) if dark else QColor('#f2f2f2')
-            border_color = QColor(255, 255, 255, 64) if dark else QColor('#c8c8c8')
+            bg = theme.token_color('hover') if dark else QColor('#f2f2f2')
+            border_color = QColor('#3a3f4f') if dark else QColor('#c8c8c8')
             dashed = True
         else:
-            bg = QColor(255, 255, 255, 5) if dark else QColor('#f8f8f9')
-            border_color = QColor(255, 255, 255, 34) if dark else QColor('#dcdce0')
+            bg = theme.token_color('sheet_alt') if dark else QColor('#f8f8f9')
+            border_color = theme.token_color('border') if dark else QColor('#dcdce0')
             dashed = True
 
         with QPainter(self) as painter:
@@ -254,13 +254,13 @@ class _FolderDropCard(QWidget):
             badge_top = rect.center().y() - content_h / 2.0
             badge_rect = QRectF(cx - badge_d / 2.0, badge_top, badge_d, badge_d)
             if selected:
-                badge_bg = QColor(255, 255, 255, 22) if dark else QColor('#e4e4e7')
-                badge_border = QColor(255, 255, 255, 42) if dark else QColor('#d4d4d8')
+                badge_bg = theme.token_color('sidebar_action_hover') if dark else QColor('#e4e4e7')
+                badge_border = theme.token_color('border_strong') if dark else QColor('#d4d4d8')
                 icon_color = theme.token('ink')
                 svg = _FOLDER_CHECK_SVG
             else:
-                badge_bg = QColor(255, 255, 255, 16) if dark else QColor('#eceef1')
-                badge_border = QColor(255, 255, 255, 28) if dark else QColor('#dcdce0')
+                badge_bg = theme.token_color('hover') if dark else QColor('#eceef1')
+                badge_border = theme.token_color('border') if dark else QColor('#dcdce0')
                 icon_color = theme.token('ink_soft')
                 svg = _FOLDER_PLUS_SVG
             painter.setBrush(badge_bg)
@@ -345,7 +345,7 @@ class CreateProjectDialog(GlassDialog):
         title_col.setSpacing(3)
         self.title_label = QLabel('创建空间', self)
         self.title_label.setObjectName('createProjectTitle')
-        self.title_label.setFont(navigation_font(16, 600))
+        self.title_label.setFont(navigation_font(15, 600))
         title_col.addWidget(self.title_label)
         self.subtitle_label = QLabel('关联本地文件夹，或直接输入名称新建工作空间', self)
         self.subtitle_label.setObjectName('createProjectSubtitle')
@@ -521,16 +521,16 @@ class CreateProjectDialog(GlassDialog):
         text_selection = theme.token('text_selection')
         text_selection_ink = theme.token('text_selection_ink')
         danger_ink = theme.token('danger_ink')
-        field_bg = '#1b1b1e' if dark else '#f7f7f8'
-        field_border = '#35353a' if dark else '#dcdce0'
-        field_focus = '#52525b' if dark else '#a1a1aa'
+        field_bg = theme.token('sheet_alt') if dark else '#f7f7f8'
+        field_border = theme.token('border_strong') if dark else '#dcdce0'
+        field_focus = '#52586b' if dark else '#a1a1aa'
         submit_bg = '#f4f4f5' if dark else '#18181b'
         submit_hover = '#ffffff' if dark else '#27272a'
         submit_pressed = '#e4e4e7' if dark else '#09090b'
-        submit_fg = '#141416' if dark else '#ffffff'
+        submit_fg = '#0b0d12' if dark else '#ffffff'
         muted = theme.token('muted')
         theme.apply_stylesheet(self, f'QDialog#createProjectDialog {{ background:{sheet}; border:1px solid {border}; border-radius:18px; }}')
-        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:16px; font-weight:500; }}')
+        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:15px; font-weight:600; }}')
         theme.apply_stylesheet(self.subtitle_label, f'QLabel {{ background:transparent; color:{muted}; font-size:12px; font-weight:400; }}')
         field_label_css = f'QLabel {{ background:transparent; color:{ink_soft}; font-size:12.5px; font-weight:500; }}'
         theme.apply_stylesheet(self.name_label, field_label_css)
@@ -550,14 +550,14 @@ class CreateProjectDialog(GlassDialog):
         ''')
         theme.apply_stylesheet(self.cancel_button, f'''
             QPushButton {{
-                background:transparent; color:{ink_soft}; border:1px solid {border}; border-radius:10px; padding:0 16px; font-weight:500;
+                background:transparent; color:{ink_soft}; border:1px solid {border}; border-radius:10px; padding:0 16px 2px 16px; font-weight:500;
             }}
             QPushButton:hover {{ background:{hover}; color:{ink}; }}
         ''')
         theme.apply_stylesheet(self.create_button, f'''
             QPushButton {{
                 background:{submit_bg}; color:{submit_fg}; border:0; border-radius:10px;
-                padding:0 20px; font-weight:500;
+                padding:0 20px 2px 20px; font-weight:500;
             }}
             QPushButton:hover {{ background:{submit_hover}; }}
             QPushButton:pressed {{ background:{submit_pressed}; }}

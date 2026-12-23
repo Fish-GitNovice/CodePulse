@@ -221,13 +221,13 @@ def shell_tool_card(arguments, output, *, failed, state, parent=None):
     text.setAccessibleName('Shell 命令和输出')
     theme.style_widget(text, 'QPlainTextEdit { background:transparent; border:0; color:@shell_ink; '
                        f'font-family:{TERMINAL_FONT_STACK_CSS}; font-size:{SHELL_FONT_SIZE}px; font-weight:400; }}'
-                       'QScrollBar:vertical { background:transparent; width:6px; margin:0; }'
-                       'QScrollBar::handle:vertical { background:@faint; border-radius:3px; min-height:18px; }'
-                       'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }'
+                       'QScrollBar:vertical { background:transparent; width:6px; margin:0; padding:0; border:none; }'
+                       'QScrollBar::handle:vertical { background:@faint; border-radius:3px; min-height:18px; margin:0; border:none; }'
+                       'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; border:none; }'
                        'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }'
-                       'QScrollBar:horizontal { background:transparent; height:6px; margin:0; }'
-                       'QScrollBar::handle:horizontal { background:@faint; border-radius:3px; min-width:18px; }'
-                       'QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; }'
+                       'QScrollBar:horizontal { background:transparent; height:6px; margin:0; padding:0; border:none; }'
+                       'QScrollBar::handle:horizontal { background:@faint; border-radius:3px; min-width:18px; margin:0; border:none; }'
+                       'QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0; border:none; }'
                        'QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background:transparent; }'
                        'QScrollBar::handle:hover { background:@muted; }'
                        'QAbstractScrollArea::corner { background:transparent; }')
@@ -283,10 +283,10 @@ def readable_tool_card(arguments, output, *, failed, state, parent=None, compact
             text.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             theme.style_widget(text, 'QPlainTextEdit { background:transparent; border:0; color:@ink_soft; '
                                f'font-family:{typography.font_css(mono=not compact_result)}; font-size:{typography.BODY_SIZE}px; font-weight:400; }}'
-                               'QScrollBar:vertical { background:transparent; width:9px; margin:2px 0; }'
-                               'QScrollBar::handle:vertical { background:@shell_scrollbar; border-radius:4px; min-height:36px; }'
+                               'QScrollBar:vertical { background:transparent; width:10px; margin:2px 0; padding:0; border:none; }'
+                               'QScrollBar::handle:vertical { background:@shell_scrollbar; border-radius:3px; min-height:36px; margin:0 2px; border:none; }'
                                'QScrollBar::handle:vertical:hover { background:@faint; }'
-                               'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }'
+                               'QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; border:none; }'
                                'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }')
             text.document().setDocumentMargin(0)
             text.setPlainText(str(output) if compact_result else str(output)[:12000])

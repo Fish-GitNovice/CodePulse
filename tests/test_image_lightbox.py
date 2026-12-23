@@ -149,3 +149,36 @@ def test_dimmed_backdrop_and_bottom_zoom_pill(host):
     QTest.mouseClick(box, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
     assert getattr(host, "_image_lightbox", None) is None
 
+
+def test_lightbox_clips_veil_and_zoomed_card_to_rounded_host_corners(qapp):
+    """在圆角半透明宿主（含无 WindowBorder 的 GlassDialog）上，灯箱遮罩与 400% 放大图均不得溢出圆角。"""
+    from codepulse.glass.dialog import GlassDialog
+
+    dialog = GlassDialog(None)
+    dialog.corner_radius = 16
+    dialog.resize(640, 480)
+    dialog.show()
+    qapp.processEvents()
+    try:
+        box = preview_image(make_image(1200, 800, "#4488cc"), dialog)
+        assert box is not None
+        # 首帧即校验（不依赖延后抬升的描边层）
+        for zoom in (1.0, 4.0):
+            if zoom != 1.0:
+                box.set_zoom(zoom)
+                qapp.processEvents()
+            img = dialog.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+            w, h = img.width(), img.height()
+            for name, x, y in (("TL", 0, 0), ("TR", w - 1, 0), ("BL", 0, h - 1), ("BR", w - 1, h - 1)):
+                c = img.pixelColor(x, y)
+                assert c.alpha() == 0, (
+                    f"zoom={zoom} {name} corner ({x},{y}) leaked rgba=({c.red()},{c.green()},{c.blue()},{c.alpha()})"
+                )
+        box.dismiss()
+        qapp.processEvents()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+

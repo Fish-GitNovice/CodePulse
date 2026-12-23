@@ -37,6 +37,7 @@ from rich.theme import Theme
 
 from ..capability import CAPABILITY_MODES, CAPABILITY_TITLES
 from ..compact.budget import evaluate_context_pressure
+from ..token_display import compact_count as compact_count
 from ..permission.settings import MODE_SHORT_LABELS, PERMISSION_MODES
 from ..tool import Result
 from ..toolnames import canonical_tool_name
@@ -258,15 +259,6 @@ def assistant_block(text: str) -> Table:
     return block
 
 
-def compact_count(value: int) -> str:
-    """12345 → 12.3K；用于状态行与耗时行的 token 展示。"""
-    if value >= 1_000_000:
-        return f"{value / 1_000_000:.1f}M".replace(".0M", "M")
-    if value >= 1_000:
-        return f"{value / 1_000:.1f}K".replace(".0K", "K")
-    return str(value)
-
-
 def stream_meta(iteration: int = 0) -> str:
     """流式状态行的详情段：只在多轮工具循环时补一句"第几轮"。
 
@@ -391,22 +383,16 @@ def streaming_view(reply: str | ConsoleRenderable, elapsed_seconds: int, frame: 
 
 
 def context_meter(tokens: int, window: int, threshold: int = 0) -> Text | None:
-    """上下文窗口占用：``ctx 44% (132.1K/300.0K)``，超窗时显式报 ``ctx 已超窗 (...)``。
+    """上下文窗口占用：``ctx 44% (132.1K/300K)``，百分比严格限制在 0%–100%。
 
-    对应桌面端模型名左侧的上下文圆环——终端没有圆环，就用同一份口径的状态 +
-    已用/窗口数值做可视化。接近自动压缩阈值（80%）转琥珀色、达到阈值或超窗转红，
-    绝不把跨模型超窗显示成反直觉的 ``112%``。
+    对应桌面端模型名左侧的上下文圆环——终端没有圆环，就用同一份口径的百分比 +
+    已用/窗口数值做可视化。接近自动压缩阈值（80%）转琥珀色、达到阈值或满窗转红，
+    绝不出现 ``112%`` 这类超 100% 数值。
     """
     if window <= 0:
         return None
     pressure = evaluate_context_pressure(tokens, window, threshold)
-    if pressure.is_overflow:
-        return Text(
-            f"ctx 已超窗 ({compact_count(pressure.used)}/{compact_count(pressure.window_tokens)},"
-            f" +{compact_count(pressure.overflow_tokens)})",
-            style=RED,
-        )
-    if threshold and pressure.used >= threshold:
+    if pressure.is_overflow or (threshold and pressure.used >= threshold):
         style = RED
     elif threshold and pressure.used >= threshold * 0.8:
         style = AMBER
@@ -440,7 +426,7 @@ def status_bar(model: str, provider: str, input_tokens: int = 0, output_tokens: 
                cache_read: int = 0, cache_write: int = 0, show_usage: bool = True,
                permission_mode: str = "default", context_tokens: int = 0,
                context_window: int = 0, context_threshold: int = 0,
-               *, capability: str = "", width: int = 0) -> Table:
+               *, capability: str = "", width: int = 0, target_window: int = 0) -> Table:
     """底部状态栏：左侧运行状态，右侧挡位与权限键位。
 
     左侧按"模型 > 权限 > 上下文 > 用量"排列，右侧是 ``⚡ 挡位`` +
@@ -463,6 +449,9 @@ def status_bar(model: str, provider: str, input_tokens: int = 0, output_tokens: 
     perm_seg = Text(MODE_SHORT_LABELS.get(permission_mode, permission_mode),
                     style=mode_colors.get(permission_mode, DIM))
     ctx_seg = context_meter(context_tokens, context_window, context_threshold)
+    if ctx_seg is not None and target_window:
+        # 旧模型用量不能代替目标模型的请求估算。切换后仅标出新窗口。
+        ctx_seg.append(f" → {compact_count(target_window)}", style=DIM)
 
     usage_parts: list[str] = []
     if show_usage and (input_tokens or output_tokens):

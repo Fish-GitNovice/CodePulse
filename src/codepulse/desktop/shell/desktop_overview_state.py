@@ -1285,15 +1285,18 @@ class OverviewStore(QObject):
             self._hist_turn_cache = (False, 0.0, "")
             return self._hist_turn_cache
         from codepulse.agent.contracts import CANCELLED_NOTICE, ERROR_NOTICE
+        from codepulse.verification import display_outcome
 
         last_msg = history[-1]
         is_busy = bool(getattr(self.window, "busy", False))
         win_stopped = bool(getattr(self.window, "_stopped", False)) if not is_busy else False
         win_error = str(getattr(self.window, "_last_error", "") or "") if not is_busy else ""
+        last_report = getattr(last_msg, "completion_report", None)
+        report_status = str(last_report.get("status", "")) if isinstance(last_report, dict) else ""
         sig = (
             id(conv), id(history), len(history), id(last_msg),
             getattr(last_msg, "turn_status", ""), getattr(last_msg, "created_at", None),
-            win_stopped, bool(win_error),
+            report_status, win_stopped, bool(win_error),
         )
         if sig == self._hist_turn_sig:
             return self._hist_turn_cache
@@ -1324,8 +1327,11 @@ class OverviewStore(QObject):
                 if isinstance(ts, (int, float)) and ts > 0:
                     turn_ended = float(ts)
                 st = str(getattr(msg, "turn_status", "") or "")
+                outcome = display_outcome(msg)
                 if st in ("failed", "cancelled"):
                     last_status = st
+                elif outcome in ("blocked", "partial", "needs_input"):
+                    last_status = outcome
                 elif not st:
                     content = str(getattr(msg, "content", "") or "")
                     if content == ERROR_NOTICE:
@@ -1433,6 +1439,12 @@ class OverviewStore(QObject):
                 return "已失败", "failed"
             if last_turn_status == "cancelled":
                 return "已停止", "cancelled"
+            if last_turn_status == "blocked":
+                return "未完成", "blocked"
+            if last_turn_status == "partial":
+                return "部分完成", "partial"
+            if last_turn_status == "needs_input":
+                return "等待你补充", "waiting"
             return "已完成", "done"
         return "当前会话就绪", "idle"
 

@@ -438,6 +438,7 @@ def test_code_card_recalculates_height_when_chat_font_size_changes(window, qapp)
     settle(qapp)
     initial = cards_and_buttons(message)[0][0]
     initial_width, initial_height = initial.width(), initial.height()
+    original_size = window.preferences.chat_font_size
     assert window._apply_settings(
         replace(window.preferences, chat_font_size=18), changed_fields={"chat_font_size"}
     )
@@ -446,7 +447,7 @@ def test_code_card_recalculates_height_when_chat_font_size_changes(window, qapp)
     assert abs(enlarged.width() - initial_width) <= 2
     assert enlarged.height() > initial_height
     assert window._apply_settings(
-        replace(window.preferences, chat_font_size=14), changed_fields={"chat_font_size"}
+        replace(window.preferences, chat_font_size=original_size), changed_fields={"chat_font_size"}
     )
     settle(qapp)
     restored = cards_and_buttons(message)[0][0]

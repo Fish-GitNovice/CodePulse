@@ -726,3 +726,142 @@ def test_multi_question_page_switch_paints_settled_geometry_without_flicker(wind
     assert label_paints, '切页期间未捕获到任何标题绘制事件'
     assert not bad_paints, f'切页首帧出现未落定的错位绘制: {bad_paints}'
 
+
+def test_ask_user_keeps_preceding_checklist_visible_and_preserves_full_text_on_restore(window, monkeypatch):
+    """模型在工具轮后先输出清单再同条消息调 ask_user 时，清单必须留在正文里可见，且历史恢复不丢失全文。"""
+    from codepulse.conversation import Conversation
+    from codepulse.history_window import ASSISTANT_PREVIEW_CHARS
+    from codepulse.llm import ToolResultBlock, ToolUseBlock
+    from codepulse.sessions import save_session
+
+    monkeypatch.setattr(window, '_run_turn', lambda: None)
+    window._begin_turn('把空间中的测试文件都给我清理了')
+    (window.project / 'sample_test.py').write_text('# test\n', encoding='utf-8')
+    checklist = (
+        '扫描完成，以下是待清理清单：\n\n'
+        '- sample_test.py（7 B）\n'
+        '- shots_tmp/（10 个文件）\n\n'
+        '确认后将逐项移入回收站。'
+    )
+    provider = Provider([
+        [
+            TextDelta('我先查看工作空间里的文件。'),
+            ToolCallComplete('scan-1', 'find', {'pattern': '*.py', 'path': str(window.project)}),
+            StreamEnd(stop_reason='tool_calls'),
+        ],
+        [
+            TextDelta(checklist),
+            ToolCallComplete('question-list', 'ask_user', {
+                'question': '确认按上面清单把测试文件移入回收站吗？',
+                'missing_information': '是否确认按清单清理',
+                'reason': '删除操作需先确认清单。',
+                'options': [
+                    {'label': '确认，按清单全部清理（推荐）', 'value': '全部清理'},
+                    {'label': '暂不清理', 'value': '暂不清理'},
+                ],
+            }),
+            StreamEnd(stop_reason='tool_calls'),
+        ],
+    ])
+    agent = Agent(provider, new_default_registry(window.project), cwd=str(window.project),
+                  permission_engine=PermissionEngine(window.project, user_dir=window.project / 'user'))
+
+    async def collect():
+        return [event async for event in agent.run(window.conversation)]
+
+    events = asyncio.run(collect())
+    assert events[-1].outcome == 'needs_input'
+    for event in events:
+        window.messages.put(ModelEvent(event))
+    window.messages.put(Finished())
+    window._drain()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window.busy
+    QApplication.processEvents()
+
+    row = window.transcript.messages[-1]
+    assert window._clarification_card is not None and window._clarification_card.isVisible()
+    assert row.body.isVisible()
+    assert '待清理清单' in row.body.toPlainText()
+    assert 'sample_test.py' in row.body.toPlainText()
+    assert not row.activity.header.isVisible()
+    assert '我先查看工作空间里的文件' in row.activity.sealed_text()
+    assert '待清理清单' not in row.activity.sealed_text()
+
+    # 历史恢复（含超长清单超过 ASSISTANT_PREVIEW_CHARS）：正文仍可见且「查看全文」完整保留。
+    long_checklist = '扫描完成，长清单开始。\n\n' + ('- tmp_item.png 123 B\n' * 700) + '\n长清单结尾确认。'
+    assert len(long_checklist) > ASSISTANT_PREVIEW_CHARS
+    conv = Conversation()
+    conv.add_user('把空间中的测试文件都给我清理了')
+    conv.add_assistant('先扫描目录。', tool_uses=[ToolUseBlock('scan-2', 'find', {'pattern': '*.png'})])
+    conv.add_tool_results([ToolResultBlock('scan-2', 'tmp_item.png', False)])
+    conv.add_assistant(long_checklist, tool_uses=[ToolUseBlock('ask-2', 'ask_user', {
+        'question': '确认按上面清单清理吗？',
+        'missing_information': '确认清理',
+        'reason': '需确认清单。',
+        'options': [{'label': '确认（推荐）', 'value': 'yes'}, {'label': '取消', 'value': 'no'}],
+    })])
+    conv.add_tool_results([ToolResultBlock('ask-2', '{"status":"needs_input"}', False)])
+    conv.add_assistant('', turn_status='needs_input')
+    sid = 'ask-user-long-checklist'
+    save_session(str(window.project), sid, conv)
+    window.new_chat()
+    window._open_session_by_id(sid)
+    QApplication.processEvents()
+
+    restored_row = window.transcript.messages[-1]
+    assert restored_row.body.isVisible()
+    assert '长清单开始' in restored_row.body.toPlainText()
+    assert restored_row.body_expand_button is not None
+    assert restored_row._full_body_text == long_checklist
+    assert '先扫描目录' in restored_row.activity.sealed_text()
+    assert '长清单开始' not in restored_row.activity.sealed_text()
+    assert restored_row.activity.has_sealed_text()
+    assert '长清单结尾确认' in restored_row.copy_text()
+    assert not restored_row.activity.header.isVisible()
+    assert window._clarification_card is not None and window._clarification_card.isVisible()
+
+
+def test_ask_user_prose_stays_visible_in_deferred_cold_history(window):
+    """冷启动延迟渲染的历史回合中，ask_user 前置正文仍留在正文区，不计入过程封存。"""
+    from codepulse.conversation import Conversation
+    from codepulse.llm import ToolResultBlock, ToolUseBlock
+    from codepulse.sessions import save_session
+
+    conv = Conversation()
+    conv.add_user('帮我清理测试文件')
+    conv.add_assistant('先查一遍目录。', tool_uses=[ToolUseBlock('scan-0', 'find', {'pattern': '*'})])
+    conv.add_tool_results([ToolResultBlock('scan-0', 'a.py', False)])
+    conv.add_assistant('待确认清单：\n- a.py', tool_uses=[ToolUseBlock('ask-0', 'ask_user', {
+        'question': '确认清理吗？',
+        'missing_information': '确认清理',
+        'reason': '需确认清单。',
+        'options': [{'label': '确认（推荐）', 'value': 'yes'}, {'label': '取消', 'value': 'no'}],
+    })])
+    conv.add_tool_results([ToolResultBlock('ask-0', '{"status":"needs_input"}', False)])
+    conv.add_assistant('', turn_status='needs_input')
+    conv.add_user('确认（推荐）')
+    # 追加足够多的后续消息，使第一轮落入 defer_before 冷历史区。
+    for idx in range(10):
+        conv.add_assistant(f'第 {idx} 步完成', tool_uses=[ToolUseBlock(f'run-{idx}', 'run', {'command': 'echo ok'})])
+        conv.add_tool_results([ToolResultBlock(f'run-{idx}', '{"stdout":"ok","exit_code":0}', False)])
+    conv.add_assistant('全部清理完成。')
+
+    sid = 'ask-user-cold-history'
+    save_session(str(window.project), sid, conv)
+    window.new_chat()
+    window._open_session_by_id(sid)
+    QApplication.processEvents()
+
+    first_assistant = next(m for m in window.transcript.messages if m.role == 'assistant')
+    assert first_assistant.activity is not None
+    assert first_assistant.activity._deferred_stream is not None
+    assert first_assistant.body.isVisible()
+    assert '待确认清单' in first_assistant.body.toPlainText()
+    assert '先查一遍目录' in first_assistant.activity.sealed_text()
+    assert '待确认清单' not in first_assistant.activity.sealed_text()
+    assert first_assistant.activity.has_sealed_text()
+
+

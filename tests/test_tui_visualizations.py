@@ -34,6 +34,18 @@ def test_context_meter_thresholds_and_format():
     assert view.context_meter(10_000, 100_000, 80_000).style == view.DIM
 
 
+def test_target_window_hint_does_not_predict_an_automatic_compaction():
+    def render(used):
+        return _plain(view.status_bar("model", "provider", context_tokens=used, context_window=1_000_000,
+                                      target_window=128_000))
+
+    assert "→ 128K" in render(75_000)
+    assert "已达阈值" not in render(75_000)
+    assert "→ 128K" in render(180_000)
+    assert "已达阈值" not in render(180_000)
+    assert "预计压缩" not in render(180_000)
+
+
 def test_tool_result_summary_shows_line_delta():
     result = Result(content="ok", is_error=False, code="ok")
     text = view.tool_result_summary(result, 1.2, (3, 1)).plain

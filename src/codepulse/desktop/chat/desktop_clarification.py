@@ -152,11 +152,12 @@ QPushButton#clarificationSubmit:hover { background:@ink_soft; }
 QPushButton#clarificationSubmit:disabled { background:@hover; color:@faint; }
 QScrollArea#clarificationScroll, QScrollArea#clarificationScroll > QWidget > QWidget {
     background:transparent; border:none; }
-QScrollArea#clarificationScroll QScrollBar:vertical { width:6px; background:transparent; margin:6px 2px; }
+QScrollArea#clarificationScroll QScrollBar:vertical { width:6px; background:transparent; margin:6px 2px; padding:0; border:none; }
 QScrollArea#clarificationScroll QScrollBar::handle:vertical {
-    background:@line_strong; min-height:20px; border-radius:3px; }
+    background:@line_strong; min-height:20px; border-radius:3px; margin:0; border:none; }
+QScrollArea#clarificationScroll QScrollBar::handle:vertical:hover { background:@muted; }
 QScrollArea#clarificationScroll QScrollBar::add-line:vertical,
-QScrollArea#clarificationScroll QScrollBar::sub-line:vertical { height:0; }
+QScrollArea#clarificationScroll QScrollBar::sub-line:vertical { height:0; border:none; }
 QScrollArea#clarificationScroll QScrollBar::add-page:vertical,
 QScrollArea#clarificationScroll QScrollBar::sub-page:vertical { background:transparent; }
 """.replace('__QUESTION_FONT__', UI_FONT_STACK_CSS)

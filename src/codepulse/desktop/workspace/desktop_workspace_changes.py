@@ -75,7 +75,8 @@ class WorkspaceChangesController:
         if rows == self._ws.change_rows and not scope_changed:
             if not self._ws.change_rows or self._ws.change_list.count() != len(rows):
                 self._update_change_state()
-            if not self._ws._commit_menu_state or self._ws._commit_menu_state.get('root') != str(self._ws._root):
+            if scope != 'git' and (not self._ws._commit_menu_state
+                                   or self._ws._commit_menu_state.get('root') != str(self._ws._root)):
                 self._refresh_commit_menu_state()
             return
         selected = (
@@ -99,7 +100,8 @@ class WorkspaceChangesController:
         finally:
             self._ws.change_list.blockSignals(False)
         self._update_change_state()
-        self._refresh_commit_menu_state()
+        if scope != 'git':
+            self._refresh_commit_menu_state()
         if self._ws._showing_changes:
             self._ws._search_changed(self._ws.change_filter.text() if self._ws.change_filter.text() else self._ws.search.text())
         self._sync_change_sidebar_size()
@@ -110,15 +112,18 @@ class WorkspaceChangesController:
         """Invalidate git-backed scope/menu caches after commit, push, restore, or agent git tools."""
         if self._ws._closed:
             return
+        self._ws._invalidate('commit_menu')
         self._ws._commit_menu_state = None
         self._ws._scope_cache.pop('git', None)
         self._ws._scope_cache.pop('session', None)
         self._ws._changes_cache = {}
         self._sync_scope_bar()
-        self._refresh_commit_menu_state()
         if refresh_changes and self._ws._showing_changes and self._ws._change_scope in ('git', 'session'):
             self._ws._invalidate('changes')
             self._load_changes()
+            if self._ws._change_scope == 'git':
+                return
+        self._refresh_commit_menu_state()
 
     def _activate_change_scope(self):
         self._ws._invalidate('changes')
@@ -196,13 +201,18 @@ class WorkspaceChangesController:
             return
         root, session_id, _generation = self._ws._context
         scope = 'git' if self._ws._change_scope == 'git' else 'session'
-        fn = (
-            (lambda cancel, r=root: git_uncommitted_changes(r, cancel))
-            if scope == 'git' else
-            (lambda cancel, r=root, sid=session_id, cache=self._ws._changes_cache: session_changes(r, sid, cancel, cache))
-        )
-        if self._ws._change_scope == 'git':
+        if scope == 'git':
             self._ws._last_git_changes_at = time.monotonic()
+            self._ws._invalidate('commit_menu')
+            menu_ticket = self._ws._tickets['commit_menu']
+
+            def fn(cancel):
+                return (*git_uncommitted_changes(root, cancel, include_menu=True), menu_ticket)
+        else:
+            cache = self._ws._changes_cache
+
+            def fn(cancel):
+                return session_changes(root, session_id, cancel, cache)
         self._ws._submit("changes", fn)
         self._ws._change_ticket_scopes[self._ws._tickets["changes"]] = scope
 
@@ -234,7 +244,7 @@ class WorkspaceChangesController:
             self._ws.commit_menu_popup.close()
 
     def _refresh_commit_menu_state(self):
-        if self._ws._closed:
+        if self._ws._closed or self._ws._pending('commit_menu'):
             return
         if self._ws._root is None:
             self._ws.sync_context()
@@ -248,7 +258,9 @@ class WorkspaceChangesController:
             from codepulse.permission.sandbox import PathSandbox
 
             async def inspect_repo():
-                sandbox_root = find_git_root(root) or root
+                sandbox_root = find_git_root(root)
+                if sandbox_root is None or _cancel.is_set():
+                    return {'root': str(root), 'is_repo': False}
                 service = GitRepository(root, PathSandbox(sandbox_root))
                 state = await service.inspect_commit_actions()
                 state['root'] = str(root)
@@ -625,6 +637,14 @@ class WorkspaceChangesController:
         if len(other) >= 4 or len(content.encode('utf-8')) > 96_000 or sum(len(value.encode('utf-8')) for value in other) + len(content.encode('utf-8')) > 192_000:
             host._set_status('引用超出附件容量，请缩小选区或减少附件', timeout_ms=3200)
             return
+        from codepulse.desktop.chat.desktop_session_cache import check_draft_budget
+        growth = len(content.encode("utf-8")) - len(host._attached_files.get(key, "").encode("utf-8"))
+        if growth > 0:
+            try:
+                check_draft_budget(host, additional_bytes=growth)
+            except ValueError as exc:
+                host._set_status(str(exc), timeout_ms=3200)
+                return
         host._attached_files[key] = content
         host._refresh_attachments()
         host.input.setFocus()

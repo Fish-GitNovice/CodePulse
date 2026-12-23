@@ -128,6 +128,7 @@ def test_automation_permission_change_preserves_tasks_and_queues_over_poll(qapp,
 
 
 def test_mcp_add_and_probe_success_show_ok_feedback_not_save_failed(window, tmp_path, monkeypatch):
+    monkeypatch.setattr("codepulse.desktop.settings.desktop_settings_web._confirm_settings_access", lambda *_: True)
     import json
     import codepulse.desktop.settings.desktop_settings_web as dsw
 

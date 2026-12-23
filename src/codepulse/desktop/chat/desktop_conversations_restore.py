@@ -19,6 +19,7 @@ from codepulse.desktop.chat.desktop_session_cache import (
     page_cost,
     session_key,
 )
+from codepulse.desktop.chat.desktop_stream import is_non_sealing_tool
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_scaling import controller as scaling_controller
 from codepulse.history_window import (
@@ -30,8 +31,12 @@ from codepulse.history_window import (
 )
 from codepulse.hook import Event as HookEvent
 from codepulse.tool import Result
+from codepulse.verification import display_outcome
 
-INITIAL_VIEWPORT_RECORDS = 12
+# Probe the actual reading height before paying for a full page of widgets.
+# Keep larger backfill batches for short rows and collapsed tool groups.
+VIEWPORT_PROBE_RECORDS = 4
+VIEWPORT_BACKFILL_RECORDS = 12
 _LOG = logging.getLogger(__name__)
 
 
@@ -57,8 +62,16 @@ class _ConversationRestoreMixin:
         if state is not None:
             start = min(state.history_start, max(0, len(conversation.history)-1))
         else:
-            start = history_window_start(conversation.history, len(conversation.history),
-                                         record_limit=INITIAL_VIEWPORT_RECORDS)
+            history = conversation.history
+            limit = VIEWPORT_BACKFILL_RECORDS
+            # Four brief replies usually need an immediate second layout.
+            # Probe only when longer or multiline messages may fill the page.
+            if len(history) > limit and any(
+                len(msg.content) > 80 or "\n" in msg.content
+                for msg in history[-VIEWPORT_PROBE_RECORDS:]
+            ):
+                limit = VIEWPORT_PROBE_RECORDS
+            start = history_window_start(history, len(history), record_limit=limit)
         page = None
         with _dc()._sliced_restore_guards(w):
             page = type(w.transcript)(w.stage)
@@ -173,6 +186,43 @@ class _ConversationRestoreMixin:
                     return False
         return True
 
+    def _seed_restored_anchor_window(self, conv, metadata) -> None:
+        """从磁盘恢复已有历史会话时，把会话上次真实执行的模型与窗口记为锚点基线。
+
+        优先采用 requests.jsonl 还原出的实际执行模型（避免此前点过下拉框触发
+        `_remember_session_model` 改写 metadata.model 后误认成新模型），无日志时再回退 metadata。
+        """
+        if not getattr(conv, "history", None) or getattr(conv, "_anchor_window_tokens", 0):
+            return
+        w = self.window
+        telemetry = getattr(w, "_session_telemetry", None)
+        tel_model = str(
+            getattr(telemetry, "last_request_model", "")
+            or (telemetry.steps[-1].model if telemetry is not None and getattr(telemetry, "steps", None) else "")
+            or getattr(telemetry, "actual_model", "")
+            or ""
+        ).strip()
+        tel_provider = str(getattr(telemetry, "last_request_provider", "") or "").strip()
+        meta_model = str(getattr(metadata, "model", "") or "").strip()
+        meta_provider = str(getattr(metadata, "provider", "") or "").strip()
+        sess_model = tel_model or meta_model
+        sess_provider = tel_provider or (meta_provider if not tel_model or tel_model.lower() == meta_model.lower() else "")
+        if not sess_model:
+            return
+        providers = getattr(w, "providers", None) or ()
+        matched = next(
+            (p for p in providers if p.model == sess_model and (not sess_provider or p.name == sess_provider)),
+            next((p for p in providers if p.model == sess_model), None),
+        )
+        from codepulse.desktop.shell import desktop_panels
+        from codepulse.llm.validator import resolve_context_window
+        window_tokens = (
+            desktop_panels.resolve_window_tokens(matched)
+            if matched is not None
+            else resolve_context_window(None, sess_model)
+        )
+        conv.seed_usage_window(window_tokens, sess_model, sess_provider)
+
     def _commit_loaded_session(self, project, session_id, title, from_sidebar, metadata, conv, *, announce=True, cached=None):
         w = self.window
         w._flush_persistence()
@@ -191,7 +241,7 @@ class _ConversationRestoreMixin:
             w._cancel_message_edit()
             self._activate_page(conv, session_key(project, session_id), cached)
             w.conversation = conv
-            w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
+            w._turn_outcome = next((display_outcome(m) for m in reversed(conv.history) if m.role == 'assistant'), '')
             w._adopt_session(session_id)
             self._view_metadata = metadata
             w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
@@ -261,7 +311,7 @@ class _ConversationRestoreMixin:
                 w.context_window = w._provider_window()
                 # 模型是会话级的：这个会话上次用什么，打开就选回什么。
                 w._select_session_model(metadata, refresh_ring=False)
-                w._turn_outcome = next((m.turn_status for m in reversed(conv.history) if m.role == 'assistant'), '')
+                w._turn_outcome = next((display_outcome(m) for m in reversed(conv.history) if m.role == 'assistant'), '')
                 if cached is None:
                     if state is not None:
                         self._history_conversation = conv
@@ -762,8 +812,14 @@ class _ConversationRestoreMixin:
                 transcript._prepared_laid_out_width = transcript._laid_out_width
                 return start
             transcript._prepared_laid_out_width = None
+            # Complete the first batch without overshooting it. A turn with
+            # many tool records can span more than a batch on its own.
+            built = limit - start
+            batch = VIEWPORT_BACKFILL_RECORDS
+            if built == VIEWPORT_PROBE_RECORDS:
+                batch -= built
             start = self._turn_start(history, history_window_start(
-                history, start, record_limit=INITIAL_VIEWPORT_RECORDS))
+                history, start, record_limit=batch))
 
     def _build_conversation(self, start_index=0, *, fill_viewport=False):
         iterator = self._iter_prepare_history(start_index, transcript=self.window.transcript,
@@ -794,6 +850,7 @@ class _ConversationRestoreMixin:
         turn_ended = None
         needs_input = False
         turn_error = ''
+        task_outcome = ''
         failed = stopped = blocked = False
         earlier_calls = None
 
@@ -829,7 +886,7 @@ class _ConversationRestoreMixin:
                 if seg.activity is not None:
                     seg.activity.finish(error=turn_error or ('请求失败' if failed else ''),
                                         stopped=stopped, elapsed_seconds=elapsed, needs_input=needs_input,
-                                        blocked=blocked)
+                                        blocked=blocked, task_outcome=task_outcome)
                     # 验收记录和实时路径落在同一个位置：过程区末尾的旁注，不是正文的一段。
                     # 它要等这一轮的工具都还原完才加，否则会排在失败行前面。
                     notice = getattr(seg, '_history_notice', '')
@@ -881,7 +938,9 @@ class _ConversationRestoreMixin:
                 # imported via contracts
                 cancelled_notices = {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}
                 needs_input = message.turn_status == 'needs_input'
-                blocked = message.turn_status == 'blocked'
+                outcome = display_outcome(message)
+                task_outcome = outcome if outcome in {'blocked', 'partial'} else ''
+                blocked = task_outcome == 'blocked'
                 failed = failed or message.turn_status == 'failed' or message.content == ERROR_NOTICE
                 stopped = stopped or message.turn_status == 'cancelled' or message.content in cancelled_notices
                 turn_error = message.turn_error or turn_error
@@ -906,7 +965,23 @@ class _ConversationRestoreMixin:
                         assistant_row.activity.add_reasoning(block.thinking)
                 # Tool boundaries seal public progress into the timeline;
                 # the final response remains in the independent answer body.
-                if message.content and message.content != ERROR_NOTICE and message.content not in cancelled_notices:
+                is_repair_retry = (
+                    message.turn_status == 'repair_retry'
+                    or (
+                        not message.tool_uses
+                        and isinstance(message.content, str)
+                        and message.content.startswith((
+                            '正在补充交互成品验收：',
+                            '正在继续完成剩余步骤。',
+                            '正在按交付前的规格核对补齐。',
+                        ))
+                        and index + 1 < stop_index
+                        and history[index + 1].role == 'assistant'
+                    )
+                )
+                if is_repair_retry and message.content:
+                    assistant_row.activity.add_notice(message.content)
+                elif message.content and message.content != ERROR_NOTICE and message.content not in cancelled_notices:
                     chunk = ("\n\n" if assistant_body_parts else "") + message.content
                     assistant_body_parts.append(chunk)
                     # 切点先吸到围栏边界再截：直接按字符数切会把代码块切一半，
@@ -921,12 +996,20 @@ class _ConversationRestoreMixin:
                     from codepulse.verification import completion_notice
                     # 攒到回合末尾再加：这里还没还原这一轮的工具行，直接插会顶到失败行前面。
                     assistant_row._history_notice = completion_notice(message.completion_report)
+            has_sealing_tool = any(
+                not is_non_sealing_tool(call.name, call.input if isinstance(call.input, dict) else None)
+                for call in message.tool_uses
+            )
+            if has_sealing_tool and assistant_body_parts:
+                full_body = "".join(assistant_body_parts)
+                if assistant_visible_chars < len(full_body):
+                    assistant_row.stream.record_full_sealed_text(full_body)
             for call in message.tool_uses:
                 arguments = call.input if isinstance(call.input, dict) else {}
                 transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, ToolPhase.REQUESTED))
                 records[call.tool_use_id] = (transcript.activity(), call)
                 yield index
-            if message.tool_uses:
+            if message.tool_uses and has_sealing_tool:
                 assistant_body_parts = []
                 assistant_visible_chars = 0
             for result in message.tool_results:

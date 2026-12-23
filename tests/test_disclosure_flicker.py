@@ -176,8 +176,8 @@ def test_expand_commits_geometry_before_paint_without_later_scroll(view, app):
         record.toggle.removeEventFilter(probe)
 
 
-def test_turn_failure_diagnostics_collapse_has_zero_intermediate_frames(app):
-    """Collapsing TurnFailureCard diagnostics must not stretch ProcessHeader or paint stale geometry."""
+def test_turn_failure_copy_does_not_shift_transcript(app):
+    """Copying diagnostics must not stretch ProcessHeader or paint stale geometry."""
     view = ChatTranscript()
     view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     view.resize(700, 480)
@@ -195,47 +195,21 @@ def test_turn_failure_diagnostics_collapse_has_zero_intermediate_frames(app):
         for _ in range(6):
             app.processEvents()
 
-        toggle = row.failure_card.diagnostic_toggle
-        toggle.click()
+        def snapshot():
+            return (act.header.height(), row.failure_card.y(), row.footer_slot.y(),
+                    row.height(), view.content.height())
+
+        before = snapshot()
+        button = row.copy_button
+        from PySide6.QtGui import QFocusEvent
+        app.sendEvent(button, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
+        assert button.revealed
+        button.click()
+        assert button.copied
+        assert "AuthenticationError" in app.clipboard().text()
         for _ in range(6):
             app.processEvents()
-        assert row.failure_card.diagnostic_view.isVisible()
-        expanded_header_h = act.header.height()
-
-        def snapshot():
-            return (
-                act.header.height(),
-                row.failure_card.y(),
-                row.footer_slot.y(),
-                row.height(),
-                view.content.height(),
-                row.failure_card.diagnostic_view.isHidden(),
-            )
-
-        paint_frames = []
-
-        class Probe(QObject):
-            def eventFilter(self, watched, event):
-                if event.type() == QEvent.Type.Paint and not toggle.isChecked():
-                    paint_frames.append(snapshot())
-                return False
-
-        probe = Probe(view)
-        app.installEventFilter(probe)
-        try:
-            toggle.click()
-            immediate = snapshot()
-            for _ in range(8):
-                app.processEvents()
-                view.viewport().repaint()
-            settled = snapshot()
-        finally:
-            app.removeEventFilter(probe)
-
-        assert immediate == settled, "failure diagnostics collapse must settle immediately"
-        assert settled[0] == expanded_header_h, "ProcessHeader must keep its fixed height on collapse"
-        assert settled[-1] is True
-        assert all(frame == settled for frame in paint_frames), "no intermediate collapse geometry may paint"
+            assert snapshot() == before
     finally:
         view.close()
         view.deleteLater()

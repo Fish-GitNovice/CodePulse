@@ -68,3 +68,38 @@ def test_menu_style_reserves_the_shadow_ring(qapp):
     assert "background: transparent" in sheet
     assert f"padding: {MENU_SHADOW_RING + MENU_PAD}px" in sheet
     assert "QMenu::item { padding:8px; }" in sheet
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_quota_login_menu_corners_are_rounded_and_stay_dark(qapp, appearance):
+    """控制台额度窗口的「更多」菜单在深浅主题下都必须是透明圆角暗色卡片，不能露出方角。"""
+    from codepulse.desktop.settings.desktop_quota_login import _QuotaMenu
+
+    previous = theme.current()
+    theme.set_theme(appearance, app=qapp)
+    menu = _QuotaMenu(None)
+    pad = MENU_SHADOW_RING + 5
+    menu.setStyleSheet(
+        f"QMenu{{background:transparent;color:#e5eaf3;border:none;padding:{pad}px;}}"
+        "QMenu::item{font-size:13px;padding:8px 20px;border-radius:6px;}"
+        "QMenu::item:selected{background:#2c3c57;color:white;}"
+        "QMenu::separator{height:1px;background:#343946;margin:4px 8px;}"
+    )
+    try:
+        menu.addAction("手动录入额度")
+        menu.addAction("复制诊断结构")
+        menu.addSeparator()
+        menu.addAction("清除登录")
+        popped(menu, qapp)
+        alphas, image = corner_alphas(menu)
+        assert alphas == [0, 0, 0, 0], f"{appearance} 档额度菜单四角未透出：{alphas}"
+        ratio = image.devicePixelRatio()
+        card = image.pixelColor(image.width() // 2, image.height() - round(MENU_SHADOW_RING * ratio) - 3)
+        assert card.alpha() == 255
+        assert max(card.red(), card.green(), card.blue()) < 64, f"应保持暗色卡面，实际 {card}"
+        shadow = image.pixelColor(image.width() // 2, image.height() - 3)
+        assert 0 < shadow.alpha() < 255, f"{appearance} 档额度菜单投影缺失：{shadow.alpha()}"
+    finally:
+        menu.close()
+        menu.deleteLater()
+        theme.set_theme(previous, app=qapp)

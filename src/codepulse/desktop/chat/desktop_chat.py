@@ -230,6 +230,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._card_cache = None
         self._md_pending = False
         self._full_body_text = None
+        self._pending_seal_text = None
         self.body_expand_button = None
         if created_at is not None:
             self.created_at = created_at if _timestamp_moment(created_at) is not None else None
@@ -1034,6 +1035,9 @@ class ChatMessage(CodeCardMixin, QWidget):
     def _is_copyable(self):
         if self._has_own_copyable_text():
             return True
+        card = getattr(self, 'failure_card', None)
+        if card is not None and card.copy_text:
+            return True
         if self.turn_head is not None:
             earlier = [self.turn_head, *self.turn_head.turn_segments]
             return any(seg._has_own_copyable_text() for seg in earlier if seg is not self)
@@ -1050,12 +1054,17 @@ class ChatMessage(CodeCardMixin, QWidget):
 
     def copy_text(self):
         own = self._own_copy_text()
-        if own or self.turn_head is None:
+        if own:
             return own
-        # 尾段还没写出文字时，回溯同一回合早先段落已流出的文本，保证复制按钮可用。
-        earlier = [self.turn_head, *self.turn_head.turn_segments]
-        parts = [seg._own_copy_text() for seg in earlier if seg is not self]
-        return "\n\n".join(part for part in parts if part)
+        if self.turn_head is not None:
+            # 尾段还没写出文字时，回溯同一回合早先段落已流出的文本，保证复制按钮可用。
+            earlier = [self.turn_head, *self.turn_head.turn_segments]
+            parts = [seg._own_copy_text() for seg in earlier if seg is not self]
+            combined = "\n\n".join(part for part in parts if part)
+            if combined:
+                return combined
+        card = getattr(self, 'failure_card', None)
+        return card.copy_text if card is not None else ""
 
     def set_body_preview(self, full_text):
         """Keep a long historical answer available without laying it out on open."""
@@ -1132,14 +1141,19 @@ class ChatMessage(CodeCardMixin, QWidget):
             if has_withdraw:
                 self.withdraw_button.setVisible(True)
             return
-        body_empty = (not self._dehydrated_plain.strip()) if self.is_dehydrated else (not self.body.toPlainText().strip())
         if (self.role == "assistant" and self.activity is not None
                 and (self.activity._paused_for_input or self.activity._outcome == "已停止")
-                and body_empty and self._full_body_text is None):
-            self.footer.setVisible(False)
-            self.footer_slot.setVisible(False)
-            self.activity.phase_label.setVisible(False)
-            return
+                and self._full_body_text is None):
+            body_empty = (
+                (not self._dehydrated_plain.strip())
+                if self.is_dehydrated
+                else (self.body.document().isEmpty() or not self.body.toPlainText().strip())
+            )
+            if body_empty:
+                self.footer.setVisible(False)
+                self.footer_slot.setVisible(False)
+                self.activity.phase_label.setVisible(False)
+                return
         policy = self.time_label.sizePolicy()
         if not policy.retainSizeWhenHidden():
             policy.setRetainSizeWhenHidden(True)
@@ -1216,7 +1230,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self.activity is None:
             return True
         return (not self.activity._records and not self.activity._thought_rows
-                and not self.activity.notices)
+                and not self.activity.notices and not self.activity.has_sealed_text())
 
     def release_live_tools(self):
         """切段：把还在跑的工具行摘下来（交给下一段接着收结果）。
@@ -1331,6 +1345,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             self.failure_card.retryRequested.connect(lambda: self.retryRequested.emit(self))
         self.failure_card.set_error(error)
         self._sync_failure_progress()
+        self._refresh_footer()
         transcript = getattr(self, 'artifact_transcript', None)
         if transcript is not None and hasattr(transcript, 'notify_failure_state'):
             transcript.notify_failure_state(reset_dismissed=True)
@@ -1343,6 +1358,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             card.hide()
             card.deleteLater()
             delattr(self, 'failure_card')
+        self._refresh_footer()
         transcript = getattr(self, 'artifact_transcript', None)
         if transcript is not None and hasattr(transcript, 'notify_failure_state'):
             transcript.notify_failure_state()
@@ -1585,7 +1601,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.changed.emit()
 
     def _fit_body(self, *_):
-        if self._defer_depth:
+        if self._defer_depth or getattr(self, "_in_md_append", False):
             self._body_fit_dirty = True
             return
         if self.user_bubble is not None and (self.image_strip is not None or self.file_strip is not None):
@@ -1756,6 +1772,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         """Drop the rendered text and the Markdown run it belonged to."""
         self.body.clear()
         self._full_body_text = None
+        self._pending_seal_text = None
         self._md_text = ""
         self._plain_labels = None
         # 文档内容已换，任何按位置记住的扫描结果都失效了。
@@ -1844,12 +1861,22 @@ class ChatMessage(CodeCardMixin, QWidget):
             if not (self._dehydrated_plain or self._dehydrated_md_text).strip():
                 return
             self.ensure_hydrated()
-        if not self.body.toPlainText().strip():
+        pending_full = getattr(self, '_pending_seal_text', None)
+        self._pending_seal_text = None
+        if not self.body.toPlainText().strip() and not (pending_full and pending_full.strip()):
             return
         self._append_markdown("", done=True)
         document = self.body.document().clone()
         text = self.body.toPlainText()
-        self.add_activity().seal_run(text, document=document)
+        if pending_full and len(pending_full) > len(text):
+            from codepulse.history_window import ASSISTANT_PREVIEW_CHARS
+            if len(pending_full) > ASSISTANT_PREVIEW_CHARS:
+                panel = self.add_activity()
+                panel.seal_run(pending_full, preview_limit=panel._runs_visible_length + ASSISTANT_PREVIEW_CHARS)
+            else:
+                self.add_activity().seal_run(text, document=document)
+        else:
+            self.add_activity().seal_run(text, document=document)
         self.reset_body(keep_stream=True)
         self.body.hide()
 

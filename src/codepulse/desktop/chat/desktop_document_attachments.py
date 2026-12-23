@@ -67,9 +67,15 @@ class DocumentAttachments(QObject):
             elif len(files) >= 4 and str(path) not in files:
                 error = '最多添加 4 个文件'
             else:
-                files[str(path)] = result.text
-                if result.truncated:
-                    self.messages.append(f'{path.name}：内容较长，已截取部分内容')
+                from codepulse.desktop.chat.desktop_session_cache import check_draft_budget
+                try:
+                    check_draft_budget(self.owner, additional_bytes=len(result.text.encode('utf-8')))
+                except ValueError as exc:
+                    error = str(exc)
+                else:
+                    files[str(path)] = result.text
+                    if result.truncated:
+                        self.messages.append(f'{path.name}：内容较长，已截取部分内容')
         if error:
             self.messages.append(f'{path.name}：{error}')
         self.owner._refresh_attachments()

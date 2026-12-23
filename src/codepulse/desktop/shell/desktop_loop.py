@@ -66,14 +66,14 @@ from codepulse.tool import new_default_registry, with_cwd
 _LOG = logging.getLogger(__name__)
 _REAL_AGENT = Agent
 _DEFAULT_SUMMARY_PROVIDER_FOR = summary_provider_for
-_FULL_TOOL_SCHEMA_LIMIT_BYTES = 48_000
+_FULL_TOOL_SCHEMA_LIMIT_CHARS = 48_000
 _FULL_TOOL_MIN_WINDOW = 64_000
 
 
 def _desktop_tool_loading(registry: Any, provider: Any) -> str:
-    """窗口与工具定义体积允许时直接暴露完整工具表，避免首轮浪费 discover_tools 与打断 KV 缓存。"""
+    """大窗口的协作工具集可按任务预载，其他注册表保留原策略。"""
     explicit = os.getenv("CODEPULSE_TOOL_LOADING")
-    if explicit in {"full", "adaptive"}:
+    if explicit in {"full", "adaptive", "guided"}:
         return explicit
     window = int(getattr(provider, "context_window", 0) or 0)
     if window and window < _FULL_TOOL_MIN_WINDOW:
@@ -81,8 +81,11 @@ def _desktop_tool_loading(registry: Any, provider: Any) -> str:
     if not window:
         return "adaptive"
     defs = registry.definitions()
-    total_bytes = sum(len(json.dumps(defn, ensure_ascii=False)) for defn in defs)
-    return "full" if total_bytes <= _FULL_TOOL_SCHEMA_LIMIT_BYTES else "adaptive"
+    schema_chars = sum(len(json.dumps(defn, ensure_ascii=False)) for defn in defs)
+    if schema_chars > _FULL_TOOL_SCHEMA_LIMIT_CHARS:
+        return "adaptive"
+    names = {item['name'] for item in defs}
+    return "guided" if {"Agent", "TeamCreate"} <= names else "full"
 
 
 def _accepts_kwarg(target: Any, name: str) -> bool:
@@ -309,6 +312,8 @@ async def _close_quietly(resource: Any, label: str) -> None:
 
 
 async def _save_turn_session(host: Any, controller: Any, provider_cfg: Any, messages: Any) -> None:
+    if controller is not None and getattr(controller, "discarded", False):
+        return
     try:
         if controller is not None:
             await asyncio.to_thread(
@@ -357,14 +362,18 @@ class TurnRunner:
             from codepulse.prompt import render_skills_catalog
 
             skills_catalog = render_skills_catalog(catalog.to_prompt_records())
-        instructions = getattr(self, "instruction_text", "")
+        from codepulse.memory.context_trust import prompt_instructions
+        instructions = (prompt_instructions(manager.project_root) if hasattr(manager, "project_root")
+                        else getattr(self, "instruction_text", ""))
         capability_mode = getattr(self, "capability_mode", None)
         directive = CAPABILITY_DIRECTIVES.get(capability_mode or "", "")
-        if directive:
-            instructions = f"{instructions}\n\n{directive}".strip()
         custom = str(getattr(self, "custom_instructions", "") or "").strip()
-        if custom:
-            instructions = f"{instructions}\n\n【用户全局自定义指令】\n{custom}".strip()
+        if custom or directive:
+            from codepulse.prompt.budget import bounded_data_text
+            user = bounded_data_text(custom, 8000, "用户自定义指令") if custom else ""
+            instructions = "\n\n".join(t for t in (
+                directive, "【用户全局自定义指令】\n" + user if user else "", instructions,
+            ) if t)
         prompt = build_system_prompt(
             self.project,
             getattr(provider_cfg, "model", ""),

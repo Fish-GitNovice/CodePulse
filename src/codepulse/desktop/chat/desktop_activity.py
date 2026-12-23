@@ -102,7 +102,9 @@ class ReadGroupRow(QFrame):
         theme.style_widget(self, 'QFrame#streamToolRow { border:0; background:transparent; }')
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        # ToolGlyph(18) + spacing(2) + RowTitle.TEXT_LEFT(6) == 26，文字左对齐不变，
+        # 同时给 RowTitle 悬停底框留出左侧内边距。
+        layout.setSpacing(max(0, 8 - RowTitle.TEXT_LEFT))
         self.dot = ToolGlyph(self)
         layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.toggle = RowTitle(self)
@@ -187,7 +189,9 @@ class ExploreGroupRow(QFrame):
         theme.style_widget(self, 'QFrame#streamToolRow { border:0; background:transparent; }')
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        # ToolGlyph(18) + spacing(2) + RowTitle.TEXT_LEFT(6) == 26，文字左对齐不变，
+        # 同时给 RowTitle 悬停底框留出左侧内边距。
+        layout.setSpacing(max(0, 8 - RowTitle.TEXT_LEFT))
         self.dot = ToolGlyph(self)
         layout.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.toggle = RowTitle(self)
@@ -885,7 +889,8 @@ class ActivityPanel(QWidget):
         text = '，'.join(parts[:3])+('等' if len(parts) > 3 else '')
         # 折起来的只读失败只留一句计数：要细节就点过程区末尾那一行。
         # 一个只失败了的回合也得有入口，所以没成功操作时这句自己顶上去。
-        pending = pending_phrase(kept, folded)
+        # 未匹配到原文时没有写入，换上下文重试后也不应累计为失败项。
+        pending = pending_phrase([entry for entry in kept if entry[:2] != ('edit', 'match_count')], folded)
         if pending:
             text = f'{text}，另有 {pending}' if text else f'有 {pending}'
         self.activities_toggle.setText(text)
@@ -904,8 +909,7 @@ class ActivityPanel(QWidget):
             # A cold history containing only routine operations must not expose an
             # empty disclosure, but keep any preceding commentary or reasoning.
             blocks = deferred.state.blocks
-            last_tool = max((i for i, block in enumerate(blocks)
-                             if block.kind in {'tool', 'tool_use'}), default=-1)
+            last_tool = deferred._last_sealing_tool_index()
             deferred_details = any(block.kind == 'thinking' and block.buf
                                    or block.kind == 'text' and i < last_tool and block.buf
                                    for i, block in enumerate(blocks))
@@ -1017,10 +1021,11 @@ class ActivityPanel(QWidget):
         if deferred is not None:
             if deferred._pending_events and not deferred.replaying_history:
                 deferred._drain_pending(track_deliveries=False)
+            last_tool = deferred._last_sealing_tool_index()
             return any(
-                block.kind == 'text' and block.buf
+                i < last_tool and block.kind == 'text' and block.buf
                 and deferred.adapter.notices.get(block.id, block.name) not in {'meta', 'error', 'command'}
-                for block in deferred.state.blocks
+                for i, block in enumerate(deferred.state.blocks)
             )
         return False
 
@@ -1030,13 +1035,10 @@ class ActivityPanel(QWidget):
         if deferred is not None:
             if deferred._pending_events and not deferred.replaying_history:
                 deferred._drain_pending(track_deliveries=False)
-            last_tool = max(
-                (i for i, block in enumerate(deferred.state.blocks)
-                 if block.kind in {'tool', 'tool_use'}),
-                default=-1,
-            )
+            last_tool = deferred._last_sealing_tool_index()
             return "\n\n".join(
-                block.buf for i, block in enumerate(deferred.state.blocks)
+                deferred._full_sealed_texts.get(block.id, block.buf)
+                for i, block in enumerate(deferred.state.blocks)
                 if i < last_tool and block.kind == 'text' and block.buf
                 and deferred.adapter.notices.get(block.id, block.name) not in {'meta', 'error', 'command'}
             )
@@ -1293,15 +1295,13 @@ class ActivityPanel(QWidget):
         else:
             self._render_tool_event(event)
 
+    def _has_active_tools(self):
+        return any(
+            record.state in {'pending', 'requested', 'start', 'waiting'}
+            for record in self._records.values()
+        )
+
     def _render_tool_event(self, event):
-        if self.running:
-            self._waiting_for_response = False
-            self._streaming_response = False
-            self._response_kind = 'tool'
-            self._tool_progress_active = False
-            self._live_hint_active = False
-            self._last_stream_activity_mono = time.monotonic()
-            self.phase_label.start("正在执行工具…")
         if event.phase == ToolPhase.START:
             for previous in self._records.values():
                 if previous.tool_id != event.tool_id and previous.toggle.isChecked() and previous.state in {"end", "failed", "notice", "uncertain"} and not previous.user_toggled:
@@ -1327,8 +1327,38 @@ class ActivityPanel(QWidget):
             self._waiting_tools.discard(record.tool_id)
         if record.failed:
             self._has_error_records = True
-        if self.running and self._waiting_tools:
-            self.phase_label.start('等待你的授权')
+        if self.running:
+            self._last_stream_activity_mono = time.monotonic()
+            if self.phase_label.retry is None:
+                if self._waiting_tools:
+                    self._waiting_for_response = False
+                    self._streaming_response = False
+                    self._response_kind = 'tool'
+                    self._tool_progress_active = False
+                    self._live_hint_active = False
+                    self.phase_label.start('等待你的授权')
+                elif event.phase == ToolPhase.END:
+                    # Tool completion may flush from the stream buffer after
+                    # begin_waiting(next_iter) already flipped the footer to
+                    # waiting; never regress a waiting/retry phase back to
+                    # "正在执行工具…", and leave tool phase once all tools finish.
+                    if (
+                        not self._waiting_for_response
+                        and not self._streaming_response
+                        and not self._has_active_tools()
+                    ):
+                        self._waiting_for_response = True
+                        self._response_kind = None
+                        self._tool_progress_active = False
+                        self._live_hint_active = False
+                        self.set_phase('等待模型响应')
+                else:
+                    self._waiting_for_response = False
+                    self._streaming_response = False
+                    self._response_kind = 'tool'
+                    self._tool_progress_active = False
+                    self._live_hint_active = False
+                    self.phase_label.start("正在执行工具…")
         owner = getattr(self, '_stream_owner', None)
         if owner is not None and owner.suppress_footer:
             self.phase_label.setVisible(False)
@@ -1591,11 +1621,18 @@ class ActivityPanel(QWidget):
             return False
         return True
 
-    def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False, blocked=False):
+    def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False, blocked=False,
+               task_outcome=""):
         was_finished = self._finished
         self._finished = True
         self._paused_for_input = bool(needs_input and not error and not stopped)
-        self._outcome = "请求失败" if error else "已停止" if stopped else "未完成" if blocked else "已完成"
+        self._outcome = (
+            "请求失败" if error
+            else "已停止" if stopped
+            else "未完成" if blocked or task_outcome == "blocked"
+            else "部分完成" if task_outcome == "partial"
+            else "已完成"
+        )
         owner = getattr(self, '_stream_owner', None)
         if owner is not None and not owner.stream.adapter.stopped:
             owner.stream.finish('error' if error else 'cancel' if stopped else 'end',

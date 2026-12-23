@@ -127,7 +127,23 @@ class ManifestDesktopPlugin:
         return self.store.is_enabled(self.key)
 
     def set_enabled(self, window: Any, enabled: bool) -> bool:
-        ok = self.store.set_enabled(self.key, bool(enabled))
+        current = self.store.get(self.key)
+        if not current:
+            return False
+        if enabled and not current.trusted:
+            from PySide6.QtWidgets import QMessageBox
+            from codepulse.desktop.settings.desktop_plugins import _format_install_confirmation
+            prompt = _format_install_confirmation(current.inspection, current.source, is_update=True)
+            if QMessageBox.question(
+                window, "重新确认插件内容", "插件内容已变化或尚未确认。\n" + prompt,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return False
+        try:
+            ok = self.store.set_enabled(self.key, bool(enabled), expected=current.fingerprint)
+        except (ValueError, OSError):
+            log.warning("无法更新插件状态", exc_info=True)
+            return False
         if ok:
             from codepulse.desktop.plugins.registry import reload_manifest_plugins
 

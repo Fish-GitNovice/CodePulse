@@ -443,12 +443,12 @@ def test_window_frame_token_is_the_subtlest_that_still_shows():
     assert luma(light["canvas"]) - luma(light["window_frame"]) >= 30
 
 
-@pytest.mark.parametrize("mode,bg,fill,ring", [
-    ("light", "#fafafa", "#ffffff", "#ececef"),
-    ("dark", "#111216", "#15171e", "#2f2f34"),
+@pytest.mark.parametrize("mode,bg,fill", [
+    ("light", "#fafafa", "#ffffff"),
+    ("dark", "#111216", "#15171e"),
 ])
-def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mode, bg, fill, ring):
-    """「新建任务」在 150% 缩放且纵坐标落在半物理像素时，四边仍是一格纯色 1px 细线。"""
+def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mode, bg, fill):
+    """「新建任务」在 150% 缩放且纵坐标落在半物理像素时，顶边带高光、左右底对称且外侧零外渗。"""
     from PySide6.QtCore import QPoint
     from PySide6.QtGui import QRegion
     from codepulse.desktop.shell.desktop_aether import NavigationButton
@@ -479,19 +479,74 @@ def test_new_task_button_has_crisp_one_pixel_border_at_fractional_origin(app, mo
     bottom = math.floor((oy + height) * ratio) - 1
     cx = (left + right) // 2
     cy = (top + bottom) // 2
-    expected_ring = QColor(ring)
     expected_fill = QColor(fill)
     expected_bg = QColor(bg)
 
-    for name, (edge_pt, inner_pt, outer_pt) in {
-        "上": ((cx, top), (cx, top + 1), (cx, top - 1)),
-        "下": ((cx, bottom), (cx, bottom - 1), (cx, bottom + 1)),
-        "左": ((left, cy), (left + 1, cy), (left - 1, cy)),
-        "右": ((right, cy), (right - 1, cy), (right + 1, cy)),
+    top_edge = image.pixelColor(cx, top)
+    bottom_edge = image.pixelColor(cx, bottom)
+    left_edge = image.pixelColor(left, cy)
+    right_edge = image.pixelColor(right, cy)
+
+    # 左右底三边保持完全一致的基础描边色，顶边叠加高光月牙后严格更亮。
+    assert left_edge == right_edge == bottom_edge, f"{mode} 左右底边描边色不对称"
+    assert left_edge != expected_fill, f"{mode} 基础描边不可见"
+    assert top_edge.lightness() > bottom_edge.lightness(), f"{mode} 顶边高光未高于底边"
+
+    # 逻辑 1px（150% 缩放下 1.5 物理像素）内侧两格即为纯底色，外侧一格严格无外渗。
+    for name, (inner_pt, outer_pt) in {
+        "上": ((cx, top + 2), (cx, top - 1)),
+        "下": ((cx, bottom - 2), (cx, bottom + 1)),
+        "左": ((left + 2, cy), (left - 1, cy)),
+        "右": ((right - 2, cy), (right + 1, cy)),
     }.items():
-        assert image.pixelColor(*edge_pt) == expected_ring, f"{mode} {name}边描边色不对"
-        assert image.pixelColor(*inner_pt) == expected_fill, f"{mode} {name}边超过 1 物理像素或发虚"
+        assert image.pixelColor(*inner_pt) == expected_fill, f"{mode} {name}边宽度异常或发虚"
         assert image.pixelColor(*outer_pt) == expected_bg, f"{mode} {name}边外渗"
+
+
+@pytest.mark.parametrize("mode,bg", [
+    ("light", "#fafafa"),
+    ("dark", "#111216"),
+])
+def test_new_task_compact_button_renders_top_bevel_and_contained_shadow(app, mode, bg):
+    """侧栏紧凑态「新建任务」保留顶边高光，并在控件 1px 留白内渲染贴边微投影、不越出控件边界。"""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QRegion
+    from codepulse.desktop.shell.desktop_aether import NavigationButton
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    previous = theme.current()
+    theme.set_theme(mode)
+    button = NavigationButton("新建任务", "new_task", elevated=True, compact=True)
+    ratio = 1.5
+    width, height = 242, 32
+    ox, oy = 6, 6
+    button.resize(width, height)
+    image = QImage(math.ceil((ox + width + 6) * ratio), math.ceil((oy + height + 6) * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(ratio)
+    image.fill(QColor(bg))
+    try:
+        with QPainter(image) as painter:
+            painter.translate(ox, oy)
+            button.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+    finally:
+        button.close()
+        theme.set_theme(previous)
+
+    area = theme.sidebar_row_area(button.rect())
+    top = math.ceil((oy + area.top()) * ratio)
+    bottom = math.floor((oy + area.bottom()) * ratio) - 1
+    cx = round((ox + width / 2.0) * ratio)
+    widget_bottom_outer = math.ceil((oy + height) * ratio)
+    expected_bg = QColor(bg)
+
+    assert image.pixelColor(cx, top).lightness() > image.pixelColor(cx, bottom).lightness()
+    assert image.pixelColor(cx, bottom + 1).lightness() < expected_bg.lightness(), (
+        f"{mode} 底缘缺少贴边微投影"
+    )
+    assert image.pixelColor(cx, widget_bottom_outer) == expected_bg, (
+        f"{mode} 投影越出了控件自身边界"
+    )
 
 
 @pytest.mark.parametrize("ratio", [1.0, 1.25, 1.5, 2.0])

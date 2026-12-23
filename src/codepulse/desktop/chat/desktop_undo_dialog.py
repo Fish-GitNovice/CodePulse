@@ -170,7 +170,7 @@ class UndoConfirmDialog(GlassDialog):
         self.cancel_button.setFixedHeight(30)
         theme.style_widget(
             self.cancel_button,
-            "QPushButton { background:transparent; color:@ink_soft; font-size:12.5px; font-weight:500; border:none; border-radius:15px; padding:0 14px; }"
+            "QPushButton { background:transparent; color:@ink_soft; font-size:12.5px; font-weight:500; border:none; border-radius:15px; padding:0 14px 3px 14px; }"
             "QPushButton:hover { background:@hover; color:@ink; }",
         )
         self.cancel_button.clicked.connect(self.reject)
@@ -181,7 +181,7 @@ class UndoConfirmDialog(GlassDialog):
         self.confirm_button.setFixedHeight(30)
         theme.style_widget(
             self.confirm_button,
-            "QPushButton { background:@accent; color:@accent_ink; font-size:12.5px; font-weight:500; border:none; border-radius:15px; padding:0 16px; }"
+            "QPushButton { background:@accent; color:@accent_ink; font-size:12.5px; font-weight:500; border:none; border-radius:15px; padding:0 16px 3px 16px; }"
             "QPushButton:hover { background:@accent_strong; }",
         )
         self.confirm_button.clicked.connect(self.accept)

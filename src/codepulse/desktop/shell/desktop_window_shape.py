@@ -12,6 +12,7 @@ from codepulse.desktop.theme.desktop_window_geometry import (
     _outside_corners as _outside_corners,
     clear_window_corners as clear_window_corners,
     inset_outside_corners as inset_outside_corners,
+    paint_bevel_card as paint_bevel_card,
     paint_crisp_card as paint_crisp_card,
     paint_inset_frame as paint_inset_frame,
     paint_window_edge as paint_window_edge,

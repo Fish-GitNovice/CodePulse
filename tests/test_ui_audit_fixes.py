@@ -137,7 +137,7 @@ def test_the_context_bubble_respects_the_show_usage_setting(window):
     rich_fraction = ring.popup._fraction.text()
     ring.hide_popup()
     assert rich_usage.startswith("已使用"), rich_usage
-    assert "/ 200.0k" in rich_fraction, f"开着「显示用量」却没有具体 token 数：{rich_fraction}"
+    assert "/ 200K" in rich_fraction, f"开着「显示用量」却没有具体 token 数：{rich_fraction}"
 
     window.show_usage = False
     ring.show_popup()
@@ -146,7 +146,7 @@ def test_the_context_bubble_respects_the_show_usage_setting(window):
     ring.hide_popup()
     assert lean_usage.startswith("已使用"), lean_usage
     assert lean_fraction == "", f"关掉「显示用量」还剩着 token 数：{lean_fraction}"
-    assert "200.0k" not in lean_usage and "/" not in lean_usage, f"关掉「显示用量」还剩着 token 数：{lean_usage}"
+    assert "200K" not in lean_usage and "/" not in lean_usage, f"关掉「显示用量」还剩着 token 数：{lean_usage}"
     assert "\n" not in lean_usage, "气泡必须还是一行"
 
 

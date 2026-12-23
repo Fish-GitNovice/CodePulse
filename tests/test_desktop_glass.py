@@ -2194,6 +2194,53 @@ def test_inline_code_paints_subtle_pills_with_accent_emphasis_in_both_themes(win
     row.deleteLater()
 
 
+def test_inline_code_link_uses_tinted_pill_and_contains_descenders(window):
+    from dataclasses import replace
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+    row = ChatMessage("assistant", "", window)
+    row.append("路径 `C:\\Users\\admin\\AppData\\Local\\Temp\\codepulse_test_cleanup_20261221_205220.log`")
+    row.set_width(760)
+    row.resize(760, row.sizeHint().height() + 20)
+    row.show()
+    for mode in ("light", "dark"):
+        assert window._apply_settings(replace(window.preferences, theme=mode),
+                                      changed_fields={"theme"})
+        row.apply_appearance(window.preferences)
+        QApplication.processEvents()
+        assert len(row.body._inline_codes) == 1
+        begin, end = row.body._inline_codes[0]
+        cursor = QTextCursor(row.body.document())
+        cursor.setPosition(begin)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        assert cursor.charFormat().isAnchor()
+        assert cursor.charFormat().foreground().color() == theme.token_color("link")
+        image = row.body.viewport().grab().toImage()
+        scale = image.devicePixelRatio()
+        background = image.pixelColor(1, 1)
+        rects = row.body._inline_code_span_rects(
+            begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+        )
+        assert rects
+        pill = rects[0]
+        sample = image.pixelColor(round((pill.left() + 2) * scale),
+                                  round((pill.top() + 2) * scale))
+        assert sample != background
+        assert sample.blue() > sample.red(), "Link inline code must use a blue-tinted pill"
+        # Full descenders (p, g, y, _) must stay within the pill vertical bounds.
+        block = row.body.document().findBlock(begin)
+        line = block.layout().lineAt(0)
+        origin = row.body.document().documentLayout().blockBoundingRect(block).topLeft()
+        baseline = origin.y() + line.y() + line.ascent()
+        from PySide6.QtGui import QFontMetricsF
+        fm = QFontMetricsF(cursor.charFormat().font().resolve(row.body.document().defaultFont()))
+        ink = fm.tightBoundingRect(cursor.selectedText())
+        assert pill.top() <= baseline + ink.top()
+        assert pill.bottom() >= baseline + ink.bottom()
+    row.close()
+    row.deleteLater()
+
+
 def test_streaming_keeps_manual_scroll_position(window):
     from dataclasses import replace
     assert window._apply_settings(replace(window.preferences, theme="dark"),
@@ -4103,8 +4150,8 @@ def test_deleting_a_current_session_with_a_finished_run_removes_it(window):
     assert window.session_runs.find(project, session_id) is None
 
 
-def test_a_running_session_still_refuses_to_be_deleted(window):
-    """还在跑的会话仍必须拒绝：删档前不能把活着的轮次连同句柄一起掀掉。"""
+def test_deleting_a_running_current_session_stops_and_removes_it(window):
+    """确认删除正在运行的当前会话时：停止任务、废弃写入、删档并回到空闲新会话。"""
     from types import SimpleNamespace
     from PySide6.QtWidgets import QListWidgetItem
     from codepulse.desktop.chat.desktop_conversations import SESSION_PROJECT_ROLE
@@ -4116,21 +4163,137 @@ def test_a_running_session_still_refuses_to_be_deleted(window):
     window.session_controller.save()
     controller, session_id, project = window.session_controller, window.session_id, window.project
     archive = get_session_file_path(project, session_id)
-    window.session_runs.runs[session_key(project, session_id)] = SimpleNamespace(
-        running=True, controller=controller, page=None, pending=[])
+    assert archive.exists() and controller.writer is not None
+
+    cancelled = []
+    rejected = []
+    window.busy = True
+    window.transcript.set_busy(True)
+    run = SimpleNamespace(
+        running=True,
+        controller=controller,
+        runner=SimpleNamespace(cancel=lambda: cancelled.append(True)),
+        page=None,
+        pending=[SimpleNamespace(reject=lambda: rejected.append(True))],
+        thread=None,
+    )
+    window.session_runs.runs[session_key(project, session_id)] = run
+
+    confirm_messages = []
+    def confirm(title, message, button_text):
+        confirm_messages.append((title, message, button_text))
+        return True
 
     item = QListWidgetItem("这一轮还在跑")
     item.setData(Qt.ItemDataRole.UserRole, session_id)
     item.setData(SESSION_PROJECT_ROLE, project)
-    window._confirm = lambda *args, **kwargs: True   # 确认过了，仍会被"还在跑"挡下
+    window._confirm = confirm
     window._delete_session(item)
 
-    assert "请先停止" in window.status.text()
-    assert archive.exists()
-    assert window.session_id == session_id          # 拒绝后身份不变，用户没被踢走
-    # 这条 run 是测试替身，留在窗口里会让 teardown 的 cancel_all/closeEvent 找不到
-    # runner/thread 字段而报错；真实 run 由 finished() 自己出队。
-    window.session_runs.runs.pop(session_key(project, session_id), None)
+    assert len(confirm_messages) == 1
+    assert "正在运行" in confirm_messages[0][1]
+    assert "停止" in confirm_messages[0][1]
+    assert cancelled == [True]
+    assert rejected == [True]
+    assert controller.discarded is True
+    assert controller.writer is None
+    assert window.status.text() == "会话已删除"
+    assert not archive.exists() and not archive.parent.exists()
+    assert window.session_runs.find(project, session_id) is None
+    assert window.session_id != session_id
+    assert window.session_controller is not controller
+    assert window.busy is False
+    assert window.send_controls.currentWidget() is window.send_button
+
+    # 模拟旧 worker 线程在取消收尾时再次追加消息并调用 save()，绝不能把已删会话写回磁盘。
+    controller.conversation.add_assistant("迟到的取消提示")
+    controller.save(model="demo", provider="demo")
+    assert not archive.exists() and not archive.parent.exists()
+
+
+def test_deleting_a_running_background_session_keeps_current_session_intact(window):
+    """删除后台正在运行的会话时，不影响当前会话，并清理其残留待回放事件。"""
+    from collections import deque
+    from types import SimpleNamespace
+    from codepulse.conversation import Conversation
+    from codepulse.desktop import desktop_events as events
+    from codepulse.desktop.chat.desktop_session_cache import session_key
+    from codepulse.session.controller import SessionController
+    from codepulse.sessions import get_session_file_path
+
+    window.new_chat()
+    window.conversation.add_user("当前会话")
+    window.session_controller.save()
+    current_id = window.session_id
+    current_cancel = window._cancel_requested
+
+    bg_controller = SessionController(window.project)
+    bg_conv = Conversation()
+    bg_conv.add_user("后台运行中的会话")
+    bg_controller.bind(window.project, bg_conv, "bg-running-del")
+    bg_controller.save()
+    bg_archive = get_session_file_path(window.project, "bg-running-del")
+    assert bg_archive.exists()
+
+    cancelled = []
+    rejected = []
+    bg_run = SimpleNamespace(
+        running=True,
+        controller=bg_controller,
+        runner=SimpleNamespace(cancel=lambda: cancelled.append(True)),
+        page=None,
+        pending=[SimpleNamespace(reject=lambda: rejected.append(True))],
+        thread=None,
+    )
+    window.session_runs.runs[session_key(window.project, "bg-running-del")] = bg_run
+    window.session_runs.replay = deque([
+        events.Stage("后台阶段", scope=events.EventScope.session(bg_controller.identity)),
+        events.Stage("当前阶段", scope=events.EventScope.session(window.session_controller.identity)),
+    ])
+
+    assert window.conversation_view.delete_session_files(window.project, "bg-running-del") is True
+    assert cancelled == [True]
+    assert rejected == [True]
+    assert bg_controller.discarded is True
+    assert not bg_archive.exists() and not bg_archive.parent.exists()
+    assert window.session_runs.find(window.project, "bg-running-del") is None
+    assert len(window.session_runs.replay) == 1
+    assert window.session_runs.replay[0].text == "当前阶段"
+    assert window.session_id == current_id
+    assert window._cancel_requested is current_cancel
+    assert not current_cancel.is_set()
+    assert window.status.text() == "会话已删除"
+    window.session_runs.runs.pop(session_key(window.project, current_id), None)
+
+
+def test_deleting_an_unsaved_running_session_succeeds_and_resets_ui(window):
+    """刚点发送、档案尚未落盘的运行中会话被删除时，仍应停止并复位到空闲新会话。"""
+    from types import SimpleNamespace
+    from codepulse.desktop.chat.desktop_session_cache import session_key
+
+    window.new_chat()
+    window.session_id = "unsaved-running"
+    window.session_controller.session_id = "unsaved-running"
+    window.session_controller.runtime.session_id = "unsaved-running"
+    controller, project = window.session_controller, window.project
+    cancelled = []
+    window.busy = True
+    window.transcript.set_busy(True)
+    window.session_runs.runs[session_key(project, "unsaved-running")] = SimpleNamespace(
+        running=True,
+        controller=controller,
+        runner=SimpleNamespace(cancel=lambda: cancelled.append(True)),
+        page=None,
+        pending=[],
+        thread=None,
+    )
+
+    assert window.conversation_view.delete_session_files(project, "unsaved-running") is True
+    assert cancelled == [True]
+    assert controller.discarded is True
+    assert window.busy is False
+    assert window.session_id != "unsaved-running"
+    assert window.status.text() == "会话已删除"
 
 
 def test_sidebar_delete_requires_confirmation(window):

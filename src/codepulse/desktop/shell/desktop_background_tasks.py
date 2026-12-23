@@ -405,7 +405,7 @@ class CancelTaskDialog(GlassDialog):
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(14)
         heading = label("取消这个后台任务？", "dialogTitle")
-        theme.style_widget(heading, "color:@ink; font-size:16px; font-weight:700; background:transparent;")
+        theme.style_widget(heading, "color:@ink; font-size:15px; font-weight:600; background:transparent;")
         layout.addWidget(heading)
         detail = label(f"{title}\n取消后进程会被终止，已产生的输出仍保留在面板里。", "muted")
         detail.setWordWrap(True)
@@ -893,7 +893,8 @@ class BackgroundTaskCapsule(QWidget):
 
     def _place_popup(self):
         self._sync_scroll_height()
-        bounds = self.screen().availableGeometry()
+        screen = self.screen()
+        bounds = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 860)
         card_width = ui_px(380)
         self.popup.setFixedWidth(min(card_width + POPUP_MARGIN * 2, bounds.width() - 16))
         if self.popup.layout() is not None:

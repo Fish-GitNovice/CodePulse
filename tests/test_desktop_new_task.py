@@ -1,4 +1,6 @@
 """New Task reuses unfinished tasks without losing drafts or project history."""
+import time
+
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
@@ -7,6 +9,15 @@ from codepulse.desktop.shell.desktop_navigation import is_empty_task
 from codepulse.session.controller import SessionController
 from codepulse.sessions import get_session_file_path, list_sessions, load_session, rename_session, save_session
 from test_desktop_redesign import app, window  # noqa: F401 (fixtures)
+
+
+def _wait_for_sidebar(window, count):
+    # Cold previews can miss the 16 ms frame budget. Wait for the actual
+    # background refresh, without manually rebuilding the sidebar.
+    deadline = time.monotonic() + 5
+    while window.sidebar_navigation.project_lists[window.project].count() != count:
+        assert time.monotonic() < deadline, "sidebar did not settle after loading previews"
+        QTest.qWait(10)
 
 
 def test_repeated_new_task_keeps_identity_page_and_unsent_draft(window):
@@ -70,7 +81,7 @@ def test_an_unsaved_draft_is_preserved_when_older_empty_archives_exist(window):
 
     assert window.session_id == identity
     assert window.input.toPlainText() == "正在编写的初始草稿"
-    assert window.sidebar_navigation.project_lists[window.project].count() == 1
+    _wait_for_sidebar(window, 1)
 
 
 def test_new_task_returns_to_existing_empty_task_and_restores_its_draft(window):
@@ -123,6 +134,7 @@ def test_legacy_empty_tasks_share_one_sidebar_entry_without_deleting_archives(wi
     rename_session(window.project, identities[0], "命名的草稿")
     before = {identity: get_session_file_path(window.project, identity).read_bytes() for identity in identities}
     window._refresh_sessions()
+    _wait_for_sidebar(window, 2)
 
     entries = [session for session, project in window._iter_recent_sessions() if project == window.project]
     assert sum(is_empty_task(session) for session in entries) == 1

@@ -73,7 +73,7 @@ class TaskConversation(QWidget):
         sep.setFixedSize(1, ui_px(16))
         header.addWidget(sep)
 
-        self.title = label('', font_size=16)
+        self.title = label('', font_size=15)
         self.title.setMinimumWidth(0)
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header.addWidget(self.title, 1)
@@ -171,7 +171,7 @@ class TaskConversation(QWidget):
         compose.setSpacing(7)
         self.input = PromptEdit()
         self.input.setObjectName('promptInput')
-        self.input.setFont(text_font(16))
+        self.input.setFont(text_font(15))
         theme.style_widget(self.input, 'QPlainTextEdit { background:transparent; color:@ink; border:0; padding:0; }')
         self.input.setPlaceholderText('补充任务要求，发送后保存到此任务…')
         self.input.setAccessibleName('补充任务要求')
@@ -262,9 +262,13 @@ class TaskConversation(QWidget):
         for action, row in zip((action for action in self._menu_actions if action is not None), menu.rows):
             action.enabledChanged.connect(row.setEnabled)
         corner = self.more.mapToGlobal(QPoint(self.more.width(), self.more.height()))
-        bounds = self.more.screen().availableGeometry()
-        menu.move(max(bounds.left(), min(corner.x() - menu.width() + POPUP_MARGIN, bounds.right() - menu.width() + 1)),
-                  max(bounds.top(), min(corner.y() + 5 - POPUP_MARGIN, bounds.bottom() - menu.height() + 1)))
+        screen = self.more.screen()
+        if screen is not None:
+            bounds = screen.availableGeometry()
+            menu.move(max(bounds.left(), min(corner.x() - menu.width() + POPUP_MARGIN, bounds.right() - menu.width() + 1)),
+                      max(bounds.top(), min(corner.y() + 5 - POPUP_MARGIN, bounds.bottom() - menu.height() + 1)))
+        else:
+            menu.move(corner.x() - menu.width() + POPUP_MARGIN, corner.y() + 5 - POPUP_MARGIN)
         menu.show()
 
     def hideEvent(self, event):

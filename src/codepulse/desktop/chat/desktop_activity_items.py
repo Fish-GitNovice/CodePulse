@@ -205,13 +205,13 @@ def _split_status_badge(verb: str) -> tuple[str, str, str]:
 
 
 def paint_activity_row_pill(painter: QPainter, rect: QRectF, radius: float = 6.0) -> None:
-    """Activity 行悬停/聚焦底框：实色抬起面 + 1 物理像素描边。
+    """Activity 行悬停/聚焦底框：纯实色抬起面，不画边框线。
 
     旧画法拿通用 `hover` 叠 alpha 140：压在 #08090c 页底上实测只剩 RGB(19,20,26)，
-    与背景仅差 11 级亮度，肉眼几乎看不见。改用 `composer_hover` 实色并补一圈
-    `border_strong`，底框边界在冷黑曜石底上清楚可辨。
+    与背景仅差 11 级亮度，肉眼几乎看不见。改用 `composer_hover` 纯实色填充且无描边，
+    底框在冷黑曜石底上清晰可辨又保持轻盈。
     """
-    theme.paint_surface(painter, rect, radius, fill="composer_hover", border="border_strong")
+    theme.paint_surface(painter, rect, radius, fill="composer_hover", border=None)
 
 
 class RowTitle(ContentHitButton):
@@ -222,7 +222,8 @@ class RowTitle(ContentHitButton):
     脱开了。
     """
 
-    CHEVRON_ROOM = 16
+    TEXT_LEFT = 6
+    CHEVRON_ROOM = 18
     BADGE_PAD_X = 6
     BADGE_GAP = 6
     fileActivated = Signal(str)
@@ -338,6 +339,13 @@ class RowTitle(ContentHitButton):
     def _argument_gap(self):
         return 4 if self.file_path else 8
 
+    def _text_left(self) -> int:
+        return self.TEXT_LEFT
+
+    def _chevron_gap(self, shown: str, shown_rest: str) -> int:
+        last_char = (shown or shown_rest)[-1:] if (shown or shown_rest) else ''
+        return 6 if (not self._suffix_room() and last_char in '）」』】') else 10
+
     def _fit_inline_suffix(self):
         width = 16777215
         if self._inline_suffix:
@@ -348,7 +356,8 @@ class RowTitle(ContentHitButton):
                 if badge_label else 0
             )
             width = (
-                badge_room
+                self.TEXT_LEFT
+                + badge_room
                 + QFontMetrics(self.verb_font).horizontalAdvance(rest_verb)
                 + self.CHEVRON_ROOM + self._suffix_room()
             )
@@ -371,16 +380,17 @@ class RowTitle(ContentHitButton):
         if cached is not None and cached[0] == key:
             return cached[1]
         badge_label, badge_tone, rest_verb = _split_status_badge(self.verb)
-        avail = max(0, self.width() - self.CHEVRON_ROOM - suffix_room)
+        text_left = self.TEXT_LEFT
+        avail = max(0, self.width() - text_left - self.CHEVRON_ROOM - suffix_room)
         badge_w = 0
-        verb_x = 0
+        verb_x = text_left
         if badge_label:
             badge_w = QFontMetrics(self.badge_font).horizontalAdvance(badge_label) + self.BADGE_PAD_X * 2
             if badge_w + self.BADGE_GAP < avail:
-                verb_x = badge_w + self.BADGE_GAP
+                verb_x = text_left + badge_w + self.BADGE_GAP
             else:
                 badge_label, badge_tone, rest_verb, badge_w = '', '', self.verb, 0
-        verb_room = max(0, avail - verb_x)
+        verb_room = max(0, self.width() - verb_x - self.CHEVRON_ROOM - suffix_room)
         shown_verb = QFontMetrics(self.verb_font).elidedText(
             rest_verb, Qt.TextElideMode.ElideRight, verb_room)
         verb_width = verb_x + QFontMetrics(self.verb_font).horizontalAdvance(shown_verb)
@@ -404,8 +414,9 @@ class RowTitle(ContentHitButton):
         return self._cached_layout()[1:6]
 
     def interactive_rect(self):
-        tail = self._text_layout()[-1] + self._suffix_room()
-        return QRect(0, 0, min(self.width(), tail+self.CHEVRON_ROOM), self.height())
+        (_, _, _, _, shown, tail, _, _, _, _, shown_rest) = self._cached_layout()
+        chevron_room = self._chevron_gap(shown, shown_rest) + 8
+        return QRect(0, 0, min(self.width(), tail + self._suffix_room() + chevron_room), self.height())
 
     def file_rect(self):
         _, left, _, shown, tail = self._text_layout()
@@ -442,13 +453,13 @@ class RowTitle(ContentHitButton):
         verb_clipped = self._shown_verb() != self.verb
         clipped = verb_clipped or shown != self.arguments
         text = ""
-        if verb_clipped and not self.opened:
+        if self.hover_path and not self.opened:
+            text = self.hover_path
+        elif verb_clipped and not self.opened:
             width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 24, self.width()))
             text = wrap_tip_text(self.verb, ui.ui_font(TOOLTIP_FONT_SIZE), width, max_lines=2)
         elif self.file_path:
             text = self.file_path
-        elif self.hover_path and not self.opened:
-            text = self.hover_path
         elif clipped and not self.opened:
             width = max(1, min(typography.ui_px(TIP_MAX_WIDTH) - 24, self.width()))
             text = wrap_tip_text(self.arguments, ui.ui_font(TOOLTIP_FONT_SIZE), width, max_lines=2)
@@ -470,7 +481,7 @@ class RowTitle(ContentHitButton):
             hover = self._content_hover or self.paints_keyboard_focus()
             center_y = _row_optical_center_y(self.verb_font, self.height())
             if hover:
-                pill = self.interactive_rect().adjusted(-3, 2, 2, -2).intersected(self.rect())
+                pill = self.interactive_rect().adjusted(0, 2, 0, -2).intersected(self.rect())
                 if pill.width() > 4 and pill.height() > 4:
                     paint_activity_row_pill(painter, QRectF(pill))
 
@@ -482,7 +493,7 @@ class RowTitle(ContentHitButton):
                     'neutral': ('wash', 'muted'),
                 }.get(badge_tone, ('wash', 'muted'))
                 badge_h = max(16, min(self.height() - 4, math.ceil(QFontMetricsF(self.badge_font).height()) + 2))
-                badge_rect = QRectF(0.0, center_y - badge_h / 2.0, float(badge_w), float(badge_h))
+                badge_rect = QRectF(float(self.TEXT_LEFT), center_y - badge_h / 2.0, float(badge_w), float(badge_h))
                 path = QPainterPath()
                 path.addRoundedRect(badge_rect, 4.0, 4.0)
                 painter.fillPath(path, theme.token_color(bg_token))
@@ -490,7 +501,7 @@ class RowTitle(ContentHitButton):
                 painter.setPen(theme.token_color(fg_token))
                 typography.draw_text_centred(
                     painter,
-                    QRectF(float(self.BADGE_PAD_X), badge_rect.top(),
+                    QRectF(float(self.TEXT_LEFT + self.BADGE_PAD_X), badge_rect.top(),
                            float(badge_w - self.BADGE_PAD_X * 2 + 2), badge_rect.height()),
                     badge_label,
                 )
@@ -531,8 +542,7 @@ class RowTitle(ContentHitButton):
                     typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
             if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
                 chevron_ink = theme.token_color('activity_hover' if hover else 'faint')
-                last_char = (shown or shown_rest)[-1:] if (shown or shown_rest) else ''
-                chevron_gap = 6 if (not self._suffix_room() and last_char in '）」』】') else 10
+                chevron_gap = self._chevron_gap(shown, shown_rest)
                 ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + chevron_gap, self.width()-6), center_y), size=3.1,
                                 color=chevron_ink,
                                 direction="down" if self.opened else "right")

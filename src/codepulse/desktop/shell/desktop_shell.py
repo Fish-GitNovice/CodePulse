@@ -84,6 +84,8 @@ class WindowCommandBar(QFrame):
         self.edit_menu.aboutToShow.connect(self.prepare_edit)
         self.navigation_action = self.view_menu.addAction('项目与会话栏\tCtrl+\\', window._toggle_sidebar)
         self.files_action = self.view_menu.addAction('右侧栏\tCtrl+B', window._toggle_file_workspace)
+        self.view_menu.addSeparator()
+        self.command_palette_action = self.view_menu.addAction('搜索与命令…\tCtrl+K', window._open_command_palette)
         self.view_menu.aboutToShow.connect(self.prepare_view)
         self.shortcuts_action = self.help_menu.addAction('键盘快捷键\tCtrl+/', self.shortcuts)
         sidebar = getattr(window, 'navigation_sidebar', None)

@@ -145,11 +145,7 @@ class SubagentDetail(QWidget):
         if snap.model_name:
             meta_parts.append(f"模型：{snap.model_name}")
         if snap.context_pct is not None:
-            if snap.context_window > 0 and snap.context_used > snap.context_window:
-                overflow = snap.context_used - snap.context_window
-                meta_parts.append(f"上下文：已超窗 +{overflow:,}（{snap.context_used:,} / {snap.context_window:,}）")
-            else:
-                meta_parts.append(f"上下文：{snap.context_pct:.1f}%（{snap.context_used:,} / {snap.context_window:,}）")
+            meta_parts.append(f"上下文：{snap.context_pct:.1f}%（{snap.context_used:,} / {snap.context_window:,}）")
         meta_parts.append(f"工具调用：{snap.tool_count} 次")
         if snap.last_activity:
             meta_parts.append(f"最近活动：{snap.last_activity}")

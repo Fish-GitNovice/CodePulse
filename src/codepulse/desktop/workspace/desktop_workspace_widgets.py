@@ -105,7 +105,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             'added_emph': QColor('#183a27'),
             'removed_base': QColor('#510709'),
             'removed_emph': QColor('#721216'),
-            'hunk': QColor('#18181c'),
+            'hunk': QColor('#151821'),
             'added_bar': QColor('#19b27c'),
             'removed_bar': QColor('#eb2a57'),
             'hairline': QColor(0, 0, 0, 56),
@@ -945,23 +945,32 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if active:
                 pill = QRectF(self.rect()).adjusted(6, 3, -6, -3)
-                pill_fill = theme.token_color('selected' if self.isDown() else 'hover')
+                if theme.animation_enabled():
+                    pill_fill = theme.token_color('selected' if self.isDown() else 'hover')
+                elif theme.is_dark():
+                    pill_fill = theme.token_color('sidebar_action_hover' if self.isDown() else 'hover')
+                else:
+                    # 对齐侧栏搜索胶囊(#f3f3f4)的清爽冷中性底色，避开发沉的中性灰块。
+                    pill_fill = QColor('#eaecef' if self.isDown() else '#f3f3f5')
                 theme.paint_surface(painter, pill, 8, fill=pill_fill, border=None)
             tile = QRectF(self.PAD, (self.height() - self.TILE) / 2, self.TILE, self.TILE)
             if theme.animation_enabled():
                 tile_fill = QColor(theme.token_color('table_header' if active else 'wash'))
                 tile_fill.setAlpha(210 if active else 155)
                 tile_border = QColor(theme.token_color('border'))
+                tile_border.setAlpha(185 if active else 135)
+                glyph_color = theme.token('ink' if active else 'ink_soft')
+            elif theme.is_dark():
+                # 深色卡面(#111216)上的冷黑曜石徽章：常态抬起一档，悬停再抬一档。
+                tile_fill = theme.token_color('sidebar_action_hover' if active else 'hover')
+                tile_border = theme.token_color('border_strong' if active else 'border')
                 glyph_color = theme.token('ink' if active else 'ink_soft')
             else:
-                # 黑白两档共用完全对称的层级逻辑：图标徽章始终比所在行更远离画布一档，悬停时同向推进不反转。
-                tile_fill = QColor(theme.token_color('composer_hover' if active else 'hover'))
-                if active and not theme.is_dark():
-                    tile_fill = tile_fill.darker(104)
-                tile_fill.setAlpha(220 if active else 170)
-                tile_border = QColor(theme.token_color('line'))
-                glyph_color = theme.token('ink' if active else 'ink_soft')
-            tile_border.setAlpha(185 if active else 135)
+                # 浅色纯白卡面(#ffffff)：常态取 rail_surface(#f6f6f7) 与 rail_border(#ececee)，
+                # 悬停翻回纯白抬起于浅灰行底之上，消除「灰套灰套灰」的发闷感。
+                tile_fill = theme.token_color('sheet' if active else 'rail_surface')
+                tile_border = QColor('#d6d6dc' if active else theme.token('rail_border'))
+                glyph_color = theme.token('ink') if active else '#4c4c52'
             theme.paint_surface(painter, tile, 7, fill=tile_fill, border=tile_border)
             glyph_inset = (self.TILE - self.GLYPH) / 2
             icon_rect = QRectF(
@@ -982,22 +991,28 @@ class WorkbenchBlock(QFrame):
     """空面板动作卡片容器：圆角纸面 + 行间内缩极细分隔线（悬停时自动避让）。"""
 
     def paintEvent(self, event):
+        from codepulse.glass.controls import composer_outline, composer_outline_brush
+
         super().paintEvent(event)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if theme.animation_enabled():
                 card_fill = theme.token_color('table_bg')
+                card_border = 'border'
+                divider = QColor(theme.token_color('border'))
+                divider.setAlpha(110)
             else:
-                card_fill = theme.token_color('field')
-            border_token = 'border' if theme.animation_enabled() else 'line'
-            theme.paint_surface(painter, QRectF(self.rect()), 12, fill=card_fill, border=border_token)
+                # 与主画布输入卡 / 提问卡共用同一套纸面、轮廓线与冷黑曜石层级。
+                card_fill = theme.token_color('sidebar' if theme.is_dark() else 'sheet')
+                card_border = composer_outline_brush(QRectF(self.rect()))
+                divider = QColor(composer_outline())
+                divider.setAlpha(210 if theme.is_dark() else 125)
+            theme.paint_surface(painter, QRectF(self.rect()), 12, fill=card_fill, border=card_border)
             actions = [child for child in self.findChildren(WorkbenchAction) if child.isVisible()]
             if len(actions) < 2:
                 return
             ratio = painter.device().devicePixelRatioF() or 1.0
             line_h = 1.0 / ratio
-            divider = QColor(theme.token_color(border_token))
-            divider.setAlpha(110)
             left = WorkbenchAction.PAD + WorkbenchAction.TILE + WorkbenchAction.GAP
             right = max(left, self.width() - 16)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -1129,6 +1144,27 @@ class WorkbenchHome(QFrame):
         super().resizeEvent(event)
         # 固定列宽而不是靠 sizeHint：行只有文字那么宽，居中会缩成一小团。
         self._size_columns()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if theme.animation_enabled() or not self.block.isVisible():
+            return
+        if getattr(self.window(), '_wallpaper_effects_active', False):
+            return
+        dark = theme.is_dark()
+        card = QRectF(self.block.geometry()).translated(0.0, 5.0 if dark else 2.0)
+        if not event.rect().intersects(card.adjusted(-20.0, -20.0, 20.0, 20.0).toAlignedRect()):
+            return
+        # 与输入卡外圈环境投影同参，保持左右两栏浮层质感一致。
+        with QPainter(self) as painter:
+            theme.paint_gaussian_shadow_layers(
+                painter, card, 12.0,
+                15.0 if dark else 7.0,
+                88.0 if dark else 15.0,
+                dy=3.7 if dark else 0.8,
+                sigma=4.8 if dark else 2.4,
+                steps=24,
+            )
 
 
 class WorkbenchEmptyIllustration(QWidget):
@@ -1298,13 +1334,20 @@ class _ScopeSegmentButton(QPushButton):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if not self._standalone:
                 if checked:
-                    fill = QColor('#303034' if dark else '#ffffff')
-                    border = QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 22)
+                    if dark:
+                        fill = theme.token_color('sidebar_action_hover')
+                        border = theme.token_color('border_strong')
+                    else:
+                        fill = QColor('#ffffff')
+                        border = QColor(0, 0, 0, 22)
                     theme.paint_surface(painter, rect, 6.0, fill=fill, border=border)
                 elif pressed or hovered:
-                    alpha = (22 if pressed else 14) if dark else (18 if pressed else 10)
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(255, 255, 255, alpha) if dark else QColor(0, 0, 0, alpha))
+                    if dark:
+                        painter.setBrush(theme.token_color('selected' if pressed else 'hover'))
+                    else:
+                        alpha = 18 if pressed else 10
+                        painter.setBrush(QColor(0, 0, 0, alpha))
                     painter.drawRoundedRect(rect, 6.0, 6.0)
             if self._standalone or checked or hovered or pressed:
                 ink = theme.token_color('ink')
@@ -1428,8 +1471,8 @@ class ChangeScopeSegmentBar(QFrame):
         if not self._segmented:
             return
         dark = theme.is_dark()
-        fill = QColor(255, 255, 255, 14) if dark else QColor('#f2f2f2')
-        border = QColor(255, 255, 255, 20) if dark else QColor('#e4e4e4')
+        fill = theme.token_color('sidebar') if dark else QColor('#f2f2f2')
+        border = theme.token_color('sidebar_border') if dark else QColor('#e4e4e4')
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             theme.paint_surface(painter, QRectF(self.rect()), 8.0, fill=fill, border=border)

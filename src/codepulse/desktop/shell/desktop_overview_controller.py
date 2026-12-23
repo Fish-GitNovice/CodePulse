@@ -44,7 +44,7 @@ def _paint_crisp_card(widget: QWidget, painter: QPainter, surface: QRectF, radiu
     """绘制纯净圆角卡面 + 严格 1 物理像素同心矢量圆角外框（全缩放档位四角顺滑无毛边）。"""
     if theme.paint_animation_surface(widget, painter, surface, radius, backdrop=True):
         return
-    border_col = QColor(255, 255, 255, 32) if theme.is_dark() else QColor(0, 0, 0, 28)
+    border_col = theme.token_color("border_strong") if theme.is_dark() else QColor(0, 0, 0, 28)
     theme.paint_surface(painter, surface, radius, fill=theme.token_color("sheet"), border=border_col)
 
 

@@ -41,7 +41,7 @@ def save_disabled_provider_ids(settings, disabled: set[str]) -> None:
 
 def filter_enabled_providers(providers, settings) -> list:
     """Return only providers whose group is not disabled in QSettings."""
-    items = list(providers or ())
+    items = [p for p in providers or () if not getattr(p, "untrusted", False)]
     disabled = load_disabled_provider_ids(settings)
     if not disabled:
         return items

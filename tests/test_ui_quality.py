@@ -270,7 +270,11 @@ def test_agent_keeps_effort_and_requests_one_bounded_acceptance_repair(tmp_path)
     assert len(provider.requests) == 3  # One repair opportunity, no endless judge loop.
     assert all(not request.routine_continuation for request in provider.requests)
     assert all('正常玩法' in request.reminder for request in provider.requests)
-    assert '尚未完成验收' in conv.history[-1].content
+    assert '尚未完成验收' not in conv.history[-1].content
+    assert '正在补充交互成品验收' not in conv.history[-1].content
+    assert any(event.notice_kind == 'repair_retry' for event in events)
+    assert any('尚未完成验收' in event.notice for event in events if event.notice_kind == 'verification')
+    assert '本次收尾被验收闸门拦截' in provider.requests[2].reminder
     assert agent.completion_report['ui_quality']['status'] == 'partial'
     assert any(event.reset_text for event in events)
 
@@ -319,8 +323,10 @@ def test_agent_finishes_with_explicit_visual_gap_without_repeating_an_impossible
     quality = agent.completion_report['ui_quality']
     assert quality['status'] == 'partial' and quality['visual_review']['channel'] == 'unavailable'
     assert quality['visual_review']['pending_count'] == 2
-    assert '尚未完成验收' in conv.history[-1].content
-    assert '本轮未提供 read_image 或 review_ui' in conv.history[-1].content
+    assert '尚未完成验收' not in conv.history[-1].content
+    assert any('本轮未提供 read_image 或 review_ui' in item for item in quality['missing'])
+    assert any('尚未完成验收' in event.notice and '本轮未提供 read_image 或 review_ui' in event.notice
+               for event in events if event.notice_kind == 'verification')
 
 
 def test_js_canvas_edits_and_followup_turns_keep_ui_quality_active(tmp_path):
@@ -510,3 +516,106 @@ def test_read_file_suggests_skipping_oversized_single_line(tmp_path):
     assert 'offset=3' in res.content
     res_next = asyncio.run(reg.execute('read', {'path': 'bundled.html', 'offset': 3, 'limit': 10}))
     assert not res_next.is_error and 'footer' in res_next.content
+
+
+def test_read_only_shell_commands_do_not_trigger_ui_acceptance_recovery(tmp_path):
+    """继承 UI 会话口径后，只读或未改 UI 文件的命令（如 dir /b、taskkill、清日志）不应误触发验收。"""
+    quality = UIQuality(tmp_path)
+    quality.request('我要开发一个单文件 HTML（index.html）的雨夜港口 3D 第一人称游戏')
+    assert quality.active
+    for cmd in ('dir /b', 'dir /s /b', 'git status', 'ls -la', 'taskkill /PID 12345 /F', 'python -c "print(1)"'):
+        quality.observe(
+            ToolCallComplete('ro', 'run', {'command': cmd}),
+            Result('ok', False),
+        )
+        assert not quality.changed
+        assert quality.assessment()['missing'] == []
+    # 真正写出了 UI 文件的非只读命令仍须触发验收。
+    (tmp_path / 'index.html').write_text('<canvas></canvas><script></script>', encoding='utf-8')
+    quality.observe(
+        ToolCallComplete('mut', 'run', {'command': 'python build.py'}),
+        Result('ok', False),
+    )
+    assert quality.changed
+    assert quality.assessment()['missing']
+
+
+def test_cleaned_screenshots_distinguished_from_modified_and_unviewed(tmp_path):
+    """区分：指标已过且无看图通道时的清理 vs 截图被篡改 vs 有看图通道却未看就删图。"""
+    from codepulse.verification import completion_notice
+
+    report = receipt(tmp_path)
+    for vp in report['viewports']:
+        vp['checks'].append({
+            'name': 'visual_ok',
+            'kind': 'visual',
+            'passed': True,
+            'metrics': {'contrast': 0.25, 'saturation': 0.35},
+        })
+    shot_paths = [Path(vp['screenshot']) for vp in report['viewports']]
+
+    # 1. 无看图通道 + 指标已过 + 测试后删除截图：不误判重跑，保留轻量清理说明。
+    quality = UIQuality(tmp_path)
+    quality.set_visual_tools(set())
+    observe(quality, 'write', {'path': 'index.html', 'content': '<canvas></canvas><script></script>'})
+    observe(quality, 'run', {'command': 'ui_test'}, command_result(report))
+    assert quality.metrics_ready
+    for p in shot_paths:
+        p.unlink()
+    assessment = quality.assessment()
+    assert assessment['status'] == 'checked'
+    assert assessment['missing'] == []
+    assert assessment.get('screenshots_cleaned') is True
+    notice = completion_notice({'status': 'partial', 'ui_quality': assessment, 'delivery': {'artifacts': ['index.html']}})
+    assert '测试截图已在指标通过后清理' in notice
+
+    # 2. 有看图通道且尚未看过截图就删除：仍是硬缺口。
+    report2 = receipt(tmp_path)
+    for vp in report2['viewports']:
+        vp['checks'].append({
+            'name': 'visual_ok',
+            'kind': 'visual',
+            'passed': True,
+            'metrics': {'contrast': 0.25, 'saturation': 0.35},
+        })
+    quality_vis = UIQuality(tmp_path)
+    quality_vis.set_visual_tools({'read_image'})
+    observe(quality_vis, 'write', {'path': 'index.html', 'content': '<canvas></canvas><script></script>'})
+    observe(quality_vis, 'run', {'command': 'ui_test'}, command_result(report2))
+    Path(report2['viewports'][0]['screenshot']).unlink()
+    vis_assessment = quality_vis.assessment()
+    assert vis_assessment['status'] == 'partial'
+    assert vis_assessment['missing'] == ['本次测试截图已缺失，需要重新运行测试并查看最新截图']
+
+    # 3. 截图文件仍在但被修改：仍是硬缺口。
+    report3 = receipt(tmp_path)
+    for vp in report3['viewports']:
+        vp['checks'].append({
+            'name': 'visual_ok',
+            'kind': 'visual',
+            'passed': True,
+            'metrics': {'contrast': 0.25, 'saturation': 0.35},
+        })
+    quality_mod = UIQuality(tmp_path)
+    quality_mod.set_visual_tools(set())
+    observe(quality_mod, 'write', {'path': 'index.html', 'content': '<canvas></canvas><script></script>'})
+    observe(quality_mod, 'run', {'command': 'ui_test'}, command_result(report3))
+    target = Path(report3['viewports'][0]['screenshot'])
+    target.write_bytes(target.read_bytes() + b'modified')
+    mod_assessment = quality_mod.assessment()
+    assert mod_assessment['status'] == 'partial'
+    assert mod_assessment['missing'] == ['本次测试截图已改变，需要重新运行测试并查看最新截图']
+
+
+def test_extract_final_text_skips_repair_retry_and_empty_reply():
+    from codepulse.agent.runner_helpers import extract_final_text
+    from codepulse.agent.types import EMPTY_REPLY_NOTICE
+
+    conv = Conversation()
+    conv.add_user('修复问题')
+    conv.add_assistant('真实回复。')
+    conv.add_assistant('正在补充交互成品验收：截图缺失。', turn_status='repair_retry')
+    conv.add_assistant(EMPTY_REPLY_NOTICE)
+    assert extract_final_text(conv) == '真实回复。'
+
+

@@ -293,8 +293,8 @@ def test_large_restored_edit_keeps_counts_before_expanding(qapp):
 
 
 @pytest.mark.parametrize('mode', ['dark', 'light'])
-def test_activity_row_pill_is_solid_with_visible_ring(qapp, mode):
-    """悬停底框不能再用 alpha 压暗的 hover：在页底上要实色面 + 1px 描边都看得出。"""
+def test_activity_row_pill_is_solid_without_border(qapp, mode):
+    """悬停底框使用纯实色抬起面，不画外边框线，且在深色页底上仍清晰可辨。"""
     from PySide6.QtCore import QRectF
     from PySide6.QtGui import QColor, QImage, QPainter
     from codepulse.desktop.chat.desktop_activity_items import paint_activity_row_pill
@@ -307,16 +307,46 @@ def test_activity_row_pill_is_solid_with_visible_ring(qapp, mode):
         painter = QPainter(image)
         paint_activity_row_pill(painter, QRectF(4, 4, 160, 30))
         painter.end()
-        assert QColor(image.pixel(60, 20)) == QColor(theme.token('composer_hover'))
-        assert QColor(image.pixel(60, 4)) == QColor(theme.token('border_strong'))
+        expected_fill = QColor(theme.token('composer_hover'))
+        assert QColor(image.pixel(60, 20)) == expected_fill
+        # 上下边缘同为实色底，不再出现 border_strong 描边线。
+        assert QColor(image.pixel(60, 4)) == expected_fill
+        assert QColor(image.pixel(60, 33)) == expected_fill
         assert QColor(image.pixel(60, 1)) == QColor(theme.token('page'))
         # 深色档旧版（hover 叠 alpha 140）在 #08090c 上只到 RGB(19,20,26)，与页底差 11；
-        # 实色面 + 描边必须拉开距离，否则「底框几乎看不见」会回归。
+        # 实色面本身必须与页底拉开距离，否则「底框几乎看不见」会回归。
         fill = QColor(image.pixel(60, 20))
-        ring = QColor(image.pixel(60, 4))
         page = QColor(theme.token('page'))
         if mode == 'dark':
             assert abs(fill.red() - page.red()) >= 18
-            assert abs(ring.red() - page.red()) >= 35
     finally:
+        theme.set_theme(original)
+
+
+def test_row_title_hover_pill_has_left_padding_without_shifting_text_alignment(qapp):
+    """悬停底框左侧必须有充足内边距，同时保持工具行文字左边界与图标间距总和为 26px。"""
+    from PySide6.QtGui import QColor
+
+    original = theme.current()
+    theme.set_theme(theme.DARK)
+    record = ToolRecord(ToolEvent('pad-check', 'read', {'path': 'cyber-sky-striker.html', 'offset': 2388, 'limit': 92},
+                                  ToolPhase.END, Result('done', False)))
+    record.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    record.resize(600, 40)
+    record.show()
+    qapp.processEvents()
+    try:
+        title = record.toggle
+        # ToolGlyph(18) + spacing(2) + TEXT_LEFT(6) == 26
+        assert title.mapTo(record, QPoint(title._text_left(), 0)).x() == 26
+        assert title._text_left() >= 6
+        title._content_hover = True
+        image = title.grab().toImage()
+        pill_bg = QColor(theme.token('composer_hover'))
+        # 左侧内边距区域（x=1..4 居中高度）均为纯悬停底色，文字不紧贴左圆角边缘。
+        mid_y = title.height() // 2
+        for x in range(1, title._text_left() - 1):
+            assert QColor(image.pixel(x, mid_y)) == pill_bg
+    finally:
+        record.close()
         theme.set_theme(original)

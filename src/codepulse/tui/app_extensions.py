@@ -16,8 +16,7 @@ from ..command import AgentSummary, HookSummary, SkillSummary, TaskSummary, regi
 from ..command.builtin_hook import _describe as describe_hook_rule
 from ..command.builtin_skill import _describe as describe_skill
 from ..hook import DispatchResult, Event as HookEvent
-from ..hook.loader import load_with_pending as load_hooks_with_pending
-from ..hook.trust import remember_trust as remember_hook_trust, rule_fingerprint as hook_rule_fingerprint
+from ..hook.loader import activated_pending, approve_pending, load_with_pending as load_hooks_with_pending
 from ..llm import Provider, new_provider
 from ..session.hooks import HookBinding
 from ..skills import ActiveSkills, load_catalog_with_pending
@@ -132,7 +131,7 @@ class _TuiExtensionsMixin:
                         self._deferred_team_messages = buf
                     buf.extend(messages)
                     continue
-                self.conversation.add_user("\n".join(messages))
+                self.conversation.add_team_notification("\n".join(messages))
                 self.query_one("#log", Transcript).write(assistant_block("[团队] 收到队员消息，Lead 正在处理。"))
                 # Completion resumes the lead without submitting or clearing user drafts.
                 self.turn_mode = PlanMode.PLAN if self.plan_mode else PlanMode.NORMAL
@@ -337,20 +336,14 @@ class _TuiExtensionsMixin:
         rule = next((item for item in self.pending_hook_rules if item.name == name), None)
         if rule is None:
             return None
-        # 信任键与 loader 口径一致：loader 内部对 project_root 做 resolve()。
-        remember_hook_trust(
-            self.hook_trust_path,
-            str(Path(self.cwd).resolve()),
-            rule.name,
-            hook_rule_fingerprint(rule),
-        )
+        approved = approve_pending(rule, self.cwd, self.hook_trust_path)
         self.hook_engine, self.pending_hook_rules = load_hooks_with_pending(
             self.cwd,
             trust_path=self.hook_trust_path,
         )
         self.context_runtime.hook_engine = self.hook_engine
         self._bind_hook_subagent_runner()
-        return describe_hook_rule(rule)
+        return describe_hook_rule(rule) if approved and activated_pending(self.hook_engine, rule) else None
 
     def _bind_hook_subagent_runner(self) -> None:
         engine = getattr(self, "hook_engine", None)
@@ -400,10 +393,12 @@ class _TuiExtensionsMixin:
             skill.meta.name,
             skill_fingerprint(skill),
         )
-        self.skills_catalog, self.pending_skills = load_catalog_with_pending(
+        refreshed, self.pending_skills = load_catalog_with_pending(
             self.cwd,
             trust_path=self.skill_trust_path,
         )
+        # 已注册的工具和 Executor 仍持有启动时的目录引用。
+        self.skills_catalog.replace_all(refreshed.list())
         self._register_skill_tool_specs()
         self._reload_skill_commands()
         return describe_skill(skill)

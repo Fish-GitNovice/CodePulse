@@ -18,6 +18,15 @@ CARD_RIGHT = 4
 END_FADE_PX = 14.0
 
 RAIL_ICONS: dict[str, str] = {
+    "rail_chat": (
+        '<path d="M5.5 7.2A2.7 2.7 0 0 1 8.2 4.5h7.6a2.7 2.7 0 0 1 2.7 2.7v6.2'
+        'a2.7 2.7 0 0 1-2.7 2.7h-5.3L6.6 19a.55.55 0 0 1-.88-.44v-2.6'
+        'a2.7 2.7 0 0 1-.22-1.08V7.2Z"/>'
+    ),
+    "rail_search": (
+        '<circle cx="10.8" cy="10.8" r="5.6"/>'
+        '<path d="M15.1 15.1 19.3 19.3"/>'
+    ),
     "rail_bell": (
         '<path d="M6.5 16.5h11l-1.4-1.8a2 2 0 0 1-.4-1.2V10.5a3.7 3.7 0 0 0-7.4 0v3'
         'a2 2 0 0 1-.4 1.2L6.5 16.5Z"/>'
@@ -186,11 +195,11 @@ def paint_rail_right_divider(
 
 
 class RailDivider(QWidget):
-    """Subtle horizontal 1-physical-pixel separator splitting rail event and view zones."""
+    """Subtle horizontal 1-physical-pixel separator splitting rail zones."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(RAIL_WIDTH - CARD_LEFT - CARD_RIGHT, 9)
+        self.setFixedSize(RAIL_WIDTH - CARD_LEFT - CARD_RIGHT, 7)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
     def paintEvent(self, event) -> None:
@@ -203,6 +212,103 @@ class RailDivider(QWidget):
             px = 1.0 / scale
             y = round(self.height() / 2.0 * scale) / scale
             painter.fillRect(QRectF(6.0, y, max(0.0, float(self.width() - 12)), px), color)
+
+
+def plugin_badge_status(window) -> tuple[str | None, str]:
+    """Return ``(badge_tone, tooltip)`` for the Plugins rail icon using cached remote entries."""
+    base_tip = "插件市场与扩展"
+    page = getattr(window, "_plugins_page", None)
+    entries = getattr(page, "_remote_market_entries", ()) if page is not None else ()
+    if not entries:
+        return None, base_tip
+    try:
+        from codepulse.plugins.marketplace import is_newer_version
+        from codepulse.plugins.store import PluginStore
+
+        store = page.store if hasattr(page, "store") else PluginStore()
+        installed = {p.id: p.version for p in store.list_installed()}
+        updates = sum(
+            1
+            for entry in entries
+            if entry.id in installed and is_newer_version(entry.version, installed[entry.id])
+        )
+    except Exception:
+        return None, base_tip
+    if updates > 0:
+        return "accent", f"{base_tip} · {updates} 个插件可更新"
+    return None, base_tip
+
+
+def _cached_usage_dataset(window, rail: "LeftActivityRail | None" = None):
+    """Return an in-memory or mtime-cached UsageDataset without triggering any scan."""
+    page = getattr(window, "_usage_page", None)
+    dataset = getattr(page, "_dataset", None) if page is not None else None
+    if dataset is not None:
+        return dataset
+    try:
+        from codepulse.desktop.shell.desktop_usage import _snapshot_path
+        from codepulse.usage_stats import load_usage_snapshot
+
+        snap_path = _snapshot_path()
+        if snap_path is None or not snap_path.is_file():
+            return None
+        st = snap_path.stat()
+        key = (str(snap_path), st.st_mtime_ns, st.st_size)
+        if rail is not None and getattr(rail, "_usage_snap_key", None) == key:
+            return getattr(rail, "_usage_snap_dataset", None)
+        loaded = load_usage_snapshot(snap_path)
+        if rail is not None:
+            rail._usage_snap_key = key
+            rail._usage_snap_dataset = loaded
+        return loaded
+    except Exception:
+        return None
+
+
+def usage_badge_status(
+    window,
+    rail: "LeftActivityRail | None" = None,
+) -> tuple[str | None, str]:
+    """Return ``(badge_tone, tooltip)`` for the Usage rail icon (zero network I/O)."""
+    base_tip = "用量统计"
+    tone: str | None = None
+    quota_note = ""
+    try:
+        from codepulse import quota_feature
+
+        if quota_feature.is_enabled():
+            from codepulse.provider_quota import cached_quota_alert_summary
+
+            tone, quota_note = cached_quota_alert_summary()
+    except Exception:
+        tone, quota_note = None, ""
+
+    summary_suffix = ""
+    try:
+        dataset = _cached_usage_dataset(window, rail)
+        if dataset is not None and int(getattr(dataset, "today_tokens", 0) or 0) > 0:
+            from datetime import date
+            from codepulse.usage_stats import format_cost_usd, format_tokens_compact
+
+            today_tokens = int(dataset.today_tokens)
+            today_str = date.today().isoformat()
+            today_cost = sum(
+                float(getattr(ev, "cost_usd", 0.0) or 0.0)
+                for ev in getattr(dataset, "events", ())
+                if getattr(ev, "day", "") == today_str
+            )
+            tok_txt = format_tokens_compact(today_tokens)
+            if today_cost > 0.0:
+                summary_suffix = f" · 今日 {tok_txt}（{format_cost_usd(today_cost)}）"
+            else:
+                summary_suffix = f" · 今日 {tok_txt}"
+    except Exception:
+        summary_suffix = ""
+
+    tip = f"{base_tip}{summary_suffix}"
+    if quota_note:
+        tip = f"{tip}\n额度提醒：{quota_note}"
+    return tone, tip
 
 
 class LeftActivityRail(QFrame):
@@ -218,14 +324,39 @@ class LeftActivityRail(QFrame):
         super().__init__(window)
         self.w = window
         self._last_badge_check = 0.0
+        self._usage_snap_key: tuple[str, int, int] | None = None
+        self._usage_snap_dataset = None
         self.setObjectName("leftActivityRail")
         self.setFixedWidth(self.WIDTH)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(self.CARD_LEFT, 8, self.CARD_RIGHT, 8)
-        layout.setSpacing(6)
+        layout.setSpacing(5)
         layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+
+        self.chat_button = RailIconButton(
+            "对话",
+            "rail_chat",
+            "对话",
+            checkable=True,
+            object_name="aetherChat",
+            parent=self,
+        )
+        layout.addWidget(self.chat_button, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.search_button = RailIconButton(
+            "搜索与命令",
+            "rail_search",
+            "搜索与命令 (Ctrl+K)",
+            checkable=True,
+            object_name="aetherSearch",
+            parent=self,
+        )
+        layout.addWidget(self.search_button, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.top_divider = RailDivider(self)
+        layout.addWidget(self.top_divider, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.inbox_button = RailIconButton(
             "收件箱",
@@ -285,11 +416,24 @@ class LeftActivityRail(QFrame):
     def bind_window(self, window) -> None:
         """Connect rail buttons to live SilverDesktopApp actions."""
         self.w = window
+        self.chat_button.clicked.connect(window._open_home)
+        self.search_button.clicked.connect(window._open_command_palette)
         self.inbox_button.clicked.connect(window._open_inbox)
         self.runtime_button.clicked.connect(window._open_runtime)
         self.schedules_button.clicked.connect(window._open_automation)
         self.plugins_button.clicked.connect(window._open_plugins)
         self.usage_button.clicked.connect(window._open_usage)
+
+    def set_search_shortcut(self, sequence: str) -> None:
+        seq = str(sequence or "").strip()
+        tip = f"搜索与命令 ({seq})" if seq else "搜索与命令"
+        if self.search_button.toolTip() != tip:
+            self.search_button.setToolTip(tip)
+
+    @staticmethod
+    def _set_tooltip_if_changed(button: RailIconButton, text: str) -> None:
+        if button.toolTip() != text:
+            button.setToolTip(text)
 
     def _refresh_badges(self, *, force: bool = False) -> None:
         now = time.monotonic()
@@ -297,14 +441,57 @@ class LeftActivityRail(QFrame):
             return
         self._last_badge_check = now
         try:
-            from codepulse.desktop.shell.desktop_inbox import automation_badge_tone, inbox_badge_tone
+            from codepulse.desktop.shell.desktop_inbox import (
+                automation_badge_tone,
+                collect_inbox_items,
+                inbox_badge_tone,
+                unseen_automation_runs,
+            )
+
+            inbox_items = collect_inbox_items(self.w)
             self.inbox_button.set_badge_tone(inbox_badge_tone(self.w))
+            self._set_tooltip_if_changed(
+                self.inbox_button,
+                f"收件箱 · {len(inbox_items)} 项待处理" if inbox_items else "收件箱（待授权 / 失败 / 已完成）",
+            )
+
             self.schedules_button.set_badge_tone(automation_badge_tone(self.w))
+            dismissed: set[str] = getattr(self.w, "_inbox_dismissed_keys", set())
+            unseen = [
+                r for r in unseen_automation_runs(None, limit=10)
+                if f"auto:{r.get('id')}" not in dismissed
+            ]
+            self._set_tooltip_if_changed(
+                self.schedules_button,
+                f"定时任务 · {len(unseen)} 条未读结果" if unseen else "定时任务",
+            )
         except Exception:
             pass
         try:
+            from codepulse.background_registry import pending_records
             from codepulse.desktop.shell.desktop_runtime_panel import runtime_badge_tone
-            self.runtime_button.set_badge_tone(runtime_badge_tone(self.w))
+            from codepulse.tool.static_preview import previews
+
+            rt_tone = runtime_badge_tone(self.w)
+            self.runtime_button.set_badge_tone(rt_tone)
+            if rt_tone == "warning":
+                rt_tip = "运行与诊断 · 近期有请求异常"
+            else:
+                live = len(pending_records()) + (len(previews.active()) if hasattr(previews, "active") else 0)
+                rt_tip = f"运行与诊断 · {live} 个活跃进程" if live > 0 else "运行与诊断（后台进程 / 异常 / 体检）"
+            self._set_tooltip_if_changed(self.runtime_button, rt_tip)
+        except Exception:
+            pass
+        try:
+            p_tone, p_tip = plugin_badge_status(self.w)
+            self.plugins_button.set_badge_tone(p_tone)
+            self._set_tooltip_if_changed(self.plugins_button, p_tip)
+        except Exception:
+            pass
+        try:
+            u_tone, u_tip = usage_badge_status(self.w, self)
+            self.usage_button.set_badge_tone(u_tone)
+            self._set_tooltip_if_changed(self.usage_button, u_tip)
         except Exception:
             pass
 
@@ -318,8 +505,15 @@ class LeftActivityRail(QFrame):
         )
         settings = w._settings_dialog is not None
         plugin_config = bool(settings and getattr(w._settings_dialog, "_plugin_id", None))
+        palette_open = (
+            bool(w.is_command_palette_open())
+            if callable(getattr(w, "is_command_palette_open", None))
+            else False
+        )
 
         states = (
+            (self.chat_button, dest == "chat"),
+            (self.search_button, palette_open),
             (self.inbox_button, dest == "inbox"),
             (self.runtime_button, dest == "runtime"),
             (self.schedules_button, dest == "schedules"),

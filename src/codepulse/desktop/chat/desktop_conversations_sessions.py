@@ -51,6 +51,11 @@ def _sidebar_signature(meta):
 class _ConversationSessionsMixin:
     """Session creation, sidebar list updates, metadata warming, and archive operations."""
 
+    def _forget_view_state(self, project, session_id):
+        key = session_key(project, session_id)
+        self.session_states.pop(key, None)
+        self._evicted_drafts.pop(key, None)
+
     def new_chat(self, *, silent=False):
         """Start a fresh session.
 
@@ -315,61 +320,71 @@ class _ConversationSessionsMixin:
             # 末尾会调一次 `_refresh_sessions`）。那一刻窗口还没构造完，列表由紧随其后的
             # 那次调用填；这里不建"第二份列表"。
             return
+        reconcile = getattr(w, "_reconcile_projects", None)
+        if callable(reconcile):
+            reconcile()
         entries = w._iter_recent_sessions()
         # 置顶压过"最近活动"：`_iter_recent_sessions` 是按轮次结束时间排的，置顶要排在最前，
         # 否则「置顶」这个动作在界面上看不出任何变化。
-        entries.sort(key=lambda pair: not navigation.is_pinned(pair[0].session_id, pair[1]))
+        pinned = {(project, session.session_id) for session, project in entries
+                  if navigation.is_pinned(session.session_id, project)}
+        entries.sort(key=lambda pair: (pair[1], pair[0].session_id) not in pinned)
         visible = entries
         if navigation.scope.currentIndex() == 1:
             visible = [(session, project) for session, project in visible if project == w.project]
-        listing = w.sessions_box
+        self._update_session_listing(w.sessions_box, navigation, visible, pinned)
+        # Project and recent rows have independent filters and running state.
+        navigation.refresh(entries)
+        self._render_recent_section(navigation.entries)
+        self._sync_running_rows()
+        navigation.mark_active_session()
+
+    def _update_session_listing(self, listing, navigation, visible, pinned):
+        # Only display data belongs in this snapshot. The scan above must still
+        # observe other clients' edits and the active run can change separately.
+        rows = [((str(project), session.session_id), navigation._tip_payload(session, project),
+                 (project, session.session_id) in pinned) for session, project in visible]
+        if listing.count() == len(rows) and getattr(listing, "_session_rows", None) == rows:
+            return
+        listing._session_rows = None
         scroll = listing.verticalScrollBar().value()
         updates = listing.updatesEnabled()
         if updates:
             listing.setUpdatesEnabled(False)
         try:
             with QSignalBlocker(listing):
-                existing = {(str(w._session_project(listing.item(row))),
-                             listing.item(row).data(Qt.ItemDataRole.UserRole)): listing.item(row)
-                            for row in range(listing.count())}
-                desired = {(str(project), session.session_id) for session, project in visible}
+                existing = {}
+                desired = {key for key, _, _ in rows}
                 for row in range(listing.count()-1, -1, -1):
                     item = listing.item(row)
-                    key = (str(w._session_project(item)), item.data(Qt.ItemDataRole.UserRole))
+                    key = (item.data(SESSION_PROJECT_ROLE), item.data(Qt.ItemDataRole.UserRole))
                     if key not in desired:
-                        del existing[key]
                         listing.takeItem(row)
-                for row, (session, project) in enumerate(visible):
-                    key = (str(project), session.session_id)
+                    else:
+                        existing[key] = item
+                for row, (key, tip, is_pinned) in enumerate(rows):
                     item = existing.get(key)
-                    prototype = navigation.item(session, project)
                     if item is None:
-                        item = prototype
-                        listing.insertItem(row, item)
+                        session, project = visible[row]
+                        listing.insertItem(row, navigation.item(session, project))
                     else:
                         current_row = listing.row(item)
                         if current_row != row:
                             listing.insertItem(row, listing.takeItem(current_row))
-                        item.setText(prototype.text())
-                        item.setData(TIP_ROLE, prototype.data(TIP_ROLE))
-                        item.setData(PINNED_ROLE, prototype.data(PINNED_ROLE))
+                        if item.text() != tip[0]:
+                            item.setText(tip[0])
+                        if item.data(TIP_ROLE) != tip:
+                            item.setData(TIP_ROLE, tip)
+                        if item.data(PINNED_ROLE) != is_pinned:
+                            item.setData(PINNED_ROLE, is_pinned)
                 # 这里不选行：行会被原地搬动，选中由刷新末尾的
                 # `SidebarNavigation.mark_active_session` 统一对到当前会话上。
                 listing.doItemsLayout()
                 listing.verticalScrollBar().setValue(scroll)
+                listing._session_rows = rows
         finally:
             if updates:
                 listing.setUpdatesEnabled(True)
-        # 侧栏项目树用同一份（未按 scope 过滤的）会话清单重建；
-        # 标题上的计数（「空间 (6)」）由 `navigation.refresh` 一起更新——它数的是
-        # 空间数量，不是这里的会话数。
-        navigation.refresh(entries)
-        self._render_recent_section(navigation.entries)
-        self._sync_running_rows()
-        # 三处列表都可能刚被重排或重建，点击留下的选中会随行一起丢；把高亮重新
-        # 对到「现在正在看的那条会话」上——程序性打开（`/resume`、恢复上次会话、
-        # 切空间）同样要亮，否则用户看不出自己在看哪条。
-        navigation.mark_active_session()
 
     def _render_recent_section(self, visible_recent):
         """根据（可能经过搜索过滤的）会话清单渲染「最近」区块。"""
@@ -437,14 +452,18 @@ class _ConversationSessionsMixin:
         if navigation is None:
             return
         runs = getattr(w, "session_runs", None)
+        # Still clear old markers after the last run finishes, without
+        # rebuilding a Path and looking up the controller for every idle row.
+        any_running = getattr(runs, "_any_running", None)
+        check_runs = runs is not None and (any_running is None or any_running())
         for listing in navigation.session_listings():
             if listing is None:
                 continue
             touched = False
             for row in range(listing.count()):
                 item = listing.item(row)
-                run = runs.find(w._session_project(item), item.data(Qt.ItemDataRole.UserRole)) \
-                    if runs is not None else None
+                run = (runs.find(w._session_project(item), item.data(Qt.ItemDataRole.UserRole))
+                       if check_runs else None)
                 value = bool(run is not None and run.running)
                 if bool(item.data(RUNNING_ROLE)) != value:
                     item.setData(RUNNING_ROLE, value)
@@ -508,7 +527,7 @@ class _ConversationSessionsMixin:
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
         title_lbl = self.label_factory("重命名会话", font_size=15)
-        theme.style_widget(title_lbl, "color:@ink; font-size:15px; font-weight:700; background:transparent;")
+        theme.style_widget(title_lbl, "color:@ink; font-size:15px; font-weight:600; background:transparent;")
         layout.addWidget(title_lbl)
         field = ChatLineEdit(current)
         field.setFont(control_font(14))
@@ -591,22 +610,56 @@ class _ConversationSessionsMixin:
         project = w._session_project(item)
         # 与窗口命令删当前会话（_delete_current_session）同一道确认门：rmtree
         # 连检查点一起删掉，一次误点没有回头路，两个入口都不能少这一步。
-        if not w._confirm("删除会话", f"删除会话「{item.text()}」？此操作不可撤销。", "删除"):
+        runs = getattr(w, "session_runs", None)
+        run = runs.find(project, session_id) if runs is not None else None
+        if run is not None and getattr(run, "running", False):
+            prompt = f"会话「{item.text()}」正在运行，删除将停止当前任务并移除会话记录。此操作不可撤销。"
+        else:
+            prompt = f"删除会话「{item.text()}」？此操作不可撤销。"
+        if not w._confirm("删除会话", prompt, "删除"):
             return
         self.delete_session_files(project, session_id)
 
+    def _reset_ui_after_stopped_current_run(self):
+        w = self.window
+        w._pending_prompt = None
+        w._compacting = False
+        w.busy = False
+        w._cancel_requested = threading.Event()
+        transcript = getattr(w, "transcript", None)
+        if transcript is not None:
+            transcript.set_busy(False)
+        send_controls = getattr(w, "send_controls", None)
+        send_button = getattr(w, "send_button", None)
+        if send_controls is not None and send_button is not None:
+            send_controls.setCurrentWidget(send_button)
+        permission_menu = getattr(w, "permission_menu", None)
+        if permission_menu is not None:
+            permission_menu.setEnabled(not getattr(w, "plan_mode", False))
+        input_changed = getattr(w, "_input_changed", None)
+        if callable(input_changed):
+            input_changed()
+        sync_sleep = getattr(w, "_sync_sleep_guard", None)
+        if callable(sync_sleep):
+            sync_sleep()
+        clear_toast = getattr(w, "_clear_transient_toast", None)
+        if callable(clear_toast):
+            clear_toast("正在检查提示词策略…")
+            clear_toast("正在等待会话写入完成…")
+
     def delete_session_files(self, project, session_id):
-        """删除会话：先放句柄，再删文件，最后清索引。
+        """删除会话：先停止/放句柄，再删文件，最后清索引。
 
         活着的会话把 ``conversation.jsonl`` 以 ``open("ab")`` 常开（sessions.Writer），
         Windows 不允许删仍被打开的文件。旧实现在这里直接 rmtree，于是「刚聊完、想
         删掉的这一场」永远失败（WinError 32）。顺序改成：
 
-        1. 已结束的运行轮连句柄一起丢弃（还在跑的不让删，对齐 workbuddy 的
-           ``shouldProtectSessionFromDelete``）；
-        2. 删的是当前会话就先 ``SessionController.close()``——只放句柄、不换身份，
-           所以删除失败时用户还留在原来那一场（``ensure_writer`` 会在下一条消息
-           时惰性重开文件，档案本来也还在）；
+        1. 运行轮直接停止并释放（``force=True``）：取消异步任务、拒绝挂起授权、
+           标记 controller 废弃以防止取消收尾重新写盘、终止后台命令并关闭句柄；
+        2. 删的是当前会话就先 ``SessionController.close()``——非运行态只放句柄、
+           不换身份，所以删除失败时用户还留在原来那一场（``ensure_writer`` 会在
+           下一条消息时惰性重开文件，档案本来也还在）；若停掉的是正在运行的当前
+           会话，则更换新的 ``SessionController`` 并复位空闲态；
         3. 删目录；成功后才 ``new_chat()``，让窗口落到一个全新身份上，不会把刚删
            掉的档案写回来；
         4. 清内存页缓存/会话状态、置顶、最近访问记录与后台命令。
@@ -615,11 +668,14 @@ class _ConversationSessionsMixin:
         共用这一条流程——删除只有一个实现，句柄顺序不会在某个入口漏掉。
         """
         w = self.window
-        if not w.session_runs.release(project, session_id):
+        runs = getattr(w, "session_runs", None)
+        existing_run = runs.find(project, session_id) if runs is not None else None
+        was_running = bool(existing_run is not None and getattr(existing_run, "running", False))
+        if not w.session_runs.release(project, session_id, force=True):
             w._set_status("请先停止这个会话的任务，再删除会话。", timeout_ms=3000)
             return False
-        current = w.session_id == session_id and project == w.project
-        if current:
+        current = w.session_id == session_id and Path(project).resolve() == Path(w.project).resolve()
+        if current and not was_running:
             w.session_controller.close()
         session_dir = None
         try:
@@ -634,20 +690,34 @@ class _ConversationSessionsMixin:
             if workspace is not None and hasattr(workspace, "close_session_paths"):
                 workspace.close_session_paths(session_dir)
         try:
-            if not delete_session(project, session_id):
+            removed = delete_session(project, session_id)
+            if not removed and not was_running:
                 raise FileNotFoundError("会话不存在")
         except (OSError, ValueError) as exc:
+            if current and was_running:
+                from codepulse.session.controller import SessionController
+                fresh = SessionController(w.project)
+                fresh.bind(w.project, w.conversation, session_id)
+                w.session_controller = fresh
+                self._reset_ui_after_stopped_current_run()
             w._refresh_sessions()
             w._set_status(f"删除失败：{exc}", timeout_ms=5000)
             return False
         from codepulse.artifacts import release_session_deliverables
         release_session_deliverables(Path(project), session_id)
         if current:
+            if was_running:
+                from codepulse.session.controller import SessionController
+                w.session_controller = SessionController(w.project)
+                self._view_key = None
+                self._reset_ui_after_stopped_current_run()
             w.new_chat()
+            if was_running:
+                self._reset_ui_after_stopped_current_run()
         # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留下孤儿进程。
         from codepulse.background import background_hub, scope_key
         background_hub().kill_scope(scope_key(project, session_id))
-        self.session_states.pop(session_key(project, session_id), None)
+        self._forget_view_state(project, session_id)
         # 会话没了，它留在页缓存里的那页（含 transcript 控件）也没有再显示的机会。
         cached = self.session_cache.take(project, session_id)
         if cached is not None:
@@ -728,7 +798,7 @@ class _ConversationSessionsMixin:
             # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留孤儿进程。
             from codepulse.background import background_hub, scope_key
             background_hub().kill_scope(scope_key(project, session_id))
-            self.session_states.pop(session_key(project, session_id), None)
+            self._forget_view_state(project, session_id)
             cached = self.session_cache.take(project, session_id)
             if cached is not None:
                 self.session_cache.dispose(cached)

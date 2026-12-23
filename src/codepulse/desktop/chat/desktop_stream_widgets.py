@@ -10,10 +10,13 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePol
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_ui as ui
-from codepulse.desktop.theme.desktop_spinner import PERIOD as SPIN_PERIOD, paint_spinner
 from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
 from codepulse.desktop.chat.desktop_thinking import ThinkingLabel
 from codepulse.llm.errors import looks_like_prompt_too_long
+
+
+_QUOTA_MESSAGE = '模型额度不足，请充值或切换模型。'
+_AUTH_MESSAGE = '模型认证失败，请检查 API 密钥。'
 
 
 def failure_text(error):
@@ -31,13 +34,13 @@ def failure_text(error):
         return any(term in normalized for term in terms)
 
     # Quota failures can also arrive as 403/429; prefer the specific cause.
-    if code == 'quota' or contains('quota exhausted', 'insufficient_quota', 'insufficient balance',
+    if status == '402' or code == 'quota' or contains('quota exhausted', 'insufficient_quota', 'insufficient balance',
                                   'insufficient funds', 'allocationquota', 'credit balance',
                                   '余额不足', '额度不足', '额度耗尽', '余额耗尽'):
-        return '模型额度不足，请充值或切换模型。'
+        return _QUOTA_MESSAGE
     if status == '401' or contains('authentication', 'invalid_api_key', 'invalid api key',
                                    'incorrect api key', '密钥无效', '认证失败'):
-        return '模型认证失败，请检查 API 密钥。'
+        return _AUTH_MESSAGE
     if looks_like_prompt_too_long(normalized) or contains('对话内容过长', '上下文超限'):
         return '对话内容过长，请压缩对话或新建任务。'
     if contains('model_not_found', 'model not found', '模型不存在'):
@@ -85,7 +88,7 @@ def _sanitize_diagnostic_text(text: str, *, limit: int = 420) -> str:
 
 
 def failure_diagnostics(error, summary: str = '') -> str:
-    """Format optional technical diagnostics for the collapsible error drawer."""
+    """Format technical diagnostics for retry context and copying."""
     if not isinstance(error, dict):
         return ''
     code = str(error.get('code') or '').strip()
@@ -97,6 +100,26 @@ def failure_diagnostics(error, summary: str = '') -> str:
     if not has_distinct_message and not has_code and not status:
         return ''
     lines = []
+    # 兼容接口可能把 JSON 或 Python 字典拼在异常文本里。只提取展示字段。
+    if has_distinct_message and '{' in message:
+        clean = _sanitize_diagnostic_text(message, limit=4096)
+        detail = re.search(r"""["']message["']\s*:\s*(["'])(.*?)\1(?=\s*[,}])""", clean, re.S)
+        if detail:
+            endpoint = re.search(r'端点[：:]\s*([\w.-]+(?::\d+)?)', clean)
+            http = re.search(r'Error code:\s*(\d{3})\b', clean, re.I)
+            request = re.search(r"""request[_ -]?id["']?\s*[:=]\s*["']?([\w.-]+)""", clean, re.I)
+            status = status or (http[1] if http else '')
+            if endpoint:
+                lines.append('服务地址：' + endpoint[1])
+            if status:
+                lines.append('状态码：HTTP ' + status)
+            reason = re.sub(r'\s*\(request[_ -]?id\s*[:=][^()]*\)', '', detail[2], flags=re.I).strip()
+            if reason:
+                lines.append('服务提示：' + _sanitize_diagnostic_text(reason))
+            if request:
+                lines.append('请求编号：' + request[1])
+            if lines:
+                return '\n'.join(lines)
     if has_code or status:
         meta = []
         if has_code:
@@ -109,48 +132,11 @@ def failure_diagnostics(error, summary: str = '') -> str:
     return '\n'.join(lines)
 
 
-_ERROR_ICON_BODY = (
-    '<circle cx="12" cy="12" r="9.2"/>'
-    '<path d="M12 7.8v4.7"/>'
-    '<circle cx="12" cy="16" r="0.95" fill="currentColor" stroke="none"/>'
-)
 _WARNING_ICON_BODY = (
     '<path d="M10.45 4.4 2.7 17.8a1.8 1.8 0 0 0 1.56 2.7h15.48a1.8 1.8 0 0 0 1.56-2.7L13.55 4.4a1.8 1.8 0 0 0-3.1 0Z"/>'
     '<path d="M12 9.4v4"/>'
     '<circle cx="12" cy="16.6" r="0.95" fill="currentColor" stroke="none"/>'
 )
-
-
-class _FailureBadge(QLabel):
-    """Minimal inline vector status icon without heavy box framing."""
-
-    ICON_SIZE = 16
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName('turnFailureDot')
-        self.setFixedSize(self.ICON_SIZE, self.ICON_SIZE)
-        self.setProperty('severity', 'error')
-
-    def set_severity(self, severity: str):
-        self.setProperty('severity', severity)
-        self.update()
-
-    def paintEvent(self, event):
-        severity = 'warning' if self.property('severity') == 'warning' else 'error'
-        tone_token = 'warning' if severity == 'warning' else 'danger'
-        tone = theme.token_color(tone_token)
-        icon_body = _WARNING_ICON_BODY if severity == 'warning' else _ERROR_ICON_BODY
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            dpr = ui.paint_device_ratio(painter)
-            pixmap = render_svg(
-                wrap_body(icon_body, tone.name(), stroke=1.85),
-                dpr=dpr,
-                width=self.ICON_SIZE,
-                height=self.ICON_SIZE,
-            )
-            painter.drawPixmap(QPointF(0.0, 0.0), pixmap)
 
 
 class _RetryBadge(QLabel):
@@ -180,8 +166,11 @@ class _RetryBadge(QLabel):
 class _RetryPrimaryButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPushButton):
     """Understated elevated neutral pill matching TurnSummaryCard and EditNoticeBar."""
 
-    PAD_X = 12
-    HEIGHT = 26
+    FONT_SIZE = 11.5
+    FONT_WEIGHT = 500
+    PAD_X = 11
+    MIN_WIDTH = 64
+    HEIGHT = 24
 
     def __init__(self, text: str = '继续尝试', parent=None):
         super().__init__(text, parent)
@@ -189,9 +178,12 @@ class _RetryPrimaryButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPush
         self.setAutoDefault(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setFont(ui.ui_font(12, 500, tracking=0))
-        self.setFixedHeight(self.HEIGHT)
+        self.setFont(self._label_font())
+        typography.set_ui_height(self, self.HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def _label_font(self):
+        return ui.ui_font(self.FONT_SIZE, self.FONT_WEIGHT, tracking=0)
 
     def setText(self, text: str):
         super().setText(text)
@@ -199,12 +191,19 @@ class _RetryPrimaryButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPush
         self.update()
 
     def sizeHint(self) -> QSize:
-        fm = QFontMetricsF(self.font())
-        width = round(fm.horizontalAdvance(self.text()) + self.PAD_X * 2)
-        return QSize(max(68, width), self.HEIGHT)
+        fm = QFontMetricsF(self._label_font())
+        pad_x = typography.ui_px(self.PAD_X)
+        width = round(fm.horizontalAdvance(self.text()) + pad_x * 2)
+        return QSize(max(typography.ui_px(self.MIN_WIDTH), width), typography.ui_px(self.HEIGHT))
 
     def minimumSizeHint(self) -> QSize:
         return self.sizeHint()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.updateGeometry()
+            self.update()
 
     def paintEvent(self, event):
         enabled = self.isEnabled()
@@ -226,10 +225,12 @@ class _RetryPrimaryButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPush
             fg = theme.token_color('ink')
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             theme.paint_surface(painter, self.rect(), 7, fill=fill, border=border)
-            painter.setFont(self.font())
+            font = self._label_font()
+            painter.setFont(font)
             painter.setPen(fg)
-            fm = QFontMetricsF(self.font())
+            fm = QFontMetricsF(font)
             text = self.text()
             text_w = fm.horizontalAdvance(text)
             text_x = max(0.0, (self.width() - text_w) / 2.0)
@@ -239,8 +240,11 @@ class _RetryPrimaryButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPush
 class _RetryDismissButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPushButton):
     """Quiet ghost text button paired cleanly beside the retry action."""
 
+    FONT_SIZE = 11.5
+    FONT_WEIGHT = 400
     PAD_X = 8
-    HEIGHT = 26
+    MIN_WIDTH = 36
+    HEIGHT = 24
 
     def __init__(self, parent=None):
         super().__init__('忽略', parent)
@@ -248,19 +252,29 @@ class _RetryDismissButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPush
         self.setAutoDefault(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setFont(ui.ui_font(12, 400, tracking=0))
-        self.setFixedHeight(self.HEIGHT)
+        self.setFont(self._label_font())
+        typography.set_ui_height(self, self.HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setToolTip('关闭提示')
         self.setAccessibleName('关闭重试提示')
 
+    def _label_font(self):
+        return ui.ui_font(self.FONT_SIZE, self.FONT_WEIGHT, tracking=0)
+
     def sizeHint(self) -> QSize:
-        fm = QFontMetricsF(self.font())
-        width = round(fm.horizontalAdvance(self.text()) + self.PAD_X * 2)
-        return QSize(max(40, width), self.HEIGHT)
+        fm = QFontMetricsF(self._label_font())
+        pad_x = typography.ui_px(self.PAD_X)
+        width = round(fm.horizontalAdvance(self.text()) + pad_x * 2)
+        return QSize(max(typography.ui_px(self.MIN_WIDTH), width), typography.ui_px(self.HEIGHT))
 
     def minimumSizeHint(self) -> QSize:
         return self.sizeHint()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.updateGeometry()
+            self.update()
 
     def paintEvent(self, event):
         active = self.hover_is_visible() or self.paints_keyboard_focus()
@@ -268,15 +282,17 @@ class _RetryDismissButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPush
         dark = theme.is_dark()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             if active or pressed:
                 bg = QColor(255, 255, 255, 20 if pressed else 12) if dark else QColor(0, 0, 0, 16 if pressed else 9)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(bg)
                 painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7.0, 7.0)
             fg = theme.token_color('ink' if active else 'muted')
-            painter.setFont(self.font())
+            font = self._label_font()
+            painter.setFont(font)
             painter.setPen(fg)
-            fm = QFontMetricsF(self.font())
+            fm = QFontMetricsF(font)
             text = self.text()
             text_w = fm.horizontalAdvance(text)
             text_x = max(0.0, (self.width() - text_w) / 2.0)
@@ -374,13 +390,32 @@ class RetryNoticeBar(QFrame):
             self,
             'QFrame#retryNotice { background:transparent; border:0; }'
             'QWidget#retryNoticeControls { background:transparent; border:0; }'
-            'QLabel#retryNoticeBadge { background:transparent; border:0; }'
-            'QLabel#retryNoticeTitle { color:@ink; background:transparent; border:0; font-size:13px; font-weight:500; }'
-            'QLabel#retryNoticeSubtitle { color:@muted; background:transparent; border:0; font-size:12px; }',
+            'QLabel#retryNoticeBadge { background:transparent; border:0; }',
         )
+        theme.style_widget(
+            self.title_label,
+            'QLabel#retryNoticeTitle { color:@ink; background:transparent; border:0; font-size:13px; font-weight:500; }',
+        )
+        theme.style_widget(
+            self.subtitle_label,
+            'QLabel#retryNoticeSubtitle { color:@muted; background:transparent; border:0; font-size:12px; font-weight:400; }',
+        )
+        theme.style_widget(
+            self.dismiss_button,
+            f'QPushButton#retryNoticeDismiss {{ background:transparent; border:0; padding:0;'
+            f' font-size:{_RetryDismissButton.FONT_SIZE}px; font-weight:{_RetryDismissButton.FONT_WEIGHT}; }}',
+        )
+        theme.style_widget(
+            self.retry_button,
+            f'QPushButton#retryNoticeAction {{ background:transparent; border:0; padding:0;'
+            f' font-size:{_RetryPrimaryButton.FONT_SIZE}px; font-weight:{_RetryPrimaryButton.FONT_WEIGHT}; }}',
+        )
+        self.dismiss_button.updateGeometry()
+        self.retry_button.updateGeometry()
         self.badge.update()
         self.retry_button.update()
         self.dismiss_button.update()
+        self._sync_responsive_layout()
         self.update()
 
     def _single_row_needed(self) -> int:
@@ -434,88 +469,8 @@ class RetryNoticeBar(QFrame):
                 theme.paint_surface(painter, self.rect(), radius, fill='sheet', border=border)
 
 
-class _FailureDiagView(QLabel):
-    """Quiet frameless monospace diagnostics block aligned to the primary text spine."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName('turnFailureDiagView')
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setWordWrap(True)
-        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        diag_font = ui.mono_font(12, 400, tracking=0)
-        diag_font.setFamilies([*ui.MONO_STACK, *ui.UI_STACK])
-        self.setFont(diag_font)
-
-
-class _FailureDiagToggle(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPushButton):
-    """Quiet inline disclosure link with crisp vector chevron."""
-
-    PAD_LEFT = 6
-    PAD_RIGHT = 6
-    CHEVRON_GAP = 4
-    CHEVRON_ROOM = 7
-    HEIGHT = 24
-
-    def __init__(self, parent=None):
-        super().__init__('查看详情', parent)
-        self.setObjectName('turnFailureDiagToggle')
-        self.setCheckable(True)
-        self.setAutoDefault(False)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setFont(ui.ui_font(13, 400, tracking=0))
-        self.setFixedHeight(self.HEIGHT)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.setAccessibleName('查看错误详情')
-
-    def sizeHint(self) -> QSize:
-        fm = QFontMetricsF(self.font())
-        label_w = max(
-            fm.horizontalAdvance(self.text()),
-            fm.horizontalAdvance('查看详情'),
-            fm.horizontalAdvance('收起详情'),
-        )
-        width = round(self.PAD_LEFT + label_w + self.CHEVRON_GAP + self.CHEVRON_ROOM + self.PAD_RIGHT)
-        return QSize(width, self.HEIGHT)
-
-    def minimumSizeHint(self) -> QSize:
-        return self.sizeHint()
-
-    def paintEvent(self, event):
-        hovered = self.hover_is_visible()
-        focused = self.paints_keyboard_focus()
-        checked = self.isChecked()
-        active = hovered or focused
-        dark = theme.is_dark()
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if active:
-                pill = QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 10)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(pill)
-                painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
-            color = theme.token_color('ink' if active else 'muted')
-            painter.setFont(self.font())
-            painter.setPen(color)
-            fm = QFontMetricsF(self.font())
-            text = self.text()
-            text_w = fm.horizontalAdvance(text)
-            text_rect = QRectF(self.PAD_LEFT, 0.0, text_w + 2.0, self.height())
-            typography.draw_text_centred(painter, text_rect, text)
-            chevron_x = self.PAD_LEFT + text_w + self.CHEVRON_GAP + self.CHEVRON_ROOM / 2.0
-            center_y = self.height() / 2.0 + (0.5 if checked else 0.0)
-            ui.draw_chevron(
-                painter,
-                QPointF(chevron_x, center_y),
-                size=3.0,
-                color=color,
-                direction='down' if checked else 'right',
-            )
-
-
 class TurnFailureCard(QFrame):
-    """Frameless inline failure record in the chat stream; retry actions live in RetryNoticeBar."""
+    """Plain failure message; copying uses the message footer action."""
     changed = Signal()
     retryRequested = Signal()
 
@@ -523,84 +478,57 @@ class TurnFailureCard(QFrame):
         super().__init__(parent)
         self.setObjectName('turnFailure')
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._retryable = False
-        self._is_truncation = False
-        self._has_progress = False
+        self._retryable = self._is_truncation = self._has_progress = False
+        self.provider_action = None
         self._progress_prefix = ''
-        self._inline_actions = None
-
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 4, 0, 4)
-        outer.setSpacing(10)
-        self._outer = outer
-
-        icon_slot = QVBoxLayout()
-        icon_slot.setContentsMargins(0, 4, 0, 0)
-        icon_slot.setSpacing(0)
-        self.status_dot = _FailureBadge(self)
-        icon_slot.addWidget(self.status_dot, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        icon_slot.addStretch()
-        outer.addLayout(icon_slot, 0)
-
-        content = QVBoxLayout()
-        content.setContentsMargins(0, 0, 0, 0)
-        content.setSpacing(0)
-        content.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self._content = content
-        outer.addLayout(content, 1)
-
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(2)
-        self._header = header
-
+        self.diagnostics = ''
+        self._copy_text = ''
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(2)
+        line = QHBoxLayout()
+        self._message_line = line
+        line.setSpacing(4)
+        layout.addLayout(line)
         self.details = QLabel(self)
         self.details.setObjectName('turnFailureTitle')
-        self.details.setFont(ui.ui_font(14, 500, tracking=0))
-        self.details.setTextFormat(Qt.TextFormat.PlainText)
-        self.details.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self.details.setMinimumHeight(24)
-        self.details.setWordWrap(False)
-        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        header.addWidget(self.details, 0, Qt.AlignmentFlag.AlignVCenter)
-        content.addLayout(header)
-
-        self.actions_bar = QWidget(self)
-        self.actions_bar.setObjectName('turnFailureActions')
-        self.actions_bar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        actions = QHBoxLayout(self.actions_bar)
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(6)
-
-        self.diagnostic_toggle = _FailureDiagToggle(self.actions_bar)
-        self.diagnostic_toggle.toggled.connect(self._toggle_diagnostics)
-        self.diagnostic_toggle.hide()
-        actions.addWidget(self.diagnostic_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.actions_bar.hide()
-
+        self.details.setFont(ui.ui_font(14, 400, tracking=0))
         self.progress_label = QLabel(self)
         self.progress_label.setObjectName('turnFailureProgress')
-        self.progress_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.progress_label.setFont(ui.ui_font(12, 400, tracking=0))
+        for label in (self.details, self.progress_label):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.progress_label.setWordWrap(True)
-        self.progress_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        line.addWidget(self.details)
+        line.addStretch(1)
         self.progress_label.hide()
-        content.addWidget(self.progress_label)
+        layout.addWidget(self.progress_label)
+        self.sync_theme()
 
-        self.diagnostic_view = _FailureDiagView(self)
-        self.diagnostic_view.hide()
-        content.addWidget(self.diagnostic_view)
-
+    def sync_theme(self):
         theme.style_widget(
             self,
-            'QFrame#turnFailure { background:transparent; border:0; border-radius:10px; }'
-            'QWidget#turnFailureActions { background:transparent; border:0; }'
-            'QLabel#turnFailureDot { background:transparent; border:0; }'
-            'QLabel#turnFailureTitle { color:@ink; background:transparent; border:0; font-size:14px; font-weight:500; }'
-            'QLabel#turnFailureProgress { color:@muted; background:transparent; border:0; font-size:13px; padding-top:4px; }'
-            'QPushButton#turnFailureDiagToggle { color:@muted; background:transparent; border:0; font-size:13px; }'
-            'QLabel#turnFailureDiagView { color:@muted; background:transparent; border:0;'
-            ' padding:8px 0 2px 0; font-size:12px; }',
+            'QFrame#turnFailure, QFrame#turnFailure QLabel { background:transparent; border:0; }'
+            'QLabel#turnFailureTitle { color:@danger; font-size:14px; font-weight:400; }'
+            'QLabel#turnFailureProgress { color:@muted; font-size:12px; }',
         )
+
+    def _fit_message(self):
+        available = self.width()
+        wrap = self.details.fontMetrics().horizontalAdvance(self.details.text()) + 2 > available
+        if self.details.wordWrap() != wrap:
+            self.details.setWordWrap(wrap)
+            self._message_line.setStretch(0, int(wrap))
+            self._message_line.setStretch(1, int(not wrap))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_message()
+
+    @property
+    def copy_text(self) -> str:
+        return self._copy_text
 
     @property
     def retryable(self) -> bool:
@@ -616,136 +544,15 @@ class TurnFailureCard(QFrame):
 
     @property
     def retry_label(self) -> str:
+        if self.provider_action == 'switch_model':
+            return '切换模型'
+        if self.provider_action == 'settings':
+            return '前往设置'
         if self._has_progress:
             return '从中断处继续'
         if self._is_truncation:
             return '换策略重试'
         return '继续尝试'
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        has_sub_rows = (
-            not self.progress_label.isHidden()
-            or not self.diagnostic_view.isHidden()
-            or (not self.actions_bar.isHidden() and not (self._inline_actions and self._inline_actions[0]))
-        )
-        if not has_sub_rows:
-            return
-        icon_rect = self.status_dot.geometry()
-        top = icon_rect.bottom() + 7.0
-        bottom = self.height() - self._outer.contentsMargins().bottom() - 3.0
-        if bottom - top < 8.0:
-            return
-        tone = theme.token_color('warning' if self._retryable else 'danger')
-        base = theme.token_color('border_strong')
-        dark = theme.is_dark()
-        rail = QColor(
-            round(base.red() * 0.72 + tone.red() * 0.28),
-            round(base.green() * 0.72 + tone.green() * 0.28),
-            round(base.blue() * 0.72 + tone.blue() * 0.28),
-            145 if dark else 135,
-        )
-        cx = icon_rect.left() + icon_rect.width() / 2.0
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(rail)
-            painter.drawRoundedRect(QRectF(cx - 0.75, top, 1.5, bottom - top), 0.75, 0.75)
-
-    def _title_width(self) -> int:
-        return round(max(
-            QFontMetricsF(self.details.font()).horizontalAdvance(self.details.text()),
-            QFontMetricsF(ui.ui_font(14, 500, tracking=0)).horizontalAdvance(self.details.text()),
-        ))
-
-    def _single_row_width(self) -> int:
-        margins = self._outer.contentsMargins()
-        spacing = max(0, self._outer.spacing())
-        title_w = self._title_width()
-        actions_w = self.actions_bar.sizeHint().width() if not self.actions_bar.isHidden() else 0
-        width = margins.left() + margins.right() + self.status_dot.width() + spacing + title_w + 8
-        if actions_w:
-            width += max(0, self._header.spacing()) + actions_w
-        return width
-
-    def _clear_header_trailing(self) -> None:
-        while self._header.count() > 1:
-            item = self._header.takeAt(self._header.count() - 1)
-            if item.widget() is None:
-                del item
-
-    def _sync_responsive_layout(self, width: int | None = None) -> None:
-        available = self.width() if width is None else width
-        has_actions = not self.actions_bar.isHidden()
-        margins = self._outer.contentsMargins()
-        spacing = max(0, self._outer.spacing())
-        content_avail = available - margins.left() - margins.right() - self.status_dot.width() - spacing
-        needs_wrap = bool(available > 0 and content_avail > 0 and self._title_width() > content_avail)
-        inline = bool(
-            has_actions
-            and not needs_wrap
-            and (available <= 0 or available >= self._single_row_width())
-        )
-        state = (inline, needs_wrap)
-        if state == self._inline_actions:
-            return
-        self._inline_actions = state
-        self._clear_header_trailing()
-        self._content.removeWidget(self.actions_bar)
-        if inline:
-            self.details.setWordWrap(False)
-            self.details.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            self.details.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
-            self._header.setStretch(0, 0)
-            self.actions_bar.layout().setContentsMargins(0, 0, 0, 0)
-            self._header.addWidget(self.actions_bar, 0, Qt.AlignmentFlag.AlignVCenter)
-            self._header.addStretch(1)
-        else:
-            self.details.setWordWrap(needs_wrap)
-            self.details.setAlignment(
-                Qt.AlignmentFlag.AlignLeft | (Qt.AlignmentFlag.AlignTop if needs_wrap else Qt.AlignmentFlag.AlignVCenter)
-            )
-            self.details.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-            self._header.setStretch(0, 1)
-            self.actions_bar.layout().setContentsMargins(0, 4, 0, 0)
-            diag_idx = self._content.indexOf(self.diagnostic_view)
-            self._content.insertWidget(diag_idx, self.actions_bar, 0, Qt.AlignmentFlag.AlignLeft)
-        self._outer.activate()
-        self.updateGeometry()
-        self.update()
-        self.changed.emit()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._sync_responsive_layout(event.size().width())
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange, QEvent.Type.PaletteChange):
-            self.update()
-            self.status_dot.update()
-            self.diagnostic_toggle.update()
-            self.diagnostic_view.update()
-
-    def _toggle_diagnostics(self, checked):
-        with ui.disclosure_batch(self, anchor=self.diagnostic_toggle):
-            self.diagnostic_toggle.setText('收起详情' if checked else '查看详情')
-            self.diagnostic_toggle.setAccessibleName('收起错误详情' if checked else '查看错误详情')
-            self.diagnostic_view.setVisible(checked and bool(self.diagnostic_view.text()))
-            self.diagnostic_toggle.update()
-            self.updateGeometry()
-            self.update()
-            self.changed.emit()
-
-    def _refresh_progress_ui(self):
-        if self._progress_prefix:
-            self.progress_label.setText(self._progress_prefix)
-            self.progress_label.show()
-        else:
-            self.progress_label.clear()
-            self.progress_label.hide()
-        self.actions_bar.setVisible(bool(self.diagnostic_view.text()))
-        self._sync_responsive_layout()
 
     def set_progress(self, summary: str = '', *, has_progress: bool | None = None):
         prefix = (summary or '').strip()
@@ -754,7 +561,9 @@ class TurnFailureCard(QFrame):
             return
         self._progress_prefix = prefix
         self._has_progress = flag
-        self._refresh_progress_ui()
+        self.progress_label.setText(prefix)
+        self.progress_label.setVisible(bool(prefix))
+        self.update()
         self.changed.emit()
 
     def set_error(self, error):
@@ -779,21 +588,22 @@ class TurnFailureCard(QFrame):
             if exhausted and retryable and '本轮累计' not in raw_message:
                 summary = f'{summary.split("，", 1)[0]}，已自动重试 {exhausted[1]} 次。'
         self._retryable = retryable
+        self.provider_action = {_QUOTA_MESSAGE: 'switch_model', _AUTH_MESSAGE: 'settings'}.get(summary)
         self._is_truncation = is_truncation
+        from codepulse.secret_guard import redact
+
         self.details.setText(summary)
-        severity = 'warning' if retryable else 'error'
-        self.status_dot.set_severity(severity)
-        diag = failure_diagnostics(error, summary)
-        self.diagnostic_view.setText(diag)
-        has_diag = bool(diag)
-        self.diagnostic_toggle.setVisible(has_diag)
-        if not has_diag:
-            self.diagnostic_toggle.setChecked(False)
-            self.diagnostic_view.hide()
-        else:
-            self.diagnostic_view.setVisible(self.diagnostic_toggle.isChecked())
-        self._refresh_progress_ui()
-        self.setAccessibleName(self.details.text())
+        self._fit_message()
+        self.diagnostics = failure_diagnostics(error, summary)
+        # Preserve the complete provider message for support, including long request IDs.
+        parts = [summary]
+        metadata = failure_diagnostics({**error, 'message': ''})
+        if metadata:
+            parts.append(metadata)
+        if raw_message and raw_message != summary:
+            parts.append(_sanitize_diagnostic_text(raw_message, limit=len(raw_message) + 1))
+        self._copy_text = redact('\n'.join(filter(None, parts)))[0]
+        self.setAccessibleName(summary)
         self.show()
         self.update()
         self.changed.emit()
@@ -816,7 +626,7 @@ def span_text(seconds, *, precise=False):
 
 
 class PhaseBar(ThinkingLabel):
-    """A footer spinner and text sweep, without touching the text document."""
+    """A footer text sweep, without touching the text document."""
     SWEEP_SECONDS = 2.2
     LABELS = {'preparing': '正在准备', 'model_requesting': '思考中…',
               'model_streaming': '生成回复中', 'model_done': '生成完成', 'idle': ''}
@@ -898,20 +708,13 @@ class PhaseBar(ThinkingLabel):
             painter.setOpacity(max(0., 1-(now-self._fade_started)/self.FADE_SECONDS))
         muted_color = muted if muted is not None else theme.color(typography.MUTED)
         ink_color = ink if ink is not None else theme.color(typography.INK)
-        if self._shimmer:
-            # 14px / 0.8s conic 渐变尾迹加载环，与侧栏会话列表同款。
-            ring = QRectF(1, (self.height() - 14) / 2, 14, 14)
-            # 计算单圈归一相位，避免时钟长期运行或时钟跳变后旋转角溢出。
-            phase = ((now - self._started) / SPIN_PERIOD) % 1.0
-            paint_spinner(painter, ring, ink_color, phase, thickness=1.5, head=True)
         painter.setFont(self.font())
         raw_text = self.text()+(' · '+self.elapsed_text() if self.show_elapsed and self.retry is None else '')
-        inset = 24 if self._shimmer else 0
-        text, width = self._shaped_text(raw_text, max(0, self.width()-inset))
+        text, width = self._shaped_text(raw_text, max(0, self.width()))
         if self._shimmer:
             band = max(24., width*.65)
             progress = ((now-self._started)/self.SWEEP_SECONDS) % 1.
-            left = inset-band+(width+band)*progress
+            left = -band+(width+band)*progress
             sweep = QLinearGradient(left, 0, left+band, 0)
             sweep.setColorAt(0, muted_color)
             sweep.setColorAt(.5, ink_color)
@@ -919,5 +722,5 @@ class PhaseBar(ThinkingLabel):
             painter.setPen(QPen(QBrush(sweep), 1))
         else:
             painter.setPen(muted_color)
-        typography.draw_text_centred(painter, QRectF(inset, 0, max(0, self.width()-inset), self.height()),
+        typography.draw_text_centred(painter, QRectF(0, 0, max(0, self.width()), self.height()),
                                      text)

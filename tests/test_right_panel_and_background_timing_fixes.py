@@ -274,189 +274,109 @@ def test_configure_windows_webengine_sandbox_sets_env_when_acl_missing(monkeypat
     assert "QTWEBENGINE_DISABLE_SANDBOX" not in os.environ
 
 
-def test_configure_windows_webengine_gpu_workaround_respects_overrides(monkeypatch, tmp_path):
-    if os.name != "nt":
-        return
-    import json
+def test_settings_web_bridge_freezes_hidden_view_and_thaws_on_reopen(qapp):
+    from PySide6.QtWebEngineCore import QWebEnginePage
+    from codepulse.desktop.settings.desktop_settings_web import SettingsWebBridge
 
-    monkeypatch.setattr(desktop_launch, "_ACTIVE_WEBENGINE_GPU_TIER", None)
-    state_path = tmp_path / "webengine_gpu_state.json"
-    ver = "PySide6==6.13.0;PySide6-WebEngine==6.13.0.142;GPU==32.0.21030.1005"
-    ver_c140 = "PySide6==6.12.0;PySide6-WebEngine==6.12.0.140;GPU==32.0.21030.1005"
-    no_crash = lambda **_kw: None
-    gpu_crash = lambda **_kw: {"module": "Qt6WebEngineCore.dll", "exception": "c0000005", "offset": "0xd23c83", "time": ""}
+    states = []
 
-    # Real version signature includes PySide6, PySide6-WebEngine, and GPU driver version.
-    real_ver = desktop_launch._current_webengine_version()
-    assert "PySide6==none" not in real_ver
-    assert "GPU==" in real_ver and "GPU==unknown" not in real_ver
+    class _FakePage:
+        def __init__(self):
+            self.state = QWebEnginePage.LifecycleState.Active
 
-    # Known Chromium 140 builds default auto mode directly to Tier 1 (--use-angle=d3d11on12)
-    # to avoid native D3D11 driver crashes while keeping 60fps GPU 2D Canvas and WebGL;
-    # Tier 1 also disables GPU rasterization so rounded-corner clips stay intact.
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver_c140, crash_checker=no_crash,
-    ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
-    assert desktop_launch.active_webengine_gpu_tier() == 1
+        def lifecycleState(self):
+            return self.state
 
-    # Existing unpinned Tier 0 state files on Chromium 140 auto-promote straight to Tier 1
-    # on next launch (both with and without a recorded crash).
-    state_path.write_text(
-        json.dumps({"version": ver_c140, "tier": 0, "unclean_exits": 0, "in_progress": True, "pid": 37724}),
-        encoding="utf-8",
+        def setLifecycleState(self, state):
+            self.state = state
+            states.append(state)
+
+    class _FakeView:
+        def __init__(self):
+            self._page = _FakePage()
+
+        def page(self):
+            return self._page
+
+    from PySide6.QtWidgets import QWidget
+
+    main_win = QWidget()
+    dialog = QWidget()
+    view = _FakeView()
+    bridge = SettingsWebBridge.__new__(SettingsWebBridge)
+    bridge._window = main_win
+    bridge._dialog = dialog
+    bridge._web_view = view
+    bridge._alive = True
+    bridge._js_ready = False
+    bridge._lifecycle_seq = 0
+
+    try:
+        # Keep the main window visible throughout (real production condition!).
+        main_win.show()
+        # Visible settings dialog must never be frozen.
+        dialog.show()
+        qapp.processEvents()
+        bridge.freeze_if_hidden()
+        assert view.page().lifecycleState() == QWebEnginePage.LifecycleState.Active
+
+        # Closing the settings dialog freezes it even though the main window stays visible.
+        dialog.hide()
+        qapp.processEvents()
+        bridge.freeze_if_hidden()
+        assert view.page().lifecycleState() == QWebEnginePage.LifecycleState.Frozen
+
+        bridge._set_web_lifecycle(active=True)
+        assert view.page().lifecycleState() == QWebEnginePage.LifecycleState.Active
+        assert states == [
+            QWebEnginePage.LifecycleState.Frozen,
+            QWebEnginePage.LifecycleState.Active,
+        ]
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        main_win.close()
+        main_win.deleteLater()
+
+
+def test_quota_login_dialog_freezes_when_hidden_and_idle(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWebEngineCore import QWebEnginePage
+    from codepulse.desktop.settings import desktop_quota_login as login
+    from codepulse.provider_quota_cookie import ConsoleProfile
+
+    monkeypatch.setattr(login.userdirs, "path", lambda *args: tmp_path)
+    dlg = login.QuotaLoginDialog(
+        None,
+        provider_id="lifecycle-test",
+        provider_name="测试",
+        profile_cfg=ConsoleProfile(login_url="about:blank", cookie_domains=("scnet.cn",), adapter="scnet_cookie"),
     )
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver_c140, crash_checker=gpu_crash,
-    ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
-    assert desktop_launch.active_webengine_gpu_tier() == 1
-    promoted = json.loads(state_path.read_text(encoding="utf-8"))
-    assert promoted["tier"] == 1 and promoted["last_crash"]["offset"] == "0xd23c83"
-    assert desktop_launch.reset_webengine_gpu_state(state_path=state_path, version=ver_c140)["tier"] == 1
-    state_path.unlink()
+    try:
+        wait_until(lambda: not dlg._web_view.page().isLoading())
+        # Hidden & waiting on background sync timer -> Frozen.
+        dlg._background.show()
+        dlg._sync_url = "https://www.scnet.cn/"
+        dlg._sync_timer.start(60000)
+        dlg._pause_scnet("login")
+        assert dlg._web_page.lifecycleState() == QWebEnginePage.LifecycleState.Frozen
 
-    # Tier 0 default on newer milestones: native D3D11 with zero no-op flags, still tracks active tier == 0.
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    added = desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=no_crash,
-    )
-    assert added == ()
-    assert desktop_launch.active_webengine_gpu_tier() == 0
-    assert "QTWEBENGINE_CHROMIUM_FLAGS" not in os.environ
+        # Reloading or showing the dialog thaws back to Active.
+        dlg.resume_scnet()
+        assert dlg._web_page.lifecycleState() == QWebEnginePage.LifecycleState.Active
 
-    # Repeated force-kills / unrelated exits (no GPU/WebEngine crash event) NEVER downgrade Tier 0.
-    for _ in range(3):
-        desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=0)
-        monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-        assert desktop_launch.configure_windows_webengine_gpu_workaround(
-            state_path=state_path, version=ver, crash_checker=no_crash,
-        ) == ()
-        assert desktop_launch.active_webengine_gpu_tier() == 0
-
-    # Clean exit clears in_progress and stale renderer_crashes without wiping prior unclean_exits.
-    desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=0)
-    desktop_launch.record_webengine_renderer_crash(-1073741819, state_path=state_path)
-    desktop_launch.record_webengine_clean_exit(state_path=state_path)
-    cleaned = json.loads(state_path.read_text(encoding="utf-8"))
-    assert cleaned["in_progress"] is False and cleaned["renderer_crashes"] == 0
-
-    # First confirmed WebEngine/GPU crash on Tier 0 escalates immediately to Tier 1 (ANGLE D3D11on12).
-    desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=0)
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    tier1 = desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=gpu_crash,
-    )
-    assert tier1 == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
-    assert desktop_launch.active_webengine_gpu_tier() == 1
-
-    # Preserves non-GPU flags such as --no-sandbox when applying Tier 1.
-    monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox")
-    desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=no_crash,
-    )
-    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--no-sandbox --use-angle=d3d11on12 --disable-gpu-rasterization"
-
-    # Confirmed renderer crash via renderProcessTerminated escalates Tier 1 -> Tier 2 immediately.
-    desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=1)
-    desktop_launch.record_webengine_renderer_crash(-1073741819, state_path=state_path)
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    tier2 = desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=no_crash,
-    )
-    assert tier2 == ("--disable-accelerated-2d-canvas",)
-
-    # Confirmed crash on Tier 2 escalates immediately to Tier 3 (--disable-gpu safe mode).
-    desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=2)
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=gpu_crash,
-    ) == ("--disable-gpu",)
-    assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == "--disable-gpu"
-
-    # Manual pin via set_webengine_gpu_mode overrides auto-fallback (even on Chromium 140) and survives crashes.
-    pinned = desktop_launch.set_webengine_gpu_mode("1", state_path=state_path, version=ver)
-    assert pinned["mode"] == "1" and pinned["tier"] == 1 and pinned["needsRestart"] is True
-    for _ in range(2):
-        desktop_launch.record_webengine_launch_start(state_path=state_path, version=ver, tier=1)
-        monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-        assert desktop_launch.configure_windows_webengine_gpu_workaround(
-            state_path=state_path, version=ver, crash_checker=gpu_crash,
-        ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
-    new_driver_ver = "PySide6==6.13.0;PySide6-WebEngine==6.13.0.142;GPU==32.0.22000.1000"
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=new_driver_ver, crash_checker=no_crash,
-    ) == ("--use-angle=d3d11on12", "--disable-gpu-rasterization")
-
-    # Switching back to auto resets to Tier 0 on non-140 milestones; updating GPU driver also resets auto state.
-    after_reset = desktop_launch.reset_webengine_gpu_state(state_path=state_path, version=ver)
-    assert after_reset["mode"] == "auto" and after_reset["tier"] == 0 and after_reset["safeMode"] is False
-    state_path.write_text(json.dumps({"version": ver, "tier": 2, "unclean_exits": 0}), encoding="utf-8")
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=new_driver_ver, crash_checker=no_crash,
-    ) == ()
-    assert desktop_launch.active_webengine_gpu_tier() == 0
-
-    # Legacy state files without `tier` but with `safe_mode: true` remain in safe mode.
-    state_path.write_text(json.dumps({"version": ver, "safe_mode": True, "unclean_exits": 0}), encoding="utf-8")
-    monkeypatch.delenv("QTWEBENGINE_CHROMIUM_FLAGS", raising=False)
-    assert desktop_launch.configure_windows_webengine_gpu_workaround(
-        state_path=state_path, version=ver, crash_checker=no_crash,
-    ) == ("--disable-gpu",)
-
-    # Leaves explicit GPU/ANGLE overrides untouched and marks active_webengine_gpu_tier() as None.
-    for override in (
-        "--disable-gpu --no-sandbox",
-        "--use-angle=d3d11",
-        "--enable-accelerated-2d-canvas",
-    ):
-        monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", override)
-        assert desktop_launch.configure_windows_webengine_gpu_workaround(
-            state_path=state_path, version=ver, crash_checker=gpu_crash,
-        ) == ()
-        assert os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] == override
-        assert desktop_launch.active_webengine_gpu_tier() is None
-
-
-def test_check_windows_webengine_crash_event_queries_newest_first(monkeypatch):
-    if os.name != "nt":
-        return
-    captured = {}
-
-    class _FakeProc:
-        returncode = 0
-        stdout = ""
-
-    def _fake_run(cmd, **_kw):
-        captured["cmd"] = list(cmd)
-        return _FakeProc()
-
-    monkeypatch.setattr(desktop_launch.subprocess, "run", _fake_run)
-    assert desktop_launch._check_windows_webengine_crash_event(
-        pid=1234, started_at_utc="2026-12-19T10:58:00Z",
-    ) is None
-    assert "/rd:true" in captured["cmd"]
-
-
-def test_parse_wevtutil_gpu_crash_matches_only_webengine_and_target_pid():
-    xml_webengine = (
-        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>"
-        "<System><EventID>1000</EventID><TimeCreated SystemTime='2026-12-19T10:59:16Z'/></System>"
-        "<EventData>"
-        "<Data Name='ModuleName'>Qt6WebEngineCore.dll</Data>"
-        "<Data Name='ExceptionCode'>c0000005</Data>"
-        "<Data Name='FaultingOffset'>0000000000d23c83</Data>"
-        "<Data Name='ProcessId'>0x4cfc</Data>"
-        "</EventData></Event>"
-    )
-    xml_widgets = xml_webengine.replace("Qt6WebEngineCore.dll", "Qt6Widgets.dll")
-
-    hit = desktop_launch._parse_wevtutil_gpu_crash(xml_webengine, target_pid=0x4CFC)
-    assert hit is not None and hit["module"] == "Qt6WebEngineCore.dll" and hit["exception"] == "c0000005"
-    assert desktop_launch._parse_wevtutil_gpu_crash(xml_webengine, target_pid=0x1234) is None
-    assert desktop_launch._parse_wevtutil_gpu_crash(xml_widgets, target_pid=0x4CFC) is None
+        # Hiding after sync completes freezes again.
+        dlg._restoring = False
+        dlg._sync_loading = False
+        dlg.show()
+        qapp.processEvents()
+        assert dlg._web_page.lifecycleState() == QWebEnginePage.LifecycleState.Active
+        dlg.hide()
+        qapp.processEvents()
+        assert dlg._web_page.lifecycleState() == QWebEnginePage.LifecycleState.Frozen
+    finally:
+        dlg._finalize_close()
+        dlg.close()
+        qapp.processEvents()
 
 
 def test_html_preview_freeze_and_unload_emit_no_visible_lifecycle_warning(qapp, tmp_path):

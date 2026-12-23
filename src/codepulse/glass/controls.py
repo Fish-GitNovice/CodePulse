@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import math
+import time
 
 from PySide6.QtCore import (
     QEasingCurve, QEvent, QPoint, QPointF, Property, QRect, QRectF,
     QSize, Qt, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QCursor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF,
+    QColor, QCursor, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -22,30 +23,32 @@ from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
 from codepulse.desktop.theme.desktop_popup import (
     POPUP_MARGIN, POPUP_MAX_WIDTH, POPUP_ROW_HEIGHT, PopupToggle, WhitePopup, popup_font, popup_open,
 )
+from codepulse.desktop.theme.desktop_spinner import PERIOD as SPIN_PERIOD, paint_spinner
 from codepulse.desktop.theme.desktop_tooltip import TIP_SIDE_PROPERTY
 from codepulse.desktop.theme.desktop_typography import control_font
 from codepulse.desktop.theme.desktop_ui import (
-    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, snap_frame, ui_font,
+    ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin, elide, paint_device_ratio, snap_frame, ui_font,
 )
 from .surface import centered_label, label, paint_lens, paint_panel_surface, permission_icon
 
-# 发送按钮色阶：黑白两档采用高对比单色圆形主钮（浅色墨黑 / 深色亮白），
-# 空输入态走柔和中性圆底，运行中补充/排队发送用强调蓝区分，停止态走克制柔红描边圆钮。
-SEND_FILL = QColor("#1a1a1a")
-SEND_FILL_HOVER = QColor("#333333")
-SEND_FILL_PRESSED = QColor("#0a0a0a")
-SEND_FILL_DARK = QColor("#f2f2f3")
-SEND_FILL_DARK_HOVER = QColor("#ffffff")
-SEND_FILL_DARK_PRESSED = QColor("#d6d6da")
-SEND_QUEUE_LIGHT = QColor("#2563eb")
-SEND_QUEUE_LIGHT_HOVER = QColor("#1d4ed8")
-SEND_QUEUE_LIGHT_PRESSED = QColor("#1e40af")
-SEND_QUEUE_DARK = QColor("#4d6bfe")
-SEND_QUEUE_DARK_HOVER = QColor("#6580ff")
-SEND_QUEUE_DARK_PRESSED = QColor("#3b58e8")
-# 空输入时发送钮仍是一枚柔和精致的纯中性圆底，搭配细锐的浅灰箭头。
-SEND_IDLE_DARK = QColor("#2d2d30")
-SEND_IDLE_LIGHT = QColor("#ebebeb")
+# 发送按钮色阶：黑白两档采用高对比单色圆形主钮（浅色抛光曜石黑 / 深色通透瓷白），
+# 空输入态走与冷黑曜石 / 纸白输入卡同色系的精工圆底，运行中补充/排队发送用液态宝石蓝，
+# 停止态平时为冷黑曜石 / 瓷白圆底配珊瑚红圆角方块与细边，悬停整枚转为宝石绯红主钮。
+SEND_FILL = QColor("#21232c")
+SEND_FILL_HOVER = QColor("#303442")
+SEND_FILL_PRESSED = QColor("#0d0f14")
+SEND_FILL_DARK = QColor("#eef0f6")
+SEND_FILL_DARK_HOVER = QColor("#fbfcff")
+SEND_FILL_DARK_PRESSED = QColor("#cdd2df")
+SEND_QUEUE_LIGHT = QColor("#366ef2")
+SEND_QUEUE_LIGHT_HOVER = QColor("#497ff9")
+SEND_QUEUE_LIGHT_PRESSED = QColor("#1a43b2")
+SEND_QUEUE_DARK = QColor("#5472f7")
+SEND_QUEUE_DARK_HOVER = QColor("#6985fd")
+SEND_QUEUE_DARK_PRESSED = QColor("#354ec9")
+# 空输入时发送钮与冷黑曜石 / 纸白输入卡同色系收口，保留清晰的圆底层次与轻盈箭头。
+SEND_IDLE_DARK = QColor("#21242e")
+SEND_IDLE_LIGHT = QColor("#edeff3")
 
 # composerFlat 胶囊的设计高，GlassSelector._sync_selector_height 与发送圆钮共用
 # 这一个数：圆钮要跟胶囊同高，两处必须同源。
@@ -117,6 +120,122 @@ def send_fill(hover: bool = False, *, pressed: bool = False, queue: bool = False
     if pressed:
         return SEND_FILL_PRESSED
     return SEND_FILL_HOVER if hover else SEND_FILL
+
+
+def _blend_color(a: QColor, b: QColor, t: float) -> QColor:
+    """Linear RGBA interpolation between two QColors."""
+    t = max(0.0, min(1.0, float(t)))
+    if t <= 0.0:
+        return QColor(a)
+    if t >= 1.0:
+        return QColor(b)
+    return QColor(
+        round(a.red() + (b.red() - a.red()) * t),
+        round(a.green() + (b.green() - a.green()) * t),
+        round(a.blue() + (b.blue() - a.blue()) * t),
+        round(a.alpha() + (b.alpha() - a.alpha()) * t),
+    )
+
+
+def _concentric_circle_ring(outer: QRectF, thickness: float) -> QPainterPath:
+    """Build an OddEvenFill concentric ring locked strictly inside `outer`."""
+    inner = outer.adjusted(thickness, thickness, -thickness, -thickness)
+    ring = QPainterPath()
+    ring.setFillRule(Qt.FillRule.OddEvenFill)
+    ring.addEllipse(outer)
+    if inner.width() > 0.0 and inner.height() > 0.0:
+        ring.addEllipse(inner)
+    return ring
+
+
+def _paint_circle_rim(painter: QPainter, outer: QRectF, dpr: float,
+                      top_color: QColor, bottom_color: QColor | None = None,
+                      *, mid_color: QColor | None = None, px_width: float = 1.0) -> None:
+    """Paint a crisp physical-pixel inner hairline ring with zero edge bleed."""
+    thickness = px_width / max(1.0, dpr)
+    ring = _concentric_circle_ring(outer, thickness)
+    if mid_color is None and (bottom_color is None or bottom_color == top_color):
+        brush = top_color
+    else:
+        grad = QLinearGradient(outer.center().x(), outer.top(), outer.center().x(), outer.bottom())
+        grad.setColorAt(0.0, top_color)
+        if mid_color is not None:
+            grad.setColorAt(0.45, mid_color)
+        grad.setColorAt(1.0, bottom_color if bottom_color is not None else top_color)
+        brush = grad
+    painter.fillPath(ring, brush)
+
+
+def _paint_disc_ambient(painter: QPainter, disc: QRectF, color: QColor, *,
+                        dy: float = 0.0, spread: float = 1.2) -> None:
+    """Paint a subtle contact shadow or ambient halo strictly inside the button's outer margin."""
+    if color.alpha() <= 0:
+        return
+    halo = disc.adjusted(-spread, -spread + dy, spread, spread + dy)
+    grad = QRadialGradient(halo.center(), halo.width() / 2.0)
+    grad.setColorAt(0.76, color)
+    grad.setColorAt(0.90, QColor(color.red(), color.green(), color.blue(), round(color.alpha() * 0.45)))
+    grad.setColorAt(1.0, QColor(color.red(), color.green(), color.blue(), 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(grad)
+    painter.drawEllipse(halo)
+
+
+def _paint_top_sheen(painter: QPainter, disc: QRectF, alpha: int) -> None:
+    """Subtle overhead dome specular catchlight for tactile keycap depth."""
+    if alpha <= 0:
+        return
+    sheen = QRadialGradient(
+        QPointF(disc.center().x(), disc.top() + disc.height() * 0.14),
+        disc.width() * 0.62,
+    )
+    sheen.setColorAt(0.0, QColor(255, 255, 255, alpha))
+    sheen.setColorAt(0.55, QColor(255, 255, 255, round(alpha * 0.22)))
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(sheen)
+    painter.drawEllipse(disc)
+
+
+def _snap_stroke_center(coord: float, stroke: float, dpr: float) -> float:
+    """Snap a vertical/horizontal stroke centerline onto the physical pixel grid."""
+    phys_w = round(stroke * dpr)
+    if phys_w % 2 == 1:
+        return (round(coord * dpr - 0.5) + 0.5) / dpr
+    return round(coord * dpr) / dpr
+
+
+def _paint_send_arrow(painter: QPainter, cx: float, cy: float, unit: float, dpr: float,
+                      color: QColor, *, stroke_w: float, scale: float = 1.0,
+                      y_offset: float = 0.0) -> None:
+    """Draw a compact, punchy, pixel-snapped upward arrow without apex double-stroke bloat."""
+    s = unit * scale
+    w = stroke_w * s
+    ax = _snap_stroke_center(cx, w, dpr)
+    ay = cy + y_offset * unit
+
+    tip_y = ay - 4.7 * s
+    wing_dx = 4.25 * s
+    wing_y = ay - 0.45 * s
+    tail_y = ay + 4.85 * s
+    # Tuck shaft's RoundCap inside the chevron apex so the tip silhouette stays razor-clean.
+    shaft_top = tip_y + w * 0.62
+
+    pen = QPen(color, w, Qt.PenStyle.SolidLine,
+               Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    shaft = QPainterPath()
+    shaft.moveTo(ax, tail_y)
+    shaft.lineTo(ax, shaft_top)
+    painter.drawPath(shaft)
+
+    head = QPainterPath()
+    head.moveTo(ax - wing_dx, wing_y)
+    head.lineTo(ax, tip_y)
+    head.lineTo(ax + wing_dx, wing_y)
+    painter.drawPath(head)
 
 # composer 工具条上的裸选择器统一用同一套内边距。文字/图标作为一组在胶囊里
 # 居中，避免「均匀」「完全访问」这类短标签贴着左边、看上去歪歪扭扭。
@@ -286,15 +405,25 @@ def _paint_glow_layers(painter, card, radius, dark):
     )
 
 
-class LiquidButton(QPushButton):
+class LiquidButton(KeyboardFocusMixin, QPushButton):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self._clicked_hover = False
         self._hover_reset_timer = None
         # 「＋」↔「×」的当前角度（度）。0 = 加号，45 = 叉号，中间是过渡帧。
         self._glyph_angle = 0.0
         self._glyph_anim = None
+        # 发送/停止圆钮的平滑悬停与按压进度（0~1），以及解析/运行态旋转光弧计时器。
+        self._send_hover_t = 0.0
+        self._send_press_t = 0.0
+        self._send_hover_anim = None
+        self._send_press_anim = None
+        self._spin_timer = None
+        self._spin_started = None
         self.pressed.connect(self._hold_clicked_hover)
+        self.pressed.connect(self._on_action_pressed)
+        self.released.connect(self._on_action_released)
 
     # ── 「＋」↔「×」旋转动画 ─────────────────────────────────────
     #
@@ -303,12 +432,137 @@ class LiquidButton(QPushButton):
     # 触发点是 `menuOpen` 属性变化（`_sync_add_button_open` 唯一写入口），
     # Qt 的 setProperty 会同步派发 PropertyChange，在这里起动画就行。
     ADD_GLYPH_ANIM_MS = 240
+    SEND_HOVER_ANIM_MS = 135
+    SEND_PRESS_ANIM_MS = 85
+    SEND_SPIN_INTERVAL_MS = 33
+
+    def _is_action_circle(self) -> bool:
+        return self.objectName() in {"send", "stop"}
+
+    def _animate_action_scalar(self, value_attr: str, anim_attr: str, target: float, duration_ms: int) -> None:
+        anim = getattr(self, anim_attr)
+        setattr(self, anim_attr, None)
+        if anim is not None:
+            anim.stop()
+        start = float(getattr(self, value_attr))
+        if not self.isVisible() or abs(target - start) < 0.005:
+            setattr(self, value_attr, target)
+            self.update()
+            return
+        anim = QVariantAnimation(self)
+        anim.setStartValue(start)
+        anim.setEndValue(target)
+        anim.setDuration(duration_ms)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _step(value):
+            setattr(self, value_attr, float(value))
+            self.update()
+
+        def _finish():
+            if getattr(self, anim_attr) is anim:
+                setattr(self, anim_attr, None)
+                setattr(self, value_attr, target)
+                self.update()
+
+        anim.valueChanged.connect(_step)
+        anim.finished.connect(_finish)
+        setattr(self, anim_attr, anim)
+        anim.start()
+
+    def _reset_action_feedback(self) -> None:
+        for anim_attr in ("_send_hover_anim", "_send_press_anim"):
+            anim = getattr(self, anim_attr)
+            setattr(self, anim_attr, None)
+            if anim is not None:
+                anim.stop()
+        self._send_hover_t = 0.0
+        self._send_press_t = 0.0
+
+    def _sync_action_cursor(self) -> None:
+        if not self._is_action_circle():
+            return
+        want = Qt.CursorShape.PointingHandCursor if self.isEnabled() else Qt.CursorShape.ArrowCursor
+        if self.cursor().shape() != want:
+            self.setCursor(want)
+
+    def _needs_action_spinner(self) -> bool:
+        if not self.isVisible():
+            return False
+        return (
+            self.objectName() == "send"
+            and not self.isEnabled()
+            and str(self.property("sendState") or "") == "preparing"
+        )
+
+    def _stop_action_spinner(self) -> None:
+        if self._spin_timer is not None and self._spin_timer.isActive():
+            self._spin_timer.stop()
+        self._spin_started = None
+
+    def _sync_action_spinner(self) -> None:
+        if self._needs_action_spinner():
+            if self._spin_started is None:
+                self._spin_started = time.monotonic()
+            if self._spin_timer is None:
+                self._spin_timer = QTimer(self)
+                self._spin_timer.setInterval(self.SEND_SPIN_INTERVAL_MS)
+                self._spin_timer.timeout.connect(self._on_action_spin_tick)
+            if not self._spin_timer.isActive():
+                self._spin_timer.start()
+        else:
+            self._stop_action_spinner()
+
+    def _on_action_spin_tick(self) -> None:
+        if not self._needs_action_spinner():
+            self._stop_action_spinner()
+            return
+        self.update()
+
+    def _on_action_pressed(self) -> None:
+        if self._is_action_circle() and self.isEnabled():
+            self._animate_action_scalar("_send_press_t", "_send_press_anim", 1.0, self.SEND_PRESS_ANIM_MS)
+
+    def _on_action_released(self) -> None:
+        if self._is_action_circle():
+            self._animate_action_scalar("_send_press_t", "_send_press_anim", 0.0, self.SEND_PRESS_ANIM_MS)
 
     def event(self, event):
-        if event.type() == QEvent.Type.DynamicPropertyChange \
-                and event.propertyName() == "menuOpen":
-            self._animate_add_glyph(45.0 if bool(self.property("menuOpen")) else 0.0)
+        kind = event.type()
+        if kind == QEvent.Type.DynamicPropertyChange:
+            prop = event.propertyName()
+            if prop == "menuOpen":
+                self._animate_add_glyph(45.0 if bool(self.property("menuOpen")) else 0.0)
+            elif prop == "sendState" and self._is_action_circle():
+                self._sync_action_spinner()
+                self.update()
+        elif kind == QEvent.Type.HoverEnter and self._is_action_circle() and self.isEnabled():
+            self._animate_action_scalar("_send_hover_t", "_send_hover_anim", 1.0, self.SEND_HOVER_ANIM_MS)
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._is_action_circle():
+            self._animate_action_scalar("_send_hover_t", "_send_hover_anim", 0.0, self.SEND_HOVER_ANIM_MS)
+            if not self.isDown() and (self._send_press_t > 0.0 or self._send_press_anim is not None):
+                self._animate_action_scalar("_send_press_t", "_send_press_anim", 0.0, self.SEND_PRESS_ANIM_MS)
         return super().event(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.EnabledChange and self._is_action_circle():
+            self._sync_action_cursor()
+            if not self.isEnabled():
+                self._reset_action_feedback()
+            self._sync_action_spinner()
+            self.update()
+        super().changeEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._is_action_circle():
+            self._sync_action_cursor()
+            self._sync_action_spinner()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if self._is_action_circle():
+            self.update()
 
     def _animate_add_glyph(self, target):
         """把加号缓动到 `target` 角度；快速连点时从当前角度折返，不从头走。"""
@@ -377,6 +631,8 @@ class LiquidButton(QPushButton):
 
     def hideEvent(self, event):
         self._reset_clicked_hover()
+        self._reset_action_feedback()
+        self._stop_action_spinner()
         super().hideEvent(event)
 
     def paintEvent(self, event):
@@ -531,8 +787,8 @@ class LiquidButton(QPushButton):
                     fill = theme.token_color("hover")
                     border = theme.token_color("border_strong")
                 else:
-                    fill = QColor("#2a2a2e") if dark else theme.token_color("sheet")
-                    border = QColor("#3a3a40") if dark else theme.token_color("border")
+                    fill = theme.token_color("sidebar_action_hover") if dark else theme.token_color("sheet")
+                    border = theme.token_color("border_strong") if dark else theme.token_color("border")
                 theme.paint_surface(painter, self.rect(), ui_px(8), fill=fill, border=border)
                 painter.setFont(self.font())
                 painter.setPen(theme.token_color("ink"))
@@ -542,76 +798,7 @@ class LiquidButton(QPushButton):
                 )
                 return
             if name in {"send", "stop"}:
-                # 内缩 1.5px 留出完整抗锯齿余量，彻底避免圆缘在控件四边被裁平。
-                # 内缩量与内部图形都按 UI 档位缩放：盒子按「胶囊设计高 + 3」登记，
-                # 圆面直径 = 盒边 - 3×档位，才正好和旁边的模型胶囊一样高。
-                dark = theme.is_dark()
-                enabled = self.isEnabled()
-                hovered = enabled and self.underMouse()
-                pressed = enabled and self.isDown()
-                unit = typography.ui_scale()
-                inset = (2.0 if pressed else 1.5) * unit
-                side = min(self.width(), self.height()) - inset * 2.0
-                cx, cy = self.width() / 2.0, self.height() / 2.0
-                disc = QRectF(cx - side / 2.0, cy - side / 2.0, side, side)
-                send_state = str(self.property("sendState") or "")
-                rim: QColor | None = None
-                if name == "stop":
-                    if dark:
-                        fill = QColor("#4a252a" if pressed else "#3a2024" if hovered else "#2d1a1d")
-                        rim = QColor(248, 113, 113, 175 if hovered or pressed else 115)
-                        glyph_color = QColor("#fca5a5" if hovered else "#f87171")
-                    else:
-                        fill = QColor("#fecdd3" if pressed else "#ffe4e6" if hovered else "#fff1f2")
-                        rim = QColor(225, 29, 72, 165 if hovered or pressed else 95)
-                        glyph_color = QColor("#be123c" if pressed else "#e11d48")
-                elif not enabled:
-                    fill = SEND_IDLE_DARK if dark else SEND_IDLE_LIGHT
-                    rim = QColor("#38383d") if dark else QColor("#e0e0e0")
-                    glyph_color = QColor("#8a8a90" if send_state == "preparing" else "#6e6e74") if dark else QColor(
-                        "#888888" if send_state == "preparing" else "#a2a2a2"
-                    )
-                else:
-                    is_queue = send_state == "queue"
-                    fill = send_fill(hovered, pressed=pressed, queue=is_queue)
-                    if is_queue:
-                        glyph_color = QColor("#ffffff")
-                    else:
-                        glyph_color = QColor("#141416") if dark else QColor("#ffffff")
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(fill)
-                painter.drawEllipse(disc)
-                if rim is not None:
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(QPen(rim, 1.0))
-                    painter.drawEllipse(disc.adjusted(0.5, 0.5, -0.5, -0.5))
-                if name == "stop":
-                    sq = (7.4 if pressed else 8.0) * unit
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(glyph_color)
-                    painter.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 2.0, 2.0)
-                elif not enabled and send_state == "preparing":
-                    # 附件导入/解析中的三点等待标识
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(glyph_color)
-                    for dx in (-3.8 * unit, 0.0, 3.8 * unit):
-                        painter.drawEllipse(QPointF(cx + dx, cy), 1.2 * unit, 1.2 * unit)
-                else:
-                    # 单条连续 QPainterPath 绘制向上箭头，线帽与折角全圆滑，高分屏无接头毛刺。
-                    pen = QPen(glyph_color, 1.5 * unit, Qt.PenStyle.SolidLine,
-                               Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-                    painter.setPen(pen)
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    arrow_y = cy - (0.3 * unit if hovered and not pressed else 0.0)
-                    shaft = QPainterPath()
-                    shaft.moveTo(cx, arrow_y + 4.4 * unit)
-                    shaft.lineTo(cx, arrow_y - 4.2 * unit)
-                    painter.drawPath(shaft)
-                    head = QPainterPath()
-                    head.moveTo(cx - 3.5 * unit, arrow_y - 0.9 * unit)
-                    head.lineTo(cx, arrow_y - 4.4 * unit)
-                    head.lineTo(cx + 3.5 * unit, arrow_y - 0.9 * unit)
-                    painter.drawPath(head)
+                self._paint_action_circle(painter, name)
                 return
             elif name == "addAttachment":
                 # 参考图里「＋」是裸图标：静止时没有灰色圆底，只保留点击/悬停反馈。
@@ -716,6 +903,241 @@ class LiquidButton(QPushButton):
             else:
                 typography.draw_text_centred(painter, self.rect(), self.text(),
                                              Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+
+    def _action_spin_phase(self, period: float) -> float:
+        if self._spin_started is None:
+            return 0.14
+        return (0.14 + (time.monotonic() - self._spin_started) / period) % 1.0
+
+    def _paint_action_circle(self, painter: QPainter, name: str) -> None:
+        """绘制输入栏圆形发送 / 停止按钮，覆盖空态、解析态、就绪态、补充态、停止态与键盘焦点态。"""
+        # 内缩 1.5×档位留出抗锯齿余量：盒子按「胶囊设计高 + 3」登记，
+        # 圆面直径 = 盒边 - 3×档位，正好与模型胶囊同高；所有内描边均用 OddEvenFill
+        # 物理像素同心环绘制，避免 125%/150% 缩放下描边外溢或边缘发虚。
+        dark = theme.is_dark()
+        enabled = self.isEnabled()
+        hovered = enabled and self.underMouse()
+        pressed = enabled and self.isDown()
+        focused = enabled and self.paints_keyboard_focus()
+        unit = typography.ui_scale()
+        dpr = paint_device_ratio(painter)
+
+        raw_hover = self._send_hover_t if self._send_hover_anim is not None else (1.0 if hovered else 0.0)
+        press_t = self._send_press_t if self._send_press_anim is not None else (1.0 if pressed else 0.0)
+        if not enabled:
+            raw_hover = 0.0
+            press_t = 0.0
+        hover_t = raw_hover * (1.0 - 0.55 * press_t)
+
+        box = min(self.width(), self.height())
+        base_inset = 1.5 * unit
+        base_side = max(4.0, box - base_inset * 2.0)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        outer_ring_rect = QRectF(cx - base_side / 2.0, cy - base_side / 2.0, base_side, base_side)
+
+        focus_shrink = 2.35 * unit if focused else 0.0
+        inset = base_inset + focus_shrink + 0.6 * press_t * unit
+        side = max(4.0, box - inset * 2.0)
+        disc = QRectF(cx - side / 2.0, cy - side / 2.0, side, side)
+        glyph_scale = (side / base_side) ** 0.85
+        send_state = str(self.property("sendState") or "")
+
+        if name == "stop":
+            # 平时为与输入卡同源的冷黑曜石 / 瓷白圆底 + 珊瑚红圆角方块与静谧细边；
+            # 悬停整枚平滑绽放为宝石绯红主钮 + 纯白方块，按下沉降加深，无外圈旋转干扰。
+            active_t = max(hover_t, press_t)
+            if dark:
+                n_top, n_bot = QColor("#272a36"), QColor("#1c1f29")
+                h_top, h_bot = QColor("#f24965"), QColor("#cf2645")
+                p_top, p_bot = QColor("#bd1d3b"), QColor("#96142c")
+                rim_nt = QColor(251, 95, 118, 96)
+                rim_nm = QColor(251, 95, 118, 56)
+                rim_nb = QColor(251, 95, 118, 38)
+                rim_ht = QColor(255, 255, 255, 124)
+                rim_hm = QColor(255, 255, 255, 32)
+                rim_hb = QColor(80, 8, 22, 62)
+                sq_n, sq_h, sq_p = QColor("#fb5f76"), QColor("#ffffff"), QColor("#ffffff")
+                glow_c = _blend_color(QColor(251, 95, 118, 20), QColor(244, 63, 94, 74), hover_t)
+                shadow_dy = 0.0
+            else:
+                n_top, n_bot = QColor("#ffffff"), QColor("#f3f4f8")
+                h_top, h_bot = QColor("#f03e5c"), QColor("#cc1f3e")
+                p_top, p_bot = QColor("#b81936"), QColor("#941229")
+                rim_nt = QColor(225, 29, 72, 62)
+                rim_nm = QColor(225, 29, 72, 68)
+                rim_nb = QColor(225, 29, 72, 78)
+                rim_ht = QColor(255, 255, 255, 118)
+                rim_hm = QColor(255, 255, 255, 28)
+                rim_hb = QColor(80, 8, 22, 52)
+                sq_n, sq_h, sq_p = QColor("#e11d48"), QColor("#ffffff"), QColor("#ffffff")
+                glow_c = _blend_color(QColor(15, 20, 35, 28), QColor(225, 29, 72, 64), hover_t)
+                shadow_dy = (0.8 - 0.4 * press_t) * unit
+
+            if not focused and press_t < 0.65:
+                _paint_disc_ambient(painter, disc, glow_c, dy=shadow_dy, spread=1.25 * unit)
+
+            top = _blend_color(_blend_color(n_top, h_top, hover_t), p_top, press_t)
+            bot = _blend_color(_blend_color(n_bot, h_bot, hover_t), p_bot, press_t)
+            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
+            grad.setColorAt(0.0, top)
+            grad.setColorAt(1.0, bot)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(grad)
+            painter.drawEllipse(disc)
+            _paint_top_sheen(painter, disc, round(14 + 24 * hover_t))
+            _paint_circle_rim(
+                painter, disc, dpr,
+                _blend_color(rim_nt, rim_ht, active_t),
+                _blend_color(rim_nb, rim_hb, active_t),
+                mid_color=_blend_color(rim_nm, rim_hm, active_t),
+            )
+
+            sq = 8.6 * unit * glyph_scale
+            rad = sq * 0.24
+            sq_c = _blend_color(_blend_color(sq_n, sq_h, hover_t), sq_p, press_t)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(sq_c)
+            painter.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), rad, rad)
+        elif not enabled and send_state == "preparing":
+            if dark:
+                top, bot = QColor("#252938"), QColor("#1b1f2b")
+                rim_top, rim_mid, rim_bot = (
+                    QColor(148, 174, 255, 58), QColor(255, 255, 255, 18), QColor(255, 255, 255, 8)
+                )
+                track, arc = QColor(148, 174, 255, 36), QColor("#8eaaff")
+                sheen_a = 14
+            else:
+                top, bot = QColor("#eff2fa"), QColor("#e5eaf5")
+                rim_top, rim_mid, rim_bot = (
+                    QColor(56, 98, 224, 22), QColor(56, 98, 224, 26), QColor(36, 72, 184, 36)
+                )
+                track, arc = QColor(56, 98, 224, 28), QColor("#3a6cf4")
+                sheen_a = 0
+            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
+            grad.setColorAt(0.0, top)
+            grad.setColorAt(1.0, bot)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(grad)
+            painter.drawEllipse(disc)
+            _paint_top_sheen(painter, disc, sheen_a)
+            _paint_circle_rim(painter, disc, dpr, rim_top, rim_bot, mid_color=rim_mid)
+
+            spin_d = 14.0 * unit
+            spin_rect = QRectF(cx - spin_d / 2.0, cy - spin_d / 2.0, spin_d, spin_d)
+            spin_thick = 1.9 * unit
+            painter.fillPath(_concentric_circle_ring(spin_rect, spin_thick), track)
+            paint_spinner(
+                painter,
+                spin_rect,
+                arc,
+                self._action_spin_phase(SPIN_PERIOD),
+                thickness=spin_thick,
+                head=True,
+            )
+        elif not enabled:
+            if dark:
+                top, bot = QColor("#252834"), QColor("#1b1e27")
+                rim_top, rim_mid, rim_bot = (
+                    QColor(255, 255, 255, 42), QColor(255, 255, 255, 16), QColor(255, 255, 255, 7)
+                )
+                sheen_a = 10
+                glyph_color = QColor("#737a8e")
+            else:
+                top, bot = QColor("#f2f3f7"), QColor("#e8eaef")
+                rim_top, rim_mid, rim_bot = (
+                    QColor(0, 0, 0, 16), QColor(0, 0, 0, 18), QColor(0, 0, 0, 24)
+                )
+                sheen_a = 0
+                glyph_color = QColor("#989da8")
+            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
+            grad.setColorAt(0.0, top)
+            grad.setColorAt(1.0, bot)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(grad)
+            painter.drawEllipse(disc)
+            _paint_top_sheen(painter, disc, sheen_a)
+            _paint_circle_rim(painter, disc, dpr, rim_top, rim_bot, mid_color=rim_mid)
+            _paint_send_arrow(painter, cx, cy, unit, dpr, glyph_color, stroke_w=1.8, scale=glyph_scale)
+        else:
+            is_queue = send_state == "queue"
+            if is_queue:
+                if dark:
+                    n_top, n_bot = QColor("#6482ff"), QColor("#3f5beb")
+                    h_top, h_bot = QColor("#7b96ff"), QColor("#516dfa")
+                    p_top, p_bot = QColor("#3d57d8"), QColor("#2c43ba")
+                    rim_top = QColor(255, 255, 255, round(105 + 40 * hover_t))
+                    rim_mid = QColor(255, 255, 255, 24)
+                    rim_bot = QColor(10, 20, 74, 65)
+                    sheen_a = round(24 + 18 * hover_t)
+                    if not focused and press_t < 0.55:
+                        _paint_disc_ambient(
+                            painter, disc, QColor(92, 124, 255, round(46 + 44 * hover_t)),
+                            dy=0.0, spread=1.35 * unit,
+                        )
+                else:
+                    n_top, n_bot = QColor("#457eff"), QColor("#2256dc")
+                    h_top, h_bot = QColor("#588cff"), QColor("#2d63eb")
+                    p_top, p_bot = QColor("#1e4bc4"), QColor("#15389c")
+                    rim_top = QColor(255, 255, 255, round(105 + 40 * hover_t))
+                    rim_mid = QColor(255, 255, 255, 22)
+                    rim_bot = QColor(12, 28, 92, 55)
+                    sheen_a = round(26 + 18 * hover_t)
+                    if not focused:
+                        _paint_disc_ambient(
+                            painter, disc,
+                            QColor(34, 86, 220, max(0, round(50 + 24 * hover_t - 26 * press_t))),
+                            dy=(0.85 - 0.45 * press_t) * unit, spread=1.25 * unit,
+                        )
+                glyph_color = QColor("#ffffff")
+            elif dark:
+                n_top, n_bot = QColor("#f4f6fa"), QColor("#e2e6f0")
+                h_top, h_bot = QColor("#ffffff"), QColor("#f5f7fc")
+                p_top, p_bot = QColor("#d2d7e4"), QColor("#c2c8d8")
+                rim_top = QColor(255, 255, 255, round(190 + 60 * hover_t))
+                rim_mid = QColor(255, 255, 255, 55)
+                rim_bot = QColor(12, 16, 28, 30)
+                sheen_a = 0
+                glyph_color = QColor("#11131a")
+                if not focused and press_t < 0.55:
+                    _paint_disc_ambient(
+                        painter, disc, QColor(230, 236, 255, round(26 + 36 * hover_t)),
+                        dy=0.0, spread=1.35 * unit,
+                    )
+            else:
+                n_top, n_bot = QColor("#20222b"), QColor("#13151c")
+                h_top, h_bot = QColor("#353947"), QColor("#1e212c")
+                p_top, p_bot = QColor("#111319"), QColor("#08090d")
+                rim_top = QColor(255, 255, 255, round(46 + 26 * hover_t))
+                rim_mid = QColor(255, 255, 255, 12)
+                rim_bot = QColor(0, 0, 0, 42)
+                sheen_a = round(10 + 14 * hover_t)
+                glyph_color = QColor("#ffffff")
+                if not focused:
+                    _paint_disc_ambient(
+                        painter, disc,
+                        QColor(15, 18, 30, max(0, round(42 + 18 * hover_t - 22 * press_t))),
+                        dy=(0.85 - 0.45 * press_t) * unit, spread=1.15 * unit,
+                    )
+
+            top = _blend_color(_blend_color(n_top, h_top, hover_t), p_top, press_t)
+            bot = _blend_color(_blend_color(n_bot, h_bot, hover_t), p_bot, press_t)
+            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
+            grad.setColorAt(0.0, top)
+            grad.setColorAt(1.0, bot)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(grad)
+            painter.drawEllipse(disc)
+            _paint_top_sheen(painter, disc, sheen_a)
+            _paint_circle_rim(painter, disc, dpr, rim_top, rim_bot, mid_color=rim_mid)
+            y_off = -0.9 * hover_t + 0.35 * press_t
+            _paint_send_arrow(
+                painter, cx, cy, unit, dpr, glyph_color,
+                stroke_w=2.05, scale=glyph_scale, y_offset=y_off,
+            )
+
+        if focused:
+            focus_color = QColor("#7b96ff") if dark else QColor("#2a63eb")
+            _paint_circle_rim(painter, outer_ring_rect, dpr, focus_color, px_width=1.45 * dpr)
 
 
 def button(text, callback, name="", width=None):
@@ -2824,10 +3246,10 @@ class MenuRow(QPushButton):
                     border.setAlpha(42 if dark else 26)
                 else:
                     if pressed:
-                        fill = QColor(255, 255, 255, 30) if dark else QColor(theme.token_color("selected"))
+                        fill = theme.token_color("selected")
                     else:
-                        fill = QColor(255, 255, 255, 20) if dark else QColor(theme.token_color("hover"))
-                    border = QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 6)
+                        fill = theme.token_color("hover")
+                    border = theme.token_color("border") if dark else QColor(0, 0, 0, 6)
                 theme.paint_surface(painter, pill, radius, fill=fill, border=border)
 
             parent = self.parentWidget()
@@ -3417,13 +3839,18 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             return
         self.popup = self._create_popup()
         anchor = self.mapToGlobal(QPoint(0, 0))
-        available = self.screen().availableGeometry()
-        x = anchor.x() if self.heading == "工具权限" else anchor.x()+self.width()-self.popup.width()
-        x = max(available.left()+8, min(x, available.right()-self.popup.width()-8))
-        y = anchor.y()-self.popup.height()-8
-        if y < available.top()+8:
-            y = anchor.y()+self.height()+8
-        y = max(available.top()+8, min(y, available.bottom()-self.popup.height()-8))
+        screen = self.screen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            x = anchor.x() if self.heading == "工具权限" else anchor.x()+self.width()-self.popup.width()
+            x = max(available.left()+8, min(x, available.right()-self.popup.width()-8))
+            y = anchor.y()-self.popup.height()-8
+            if y < available.top()+8:
+                y = anchor.y()+self.height()+8
+            y = max(available.top()+8, min(y, available.bottom()-self.popup.height()-8))
+        else:
+            x = anchor.x() if self.heading == "工具权限" else anchor.x()+self.width()-self.popup.width()
+            y = anchor.y()-self.popup.height()-8
         self.popup.move(x, y)
         self.popup.show()
         self._set_popup_open(True)

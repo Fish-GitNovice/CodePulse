@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QFrame,
+    QHBoxLayout,
     QListView,
     QPushButton,
     QScrollArea,
@@ -1396,15 +1397,58 @@ class ModelSettingsPopup(GlassPopup):
         layout.setContentsMargins(pad, pad, pad, pad)
         layout.setSpacing(1)
 
-        heading = label("模型", "muted")
-        heading.setContentsMargins(9, 0, 0, 0)
-        theme.style_widget(heading, "color:@muted; font-size:11px; font-weight:400;")
-        set_ui_height(heading, HEADING_HEIGHT)
-        layout.addWidget(heading)
+        header = QHBoxLayout()
+        header.setContentsMargins(9, 0, 9, 0)
+        self.heading = label("模型", "muted")
+        self.window_hint = label("", "muted")
+        for item in (self.heading, self.window_hint):
+            theme.style_widget(item, "color:@muted; font-size:11px; font-weight:400;")
+            set_ui_height(item, HEADING_HEIGHT)
+        header.addWidget(self.heading)
+        header.addStretch(1)
+        header.addWidget(self.window_hint)
+        layout.addLayout(header)
 
         self.choice_page = CompactModelChoices(self, selector, show_logo=True)
         layout.addWidget(self.choice_page)
         self.setFixedHeight(2 * pad + ui_px(HEADING_HEIGHT) + 1 + self.choice_page.sizeHint().height())
+        self._preview_window(None)
+
+    def _preview_window(self, index: int | None) -> None:
+        """Preview the candidate in the picker without changing the measured context ring."""
+        from codepulse.compact.budget import compaction_threshold
+        from codepulse.desktop.shell.desktop_panels import resolve_window_info, tokens_text, window_source_label
+        from codepulse.reasoning import output_budget
+
+        host = self.selector.window()
+        ring = getattr(host, "context_ring", None)
+        self.window_hint.clear()
+        self.window_hint.setToolTip("")
+        self.window_hint.setAccessibleDescription("")
+        index = self.selector.currentIndex() if index is None else index
+        if (ring is None or getattr(host, "provider_menu", None) is not self.selector
+                or not 0 <= index < len(self.selector.items)):
+            return
+        config = self.selector._provider_at(index)
+        if config is None:
+            return
+        resolve = getattr(host, "_effective_provider_config", None)
+        config = resolve(config) if callable(resolve) else config
+        info = resolve_window_info(config)
+        output = output_budget(config)
+        threshold = compaction_threshold(info.tokens, output)
+        # 历史用量来自上一轮，目标模型可能使用不同的分词、工具和推理过程。
+        # 菜单只展示容量，是否需要压缩由发送前组装的实际请求决定。
+        capacity = tokens_text(info.tokens)
+        if info.source == "default":
+            capacity = f"默认 {capacity}"
+        self.window_hint.setText(capacity)
+        detail = (
+            f"{window_source_label(info.source)} · 窗口 {info.tokens:,} tokens\n"
+            f"输出预算 {output:,} · 压缩阈值 {threshold:,} tokens"
+        )
+        self.window_hint.setToolTip(detail)
+        self.window_hint.setAccessibleDescription(detail)
 
     @property
     def rows(self) -> list[CompactModelChoiceRow]:
@@ -1444,6 +1488,7 @@ class ModelSettingsPopup(GlassPopup):
         if self.hovered_index == index:
             return
         previous, self.hovered_index = self.hovered_index, index
+        self._preview_window(index)
         if previous is not None and 0 <= previous < len(self.rows):
             self.rows[previous].hovered = False
         self.choice_page.repaint_row(previous)

@@ -18,7 +18,7 @@ from codepulse.desktop.theme.desktop_icon_spin import spinner_for
 from codepulse.desktop.theme.desktop_menu import rounded_menu
 from codepulse.desktop.theme.desktop_typography import set_ui_height
 
-PREVIEW_HTTP_CACHE_MAX_BYTES = 16 * 1024 * 1024
+PREVIEW_HTTP_CACHE_MAX_BYTES = 128 * 1024 * 1024
 PREVIEW_PERF_GUARD_NAME = "codepulse_preview_perf_guard"
 PREVIEW_SVG_TITLE_SUPPRESSOR_NAME = "codepulse_preview_svg_title_suppressor"
 PREVIEW_MAX_WEBGL_PIXELS = 850_000
@@ -158,7 +158,10 @@ def build_preview_perf_guard_source(*, max_pixels: int = PREVIEW_MAX_WEBGL_PIXEL
     scope_guard = (
         "const h = (location && location.hostname) || ''; "
         "if (h !== '127.0.0.1' && h !== 'localhost' && h !== '::1') return;"
-        if loopback_only else ""
+        if loopback_only else
+        "const p = (location && location.protocol) || ''; "
+        "const h = (location && location.hostname) || ''; "
+        "if (p !== 'file:' && h !== '127.0.0.1' && h !== 'localhost' && h !== '::1') return;"
     )
     return f"""
 (() => {{
@@ -167,9 +170,9 @@ def build_preview_perf_guard_source(*, max_pixels: int = PREVIEW_MAX_WEBGL_PIXEL
     const MAX_PIXELS = {max_px};
     const DPR_CAP = {safe_dpr_cap:.3f};
     const MIN_SCALE = 0.72;
-    const TARGET_FRAME_MS = 18.5;
-    const SLOW_FRAME_MS = 20.5;
-    const FAST_FRAME_MS = 13.5;
+    const TARGET_FRAME_MS = 24.0;
+    const SLOW_FRAME_MS = 28.0;
+    const FAST_FRAME_MS = 14.5;
 
     const nativeDesc = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio')
         || (window.Window && Object.getOwnPropertyDescriptor(window.Window.prototype, 'devicePixelRatio'));
@@ -273,8 +276,8 @@ def build_preview_perf_guard_source(*, max_pixels: int = PREVIEW_MAX_WEBGL_PIXEL
             slowStreak = Math.max(0, slowStreak - 1);
             fastStreak = 0;
         }}
-        if (now - lastAdjustAt < 1100) return;
-        if (slowStreak >= 18 || (area > MAX_PIXELS && emaMs > TARGET_FRAME_MS && currentScale > areaTarget)) {{
+        if (now - lastAdjustAt < 3000) return;
+        if (slowStreak >= 36 || (area > MAX_PIXELS && emaMs > TARGET_FRAME_MS && currentScale > areaTarget)) {{
             const stepped = Math.max(MIN_SCALE, Math.min(areaTarget, currentScale - 0.12));
             if (stepped < currentScale - 0.03) {{
                 lastAdjustAt = now;
@@ -500,11 +503,57 @@ _SHARED_WEB_PROFILES = {}
 _GUARDED_PAGE_CLS = None
 
 
+import threading as _threading
+
+_HOST_KIND_CACHE_LOCK = _threading.Lock()
+_HOST_KIND_CACHE: dict[tuple[str, int], tuple[str, float]] = {}
+_HOST_KIND_CACHE_MAX = 512
+_HOST_KIND_TTL_SEC = 30.0
+_HOST_KIND_NEG_TTL_SEC = 3.0
+
+
+def _clear_host_kind_cache() -> None:
+    with _HOST_KIND_CACHE_LOCK:
+        _HOST_KIND_CACHE.clear()
+
+
 def _browser_host_kind(hostname: str) -> str:
-    """Classify host as ``metadata``, ``local``, or ``public``."""
+    """Classify host as ``metadata``, ``local``, or ``public`` with a bounded TTL cache.
+
+    Allows domains resolved to local TUN proxy fake-ip ranges (198.18.0.0/15,
+    2001:2::/48) while continuing to block literal fake-ip URLs, metadata,
+    link-local, CGNAT, multicast, and mixed private/metadata resolutions.
+    Caches lookups briefly per ``socket.getaddrinfo`` identity so Chromium's
+    network IO thread does not block on a fresh OS DNS query for every asset.
+    """
+    import socket
     from codepulse.public_http import classify_browser_host
 
-    return classify_browser_host(hostname, resolve=True, empty_kind="public")
+    key_host = (hostname or "").strip("[]").lower()
+    if not key_host:
+        return "public"
+    cache_key = (key_host, id(socket.getaddrinfo))
+    now = time.monotonic()
+    with _HOST_KIND_CACHE_LOCK:
+        cached = _HOST_KIND_CACHE.get(cache_key)
+        if cached is not None and cached[1] > now:
+            return cached[0]
+    kind = classify_browser_host(
+        hostname,
+        resolve=True,
+        empty_kind="public",
+        allow_fake_ip_domain=True,
+    )
+    ttl = _HOST_KIND_NEG_TTL_SEC if kind == "metadata" else _HOST_KIND_TTL_SEC
+    with _HOST_KIND_CACHE_LOCK:
+        if len(_HOST_KIND_CACHE) >= _HOST_KIND_CACHE_MAX:
+            expired = [k for k, (_v, exp) in _HOST_KIND_CACHE.items() if exp <= now]
+            for k in expired:
+                _HOST_KIND_CACHE.pop(k, None)
+            if len(_HOST_KIND_CACHE) >= _HOST_KIND_CACHE_MAX:
+                _HOST_KIND_CACHE.clear()
+        _HOST_KIND_CACHE[cache_key] = (kind, now + ttl)
+    return kind
 
 
 def _apply_navigation_security(page, url, is_main_frame) -> None:
@@ -597,27 +646,64 @@ def _install_ssrf_interceptor(profile):
     if profile is None:
         return
     try:
-        from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor
+        from PySide6.QtWebEngineCore import QWebEngineUrlRequestInfo, QWebEngineUrlRequestInterceptor
     except ImportError:
         return
     if getattr(profile, "_ssrf_interceptor", None) is not None:
         return
 
+    from codepulse.tool.static_preview import (
+        DESKTOP_PREVIEW_MODE_HEADER,
+        DESKTOP_PREVIEW_TOKEN,
+        previews,
+    )
+
+    _desktop_preview_header = DESKTOP_PREVIEW_MODE_HEADER.encode("ascii")
+    _desktop_preview_token = DESKTOP_PREVIEW_TOKEN.encode("ascii")
+    _preview_resource_types = frozenset(
+        getattr(QWebEngineUrlRequestInfo.ResourceType, name)
+        for name in (
+            "ResourceTypeMainFrame",
+            "ResourceTypeSubFrame",
+            "ResourceTypeNavigationPreloadMainFrame",
+            "ResourceTypeNavigationPreloadSubFrame",
+            "ResourceTypeWorker",
+            "ResourceTypeSharedWorker",
+            "ResourceTypeServiceWorker",
+        )
+        if hasattr(QWebEngineUrlRequestInfo.ResourceType, name)
+    )
+
     class _SsrfInterceptor(QWebEngineUrlRequestInterceptor):
+        blocked = Signal(str, str, str)
+
+        def _block(self, info, reason: str, url, origin) -> None:
+            url_text = url.toString() if hasattr(url, "toString") else str(url)
+            origin_text = origin.toString() if hasattr(origin, "toString") else str(origin or "")
+            _LOG.warning(
+                "内置浏览器已拦截请求: reason=%s url=%s origin=%s",
+                reason, url_text, origin_text,
+            )
+            info.block(True)
+            try:
+                self.blocked.emit(reason, url_text, origin_text)
+            except RuntimeError:
+                pass
+
         def interceptRequest(self, info):
             url = info.requestUrl()
+            origin = info.firstPartyUrl()
             scheme = (url.scheme() or "").lower()
             if scheme not in {"http", "https", "ws", "wss"}:
                 return
             kind = _browser_host_kind(url.host())
             if kind == "metadata":
-                info.block(True)
+                self._block(info, "metadata_or_unresolvable", url, origin)
                 return
             if kind == "local":
-                origin = info.firstPartyUrl()
                 origin_scheme = (origin.scheme() or "").lower()
                 if (origin_scheme in {"http", "https"} and _browser_host_kind(origin.host()) == "public") or origin_scheme in {"data", "blob"}:
-                    info.block(True)
+                    self._block(info, "public_to_local", url, origin)
                     return
                 headers = info.httpHeaders() if hasattr(info, "httpHeaders") else {}
                 for header_key in (b"Referer", b"referer", b"Origin", b"origin"):
@@ -626,8 +712,16 @@ def _install_ssrf_interceptor(profile):
                         from urllib.parse import urlsplit
                         parsed = urlsplit(raw_val)
                         if (parsed.scheme or "").lower() in {"http", "https"} and _browser_host_kind(parsed.hostname or "") == "public":
-                            info.block(True)
+                            self._block(info, "public_header_to_local", url, origin)
                             return
+                if (scheme == "http"
+                        and (url.host() or "").lower() in {"127.0.0.1", "localhost"}
+                        and url.port() > 0
+                        and previews.has_port(url.port())
+                        and hasattr(info, "setHttpHeader")
+                        and (not hasattr(info, "resourceType")
+                             or info.resourceType() in _preview_resource_types)):
+                    info.setHttpHeader(_desktop_preview_header, _desktop_preview_token)
 
     interceptor = _SsrfInterceptor(profile)
     profile.setUrlRequestInterceptor(interceptor)
@@ -834,10 +928,14 @@ class _BackdropGuard(QObject):
             self._watched_qqw = None
             self._qqw_installed = False
 
-    def _sync_children(self):
+    def _sync_children(self, *, rescan: bool = True):
         if not _qt_valid(self._view):
             return
         color = self._effective_color()
+        qqw = self._watched_qqw if _qt_valid(self._watched_qqw) else None
+        if not rescan and qqw is not None:
+            _apply_quick_backdrop(qqw, color)
+            return
         try:
             children = self._view.findChildren(QWidget)
         except RuntimeError:
@@ -850,7 +948,8 @@ class _BackdropGuard(QObject):
                     child.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
             except RuntimeError:
                 continue
-        qqw = _quick_widget(self._view)
+        if qqw is None:
+            qqw = _quick_widget(self._view)
         if _qt_valid(qqw):
             _apply_quick_backdrop(qqw, color)
 
@@ -881,7 +980,7 @@ class _BackdropGuard(QObject):
             self._attach_all()
             QTimer.singleShot(0, self, self._attach_all)
         else:
-            self._sync_children()
+            self._sync_children(rescan=False)
         return False
 
 
@@ -935,29 +1034,26 @@ def _notify_live_media_changed(widget):
         hook()
 
 
-def _notify_renderer_crash(status, exit_code) -> None:
-    """Record confirmed abnormal WebEngine renderer termination for next-launch GPU checks."""
-    import os
-
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+def _handle_preview_feature_permission(page, security_origin, feature) -> None:
+    """Grant Pointer Lock (MouseLock) for loopback preview origins; deny sensitive APIs."""
+    if page is None:
         return
-    is_normal = False
     try:
         from PySide6.QtWebEngineCore import QWebEnginePage
-        term_enum = getattr(QWebEnginePage, "RenderProcessTerminationStatus", None)
-        normal = getattr(term_enum, "NormalTerminationStatus", None) if term_enum is not None else None
-        if normal is not None and status == normal:
-            is_normal = True
     except ImportError:
-        pass
-    # 0xC0000135 (-1073741515 / 3221225781) is STATUS_DLL_NOT_FOUND (sandbox ACL issue), not a GPU crash.
-    if is_normal or exit_code in (0, -1073741515, 0xC0000135):
         return
-    try:
-        from codepulse.desktop.shell.desktop_launch import record_webengine_renderer_crash
-        record_webengine_renderer_crash(exit_code)
-    except Exception:  # noqa: BLE001 - diagnostic bookkeeping must never interrupt UI
-        _LOG.debug("记录 WebEngine 渲染崩溃状态失败", exc_info=True)
+    host = (security_origin.host() or '').strip('[]').lower()
+    mouse_lock = getattr(QWebEnginePage.Feature, 'MouseLock', None)
+    policy_enum = QWebEnginePage.PermissionPolicy
+    if mouse_lock is not None and feature == mouse_lock and host in {'127.0.0.1', 'localhost', '::1'}:
+        page.setFeaturePermission(security_origin, feature, policy_enum.PermissionGrantedByUser)
+        return
+    page.setFeaturePermission(security_origin, feature, policy_enum.PermissionDeniedByUser)
+
+
+def _notify_renderer_crash(status, exit_code) -> None:
+    """Log abnormal WebEngine renderer termination (details stay in desktop.log)."""
+    _LOG.debug("WebEngine renderer terminated: status=%s exit_code=%s", status, exit_code)
 
 
 def _set_page_lifecycle(view, *, active: bool):
@@ -2149,6 +2245,21 @@ class HtmlPreview(QWidget):
         if (self._unloaded or self.path is None or self._csp_banner_dismissed
                 or not self._is_csp_or_cdn_block(message)):
             return
+        self._show_csp_banner()
+
+    def _on_request_blocked(self, _reason: str, _url: str, origin: str) -> None:
+        if self._unloaded or self.path is None or self._csp_banner_dismissed:
+            return
+        req = self._requested
+        if req.isValid() and origin:
+            origin_url = QUrl(origin)
+            if (origin_url.scheme(), origin_url.host(), origin_url.port()) != (
+                req.scheme(), req.host(), req.port()
+            ):
+                return
+        self._show_csp_banner()
+
+    def _show_csp_banner(self) -> None:
         if not self.csp_banner.isVisible():
             self.csp_banner.show()
             self.csp_banner.raise_()
@@ -2204,6 +2315,12 @@ class HtmlPreview(QWidget):
             return None
         view = QWebEngineView(self)
         self.profile = shared_web_profile(loopback_only=False)
+        interceptor = getattr(self.profile, '_ssrf_interceptor', None)
+        if interceptor is not None and hasattr(interceptor, 'blocked'):
+            interceptor.blocked.connect(
+                self._on_request_blocked,
+                Qt.ConnectionType.QueuedConnection,
+            )
         page = _guarded_web_page_cls()(self.profile, view)
         page._console_listener = self._on_console_message
         apply_page_security(page)
@@ -2214,6 +2331,8 @@ class HtmlPreview(QWidget):
         # 必须先撤掉委托的不透明声明并锁定清屏底色，否则父控件铺底或 RHI 重建会漏出桌面。
         release_opaque_backdrop(view, theme.token_color('canvas'))
         page.renderProcessTerminated.connect(self._on_render_process_terminated)
+        if hasattr(page, 'featurePermissionRequested'):
+            page.featurePermissionRequested.connect(self._on_feature_permission_requested)
         view.loadFinished.connect(self._load_finished)
         view.installEventFilter(self)
         self._zoom = _PinnedWebZoom(view, self)
@@ -2253,6 +2372,12 @@ class HtmlPreview(QWidget):
             return self._zoom.reset()
         return _set_web_zoom(self.view, 1.0)
 
+    def _on_feature_permission_requested(self, security_origin, feature) -> None:
+        """Grant Pointer Lock (MouseLock) for local preview origins; deny sensitive device APIs."""
+        view = self.view
+        if view is not None:
+            _handle_preview_feature_permission(view.page(), security_origin, feature)
+
     def _on_render_process_terminated(self, status, exit_code):
         _LOG.warning(
             "HtmlPreview 渲染进程退出: status=%s exit_code=%s path=%s url=%s",
@@ -2270,7 +2395,7 @@ class HtmlPreview(QWidget):
             _status, code = crash
             return (
                 f'无法渲染此页面（渲染进程异常退出，退出码 {code}）：{self.path}\n'
-                '可点右上角「⋯ → 代码」查看源码；若反复出现，重启 CodePulse 后会自动切换更稳定的渲染档位。'
+                '可点右上角「⋯ → 代码」查看源码，或重新加载该标签页。'
             )
         return f'无法渲染此页面：{self.path}\n可点右上角「⋯ → 代码」查看源码。'
 
@@ -2425,11 +2550,6 @@ class HtmlPreview(QWidget):
         self._unloaded = True
         if self.view is not None:
             self.view.stop()
-            try:
-                if self.profile is not None and hasattr(self.profile, 'clearAllVisitedLinks'):
-                    self.profile.clearAllVisitedLinks()
-            except Exception:
-                _LOG.debug("清理预览浏览器历史链接失败", exc_info=True)
             if self.view.url() != QUrl('about:blank'):
                 self.view.setUrl(QUrl('about:blank'))
             self.view.hide()
@@ -2845,6 +2965,8 @@ class WorkspaceBrowser(QWidget):
         self.view.loadProgress.connect(self.progress.setValue)
         self.view.loadFinished.connect(self._load_finished)
         self.view.page().renderProcessTerminated.connect(self._on_render_process_terminated)
+        if hasattr(self.view.page(), 'featurePermissionRequested'):
+            self.view.page().featurePermissionRequested.connect(self._on_feature_permission_requested)
         self.view.page().loadingChanged.connect(self._preview_loading_changed)
         self._zoom = _PinnedWebZoom(self.view, self)
         self.pages.addWidget(self.view)
@@ -3058,6 +3180,12 @@ class WorkspaceBrowser(QWidget):
         self.progress.setValue(0)
         self.progress.show()
         self.progress.raise_()
+
+    def _on_feature_permission_requested(self, security_origin, feature) -> None:
+        """Grant Pointer Lock (MouseLock) for local preview origins; deny sensitive device APIs."""
+        view = self.view
+        if view is not None:
+            _handle_preview_feature_permission(view.page(), security_origin, feature)
 
     def _on_render_process_terminated(self, status, exit_code):
         _LOG.warning(

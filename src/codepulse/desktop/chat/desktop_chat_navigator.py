@@ -206,7 +206,9 @@ def _turn_preview_data(turn_messages, user_message) -> tuple[str, bool, str, boo
         if stream_err or (failure_card is not None and not failure_card.isHidden()):
             card_text = ""
             if failure_card is not None and hasattr(failure_card, "details"):
-                card_text = " ".join(failure_card.details.text().split())
+                # The card splits its full summary into a heading and guidance.
+                summary = failure_card.accessibleName() or failure_card.details.text()
+                card_text = " ".join(summary.split())
             if card_text:
                 return card_text, True, timestamp, is_active
             err_msg = ""
@@ -254,6 +256,8 @@ def _history_turn_preview_data(history, start_idx: int, end_idx: int) -> tuple[s
 
     cancelled_notices = {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}
     for rec in reversed(assistants):
+        if getattr(rec, "turn_status", "") == "repair_retry":
+            continue
         content = getattr(rec, "content", "") or ""
         if content and content != ERROR_NOTICE and content not in cancelled_notices:
             cleaned = _clean_preview_source(content)

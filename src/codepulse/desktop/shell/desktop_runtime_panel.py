@@ -28,17 +28,20 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     PillSegmentButton as _PillSegmentButton,
     RefreshIconButton as _RefreshIconButton,
     SegmentedTrack as _SegmentedTrack,
+    USAGE_MARGIN_BOTTOM,
     USAGE_MARGIN_H,
-    UsageAccentBadge,
+    USAGE_MARGIN_TOP,
     UsageCard as _UsageCard,
+    UsageKpiCard as _RuntimeKpiCard,
     UsageMiniSparkline,
     UsagePillButton as _UsagePillButton,
     UsageRowRule as _RowRule,
     UsageStatusDot as _StatusDot,
     green_accent as _green_accent,
+    style_usage_label,
+    usage_card_header as _card_header,
     usage_max_width,
     usage_tone_color as _usage_tone_color,
-    usage_ui_font,
 )
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_scaling import hold_typography
@@ -236,90 +239,6 @@ class _DoctorWorker(QThread):
             self.failed.emit(str(exc) or type(exc).__name__)
 
 
-class _RuntimeKpiCard(_UsageCard):
-    """Usage-dashboard-grade KPI card with top-right tinted rounded-square icon badge."""
-
-    def __init__(
-        self,
-        label: str,
-        value: str,
-        sub: str,
-        symbol: str,
-        tone: str,
-        on_click,
-        tooltip: str = "",
-        parent=None,
-    ) -> None:
-        super().__init__(parent, radius=12, hoverable=callable(on_click))
-        self._on_click = on_click
-        if callable(on_click):
-            self.setCursor(Qt.CursorShape.PointingHandCursor)
-        if tooltip:
-            self.setToolTip(tooltip)
-
-        col = QVBoxLayout(self)
-        col.setContentsMargins(ui_px(14), ui_px(10), ui_px(12), ui_px(9))
-        col.setSpacing(ui_px(1))
-
-        top = QHBoxLayout()
-        top.setSpacing(ui_px(6))
-        k = QLabel(label, self)
-        k.setFont(usage_ui_font(12, 400))
-        theme.style_widget(k, "QLabel { color:@muted; background:transparent; }")
-        top.addWidget(k, 1, Qt.AlignmentFlag.AlignVCenter)
-        badge_tone = tone if tone not in {"ink", "ink_soft"} else "blue"
-        top.addWidget(UsageAccentBadge(symbol, tone=badge_tone, size=24, icon_size=13, radius=6.0, parent=self), 0)
-        col.addLayout(top)
-
-        v = QLabel(value, self)
-        v.setFont(usage_ui_font(18, 700, tnum=True))
-        v.setStyleSheet(f"QLabel {{ color:{_usage_tone_color(tone).name()}; background:transparent; }}")
-        col.addWidget(v)
-
-        s = QLabel(sub, self)
-        s.setFont(usage_ui_font(11.5, 400, tnum=True))
-        theme.style_widget(s, "QLabel { color:@muted; background:transparent; }")
-        col.addWidget(s)
-
-    def mouseReleaseEvent(self, event) -> None:
-        if callable(self._on_click) and event.button() == Qt.MouseButton.LeftButton:
-            if self.rect().contains(event.position().toPoint()):
-                self._on_click()
-        super().mouseReleaseEvent(event)
-
-
-def _card_header(
-    title: str,
-    right_text: str,
-    parent: QWidget,
-    *,
-    right_action=None,
-    middle_widget: QWidget | None = None,
-) -> QWidget:
-    wrap = QWidget(parent)
-    wrap.setMinimumHeight(ui_px(38))
-    hl = QHBoxLayout(wrap)
-    hl.setContentsMargins(ui_px(16), ui_px(8), ui_px(16), ui_px(4))
-    hl.setSpacing(ui_px(12))
-    t = QLabel(title, wrap)
-    t.setFont(usage_ui_font(14, 500))
-    theme.style_widget(t, "QLabel { color:@ink; background:transparent; }")
-    hl.addWidget(t)
-    hl.addStretch(1)
-    if middle_widget is not None:
-        hl.addWidget(middle_widget, 0, Qt.AlignmentFlag.AlignVCenter)
-    if callable(right_action):
-        btn = _UsagePillButton(right_text, height=24, parent=wrap)
-        btn.clicked.connect(lambda _c=False: right_action())
-        hl.addWidget(btn)
-    elif right_text:
-        r = QLabel(right_text, wrap)
-        r.setFont(usage_ui_font(12, 400))
-        theme.style_widget(r, "QLabel { color:@muted; background:transparent; }")
-        hl.addWidget(r)
-    return wrap
-
-
 class _ClickableRow(QFrame):
     def __init__(self, on_click, parent=None) -> None:
         super().__init__(parent)
@@ -360,21 +279,18 @@ def _add_kv_row(
     if tooltip:
         row.setToolTip(tooltip)
     hl = QHBoxLayout(row)
-    hl.setContentsMargins(ui_px(16), ui_px(4), ui_px(16), ui_px(4))
+    hl.setContentsMargins(ui_px(16), ui_px(6), ui_px(16), ui_px(6))
     hl.setSpacing(ui_px(10))
     hl.addWidget(_StatusDot(dot_tone, row), 0, Qt.AlignmentFlag.AlignVCenter)
     k = QLabel(key, row)
-    k.setFont(usage_ui_font(13, 500))
-    theme.style_widget(k, "QLabel { color:@ink; background:transparent; }")
+    style_usage_label(k, 13, 500, color="@ink")
     hl.addWidget(k, 1)
     v = QLabel(val, row)
-    v.setFont(usage_ui_font(12.5, 400, tnum=True))
-    v.setStyleSheet(f"QLabel {{ color:{_usage_tone_color(tone).name()}; background:transparent; }}")
+    style_usage_label(v, 11.5, 400, color=_usage_tone_color(tone).name(), tnum=True)
     hl.addWidget(v, 0, Qt.AlignmentFlag.AlignVCenter)
     if callable(on_click):
         chev = QLabel("›", row)
-        chev.setFont(usage_ui_font(14, 400))
-        theme.style_widget(chev, "QLabel { color:@muted; background:transparent; }")
+        style_usage_label(chev, 13, 400, color="@muted")
         hl.addWidget(chev, 0, Qt.AlignmentFlag.AlignVCenter)
     layout.addWidget(row)
 
@@ -382,7 +298,7 @@ def _add_kv_row(
 def _request_table_header(parent: QWidget) -> QWidget:
     row = QWidget(parent)
     hl = QHBoxLayout(row)
-    hl.setContentsMargins(ui_px(16), 0, ui_px(16), ui_px(4))
+    hl.setContentsMargins(ui_px(16), 0, ui_px(16), ui_px(5))
     hl.setSpacing(ui_px(10))
     dot_sp = QWidget(row)
     dot_sp.setFixedWidth(ui_px(10))
@@ -390,11 +306,10 @@ def _request_table_header(parent: QWidget) -> QWidget:
 
     def _lbl(text: str, width: int | None = None, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter) -> QLabel:
         l = QLabel(text, row)
-        l.setFont(usage_ui_font(11.5, 400))
+        style_usage_label(l, 11, 400, color="@muted")
         if width is not None:
             l.setFixedWidth(ui_px(width))
         l.setAlignment(align)
-        theme.style_widget(l, "QLabel { color:@muted; background:transparent; }")
         return l
 
     hl.addWidget(_lbl("模型", None, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), 1)
@@ -429,7 +344,7 @@ class _RequestRow(QFrame):
 
         inner = QWidget(self)
         hl = QHBoxLayout(inner)
-        hl.setContentsMargins(ui_px(16), ui_px(4), ui_px(16), ui_px(4))
+        hl.setContentsMargins(ui_px(16), ui_px(6), ui_px(16), ui_px(6))
         hl.setSpacing(ui_px(10))
 
         dot_tone = "green" if sample.status == "ok" else ("amber" if sample.status == "error" else "muted")
@@ -441,40 +356,33 @@ class _RequestRow(QFrame):
         elif sample.status == "cancelled":
             model_text = f"{model_text} · 已取消"
         m_lbl = QLabel(model_text, inner)
-        m_lbl.setFont(usage_ui_font(13, 500))
-        theme.style_widget(m_lbl, "QLabel { color:@ink; background:transparent; }")
+        style_usage_label(m_lbl, 13, 500, color="@ink")
         hl.addWidget(m_lbl, 1)
 
-        cell_font = usage_ui_font(12.5, 400, tnum=True)
-
         ttft_lbl = QLabel(f"{sample.ttft_ms / 1000:.1f}s" if sample.ttft_ms > 0 else "-", inner)
-        ttft_lbl.setFont(cell_font)
+        style_usage_label(ttft_lbl, 11.5, 400, color="@ink_soft", tnum=True)
         ttft_lbl.setFixedWidth(ui_px(54))
         ttft_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        theme.style_widget(ttft_lbl, "QLabel { color:@ink_soft; background:transparent; }")
         hl.addWidget(ttft_lbl, 0)
 
         dur_lbl = QLabel(f"{sample.elapsed_ms / 1000:.1f}s" if sample.elapsed_ms > 0 else "-", inner)
-        dur_lbl.setFont(cell_font)
+        style_usage_label(dur_lbl, 11.5, 400, color="@ink", tnum=True)
         dur_lbl.setFixedWidth(ui_px(54))
         dur_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        theme.style_widget(dur_lbl, "QLabel { color:@ink; background:transparent; }")
         hl.addWidget(dur_lbl, 0)
 
         tps_lbl = QLabel(f"{sample.tps:.0f} t/s" if sample.tps > 0 else "-", inner)
-        tps_lbl.setFont(usage_ui_font(12.5, 500, tnum=True))
+        tps_col = _green_accent().name() if sample.tps >= 25 else _usage_tone_color("ink_soft").name()
+        style_usage_label(tps_lbl, 11.5, 500, color=tps_col, tnum=True)
         tps_lbl.setFixedWidth(ui_px(64))
         tps_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        tps_col = _green_accent().name() if sample.tps >= 25 else _usage_tone_color("ink_soft").name()
-        tps_lbl.setStyleSheet(f"QLabel {{ color:{tps_col}; background:transparent; }}")
         hl.addWidget(tps_lbl, 0)
 
         when = time.strftime("%H:%M", time.localtime(sample.timestamp)) if sample.timestamp else ""
         t_lbl = QLabel(when, inner)
-        t_lbl.setFont(cell_font)
+        style_usage_label(t_lbl, 11.5, 400, color="@muted", tnum=True)
         t_lbl.setFixedWidth(ui_px(50))
         t_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        theme.style_widget(t_lbl, "QLabel { color:@muted; background:transparent; }")
         hl.addWidget(t_lbl, 0)
 
         wrap.addWidget(inner)
@@ -516,7 +424,7 @@ class RuntimePage(QWidget):
         root_outer.setContentsMargins(0, 0, 0, 0)
         root_outer.setSpacing(0)
 
-        self._scroll = RevealScrollArea(self)
+        self._scroll = RevealScrollArea(self, bottom_inset=8)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setStyleSheet("QScrollArea { background:transparent; border:0; }")
@@ -526,7 +434,7 @@ class RuntimePage(QWidget):
         canvas = QWidget(self._scroll)
         canvas.setStyleSheet("background:transparent;")
         canvas_layout = QVBoxLayout(canvas)
-        canvas_layout.setContentsMargins(ui_px(USAGE_MARGIN_H), ui_px(12), ui_px(USAGE_MARGIN_H), ui_px(14))
+        canvas_layout.setContentsMargins(ui_px(USAGE_MARGIN_H), ui_px(USAGE_MARGIN_TOP), ui_px(USAGE_MARGIN_H), ui_px(USAGE_MARGIN_BOTTOM))
         canvas_layout.setSpacing(0)
 
         inner = QWidget(canvas)
@@ -703,8 +611,8 @@ class RuntimePage(QWidget):
         kpi_host.setStyleSheet("background:transparent;")
         kpi_grid = QGridLayout(kpi_host)
         kpi_grid.setContentsMargins(0, 0, 0, 0)
-        kpi_grid.setHorizontalSpacing(ui_px(12))
-        kpi_grid.setVerticalSpacing(ui_px(12))
+        kpi_grid.setHorizontalSpacing(ui_px(10))
+        kpi_grid.setVerticalSpacing(ui_px(10))
         cards = [
             ("活跃进程", str(live_count), f"{len(procs)} 后台 · {len(active_previews)} 预览", "kit_cpu", "blue" if live_count else "ink", lambda: self._set_tab("processes"), "点击查看后台进程与预览服务"),
             ("近期异常", str(len(real_errors)), "近 10 次会话扫描", "kit_alert", "amber" if real_errors else "ink", self._toggle_errors_only, "点击切换仅看异常请求"),
@@ -830,12 +738,10 @@ class RuntimePage(QWidget):
         hl.setContentsMargins(ui_px(16), ui_px(12), ui_px(16), ui_px(6))
         hl.setSpacing(ui_px(8))
         title = QLabel("desktop.log", hdr)
-        title.setFont(usage_ui_font(14, 500))
-        theme.style_widget(title, "QLabel { color:@ink; background:transparent; }")
+        style_usage_label(title, 13, 500, color="@ink")
         hl.addWidget(title)
         meta = QLabel(f"{_format_bytes(log_bytes)} · 更新于 {when}", hdr)
-        meta.setFont(usage_ui_font(12, 400, tnum=True))
-        theme.style_widget(meta, "QLabel { color:@muted; background:transparent; }")
+        style_usage_label(meta, 11.5, 400, color="@muted", tnum=True)
         hl.addWidget(meta)
         hl.addStretch(1)
 
@@ -898,6 +804,11 @@ class RuntimePage(QWidget):
             self._render_processes(procs, active_previews)
         else:
             self._render_logs()
+
+        for i in range(self._layout.count()):
+            child = self._layout.itemAt(i).widget()
+            if child is not None:
+                child.show()
 
         rail = getattr(self.w, "left_rail", None)
         if rail is not None:

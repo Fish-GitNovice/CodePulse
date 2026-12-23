@@ -450,7 +450,7 @@ class _PulseStatusBadge(QWidget):
 
         # 有结构化步骤或当前轮次已结束（已完成 / 已失败 / 已停止）：画「虚点圆环 + 中心状态图标」，
         # 不再在已完成态显示空闲微粒球与"当前会话就绪"。
-        if not self._active and (self._has_steps or self._kind in ("done", "failed", "cancelled")):
+        if not self._active and (self._has_steps or self._kind in ("done", "failed", "cancelled", "blocked", "partial")):
             with QPainter(self) as p:
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
                 n_dots = 28
@@ -461,11 +461,15 @@ class _PulseStatusBadge(QWidget):
                 for i in range(n_dots):
                     ang = (i / float(n_dots)) * math.tau
                     p.drawEllipse(QPointF(cx + math.cos(ang) * ring_r, cy + math.sin(ang) * ring_r), 0.85, 0.85)
-                if self._kind == "failed":
+                if self._kind in ("failed", "blocked"):
                     pen = QPen(theme.token_color("danger_ink"), 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
                     p.setPen(pen)
                     p.drawLine(QPointF(cx - 4.0, cy - 4.0), QPointF(cx + 4.0, cy + 4.0))
                     p.drawLine(QPointF(cx + 4.0, cy - 4.0), QPointF(cx - 4.0, cy + 4.0))
+                elif self._kind == "partial":
+                    pen = QPen(theme.token_color("warn_ink" if hasattr(theme, "warn_ink") else "ink_soft"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                    p.setPen(pen)
+                    p.drawLine(QPointF(cx - 4.2, cy), QPointF(cx + 4.2, cy))
                 elif self._kind == "cancelled":
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(theme.token_color("muted"))
@@ -559,8 +563,8 @@ class _StepProgressBar(QWidget):
             ratio = max(0.0, min(1.0, ratio))
 
             # 1. 胶囊底层极淡底与 1 物理像素描边
-            bg_col = QColor(255, 255, 255, 10) if dark else QColor(0, 0, 0, 5)
-            border_col = QColor(255, 255, 255, 32) if dark else QColor(0, 0, 0, 24)
+            bg_col = theme.token_color("sidebar") if dark else QColor(0, 0, 0, 5)
+            border_col = theme.token_color("border") if dark else QColor(0, 0, 0, 24)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bg_col)
             p.drawRoundedRect(full, r, r)
@@ -572,7 +576,7 @@ class _StepProgressBar(QWidget):
                 clip = QPainterPath()
                 clip.addRoundedRect(full, r, r)
                 p.setClipPath(clip)
-                fill_col = QColor(255, 255, 255, 34) if dark else QColor(0, 0, 0, 26)
+                fill_col = theme.token_color("sidebar_action_hover") if dark else QColor(0, 0, 0, 26)
                 p.setBrush(fill_col)
                 p.drawRect(QRectF(full.left(), full.top(), fill_w, full.height()))
                 p.restore()
@@ -1652,7 +1656,8 @@ class _CustomizeSectionsPopup(WhitePopup):
     def show_anchored(self, anchor_btn: QWidget, host_window: QWidget) -> None:
         anchor = QRect(anchor_btn.mapToGlobal(QPoint(0, 0)), anchor_btn.size())
         aligned = anchor.adjusted(-POPUP_MARGIN, 0, POPUP_MARGIN, 0)
-        screen_bounds = self.screen().availableGeometry()
+        screen = self.screen()
+        screen_bounds = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 860)
         # 优先约束在主窗口矩形内（含投影环余量），确保绝不溢出窗口右缘到桌面壁纸上
         if host_window is not None and host_window.isVisible():
             win_rect = QRect(host_window.mapToGlobal(QPoint(0, 0)), host_window.size())

@@ -24,7 +24,7 @@ from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.theme.desktop_icon_spin import attach_spinner, spinner_for
 from codepulse.desktop.theme.desktop_scrollbars import (
-    RevealScrollBar, reveal_scrollbar_style,
+    RevealScrollBar, ScrollBarOverlay, reveal_scrollbar_style,
 )
 from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
 from codepulse.glass.surface import window_corner_radius, window_surface_path
@@ -387,6 +387,10 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             style = reveal_scrollbar_style(width, bar.orientation())
             if bar.styleSheet() != style:
                 theme.style_widget(bar, style)
+        change_list = getattr(self, 'change_list', None)
+        for overlay in self.findChildren(ScrollBarOverlay):
+            if overlay.area is not change_list:
+                overlay.set_bottom_inset(8)
 
     def sync_code_preferences(self, *, font_size=None, word_wrap=None,
                               terminal_shell=None, terminal_scrollback=None):
@@ -950,13 +954,15 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         self._scope_cache.pop('git', None)
         self._changes_cache = {}
         self._commit_menu_state = None
-        self.sync_context()
-        self._refresh_commit_menu_state()
-        # 刷新按钮对变更页也必须是"重读一遍"：以前这里只刷新 Git 面板，本会话
-        # 的改动要等 1.8s 轮询或者重开标签才更新。
+        self._invalidate('commit_menu')
         if self._showing_changes:
             self._invalidate('changes')
+        self.sync_context()
+        # sync_context normally started the new read. Never cancel it just to start a second one.
+        if self._showing_changes and self._change_scope != 'turn' and not self._pending('changes'):
             self._load_changes()
+        if not (self._showing_changes and self._change_scope == 'git'):
+            self._refresh_commit_menu_state()
         # 回执挂在旋转器落定那一刻：读盘/git 真完了才说"已刷新"，而不是按下去就喊。
         self._spin_refresh(lambda: self.host._set_status('已刷新文件与变更', timeout_ms=1600))
 
@@ -1216,6 +1222,8 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
     def _completed(self, payload):
         kind, ticket, result, error = payload
         job = self._jobs.pop((kind, ticket), None)
+        if kind == "changes":
+            ticket_scope = self._change_ticket_scopes.pop(ticket, self._change_scope)
         if kind == "push" and ticket == self._tickets[kind]:
             self._pushing = False
         if self._closed or ticket != self._tickets[kind] or (job and job.cancelled.is_set()):
@@ -1280,7 +1288,6 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 self._load_preview(self.active_path, force_reload=True)
             self.on_git_mutated(refresh_changes=True)
         elif kind == "changes":
-            ticket_scope = self._change_ticket_scopes.pop(ticket, self._change_scope)
             if ticket_scope != self._change_scope:
                 return
             if error:
@@ -1289,6 +1296,13 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 self._update_change_state(error=error)
                 return
             rows, omitted, *repository = result
+            if ticket_scope == 'git' and len(repository) == 2:
+                menu_state, menu_ticket = repository
+                if menu_ticket == self._tickets['commit_menu']:
+                    self._commit_menu_state = menu_state
+                    menu = getattr(self, 'commit_menu_popup', None)
+                    if popup_open(menu):
+                        self._sync_commit_popup_rows(menu, menu_state)
             self._scope_cache[ticket_scope] = (list(rows), int(omitted or 0), repository)
             self._apply_change_rows(ticket_scope, list(rows), int(omitted or 0))
             overview = getattr(self.host, "overview_store", None)

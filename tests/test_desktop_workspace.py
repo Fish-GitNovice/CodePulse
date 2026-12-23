@@ -1320,6 +1320,12 @@ def test_markdown_code_card_has_balanced_padding_and_subtle_corners(window, qapp
         style = frame.frameFormat()
         area = document.documentLayout().frameBoundingRect(frame).adjusted(
             0, style.topMargin(), 0, -style.bottomMargin())
+        first = document.findBlock(frame.firstPosition())
+        last = document.findBlock(frame.lastPosition())
+        layout = document.documentLayout()
+        above = layout.blockBoundingRect(first).top() - area.top()
+        below = area.bottom() - layout.blockBoundingRect(last).bottom()
+        assert min(above, below) > 0 and abs(above - below) <= 3
         area.translate(-preview.horizontalScrollBar().value(), -preview.verticalScrollBar().value())
         # Capture the window so the transparent rounded corners include the
         # canvas painted by the ancestor, as they do on screen.
@@ -1333,18 +1339,21 @@ def test_markdown_code_card_has_balanced_padding_and_subtle_corners(window, qapp
 
         assert color_at(area.left(), area.top()) == theme.token_color('canvas')
         assert color_at(area.left() + 6, area.top() + 6) == theme.token_color('field')
-        ink = theme.token_color('ink')
-        left, right = round((area.left() + 3) * ratio), round((area.right() - 3) * ratio)
+        # Syntax colours vary by theme. Check both ends of the painted text
+        # against the field, independently of glyph ascenders and descenders.
+        field = theme.token_color('field')
+        left, right = round((area.left() + 6) * ratio), round((area.right() - 6) * ratio)
         top, bottom = round((area.top() + 1) * ratio), round((area.bottom() - 1) * ratio)
         rows = []
         for y in range(top, bottom):
             for x in range(left, right):
                 color = image.pixelColor(x, y)
-                if sum(abs(a - b) for a, b in zip(color.getRgb()[:3], ink.getRgb()[:3])) < 100:
+                if sum(abs(a - b) for a, b in zip(color.getRgb()[:3], field.getRgb()[:3])) > 150:
                     rows.append(y)
                     break
         assert rows, 'code text must remain visible'
-        assert abs((rows[0] - top) - (bottom - 1 - rows[-1])) <= 3 * ratio
+        assert above - 2 <= (rows[0] - top) / ratio <= above + first.layout().lineAt(0).height()
+        assert below - 2 <= (bottom - 1 - rows[-1]) / ratio <= below + last.layout().lineAt(0).height()
     assert content in preview.toPlainText()
     cursor = document.find(content.splitlines()[0])
     preview.setTextCursor(cursor)
@@ -2178,7 +2187,8 @@ def test_workspace_code_scrollbars_hug_outer_edges_despite_padding(window, qapp)
     assert editor.viewport().geometry().right() < editor.rect().right()
     assert vertical.geometry().right() == editor.rect().right()
     assert vertical.geometry().top() == editor.rect().top()
-    assert vertical.geometry().bottom() == editor.rect().bottom()
+    # The right panel reserves the lower 8 px for its rounded corner.
+    assert vertical.geometry().bottom() == editor.rect().bottom() - 8
 
     doc_text = workspace.document_text
     doc_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -2336,14 +2346,14 @@ def test_diff_keeps_its_font_size_and_terminal_shell_chip_rescales(window, qapp)
     chip_w_14 = chip.width()
     prefs = window.preferences
     try:
-        window._apply_appearance(replace(prefs, chat_font_size=18), fields={"chat_font_size"})
+        window._apply_appearance(replace(prefs, ui_font_size=18), fields={"ui_font_size"})
         qapp.processEvents()
         assert workspace.diff.document().defaultFont().pixelSize() == workspace.diff.DIFF_FONT_SIZE
         assert workspace.diff.gutter_width == gutter_14
         assert chip.width() > chip_w_14
         assert chip.width() >= chip.fontMetrics().horizontalAdvance(chip.text()) + 10
     finally:
-        window._apply_appearance(prefs, fields={"chat_font_size"})
+        window._apply_appearance(prefs, fields={"ui_font_size"})
 
 
 def test_diff_bottom_edge_keeps_uniform_card_border(window, qapp):

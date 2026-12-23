@@ -1144,4 +1144,190 @@ def test_workspace_popup_uses_pill_scrollbar_unaffected_by_window_qss(qapp, popu
         popup.close()
 
 
+def test_popup_forwards_wheel_outside_card_and_keeps_inside_wheel(qapp, popup_owner):
+    """Qt::Popup 打开时，卡面外（含透明阴影环）的滚轮应转发给底下可滚动控件，卡面内不透传。"""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QHBoxLayout, QPlainTextEdit, QScrollArea, QVBoxLayout
+    from codepulse.desktop.theme.desktop_popup import WhitePopup
+    from codepulse.desktop.theme.desktop_scrollbars import ContainWheelMixin, RevealScrollArea
+
+    class _ContainedEdit(ContainWheelMixin, QPlainTextEdit):
+        pass
+
+    popup_owner.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+    popup_owner.resize(620, 320)
+    row = QHBoxLayout(popup_owner)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(0)
+
+    plain_scroll = QScrollArea(popup_owner)
+    plain_scroll.setFixedSize(200, 180)
+    plain_inner = QWidget()
+    plain_inner.setFixedSize(180, 900)
+    plain_scroll.setWidget(plain_inner)
+    row.addWidget(plain_scroll)
+
+    reveal_scroll = RevealScrollArea(popup_owner)
+    reveal_scroll.setFixedSize(200, 180)
+    reveal_inner = QWidget()
+    reveal_inner.setFixedSize(180, 900)
+    reveal_scroll.setWidget(reveal_inner)
+    row.addWidget(reveal_scroll)
+
+    outer_scroll = QScrollArea(popup_owner)
+    outer_scroll.setFixedSize(220, 180)
+    outer_inner = QWidget()
+    outer_layout = QVBoxLayout(outer_inner)
+    outer_layout.setContentsMargins(0, 0, 0, 0)
+    nested_edit = _ContainedEdit(outer_inner)
+    nested_edit.setFixedSize(180, 120)
+    nested_edit.setPlainText("\n".join(f"line {i}" for i in range(40)))
+    outer_layout.addWidget(nested_edit)
+    spacer = QWidget(outer_inner)
+    spacer.setFixedSize(180, 600)
+    outer_layout.addWidget(spacer)
+    outer_scroll.setWidget(outer_inner)
+    row.addWidget(outer_scroll)
+
+    popup_owner.move(100, 100)
+    popup_owner.show()
+    qapp.processEvents()
+
+    popup = WhitePopup(popup_owner)
+    popup.setFixedSize(140, 140)
+    # Place popup near the top-left of plain_scroll so its transparent shadow ring
+    # overlaps plain_scroll while its card occupies only the inset region.
+    popup.move(plain_scroll.mapToGlobal(QPoint(0, 0)))
+    popup.show()
+    qapp.processEvents()
+    try:
+        assert QApplication.activePopupWidget() is popup
+
+        def _send_wheel(global_pt: QPoint, *, dy: int = -120, px_y: int = 0) -> None:
+            local = QPointF(popup.mapFromGlobal(global_pt))
+            ev = QWheelEvent(
+                local,
+                QPointF(global_pt),
+                QPoint(0, px_y),
+                QPoint(0, dy),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(popup, ev)
+            qapp.processEvents()
+
+        # 1. Inside popup card -> must NOT scroll plain_scroll.
+        card_center = popup.mapToGlobal(popup.rect().center())
+        _send_wheel(card_center)
+        assert plain_scroll.verticalScrollBar().value() == 0
+
+        # 2. On popup's transparent shadow ring over plain_scroll -> MUST scroll plain_scroll.
+        ring_pt = popup.mapToGlobal(QPoint(4, 4))
+        _send_wheel(ring_pt)
+        assert plain_scroll.verticalScrollBar().value() > 0
+
+        # 3. Over RevealScrollArea (outside popup) -> MUST scroll via SmoothWheelScroll.
+        reveal_pt = reveal_scroll.mapToGlobal(reveal_scroll.rect().center())
+        _send_wheel(reveal_pt)
+        assert reveal_scroll._wheel_scroll.target > 0
+
+        # 4. Touchpad pixelDelta-only wheel over plain_scroll -> MUST scroll plain_scroll.
+        before_px = plain_scroll.verticalScrollBar().value()
+        plain_pt = plain_scroll.mapToGlobal(QPoint(160, 150))
+        _send_wheel(plain_pt, dy=0, px_y=-40)
+        assert plain_scroll.verticalScrollBar().value() == before_px + 40
+
+        # 5. Nested ContainWheelMixin box at top boundary scrolling up -> MUST stay contained
+        #    and NOT scroll outer_scroll.
+        nested_pt = nested_edit.mapToGlobal(nested_edit.rect().center())
+        nested_edit.verticalScrollBar().setValue(0)
+        outer_scroll.verticalScrollBar().setValue(20)
+        _send_wheel(nested_pt, dy=120)
+        assert outer_scroll.verticalScrollBar().value() == 20
+
+        # 6. Nested ContainWheelMixin box scrolling down -> MUST scroll nested_edit itself.
+        _send_wheel(nested_pt, dy=-120)
+        assert nested_edit.verticalScrollBar().value() > 0
+        assert outer_scroll.verticalScrollBar().value() == 20
+        assert popup.isVisible()
+    finally:
+        popup.close()
+        qapp.processEvents()
+
+
+def test_account_popup_allows_scrolling_underlying_context(qapp, tmp_path):
+    """打开 AccountPopup 后，在主窗口聊天区域滚动滚轮仍可正常滑动上下文且弹层保持可用。"""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QHBoxLayout, QScrollArea
+    from codepulse.account import AccountStore
+    from codepulse.desktop.settings.desktop_login import AccountController
+    from codepulse.desktop.shell.desktop_account import AccountChip, AccountPopup, open_account_menu
+
+    class _Win(QWidget):
+        def __init__(self, controller):
+            super().__init__()
+            self._controller = controller
+
+        def account_controller(self):
+            return self._controller
+
+        def open_settings(self, *_args):
+            pass
+
+        def model_providers(self):
+            return []
+
+        def current_provider_name(self):
+            return ""
+
+    store = AccountStore(account_dir=tmp_path / "acct", auto_refresh=False)
+    controller = AccountController(store)
+    win = _Win(controller)
+    win.resize(640, 420)
+    layout = QHBoxLayout(win)
+    chip = AccountChip(None)
+    chip.setFixedSize(180, 40)
+    layout.addWidget(chip, 0, Qt.AlignmentFlag.AlignBottom)
+    chat_scroll = QScrollArea(win)
+    chat_inner = QWidget()
+    chat_inner.setFixedSize(380, 1200)
+    chat_scroll.setWidget(chat_inner)
+    layout.addWidget(chat_scroll, 1)
+    win.move(100, 100)
+    win.show()
+    qapp.processEvents()
+
+    popup = open_account_menu(chip, win)
+    qapp.processEvents()
+    try:
+        assert isinstance(popup, AccountPopup)
+        assert QApplication.activePopupWidget() is popup
+        chat_center = chat_scroll.mapToGlobal(chat_scroll.rect().center())
+        ev = QWheelEvent(
+            QPointF(popup.mapFromGlobal(chat_center)),
+            QPointF(chat_center),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(popup, ev)
+        qapp.processEvents()
+        assert chat_scroll.verticalScrollBar().value() > 0
+        assert popup.isVisible()
+    finally:
+        popup.close()
+        controller.close()
+        win.close()
+        win.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()
+
+
 

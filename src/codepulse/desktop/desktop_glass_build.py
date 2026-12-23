@@ -322,7 +322,7 @@ class _GlassBuildMixin:
         self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer), self.edit_notice)
         self.edit_notice.hide()
         self.retry_notice = RetryNoticeBar(parent=self.compose_group)
-        self.retry_notice.retryRequested.connect(self._retry_failed_reply)
+        self.retry_notice.retryRequested.connect(self._activate_failure_notice)
         self.retry_notice.dismissed.connect(self._dismiss_retry_notice)
         self.compose_layout.insertWidget(self.compose_layout.indexOf(self.composer), self.retry_notice)
         self.retry_notice.hide()

@@ -1651,6 +1651,7 @@ def test_compact_capsule_renders_vector_glyph_and_count_pill_without_kanji(windo
         ctrl.close_panel()
 
 
+
 def test_capsule_stays_expanded_when_chat_panel_has_room(window):
     """未开右侧栏时按对话面板宽度决定展开，不能因正文右侧留白收窄而误缩成圆环。"""
     from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot
@@ -1687,3 +1688,40 @@ def test_capsule_stays_expanded_when_chat_panel_has_room(window):
         ctrl.content.render(orig_snap)
         ctrl.capsule.sync()
         ctrl.close_panel()
+
+
+def test_overview_reflects_partial_blocked_and_needs_input(window):
+    from codepulse.conversation import Conversation
+    from codepulse.desktop.shell.desktop_overview_state import OverviewStore
+
+    cases = [
+        ("answered", {"status": "partial"}, "部分完成", "partial"),
+        ("answered", {"status": "needs_attention"}, "未完成", "blocked"),
+        ("blocked", None, "未完成", "blocked"),
+        ("needs_input", None, "等待你补充", "waiting"),
+    ]
+    orig_conv = window.conversation
+    orig_busy, orig_stopped, orig_err = window.busy, window._stopped, window._last_error
+    try:
+        for turn_status, report, expected_headline, expected_kind in cases:
+            conv = Conversation()
+            conv.add_user("任务")
+            conv.add_assistant("回复", turn_status=turn_status, completion_report=report)
+            window.conversation = conv
+            window.busy = False
+            window._stopped = False
+            window._last_error = ""
+            window._overview_last_elapsed_sec = 0.0
+            window._overview_tool_calls = ()
+            window._overview_plan = None
+            store = OverviewStore(window)
+            try:
+                store.refresh(force=True)
+                assert store.snapshot.status_headline == expected_headline
+                assert store.snapshot.status_kind == expected_kind
+            finally:
+                store._ticker.stop()
+    finally:
+        window.conversation = orig_conv
+        window.busy, window._stopped, window._last_error = orig_busy, orig_stopped, orig_err
+

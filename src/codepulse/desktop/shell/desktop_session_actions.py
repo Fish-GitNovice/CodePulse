@@ -126,7 +126,14 @@ def delete_current_session(window) -> None:
     if not window.session_id:
         window._set_status("当前还没有会话", timeout_ms=3000)
         return
-    if not window._confirm("删除会话", f"删除会话「{current_session_title(window)}」？此操作不可撤销。", "删除"):
+    title = current_session_title(window)
+    runs = getattr(window, "session_runs", None)
+    run = runs.find(window.project, window.session_id) if runs is not None else None
+    if run is not None and getattr(run, "running", False):
+        prompt = f"会话「{title}」正在运行，删除将停止当前任务并移除会话记录。此操作不可撤销。"
+    else:
+        prompt = f"删除会话「{title}」？此操作不可撤销。"
+    if not window._confirm("删除会话", prompt, "删除"):
         return
     window.conversation_view.delete_session_files(window.project, window.session_id)
 

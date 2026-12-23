@@ -11,6 +11,7 @@ from textual.widgets import Static
 from .. import sessions
 from ..agent import ToolEvent, ToolPhase
 from ..compact import ContextManager
+from ..compact.manager import auto_compact_enabled
 from ..editstat import EDIT_TOOLS, edit_stats
 from ..execution import result_status
 from ..failure_visibility import failure_state, recovered_tool_failures
@@ -322,6 +323,7 @@ class _TuiTranscriptMixin:
             return
         try:
             meta, conversation = sessions.load_session(self.cwd, session_id)
+            sessions.mark_session_opened(self.cwd, session_id)
         except Exception:
             self.query_one("#log", Transcript).write(
                 assistant_block("恢复会话失败：会话文件可能已损坏。")
@@ -389,11 +391,10 @@ class _TuiTranscriptMixin:
                 self.context_runtime,
                 summary_provider=getattr(self, "summary_provider", None),
             )
-            if conversation.estimate_tokens() >= manager.auto_threshold:
+            self._update_context_meter()
+            if auto_compact_enabled() and self._context_tokens >= manager.auto_threshold:
                 self.compacting = True
                 self.stream_task = asyncio.create_task(self._compact_now("auto"))
-        if self.provider is not None:
-            self._update_context_meter()
             self._refresh_statusbar()
         self._session_ended = False
         self._spawn_hook_chain(

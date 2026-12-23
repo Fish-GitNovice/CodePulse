@@ -551,12 +551,17 @@ def test_turn_indicators_do_not_punch_inverted_holes_into_unrevealed_chrome(wind
 
 
 def test_sidebar_running_spinner_keeps_spinning_under_reveal_without_inverting(window, app):
-    """左侧栏会话列表的运行中小圈圈在切主题遮罩下也保持旧底色并继续转动。"""
+    """启用 runningIndicator 的左侧栏会话列表在切主题遮罩下保持旧底色并继续转动。"""
     from PySide6.QtWidgets import QListWidgetItem
-    from codepulse.desktop.shell.desktop_navigation import RUNNING_ROLE
+    from codepulse.desktop.shell.desktop_navigation import ConversationDelegate, RUNNING_ROLE
 
     window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
     window.recent_box.clear()
+    previous_flag = window.recent_box.property('runningIndicator')
+    previous_delegate = window.recent_box.itemDelegate()
+    window.recent_box.setProperty('runningIndicator', True)
+    delegate = ConversationDelegate(window.recent_box)
+    window.recent_box.setItemDelegate(delegate)
     item = QListWidgetItem('Running session')
     item.setData(RUNNING_ROLE, True)
     window.recent_box.addItem(item)
@@ -567,32 +572,38 @@ def test_sidebar_running_spinner_keeps_spinning_under_reveal_without_inverting(w
     window.recent_reveal.set_expanded(True, height)
     settle(window)
 
-    delegate = window.recent_box.itemDelegate()
     assert delegate._running_rows and delegate._spin_timer.isActive()
-    assert toggle_theme(window)
-    reveal = window._theme_reveal
-    reveal.animation.pause()
-    reveal.animation.setCurrentTime(0)
+    reveal = None
+    try:
+        assert toggle_theme(window)
+        reveal = window._theme_reveal
+        reveal.animation.pause()
+        reveal.animation.setCurrentTime(0)
 
-    viewport = window.recent_box.viewport()
-    item_rect = window.recent_box.visualItemRect(item)
-    spinner_rect = QRect(viewport.mapTo(window, QPoint(max(0, item_rect.right() - 28), item_rect.top())),
-                         QSize(26, item_rect.height()))
-    assert not reveal.exposed.intersects(spinner_rect)
+        viewport = window.recent_box.viewport()
+        item_rect = window.recent_box.visualItemRect(item)
+        spinner_rect = QRect(viewport.mapTo(window, QPoint(max(0, item_rect.right() - 28), item_rect.top())),
+                             QSize(26, item_rect.height()))
+        assert not reveal.exposed.intersects(spinner_rect)
 
-    def crop(image, rect):
-        scale = image.devicePixelRatio()
-        return image.copy(round(rect.x() * scale), round(rect.y() * scale),
-                          round(rect.width() * scale), round(rect.height() * scale))
+        def crop(image, rect):
+            scale = image.devicePixelRatio()
+            return image.copy(round(rect.x() * scale), round(rect.y() * scale),
+                              round(rect.width() * scale), round(rect.height() * scale))
 
-    during = window.grab().toImage()
-    bg_px = during.pixelColor(round((spinner_rect.right() - 3) * during.devicePixelRatio()),
-                              round(spinner_rect.center().y() * during.devicePixelRatio()))
-    assert bg_px.red() > 235 and bg_px.green() > 235 and bg_px.blue() > 235
-    QTest.qWait(160)
-    after = window.grab().toImage()
-    assert crop(after, spinner_rect) != crop(during, spinner_rect), '遮罩下左侧栏运行小圈圈应继续转动'
-    reveal.finish()
+        during = window.grab().toImage()
+        bg_px = during.pixelColor(round((spinner_rect.right() - 3) * during.devicePixelRatio()),
+                                  round(spinner_rect.center().y() * during.devicePixelRatio()))
+        assert bg_px.red() > 235 and bg_px.green() > 235 and bg_px.blue() > 235
+        QTest.qWait(160)
+        after = window.grab().toImage()
+        assert crop(after, spinner_rect) != crop(during, spinner_rect), '遮罩下左侧栏运行小圈圈应继续转动'
+    finally:
+        if reveal is not None:
+            reveal.finish()
+        window.recent_box.setProperty('runningIndicator', previous_flag)
+        window.recent_box.setItemDelegate(previous_delegate)
+        delegate.deleteLater()
 
 
 def test_running_turn_restyles_the_window_in_slices(window, app, monkeypatch):

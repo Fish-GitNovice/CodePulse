@@ -109,9 +109,13 @@ class RoundedMenu(QMenu):
         # QMenu/QMenuBar 摆的是窗口矩形，投影环会把卡片推离锚点一圈；
         # 弹出后把窗口挪回来，让卡片对齐调用者给的位置（光标 / 菜单栏下缘）。
         # 只往左上挪：右/下方向 QMenu 自己已经按屏幕夹过，不会越界。
-        bounds = self.screen().availableGeometry()
+        screen = self.screen()
         pos = self.pos() - QPoint(MENU_SHADOW_RING, MENU_SHADOW_RING)
-        self.move(max(bounds.left(), pos.x()), max(bounds.top(), pos.y()))
+        if screen is not None:
+            bounds = screen.availableGeometry()
+            self.move(max(bounds.left(), pos.x()), max(bounds.top(), pos.y()))
+        else:
+            self.move(pos)
         if self.windowType() == Qt.WindowType.Popup:
             register_hover_popup(self, inset=MENU_SHADOW_RING)
 

@@ -2618,8 +2618,8 @@ def test_project_list_row_syncs_fresh_timestamp_without_order_change(client, qap
     assert navigation.ConversationDelegate.stamp_text(listing.item(0).data(navigation.TIP_ROLE)[1]) == "刚刚"
 
 
-def test_project_list_row_disables_running_spinner_while_recent_keeps_it(client, qapp, monkeypatch):
-    """空间下的会话子列表不显示行尾加载环，仅「最近」列表保留运行态加载环。"""
+def test_project_list_and_recent_rows_disable_running_spinner(client, qapp, monkeypatch):
+    """空间子列表和「最近」列表均不显示行尾加载环。"""
     from pathlib import Path
 
     expand_default_workspace(client, qapp)
@@ -2631,7 +2631,7 @@ def test_project_list_row_disables_running_spinner_while_recent_keeps_it(client,
 
     recent_item = navigation.SidebarNavigation._session_row(client.recent_box, client.project, sid)
     assert recent_item is not None
-    assert client.recent_box.property("runningIndicator") is True
+    assert not client.recent_box.property("runningIndicator")
 
     running = True
 
@@ -2654,8 +2654,8 @@ def test_project_list_row_disables_running_spinner_while_recent_keeps_it(client,
         recent_delegate = client.recent_box.itemDelegate()
         assert isinstance(recent_delegate, navigation.ConversationDelegate)
         assert bool(recent_item.data(navigation.RUNNING_ROLE)) is True
-        assert recent_delegate._shows_running(client.recent_box.indexFromItem(recent_item)) is True
-        assert recent_delegate._spin_timer.isActive() is True
+        assert recent_delegate._shows_running(client.recent_box.indexFromItem(recent_item)) is False
+        assert recent_delegate._spin_timer.isActive() is False
 
         running = False
         client.conversation_view._sync_running_rows()

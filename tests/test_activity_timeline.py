@@ -98,7 +98,8 @@ def test_visible_activity_labels_do_not_repeat_as_hover_tips(row, app):
     activity.summary_toggle.click()
     app.processEvents()
     thought = next(iter(activity._thought_rows.values()))
-    tool_text_left = activity.records['read'].toggle.mapTo(row, QPoint()).x()
+    tool_toggle = activity.records['read'].toggle
+    tool_text_left = tool_toggle.mapTo(row, QPoint(tool_toggle._text_left(), 0)).x()
     assert activity.activities_toggle.isHidden()
     assert thought.toggle.mapTo(row, QPoint(thought.toggle._text_left(), 0)).x() == tool_text_left
     for button in (activity.summary_toggle,
@@ -322,8 +323,12 @@ def test_late_result_does_not_open_a_closed_group_or_its_details(row, ending):
     ])
     row.stream.flush()
     assert activity.isHidden() and activity.process_content.isHidden()
-    assert not activity.records['late'].toggle.isChecked()
-    assert activity.records['late'].output == 'output late'
+    if ending:
+        # Failed and cancelled streams are sealed. A late pair cannot resurrect them.
+        assert 'late' not in activity.records
+    else:
+        assert not activity.records['late'].toggle.isChecked()
+        assert activity.records['late'].output == 'output late'
     row.append('迟到的最终正文。')
     row.stream.flush()
     assert activity.isHidden() and activity.summary_toggle.isVisible()
@@ -572,6 +577,18 @@ def test_a_turn_that_only_tried_read_only_calls_still_says_what_happened(row, ap
     assert activity.has_details()
 
 
+def test_edit_mismatch_keeps_diagnostic_out_of_stream_title(row, app):
+    row.add_activity(time.monotonic())
+    row.stream.tool(ToolEvent('miss', 'edit', {'path': 'a.py'}, ToolPhase.END,
+                              Result('匹配到 0 处', True, 'match_count'), 'uncertain'), immediate=True)
+    record = row.activity.records['miss']
+    assert record.toggle.verb == '尝试编辑'
+    assert record.dot._icon_role == 'activity_ink'
+    assert record.failed and record.output == '匹配到 0 处'
+    row.activity.finish(elapsed_seconds=2)
+    assert '未成功' not in row.activity.activities_toggle.text()
+
+
 def test_run_failures_name_commands_when_unresolved(row, app):
     """未重跑通过的命令提示「次命令未成功」，避免写成与「已完成」矛盾的「未完成」。"""
     row.add_activity(time.monotonic())
@@ -614,7 +631,8 @@ def test_cross_segment_clean_run_rerun_resolves_earlier_segment_alert_and_icon(r
     row.activity.finish(elapsed_seconds=4)
     app.processEvents()
     assert row.activity.activities_toggle.text() == '运行了命令，另有 1 次命令未成功'
-    assert row.activity.records['fail1'].dot._icon_role == 'danger'
+    assert row.activity.records['fail1'].dot._icon_role == 'activity_ink'
+    assert row.activity.records['fail1'].toggle.verb == '尝试运行'
 
     seg2.add_activity(time.monotonic())
     seg2.stream.tool(ToolEvent('rerun', 'run', {'command': 'pytest tests/a.py'}, ToolPhase.END, Result('ok')),
@@ -895,3 +913,34 @@ def test_completed_thought_shows_codex_summary_preview_when_collapsed(row, app):
     thought.toggle.click()
     app.processEvents()
     assert thought.toggle.preview == '检查页面与依赖'
+
+
+def test_tool_end_never_regresses_waiting_or_retry_phase(row, app):
+    """Buffered ToolPhase.END must not overwrite waiting/retry status with 正在执行工具…."""
+    from codepulse.agent.types import RetryStatus
+
+    row.add_activity(time.monotonic())
+    activity = row.activity
+    row.stream.tool(ToolEvent('t1', 'read', {'path': 'a.py'}, ToolPhase.START), immediate=True)
+    assert activity.phase_label.text() == '正在执行工具…'
+
+    # Batch ends with no remaining active tools -> transitions back to waiting.
+    row.stream.tool(ToolEvent('t1', 'read', {'path': 'a.py'}, ToolPhase.END, Result('ok')), immediate=True)
+    assert activity._waiting_for_response is True
+    assert activity.phase_label.text() == '思考中…'
+
+    # Delayed ToolPhase.END arriving after begin_waiting(next_iter) keeps waiting.
+    row.stream.tool(ToolEvent('t2', 'read', {'path': 'b.py'}, ToolPhase.START), immediate=True)
+    activity.begin_waiting(iteration=2)
+    assert activity.phase_label.text() == '思考中…'
+    row.stream.tool(ToolEvent('t2', 'read', {'path': 'b.py'}, ToolPhase.END, Result('ok')), immediate=True)
+    assert activity._waiting_for_response is True
+    assert activity.phase_label.text() == '思考中…'
+
+    # Delayed ToolPhase.END or START must not wipe an active retry indicator.
+    retry = RetryStatus(attempt=1, limit=3, reason='模型服务暂时不可用', retry_at=time.monotonic() + 5)
+    activity.phase_label.set_retry(retry)
+    row.stream.tool(ToolEvent('t3', 'read', {'path': 'c.py'}, ToolPhase.START), immediate=True)
+    assert activity.phase_label.retry is retry
+    row.stream.tool(ToolEvent('t3', 'read', {'path': 'c.py'}, ToolPhase.END, Result('ok')), immediate=True)
+    assert activity.phase_label.retry is retry

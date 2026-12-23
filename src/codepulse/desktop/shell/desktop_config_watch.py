@@ -3,6 +3,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer
 
+from codepulse import config_trust
 from codepulse.config import config_version, magpie_overlay_path, project_config_path, user_config_path
 
 # `Path.resolve()` goes through Win32 realpath, which opens a handle per call and
@@ -52,32 +53,36 @@ class ModelConfigWatch(QObject):
         self.reset()
         self.poll.start()
 
-    def _schedule(self, _path):
+    def _schedule(self, path):
         if not self._closed:
-            self.debounce.start()
+            # Same-size rewrites can preserve timestamps. A native file
+            # notification should always trigger a fresh content comparison.
+            if path not in self.watcher.directories():
+                self._version_token = None
+            if not self.debounce.isActive():
+                self.debounce.start()
+
+    def _trust_path(self):
+        return _resolved(getattr(self.host, "config_trust_path", None) or config_trust.default_path())
 
     def _file_version(self, path: Path):
         try:
             stat = path.stat()
         except OSError:
             return None
-        return (path, stat.st_mtime_ns, stat.st_size)
+        return (path, stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
     def _signature(self):
         primary = _resolved(self.host._model_config_path())
         user_cfg = _resolved(user_config_path(self.host.user_config_path))
         proj_cfg = _resolved(project_config_path(self.host.project))
         magpie_cfg = _resolved(magpie_overlay_path())
-        token = (
-            self._file_version(primary),
-            self._file_version(user_cfg),
-            self._file_version(proj_cfg),
-            self._file_version(magpie_cfg),
-        )
+        paths = tuple(dict.fromkeys((primary, user_cfg, proj_cfg, magpie_cfg, self._trust_path())))
+        token = tuple(self._file_version(path) for path in paths)
         if self._version_token == token:
             return primary, self._version
         versions = []
-        for p in (primary, user_cfg, proj_cfg, magpie_cfg):
+        for p in paths:
             try:
                 versions.append(config_version(p))
             except OSError as exc:
@@ -90,7 +95,7 @@ class ModelConfigWatch(QObject):
         user_cfg = _resolved(user_config_path(self.host.user_config_path))
         candidates = {_resolved(self.host._model_config_path()),
                       _resolved(project_config_path(self.host.project)),
-                      user_cfg}
+                      user_cfg, self._trust_path()}
         paths = set()
         for path in candidates:
             if path.is_file():
@@ -144,6 +149,9 @@ class ModelConfigWatch(QObject):
             return
         # Remember invalid revisions too: report once, retry on the next edit.
         self._seen = current
+        cache = getattr(getattr(self.host, "_model_runtime", None), "config_cache", None)
+        if cache is not None:
+            cache.clear()
         self.host._reload_model_config()
 
     def close(self):

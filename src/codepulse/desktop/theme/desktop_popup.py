@@ -8,8 +8,8 @@ from codepulse.desktop import ASSETS
 from math import ceil
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, QPointF, Signal
-from PySide6.QtGui import QColor, QEnterEvent, QFont, QFontMetrics, QHoverEvent, QMouseEvent, QPainter, QPalette, QPixmap, QTextLayout
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QEnterEvent, QFont, QFontMetrics, QHoverEvent, QMouseEvent, QPainter, QPalette, QPixmap, QTextLayout, QWheelEvent
+from PySide6.QtWidgets import QAbstractItemView, QAbstractScrollArea, QApplication, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -364,13 +364,13 @@ def arm_trigger_replay_guard(trigger, ms: int | None = None) -> None:
 
 
 class _PopupHoverForwarder(QObject):
-    """在 Qt::Popup 抓取鼠标期间，把卡面外的悬停与移动事件同步给底下窗口里的控件。
+    """在 Qt::Popup 抓取鼠标期间，把卡面外的悬停、移动与滚轮事件同步给底下窗口里的控件。
 
     Qt::Popup 打开时会全局抓取鼠标，导致主窗口里的会话行、侧栏按钮等控件收不到
-    Enter / Leave / HoverMove / MouseMove，鼠标滑过时完全不亮底框。这里在保持
-    Qt::Popup 语义（activePopupWidget、级联守卫、点击外部收起）的前提下，把落在
-    所有已开弹层卡面之外的指针移动同步给下方控件，并在弹层关闭时清理手动写入的
-    悬停态避免残留。
+    Enter / Leave / HoverMove / MouseMove，且滚动聊天上下文等滚轮事件也会被弹层
+    吞掉。这里在保持 Qt::Popup 语义（activePopupWidget、级联守卫、点击外部收起）
+    的前提下，把落在所有已开弹层卡面之外的指针移动与滚轮事件转发给下方控件，
+    并在弹层关闭时清理手动写入的悬停态避免残留。
     """
 
     def __init__(self, parent: QObject | None = None):
@@ -379,6 +379,7 @@ class _PopupHoverForwarder(QObject):
         self._connected_destroy: set[int] = set()
         self._installed = False
         self._forwarding = False
+        self._forwarding_wheel = False
         self._entered_chain: list[weakref.ref[QWidget]] = []
         self._last_local_pos: QPointF | None = None
 
@@ -623,8 +624,126 @@ class _PopupHoverForwarder(QObject):
         finally:
             self._forwarding = False
 
+    @staticmethod
+    def _make_wheel_event(widget: QWidget, global_pos: QPoint, event: QWheelEvent) -> QWheelEvent:
+        forwarded = QWheelEvent(
+            QPointF(widget.mapFromGlobal(global_pos)),
+            event.globalPosition(),
+            event.pixelDelta(),
+            event.angleDelta(),
+            event.buttons(),
+            event.modifiers(),
+            event.phase(),
+            event.inverted(),
+            event.source(),
+        )
+        forwarded.ignore()
+        return forwarded
+
+    def _forward_bar_wheel(self, area: QAbstractScrollArea, global_pos: QPoint, event: QWheelEvent) -> bool:
+        angle = event.angleDelta()
+        pixel = event.pixelDelta()
+        dx = pixel.x() if pixel.x() else angle.x()
+        dy = pixel.y() if pixel.y() else angle.y()
+        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            dx, dy = dy, dx
+        if not dx and not dy:
+            return False
+        candidates: list[tuple[object, Qt.ScrollBarPolicy, bool]] = []
+        if dy:
+            candidates.append((area.verticalScrollBar(), area.verticalScrollBarPolicy(), True))
+        if dx and (not dy or abs(dx) > abs(dy)):
+            candidates.insert(0, (area.horizontalScrollBar(), area.horizontalScrollBarPolicy(), False))
+        for bar, policy, is_vertical in candidates:
+            if (
+                bar is None
+                or not isValid(bar)
+                or not bar.isEnabled()
+                or policy == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+                or bar.maximum() <= bar.minimum()
+            ):
+                continue
+            # Call bar.wheelEvent directly: QAbstractScrollArea.wheelEvent uses
+            # sendEvent, which Qt's activePopupWidget grab drops across windows.
+            bar_ev = self._make_wheel_event(bar, global_pos, event)
+            bar.wheelEvent(bar_ev)
+            if bar_ev.isAccepted():
+                return True
+            px_delta = pixel.y() if is_vertical else pixel.x()
+            ang_delta = angle.y() if is_vertical else angle.x()
+            if px_delta and not ang_delta:
+                new_val = max(bar.minimum(), min(bar.maximum(), bar.value() - px_delta))
+                if new_val != bar.value():
+                    bar.setValue(new_val)
+                    return True
+        return False
+
+    def _forward_wheel(self, active: QWidget, event: QWheelEvent) -> bool:
+        from codepulse.desktop.theme.desktop_scrollbars import ContainWheelMixin, contain_boundary_wheel
+
+        global_pos = event.globalPosition().toPoint()
+        if self._inside_any_popup_card(global_pos):
+            return False
+        target = self._target_at(global_pos, active)
+        if target is None:
+            return False
+        has_ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        self._forwarding_wheel = True
+        try:
+            current: QWidget | None = target
+            while current is not None and isValid(current):
+                if current.isVisible() and current.isEnabled():
+                    if isinstance(current, QAbstractScrollArea):
+                        wheel_helper = getattr(current, "_wheel_scroll", None)
+                        if wheel_helper is not None:
+                            forwarded = self._make_wheel_event(current, global_pos, event)
+                            current.wheelEvent(forwarded)
+                            if forwarded.isAccepted():
+                                event.accept()
+                                return True
+                            if not has_ctrl and self._forward_bar_wheel(current, global_pos, event):
+                                event.accept()
+                                return True
+                        else:
+                            if not has_ctrl and self._forward_bar_wheel(current, global_pos, event):
+                                event.accept()
+                                return True
+                            if isinstance(current, ContainWheelMixin):
+                                boundary_ev = self._make_wheel_event(current, global_pos, event)
+                                if contain_boundary_wheel(current, boundary_ev):
+                                    event.accept()
+                                    return True
+                            elif has_ctrl:
+                                forwarded = self._make_wheel_event(current, global_pos, event)
+                                current.wheelEvent(forwarded)
+                                if forwarded.isAccepted():
+                                    event.accept()
+                                    return True
+                    else:
+                        forwarded = self._make_wheel_event(current, global_pos, event)
+                        current.wheelEvent(forwarded)
+                        if forwarded.isAccepted():
+                            event.accept()
+                            return True
+                current = current.parentWidget()
+        finally:
+            self._forwarding_wheel = False
+        return False
+
     def eventFilter(self, watched, event):
-        if self._forwarding or event.type() != QEvent.Type.MouseMove:
+        etype = event.type()
+        if etype == QEvent.Type.Wheel:
+            if self._forwarding or self._forwarding_wheel:
+                return False
+            if not isinstance(watched, QWidget) or not isValid(watched):
+                return False
+            active = QApplication.activePopupWidget()
+            if active is None or id(active) not in self._popups or not active.isVisible():
+                return False
+            if watched.window() is not active:
+                return False
+            return self._forward_wheel(active, event)
+        if self._forwarding or etype != QEvent.Type.MouseMove:
             return False
         if not isinstance(watched, QWidget) or not isValid(watched):
             return False

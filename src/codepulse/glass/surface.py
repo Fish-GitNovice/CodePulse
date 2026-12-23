@@ -143,12 +143,22 @@ QListWidget#sessionList::item:selected { background: @session_selected; border: 
 QListWidget::item { padding: 5px 10px; margin: 2px 0; border: 1px solid transparent; border-radius: 6px; }
 QListWidget::item:hover { background: @hover; }
 QListWidget::item:selected { background: @selected; border: 1px solid transparent; color: @ink; }
-QScrollBar:vertical { background: transparent; width: 10px; margin: 8px 0; }
-QScrollBar::handle:vertical { background: @border_strong; border-radius: 2px; min-height: 28px; margin: 0 3px; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 8px 0; padding: 0; border: none; }
+QScrollBar::handle:vertical { background: @border_strong; border-radius: 2px; min-height: 28px; margin: 0 3px; border: none; }
 QScrollBar::handle:vertical:hover { background: @muted; }
 QScrollBar::sub-line:vertical { background: transparent; border: none; height: 0; }
 QScrollBar::add-line:vertical { background: transparent; border: none; height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 0 8px; padding: 0; border: none; }
+QScrollBar::handle:horizontal { background: @border_strong; border-radius: 2px; min-width: 28px; margin: 3px 0; border: none; }
+QScrollBar::handle:horizontal:hover { background: @muted; }
+QScrollBar::sub-line:horizontal { background: transparent; border: none; width: 0; }
+QScrollBar::add-line:horizontal { background: transparent; border: none; width: 0; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
+QAbstractScrollArea::corner { background: transparent; }
+/* 输入框滚动条略加粗加大，便于拖选与点击；不改动全局其它滚动条。 */
+QPlainTextEdit#promptInput QScrollBar:vertical { width: 12px; margin: 6px 0; }
+QPlainTextEdit#promptInput QScrollBar::handle:vertical { border-radius: 3px; min-height: 36px; margin: 0 3px; }
 """
 STYLE = STYLE.replace("__ASSETS__", ASSETS_DIR.as_posix())
 # 字族只有一个来源；界面字体走 desktop_ui 的 UI 栈。

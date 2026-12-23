@@ -190,7 +190,12 @@ def _paint_inline_pill_slice(painter: QPainter, rect: QRectF, radius: float, *,
     frame = QRectF(rect)
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    fill_box = theme.inside_stroke_rect(painter, frame, 0.0)
+    if border is None:
+        # Match paint_surface's inward pixel snapping so wrapped and unwrapped
+        # slices share identical heights and preserve inter-line gaps.
+        fill_box, _ = theme._snapped_surface_rect(painter, frame)
+    else:
+        fill_box = theme.inside_stroke_rect(painter, frame, 0.0)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(theme.paint_color(fill))
     painter.drawPath(_pill_fill_path(fill_box, radius, open_left=open_left, open_right=open_right))
@@ -1273,8 +1278,17 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         layout = block.layout()
         origin = document.documentLayout().blockBoundingRect(block).topLeft()
         cap = metrics.capHeight() or metrics.ascent() * .72
-        uniform_above = cap + pad_y + 1.0
-        uniform_below = max(pad_y + 1.0, metrics.descent() * .95)
+        # Anchor the base pill optically around cap height + baseline so spans
+        # without descenders (e.g. `island-house.before-offline.html`, `80`)
+        # stay centered with adjacent parentheses instead of drooping downward.
+        # Expand only when the span actually carries deeper descenders (p, g, y, _).
+        uniform_above = max(cap + pad_y, metrics.ascent())
+        base_below = max(2.2, cap * 0.24)
+        cursor.setPosition(begin)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        span_text = cursor.selectedText()
+        span_ink = metrics.tightBoundingRect(span_text)
+        uniform_below = max(base_below, min(metrics.descent() + 1.0, span_ink.bottom() + 0.5))
         rects = []
         for index in range(layout.lineCount()):
             line = layout.lineAt(index)
@@ -1297,21 +1311,21 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             width = max(1., ink.width()+pad_x*2)
             if clamp_tight:
                 # Tight non-space neighbors (e.g. `(tight)` or `调用`x`接口`) leave no
-                # word space for external horizontal padding; keep pill edges from
-                # slicing adjacent glyphs while still giving spacious neighbors full pad_x.
+                # word space for external horizontal padding; clamp to 0 (not 1px) so
+                # pill edges never overlap adjacent glyphs like `(` when rsb is 0.
                 right = left + width
                 if first > line_start and first - 1 < len(block_text):
                     prev_ch = block_text[first - 1]
                     if not (prev_ch.isspace() or prev_ch in "。，、；：？！）》」』】—…"):
                         body_metrics = QFontMetricsF(document.defaultFont())
                         prev_rsb = body_metrics.horizontalAdvance(prev_ch) - body_metrics.tightBoundingRect(prev_ch).right()
-                        left_margin = min(pad_x, max(1.0, prev_rsb - 0.5))
+                        left_margin = min(pad_x, max(0.0, prev_rsb - 0.5))
                         left = max(left, anchor_x - left_margin)
                 if last < line_end and last < len(block_text):
                     next_ch = block_text[last]
                     if not (next_ch.isspace() or next_ch in "（《「『【"):
                         next_left = QFontMetricsF(document.defaultFont()).tightBoundingRect(next_ch).left()
-                        right_margin = min(pad_x, max(1.0, next_left - 0.5))
+                        right_margin = min(pad_x, max(0.0, next_left - 0.5))
                         right = min(right, origin.x() + max(x0, x1) + right_margin)
                 width = max(1., right - left)
             # Keep pill borders inside the paintable viewport so a span starting
@@ -1344,21 +1358,24 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         clip_top = clip.top() - 8.0
         clip_bottom = clip.bottom() + 8.0
         accent_color = theme.token_color('inline_code_accent')
+        link_color = theme.token_color('link')
         dark = theme.is_dark()
         animated = theme.animation_enabled()
-        accent_fill = QColor(theme.token_color('accent_soft'))
-        accent_fill.setAlpha(185 if not dark else 145)
-        accent_stroke = QColor(theme.token_color('accent'))
-        accent_stroke.setAlpha(52 if not dark else 74)
+        if dark:
+            # High-alpha muted cold-obsidian tints stay cohesive with #08090c
+            # and keep uncomposited transparent-layer RGB channels calm.
+            accent_fill = QColor(22, 29, 46, 225)
+            neutral_fill = QColor(28, 31, 40, 220)
+        else:
+            accent_fill = QColor(234, 240, 253, 155)
+            neutral_fill = QColor(238, 239, 241, 185)
+        accent_stroke = None
         if animated:
             neutral_fill = QColor(theme.token_color('table_header'))
             neutral_stroke = QColor(theme.token_color('border'))
             neutral_stroke.setAlpha(120)
         else:
-            neutral_fill = QColor(theme.token_color('artifact_pill_bg'))
-            neutral_fill.setAlpha(185 if not dark else 170)
-            neutral_stroke = QColor(theme.token_color('border_strong' if dark else 'artifact_border'))
-            neutral_stroke.setAlpha(190 if not dark else 210)
+            neutral_stroke = None
         cache_key = (
             document.revision(),
             document.textWidth(),
@@ -1368,6 +1385,7 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             self.horizontalScrollBar().maximum() == 0,
             document.defaultFont().key(),
             accent_color.rgba(),
+            link_color.rgba(),
             tuple(self._inline_codes),
         )
         cached = getattr(self, '_inline_pill_geom_cache', None)
@@ -1398,7 +1416,11 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 cursor.setPosition(begin)
                 in_table = cursor.currentTable() is not None
                 cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-                is_accent = cursor.charFormat().foreground().color() == accent_color
+                char_fmt = cursor.charFormat()
+                fg_color = char_fmt.foreground().color()
+                # Link chips inside backticks use `link` ink; pair them with the
+                # soft blue accent pill instead of a neutral gray box.
+                is_accent = (fg_color == accent_color) or char_fmt.isAnchor() or (fg_color == link_color)
                 pad_x, pad_y = (5.5, 2.5) if in_table else (5.0, 2.3)
                 rects = self._inline_code_span_rects(
                     begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=not in_table
@@ -1427,7 +1449,7 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 if not pill.intersects(clip):
                     continue
                 _paint_inline_pill_slice(
-                    painter, pill, 4.5, fill=fill, border=stroke,
+                    painter, pill, 4.0, fill=fill, border=stroke,
                     open_left=idx > 0, open_right=idx < last_idx,
                 )
 

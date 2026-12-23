@@ -187,3 +187,132 @@ def test_composer_glow_does_not_paint_shifted_ghost_in_transcript(client):
     assert abs(pixel.red() - canvas.red()) <= 2, (pixel.name(), canvas.name())
     assert abs(pixel.green() - canvas.green()) <= 2, (pixel.name(), canvas.name())
     assert abs(pixel.blue() - canvas.blue()) <= 2, (pixel.name(), canvas.name())
+
+
+@pytest.mark.parametrize('mode', [theme.DARK, theme.LIGHT])
+def test_send_and_stop_states_have_distinct_hover_press_and_focus_feedback(app, mode):
+    """重设计后的发送/停止圆钮在悬停、按下、补充发送、停止态与键盘焦点态均有清晰视觉层级。"""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QColor, QImage
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.glass.controls import LiquidButton, SEND_ROUND_BUTTON
+
+    theme.set_theme(mode)
+    bg = theme.token_color('sidebar' if mode == theme.DARK else 'sheet')
+    size = typography.ui_px(SEND_ROUND_BUTTON)
+
+    def render(name, *, enabled=True, send_state='ready', hovered=False, pressed=False, focused=False):
+        btn = LiquidButton('↑' if name == 'send' else '停止')
+        btn.setObjectName(name)
+        btn.setEnabled(enabled)
+        if send_state:
+            btn.setProperty('sendState', send_state)
+        btn.setFixedSize(size, size)
+        btn.underMouse = lambda: hovered
+        btn.isDown = lambda: pressed
+        btn.paints_keyboard_focus = lambda: focused
+        btn.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        btn.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        img = QImage(size * 2, size * 2, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(2.0)
+        img.fill(bg)
+        btn.render(img, QPoint(0, 0))
+        return img
+
+    def luma(color: QColor) -> float:
+        return color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114
+
+    def disc_sample(img: QImage) -> QColor:
+        # 避开中心箭头/方块与最外圈描边，稳定采到圆面主填色
+        return img.pixelColor(int(round(size * 0.28 * 2)), int(round(size * 0.5 * 2)))
+
+    # 1. 就绪态：悬停提亮、按下压深
+    ready_norm = disc_sample(render('send', enabled=True, send_state='ready'))
+    ready_hover = disc_sample(render('send', enabled=True, send_state='ready', hovered=True))
+    ready_press = disc_sample(render('send', enabled=True, send_state='ready', hovered=True, pressed=True))
+    assert luma(ready_hover) - luma(ready_norm) >= 10
+    assert luma(ready_norm) - luma(ready_press) >= 10
+
+    # 2. 补充发送态：蓝色通道显著高于红绿，且悬停提亮、按下压深
+    queue_norm = disc_sample(render('send', enabled=True, send_state='queue'))
+    queue_hover = disc_sample(render('send', enabled=True, send_state='queue', hovered=True))
+    queue_press = disc_sample(render('send', enabled=True, send_state='queue', hovered=True, pressed=True))
+    assert queue_norm.blue() - queue_norm.red() >= 100
+    assert luma(queue_hover) - luma(queue_norm) >= 12
+    assert luma(queue_norm) - luma(queue_press) >= 18
+
+    # 3. 停止态：平时走克制单色圆底，悬停转为绯红提示，按下深沉收敛（不再反常发白）
+    stop_norm = disc_sample(render('stop', enabled=True, send_state=''))
+    stop_hover = disc_sample(render('stop', enabled=True, send_state='', hovered=True))
+    stop_press = disc_sample(render('stop', enabled=True, send_state='', hovered=True, pressed=True))
+    assert abs(stop_norm.red() - stop_norm.blue()) <= 20
+    assert (stop_hover.red() - stop_hover.green()) >= 16
+    assert luma(stop_press) < luma(stop_hover)
+
+    # 4. 键盘焦点态：外圈绘出蓝调聚焦环（与非焦点同位置像素有明显蓝差）
+    no_focus_img = render('send', enabled=True, send_state='ready', focused=False)
+    focus_img = render('send', enabled=True, send_state='ready', focused=True)
+    ring_x = int(round((size / 2.0) * 2))
+    ring_y = int(round(2.0 * 2))
+    c_plain = no_focus_img.pixelColor(ring_x, ring_y)
+    c_focus = focus_img.pixelColor(ring_x, ring_y)
+    assert c_focus.blue() - c_plain.blue() >= 25 or abs(c_focus.blue() - c_focus.red()) >= 60
+
+
+def test_action_circle_cursor_spinner_lifecycle_and_shortcut_tooltip(client):
+    """发送/停止圆钮的指针形态、加载/运转光弧定时器生命周期与快捷键提示保持严格同步。"""
+    from dataclasses import replace
+    from PySide6.QtCore import Qt
+
+    send = client.send_button
+    stop = client.stop_button
+
+    # 空输入禁用时指针回落箭头，不运行定时器
+    client.busy = False
+    client.input.clear()
+    client._input_changed()
+    settle(client)
+    assert not send.isEnabled()
+    assert send.cursor().shape() == Qt.CursorShape.ArrowCursor
+    assert send._spin_timer is None or not send._spin_timer.isActive()
+    assert stop._spin_timer is None or not stop._spin_timer.isActive()
+
+    # 解析附件态启动光弧定时器；恢复就绪态立刻停表且切回手形指针
+    send.setProperty('sendState', 'preparing')
+    settle(client)
+    assert send._spin_timer is not None and send._spin_timer.isActive()
+
+    client.input.setPlainText('测试发送状态')
+    client._input_changed()
+    settle(client)
+    assert send.isEnabled()
+    assert send.cursor().shape() == Qt.CursorShape.PointingHandCursor
+    assert not send._spin_timer.isActive()
+
+    # 切换到停止钮可见时保持静谧静止（不启动外圈旋转定时器）
+    client.busy = True
+    client.input.clear()
+    client._input_changed()
+    settle(client)
+    assert client.send_controls.currentWidget() is stop
+    assert stop.isVisible()
+    assert stop._spin_timer is None or not stop._spin_timer.isActive()
+
+    client.busy = False
+    client._input_changed()
+    settle(client)
+    assert client.send_controls.currentWidget() is send
+    assert stop._spin_timer is None or not stop._spin_timer.isActive()
+
+    # Ctrl+Enter 快捷键偏好同步体现在普通与补充发送 tooltip 中
+    client._apply_settings(replace(client.preferences, send_shortcut='ctrl_enter'), changed_fields={'send_shortcut'})
+    settle(client)
+    assert send.toolTip() == '发送 · Ctrl+Enter'
+    client.busy = True
+    client.input.setPlainText('补充一句')
+    client._input_changed()
+    settle(client)
+    assert send.toolTip() == '补充发送 · Ctrl+Enter'
+    client.busy = False
+    client.input.clear()
+    client._input_changed()
