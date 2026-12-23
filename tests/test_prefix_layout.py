@@ -38,9 +38,14 @@ def test_layout_scoped_to_measured_implicit_cache_model():
     from codepulse.llm.openai_compat_provider import OpenAICompatProvider
 
     provider = object.__new__(OpenAICompatProvider)
-    provider._model = "raccoon/sn-deepseek-v4-1-flash-1214"
-    provider._prompt_cache = "auto"
-    assert provider.cache_guided_instructions
+    for model in (
+        "raccoon/sn-deepseek-v4-1-flash-1214",
+        "deepseek-v4.1-flash-1214",
+        "deepseek-v4.1-flash-1017",
+    ):
+        provider._model = model
+        provider._prompt_cache = "auto"
+        assert provider.cache_guided_instructions
     provider._prompt_cache = "ephemeral"
     assert not provider.cache_guided_instructions
     provider._prompt_cache = "auto"
@@ -98,3 +103,13 @@ def test_prefix_is_local_only_and_recomputed_for_each_request(tmp_path):
     provider.cache_guided_instructions = True
     agent.system = "custom system"
     assert build()[0] == "custom system"
+
+    # Adaptive mode (used when large MCP catalogs are installed) must also keep
+    # locally authored guidance/capabilities in the cacheable prefix.
+    agent.system = build_system_prompt()
+    agent.tool_loading = "adaptive"
+    adaptive_prefix, adaptive_tail = build()
+    assert "【本轮能力与工具边界】" in adaptive_prefix and "run 的依赖" in adaptive_prefix
+    assert "【本轮能力与工具边界】" not in adaptive_tail
+    for value in ["LOCAL_FILE_RULES", "DYNAMIC_CWD", "EXTERNAL_DESCRIPTION"]:
+        assert value in adaptive_tail and value not in adaptive_prefix

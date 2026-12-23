@@ -68,7 +68,7 @@ class TurnMetrics:
             reason = values.get('stop_reason')
             data['stop_reason'] = reason if reason in ('turn_deadline', 'no_progress', 'max_iterations', 'cancelled') else ''
             status = values.get('completion_status')
-            data['completion_status'] = status if status in ('completed', 'partial', 'failed', 'needs_input') else 'unknown'
+            data['completion_status'] = status if status in ('completed', 'partial', 'failed', 'needs_input', 'answered') else 'unknown'
             data['finished_at'] = time.time()
             for key in ('duration_ms', 'iterations', 'retries'):
                 data[key] = number(values.get(key))

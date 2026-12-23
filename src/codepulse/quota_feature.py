@@ -90,3 +90,11 @@ def record_stream_headers_if_enabled(stream: Any, *keys: str, include_host: bool
     from .provider_quota import record_stream_response_headers
 
     record_stream_response_headers(stream, *keys, include_host=include_host)
+
+
+def record_stream_completed_if_enabled(host: str, provider_id: str) -> None:
+    """Notify optional quota adapters after a completed stream without coupling llm/."""
+    if not is_enabled() or not provider_id:
+        return
+    if host.lower() == "api.scnet.cn":
+        note_scnet_call(provider_id)

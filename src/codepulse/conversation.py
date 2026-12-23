@@ -370,12 +370,15 @@ class Conversation:
     def _sum_units(self, messages: list[Message], *, replay_thinking: bool | None = None,
                    parts: list[int] | None = None) -> int:
         """按消息对象身份复用增量缓存，避免投影列表（大部分消息与历史共享）每轮全量重算。"""
+        from .llm.serialization import old_thinking_cutoff
+
+        cutoff = old_thinking_cutoff(messages) if replay_thinking else 0
         with self._lock:
             self.units()
             by_id = self._unit_by_id
             extra = self._extra_unit_by_id
             total = 0
-            for m in messages:
+            for idx, m in enumerate(messages):
                 key = id(m)
                 entry = by_id.get(key)
                 if entry is None or entry[0] is not m:
@@ -389,8 +392,9 @@ class Conversation:
                 if replay_thinking is None:
                     total += entry[1]
                 else:
-                    # Chat Completions sends neither Responses items nor signatures.
-                    if not replay_thinking or m.role != 'assistant':
+                    # Chat Completions sends neither Responses items nor signatures,
+                    # and strips reasoning_content from completed turns above threshold.
+                    if not replay_thinking or m.role != 'assistant' or idx < cutoff:
                         thinking = 0
                     elif thinking:
                         thinking -= sum(text_units(b.signature) for b in m.thinking_blocks if b.signature)

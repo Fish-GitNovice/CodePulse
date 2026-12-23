@@ -206,3 +206,47 @@ def test_session_anchor_roundtrip_and_stale_archive_invalidation(tmp_path):
     with sessions.Writer(tmp_path, "longchat") as writer:
         writer.append(Message("user", "new turn"))
     assert sessions.load_session(str(tmp_path), "longchat")[1].usage_anchor().input_tokens is None
+
+
+def test_old_turn_reasoning_is_stripped_in_wire_and_estimate_sync(monkeypatch):
+    monkeypatch.delenv("CODEPULSE_REPLAY_OLD_THINKING", raising=False)
+    old_thought = "old " * 2_000  # 8,000 chars >= threshold
+    cur_thought = "cur " * 500
+    conv = Conversation([
+        Message("user", "turn 1"),
+        Message("assistant", "reply 1", thinking_blocks=[ThinkingBlock(old_thought)]),
+        Message("user", "turn 2"),
+        Message("assistant", "working", thinking_blocks=[ThinkingBlock(cur_thought)]),
+    ])
+    req = Request(messages=conv.messages(), tools=[{"name": "read"}], chat_reasoning=True)
+    wire = build_chat_completion_messages(req.messages, include_reasoning=True, strip_old_reasoning=True)
+    assert wire[1]["role"] == "assistant" and wire[1]["reasoning_content"] == ""
+    assert wire[3]["role"] == "assistant" and wire[3]["reasoning_content"] == cur_thought
+    # Underlying history is never mutated.
+    assert conv.history[1].thinking_blocks[0].thinking == old_thought
+
+    stripped_est = estimate_request(req, conv)
+    monkeypatch.setenv("CODEPULSE_REPLAY_OLD_THINKING", "1")
+    full_est = estimate_request(req, conv)
+    wire_full = build_chat_completion_messages(req.messages, include_reasoning=True, strip_old_reasoning=True)
+    assert wire_full[1]["reasoning_content"] == old_thought
+    assert full_est - stripped_est > 1_500
+
+    # Small completed-turn thinking (<4000 chars) stays intact to protect Turn-1 cache.
+    monkeypatch.delenv("CODEPULSE_REPLAY_OLD_THINKING", raising=False)
+    small_msgs = [
+        Message("user", "hi"),
+        Message("assistant", "hello", thinking_blocks=[ThinkingBlock("tiny")]),
+        Message("user", "next"),
+    ]
+    wire_small = build_chat_completion_messages(small_msgs, include_reasoning=True, strip_old_reasoning=True)
+    assert wire_small[1]["reasoning_content"] == "tiny"
+
+    # A team_notification message must not falsely strip active-turn reasoning.
+    team_msgs = [
+        Message("user", "start"),
+        Message("assistant", "thinking", thinking_blocks=[ThinkingBlock(old_thought)]),
+        Message("user", "", turn_status="team_notification", attachment_context="done"),
+    ]
+    wire_team = build_chat_completion_messages(team_msgs, include_reasoning=True, strip_old_reasoning=True)
+    assert wire_team[1]["reasoning_content"] == old_thought

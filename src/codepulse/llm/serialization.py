@@ -10,11 +10,42 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
 from . import ImageBlock, Message, ToolResultBlock, ToolUseBlock
+
+OLD_THINKING_STRIP_MIN_CHARS = 4_000
+
+
+def old_thinking_cutoff(messages: Sequence[Message], *, enabled: bool | None = None) -> int:
+    """Return index before which completed-turn reasoning_content may be cleared.
+
+    Returns 0 (strip nothing) when CODEPULSE_REPLAY_OLD_THINKING=1 or when
+    completed-turn thinking is smaller than OLD_THINKING_STRIP_MIN_CHARS so we
+    never trade a Turn-1 prefix cache bust for negligible savings.
+    """
+    if enabled is None:
+        enabled = os.getenv("CODEPULSE_REPLAY_OLD_THINKING", "0") != "1"
+    if not enabled:
+        return 0
+    last_user = -1
+    for idx, message in enumerate(messages):
+        if message.role == "user" and not message.tool_results and message.turn_status != "team_notification":
+            last_user = idx
+    if last_user <= 0:
+        return 0
+    old_chars = 0
+    for idx in range(last_user):
+        message = messages[idx]
+        if message.role == "assistant" and message.thinking_blocks:
+            old_chars += sum(len(block.thinking) for block in message.thinking_blocks)
+            if old_chars >= OLD_THINKING_STRIP_MIN_CHARS:
+                return last_user
+    return 0
 
 
 def _wire_arguments(call: ToolUseBlock) -> str:
@@ -288,16 +319,24 @@ def build_openai_input(messages: list[Message]) -> list[dict[str, Any]]:
     return result
 
 
-def build_chat_completion_messages(messages: list[Message], *, include_reasoning: bool = False) -> list[dict[str, Any]]:
+def build_chat_completion_messages(
+    messages: list[Message],
+    *,
+    include_reasoning: bool = False,
+    strip_old_reasoning: bool = False,
+) -> list[dict[str, Any]]:
     """OpenAI Chat Completions 格式（各类兼容端点的通用方言）。
 
     - 工具调用嵌在 assistant 消息的 tool_calls 列表里，参数为 JSON 字符串；
     - 工具结果用 role="tool" 的独立消息携带（tool_call_id 关联）；
     - thinking 默认跳过；DeepSeek 工具请求可显式回传 reasoning_content；
+    - strip_old_reasoning=True 时，仅清空已结束旧轮次（超过阈值时）的
+      reasoning_content 文本，保留字段键与当前活跃轮次的完整思考；
     - 不需要合并连续同角色消息（该协议不要求严格交替）。
     """
     result: list[dict[str, Any]] = []
-    for m in messages:
+    cutoff = old_thinking_cutoff(messages) if (include_reasoning and strip_old_reasoning) else 0
+    for idx, m in enumerate(messages):
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant":
             has_text = bool(m.content and m.content.strip())
@@ -306,7 +345,9 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
             # content 允许为 None：只有 tool_calls 的消息某些端点拒绝空串
             msg: dict[str, Any] = {"role": "assistant", "content": m.content if has_text else None}
             if include_reasoning:
-                msg["reasoning_content"] = "".join(block.thinking for block in m.thinking_blocks)
+                msg["reasoning_content"] = (
+                    "" if idx < cutoff else "".join(block.thinking for block in m.thinking_blocks)
+                )
             if m.tool_uses:
                 msg["tool_calls"] = [
                     {

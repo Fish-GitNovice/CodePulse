@@ -128,3 +128,10 @@ def test_metrics_failure_does_not_abort_diagnostic_flow(tmp_path):
     trace = TurnTrace(tmp_path / 'trace', metrics_directory=blocker)
     trace.write('outcome', outcome='answered')
     assert trace.path.exists()
+
+
+def test_metrics_preserves_answered_completion_status(tmp_path):
+    trace = TurnTrace(tmp_path / 'session', metrics_directory=tmp_path / 'metrics', turn_id='ans-1')
+    trace.write('outcome', outcome='answered', completion_status='answered', iterations=1, duration_ms=50)
+    record = json.loads((tmp_path / 'metrics' / trace.metrics.filename).read_text(encoding='utf-8'))
+    assert record['completion_status'] == 'answered'

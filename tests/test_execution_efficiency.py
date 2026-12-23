@@ -256,15 +256,18 @@ def test_reading_new_code_uses_full_reasoning_after_successful_edit(tmp_path):
     assert [r.routine_continuation for r in provider.requests] == [False, False, False, False]
 
 
-@pytest.mark.parametrize('protocol,model,provider_name,key', [
-    ('openai-compat', 'qwen3.6-flash', 'dashscope', 'budget'),
-    ('openai-compat', 'deepseek-v4-pro', '', 'effort'),
-    ('openai', 'gpt-5.5', '', 'reasoning'),
-    ('anthropic', 'claude-opus-4-6', '', 'output_config'),
+@pytest.mark.parametrize('protocol,model,provider_name,prompt_cache,key,expect_lower', [
+    ('openai-compat', 'qwen3.6-flash', 'dashscope', 'auto', 'budget', False),
+    ('openai-compat', 'deepseek-v4-pro', '', 'auto', 'effort', False),
+    ('openai-compat', 'deepseek-v4-pro', '', 'ephemeral', 'effort', True),
+    ('openai', 'gpt-5.5', '', 'auto', 'reasoning', True),
+    ('anthropic', 'claude-opus-4-6', '', 'auto', 'output_config', True),
 ])
-def test_actual_transport_lowers_only_routine_requests_and_restores_selected_effort(protocol, model, provider_name, key):
+def test_actual_transport_lowers_only_routine_requests_and_restores_selected_effort(
+    protocol, model, provider_name, prompt_cache, key, expect_lower,
+):
     cfg = with_reasoning_level(ProviderConfig('offline', protocol, 'offline-key', model,
-                                            provider=provider_name, thinking=True), 'high')
+                                            provider=provider_name, prompt_cache=prompt_cache, thinking=True), 'high')
     original = deepcopy(cfg)
     provider = new_provider(cfg)
     if protocol == 'openai':
@@ -296,9 +299,13 @@ def test_actual_transport_lowers_only_routine_requests_and_restores_selected_eff
     asyncio.run(collect())
     if key == 'budget':
         budgets = [item['thinking_budget'] for item in actual]
-        assert budgets[1] == 2048 < budgets[0] == budgets[2]
+        if expect_lower:
+            assert budgets[1] == 2048 < budgets[0] == budgets[2]
+        else:
+            assert budgets[0] == budgets[1] == budgets[2]
     elif key == 'effort':
-        assert [item['reasoning_effort'] for item in actual] == ['high', 'low', 'high']
+        expected = ['high', 'low', 'high'] if expect_lower else ['high', 'high', 'high']
+        assert [item['reasoning_effort'] for item in actual] == expected
     else:
         assert [item[key]['effort'] for item in actual] == ['high', 'low', 'high']
     assert cfg == original

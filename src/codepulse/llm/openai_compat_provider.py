@@ -105,9 +105,9 @@ class OpenAICompatProvider:
 
     @property
     def cache_guided_instructions(self) -> bool:
-        """Only use the measured implicit-cache layout on the evaluated model."""
-        return (self._prompt_cache == "auto"
-                and self._model.casefold() == "raccoon/sn-deepseek-v4-1-flash-1214")
+        """Use the implicit-cache prefix layout on verified DeepSeek-V4.1-Flash models."""
+        slug = canonical_deepseek_slug(self._model)
+        return self._prompt_cache == "auto" and slug.startswith("deepseek-v4.1-flash")
 
     @property
     def context_window(self) -> int:
@@ -132,7 +132,10 @@ class OpenAICompatProvider:
         # 1. 内部消息 → Chat Completions 结构，system 插队为首条消息
         #    （该协议没有独立 system 参数，和 Responses 不同）
         messages = build_chat_completion_messages(
-            req.messages, include_reasoning=bool(req.tools) and self.chat_reasoning)
+            req.messages,
+            include_reasoning=bool(req.tools) and self.chat_reasoning,
+            strip_old_reasoning=True,
+        )
         if req.system.stable:
             content: Any = req.system.stable
             if self._prompt_cache == 'ephemeral':
@@ -156,7 +159,13 @@ class OpenAICompatProvider:
             "stream": True,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
-        options = self._routine_gen_options if req.routine_continuation else self._gen_options
+        # Keep reasoning effort/budget constant on implicit-cache endpoints (prompt_cache="auto"):
+        # switching effort mid-turn partitions the upstream KV cache and collapses hit rate to ~0%.
+        options = (
+            self._routine_gen_options
+            if req.routine_continuation and self._prompt_cache != "auto"
+            else self._gen_options
+        )
         kwargs = {**options, **kwargs}
         # Compatible relays may opt out with params.stream_options: null.
         if self._auto_stream_usage and self._stream_usage_supported:
@@ -193,7 +202,7 @@ class OpenAICompatProvider:
                 record_transport(req, kwargs, 'openai-compat')
                 stream = await client.chat.completions.create(**kwargs)
             async with stream:
-                from ..quota_feature import note_scnet_call, record_stream_headers_if_enabled
+                from ..quota_feature import record_stream_completed_if_enabled, record_stream_headers_if_enabled
                 record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
                 async for chunk in stream:
                     usage = getattr(chunk, "usage", None)
@@ -280,10 +289,9 @@ class OpenAICompatProvider:
                                     yield ToolCallDelta(fragment, state["emitted_id"])
             if stop_reason is None:
                 raise UpstreamError("Chat Completions 异常断流，未收到 finish_reason")
-            if self._endpoint_host.lower() == "api.scnet.cn":
-                # Even a length-limited response can be billed. Notify before the
-                # terminal event, since callers need not resume the generator.
-                note_scnet_call(self._connection_id)
+            # Even a length-limited response can be billed. Notify before the
+            # terminal event, since callers need not resume the generator.
+            record_stream_completed_if_enabled(self._endpoint_host, self._connection_id)
             if stop_reason == "length":
                 raise ResponseIncompleteError(f"Chat Completions 响应不完整：{stop_reason}")
             if stop_reason == "content_filter":
