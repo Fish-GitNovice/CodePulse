@@ -49,6 +49,7 @@ release = [
     "PySide6-WebEngine==6.12.0.140; sys_platform == 'darwin'",
 ]
 browser = ["playwright>=1.58,<2"]
+web = ["starlette>=1.0,<2", "uvicorn>=0.30,<1"]
 ocr = ["rapidocr>=3.10,<3.11", "onnxruntime>=1.20,<2"]
 documents = ["pypdfium2>=4.30,<6", "formulas>=1.3,<2"]
 # Vertical / heavy multimodal extensions can be kept external via CODEPULSE_CORE_TOOLS_ONLY=1 + mcp_servers/
@@ -92,7 +93,7 @@ packages = ["src/codepulse"]
 include = [
     "/src", "/tests", "/scripts",
     "/mcp_servers", "/docs", "/.github", "/README.md", "/CODEPULSE.md",
-    "/pyproject.toml", "/uv.lock", "/start_codepulse*.bat",
+    "/pyproject.toml", "/uv.lock", "/start_codepulse.bat", "/start_codepulse_desktop.bat",
     "/evals/harness/*.py", "/evals/compare/*.py", "/packaging",
     "/evals/*.py", "/evals/*.md", "/evals/*.json", "/evals/*.yaml",
 ]
