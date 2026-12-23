@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from uuid import uuid4
 from typing import TYPE_CHECKING, Any, AsyncIterator
 from urllib.parse import urlsplit
@@ -133,7 +134,7 @@ class OpenAICompatProvider:
         #    （该协议没有独立 system 参数，和 Responses 不同）
         messages = build_chat_completion_messages(
             req.messages,
-            include_reasoning=bool(req.tools) and self.chat_reasoning,
+            include_reasoning=self.chat_reasoning,
             strip_old_reasoning=True,
         )
         if req.system.stable:
@@ -161,9 +162,10 @@ class OpenAICompatProvider:
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
         # Keep reasoning effort/budget constant on implicit-cache endpoints (prompt_cache="auto"):
         # switching effort mid-turn partitions the upstream KV cache and collapses hit rate to ~0%.
+        from ..harness_profile import is_legacy
         options = (
             self._routine_gen_options
-            if req.routine_continuation and self._prompt_cache != "auto"
+            if req.routine_continuation and self._prompt_cache != "auto" and is_legacy()
             else self._gen_options
         )
         kwargs = {**options, **kwargs}
@@ -249,13 +251,36 @@ class OpenAICompatProvider:
                                     else raw_index
                                 )
                             existing_call = calls.get(mapped_index)
-                            if (
-                                delta.id
-                                and existing_call is not None
-                                and existing_call["id"]
-                                and delta.id != existing_call["id"]
+                            incoming_name = (delta.function.name if delta.function else "") or ""
+                            incoming_args = (delta.function.arguments if delta.function else "") or ""
+                            existing_complete = False
+                            if existing_call is not None and existing_call["args"]:
+                                try:
+                                    existing_complete = isinstance(json.loads("".join(existing_call["args"])), dict)
+                                except (ValueError, TypeError, RecursionError):
+                                    existing_complete = False
+                            deferred_id_same_call = bool(
+                                existing_call is not None
+                                and not existing_call["id"]
+                                and delta.id
+                                and incoming_name == existing_call["name"]
+                                and not incoming_args
+                            )
+                            new_after_unnamed = (
+                                existing_call is not None
+                                and not existing_call["id"]
+                                and not deferred_id_same_call
+                                and bool(existing_call["name"] and existing_call["args"] and incoming_name)
+                                and (incoming_name != existing_call["name"] or existing_complete)
+                            )
+                            if existing_call is not None and (
+                                new_after_unnamed
+                                or (delta.id and existing_call["id"] and delta.id != existing_call["id"])
                             ):
-                                existing = next((idx for idx, item in calls.items() if item["id"] == delta.id), None)
+                                existing = (
+                                    next((idx for idx, item in calls.items() if item["id"] == delta.id), None)
+                                    if delta.id else None
+                                )
                                 call_index = existing if existing is not None else (max(calls, default=-1) + 1)
                             else:
                                 call_index = mapped_index
@@ -266,10 +291,14 @@ class OpenAICompatProvider:
                         else:
                             call_index = max(calls, default=0)
                         state = calls.setdefault(call_index, {"id": "", "emitted_id": "", "name": "", "args": [], "started": False})
+                        had_id = bool(state["id"])
                         if delta.id:
                             state["id"] = delta.id
                         if delta.function:
-                            if delta.function.name:
+                            if delta.function.name and not (
+                                (state["args"] or (delta.id and not had_id))
+                                and delta.function.name == state["name"]
+                            ):
                                 state["name"] += delta.function.name
                             fragment = delta.function.arguments or ""
                             if not state["started"] and state["name"] and state["id"] and state["args"]:

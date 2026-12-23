@@ -222,7 +222,8 @@ def test_4_and_5_targeted_archive_reads_never_rearchived_or_banned(tmp_path):
             assert "已停止回传正文" not in msg.tool_results[0].content
 
 
-def test_6_summary_rejects_missing_explicit_user_constraints(tmp_path):
+def test_6_summary_rejects_missing_explicit_user_constraints(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", "legacy")
     runtime = new_session_runtime(tmp_path)
     conv = Conversation()
     conv.add_user("请生成核查报告，必须包含 `CHECK-9921` 并保存为 final_audit.md，不超过 5 条要点。")

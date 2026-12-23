@@ -47,10 +47,12 @@ def _pick_provider(name: str | None):
     return new_provider(chosen), f"{chosen.name}/{chosen.model}"
 
 
-async def _run_all(selected, provider, repeat: int, timeout: float, tool_loading: str = 'full') -> list[TaskResult]:
+async def _run_all(selected, provider, repeat: int, timeout: float, tool_loading: str = 'full',
+                   harness_profile: str = 'baseline') -> list[TaskResult]:
     results: list[TaskResult] = []
     modes = ['full', 'adaptive'] if tool_loading == 'compare' else [tool_loading]
-    total = len(selected) * repeat * len(modes)
+    profiles = ['baseline', 'slim'] if harness_profile == 'compare' else [harness_profile]
+    total = len(selected) * repeat * len(modes) * len(profiles)
     index = 0
     with tempfile.TemporaryDirectory(prefix='cp-eval-base-') as temporary:
         base = Path(temporary)
@@ -58,16 +60,18 @@ async def _run_all(selected, provider, repeat: int, timeout: float, tool_loading
             for task_index, task in enumerate(selected):
                 # Alternate paired order to reduce systematic warm-cache bias.
                 order = modes if (epoch + task_index) % 2 == 0 else list(reversed(modes))
+                prof_order = profiles if (epoch + task_index) % 2 == 0 else list(reversed(profiles))
                 for mode in order:
-                    index += 1
-                    label = f"[{index}/{total}] {task.id} [{mode}] 第{epoch + 1}轮"
-                    print(f"{label} …", flush=True)
-                    result = await run_task(task, provider, base=base / str(epoch) / mode,
-                                            timeout=timeout, tool_loading=mode)
-                    results.append(result)
-                    print(f"{label} → {'PASS' if result.passed else 'FAIL'} "
-                          f"in={result.input_tokens} out={result.output_tokens} "
-                          f"tools={len(result.tool_calls)} {result.reason}", flush=True)
+                    for prof in prof_order:
+                        index += 1
+                        label = f"[{index}/{total}] {task.id} [{mode}/{prof}] 第{epoch + 1}轮"
+                        print(f"{label} …", flush=True)
+                        result = await run_task(task, provider, base=base / str(epoch) / mode / prof,
+                                                timeout=timeout, tool_loading=mode, harness_profile=prof)
+                        results.append(result)
+                        print(f"{label} → {'PASS' if result.passed else 'FAIL'} "
+                              f"in={result.input_tokens} out={result.output_tokens} "
+                              f"tools={len(result.tool_calls)} {result.reason}", flush=True)
     return results
 
 
@@ -87,7 +91,11 @@ def main() -> int:
     parser.add_argument("--min-rate", type=float, default=0.7, help="软维度通过率门槛")
     parser.add_argument('--tool-loading', choices=['full', 'adaptive', 'compare'], default='full',
                         help='完整工具、按需加载或配对对照；默认 full，不受环境开关影响')
+    parser.add_argument('--harness-profile', choices=['baseline', 'slim', 'minimal', 'compare'], default='baseline',
+                        help='Harness 配置档位：baseline / slim / minimal，或 compare（baseline vs slim）')
     args = parser.parse_args()
+    if args.tool_loading == 'compare' and args.harness_profile == 'compare':
+        parser.error('--tool-loading compare 与 --harness-profile compare 不能同时启用')
     if args.repeat < 1 or args.timeout <= 0:
         parser.error('--repeat 须 ≥1，--timeout 须 >0')
     if not 0 <= args.min_rate <= 1:
@@ -116,7 +124,8 @@ def main() -> int:
     provider, label = _pick_provider(args.model)
     print(f"被测模型：{label}    任务数：{len(selected)}    重复：{args.repeat}")
     started = time.monotonic()
-    results = asyncio.run(_run_all(selected, provider, args.repeat, args.timeout, args.tool_loading))
+    results = asyncio.run(_run_all(selected, provider, args.repeat, args.timeout,
+                                   args.tool_loading, args.harness_profile))
     elapsed = round(time.monotonic() - started, 1)
 
     rules = {'min_rate': args.min_rate}
@@ -125,6 +134,12 @@ def main() -> int:
         for mode in ('full', 'adaptive'):
             print(f'\n  工具模式：{mode}')
             print(render([item for item in results if item.tool_loading == mode], report['strategies'][mode]))
+        print(render_comparison(report))
+    elif args.harness_profile == 'compare':
+        report = compare(results, rules, group_by='harness_profile', modes=('baseline', 'slim'))
+        for prof in ('baseline', 'slim'):
+            print(f'\n  Harness 档位：{prof}')
+            print(render([item for item in results if item.harness_profile == prof], report['strategies'][prof]))
         print(render_comparison(report))
     else:
         report = evaluate(results, rules)
@@ -135,7 +150,8 @@ def main() -> int:
         path = Path(args.json)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "model": label, "elapsed_s": elapsed, "tool_loading": args.tool_loading, "report": report,
+            "model": label, "elapsed_s": elapsed, "tool_loading": args.tool_loading,
+            "harness_profile": args.harness_profile, "report": report,
             "results": [
                 {**asdict(item), 'final_text': item.final_text[:4000]}
                 for item in results

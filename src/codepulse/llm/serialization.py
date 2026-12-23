@@ -29,7 +29,9 @@ def old_thinking_cutoff(messages: Sequence[Message], *, enabled: bool | None = N
     never trade a Turn-1 prefix cache bust for negligible savings.
     """
     if enabled is None:
-        enabled = os.getenv("CODEPULSE_REPLAY_OLD_THINKING", "0") != "1"
+        from ..harness_profile import is_slim
+        default_replay = "1" if is_slim() else "0"
+        enabled = os.getenv("CODEPULSE_REPLAY_OLD_THINKING", default_replay) != "1"
     if not enabled:
         return 0
     last_user = -1

@@ -346,7 +346,7 @@ def _extract_middle_error_excerpt(content: str, preview: str) -> str:
     return '\n\n关键错误信息摘录：\n' + '\n'.join(hits)
 
 
-def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | None:
+def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> tuple[str, str] | None:
     try:
         path = _result_path(runtime.tool_results_dir, tool_use_id)
         if '<persisted-output>' in content and f'完整内容已保存到：{path}' in content.splitlines():
@@ -354,11 +354,12 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | Non
         encoded = content.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()
         target = win_long_path(path)
-        if target.exists():
-            # A resumed process must not point a new preview at different bytes.
-            if target.read_bytes() != encoded:
-                return None
-        elif not runtime.preview_only:
+        if target.exists() and target.read_bytes() != encoded:
+            # A reused tool_use_id after compaction must spill to a distinct path
+            # instead of returning None and leaving giant output un-truncated.
+            path = _result_path(runtime.tool_results_dir, f"{tool_use_id}-{digest[:16]}")
+            target = win_long_path(path)
+        if not target.exists() and not runtime.preview_only:
             atomic_write_bytes(path, encoded)
             verified = target.read_bytes()
             if hashlib.sha256(verified).hexdigest() != digest or verified != encoded:
@@ -370,10 +371,18 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> str | Non
         return (
             f"<persisted-output>\n原始内容：{len(content)} 字符。\n"
             f"完整内容已保存到：{path}\n\n首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行，首 {PREVIEW_HEAD_CHARS} / 尾 {PREVIEW_TAIL_CHARS} 字符）：\n"
-            f"{preview}{middle_errors}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>"
+            f"{preview}{middle_errors}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>",
+            str(path),
         )
     except OSError:
-        return None
+        preview = _preview_head_tail(content)
+        middle_errors = _extract_middle_error_excerpt(content, preview)
+        return (
+            f"<persisted-output>\n原始内容：{len(content)} 字符（归档写入失败，仅保留预览）。\n\n"
+            f"首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行，首 {PREVIEW_HEAD_CHARS} / 尾 {PREVIEW_TAIL_CHARS} 字符）：\n"
+            f"{preview}{middle_errors}\n</persisted-output>",
+            "",
+        )
 
 
 def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_mutations: bool = True) -> tuple[list[Message], int]:
@@ -456,9 +465,8 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                         spilled_path = str(existing_archive)
                         ledger.archive_hashes[spilled_path] = digest
                     else:
-                        replacement = _spill(block.content, block.tool_use_id, runtime)
-                        if replacement is not None and archive_root is not None:
-                            spilled_path = str(_result_path(archive_root, block.tool_use_id))
+                        spilled_item = _spill(block.content, block.tool_use_id, runtime)
+                        replacement, spilled_path = spilled_item if spilled_item is not None else (None, '')
                 if replacement is None:
                     continue
                 if len(replacement) >= size:

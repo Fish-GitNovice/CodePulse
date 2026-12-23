@@ -475,8 +475,9 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         # 那次请求有效，不入持久对话历史。
         parts.extend(system_reminder(text) for text in self.context_manager.runtime.take_reminders())
         # The full policy remains in the stable prefix. Refresh the concise
-        # output reminder every four rounds instead of repeating it on every call.
-        if (iteration - 1) % PLAN_REMINDER_INTERVAL == 0:
+        # output reminder only in legacy mode; slim/minimal avoid repeating it.
+        from ..harness_profile import is_legacy
+        if is_legacy() and (iteration - 1) % PLAN_REMINDER_INTERVAL == 0:
             parts.append(reply_reminder())
         return "\n\n".join(parts)
 
@@ -585,7 +586,9 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             conv.add_assistant(notice)
         if conv.history and conv.history[-1].role == "assistant" and conv.history[-1].turn_status != status:
             if defer_replace:
-                history = conv.messages()
+                with conv._lock:
+                    history = conv.messages()
+                    self._deferred_replace_version = conv.version
                 history[-1] = replace(history[-1], turn_status=status)
                 return history
             conv.patch_message(-1, turn_status=status)
@@ -712,9 +715,10 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         goal = next((update for update in reversed(self._task_updates)
                      if not is_continuation_request(update) and not is_status_check_request(update)), self._task_goal)
         edit_available = any(tool['name'] == 'edit' for tool in request.tools)
+        from ..harness_profile import is_legacy, is_minimal
         premature = (
             None
-            if (state.turn_contract is not None or state.mode is not PlanMode.NORMAL
+            if (is_minimal() or state.turn_contract is not None or state.mode is not PlanMode.NORMAL
                 or (not self.is_subagent and pending_choice(active_response.text) is not None))
             else detect_premature_stop(
                 active_response.text,
@@ -744,7 +748,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._unfinished_reason = ''
         if (premature is not None and not final_round and iteration < self.max_iterations
                 and self._continuation_recoveries < MAX_PREMATURE_STOP_RECOVERIES
-                and (premature.reason not in {'inspect_gap', 'partial_edit'} or not self._continuation_recoveries)
+                and (premature.reason not in {'inspect_gap', 'partial_edit'} or (is_legacy() and not self._continuation_recoveries))
                 and (premature.reason not in {'unfinished_execution', 'unfinished_read_only', 'requested_verification'}
                      or self._continuation_at != state.progress.completed)):
             self._continuation_recoveries += 1
@@ -758,7 +762,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             state.continue_loop = True
             return
         missing_ui = completion.ui.assessment()['missing']
-        if (completion.ui.can_trigger_recovery()
+        ui_needs_retest = is_legacy() or (completion.ui.tested_revision != completion.ui.revision)
+        if (not is_minimal() and ui_needs_retest and completion.ui.can_trigger_recovery()
                 and state.turn_contract is None
                 and state.mode is PlanMode.NORMAL and iteration < self.max_iterations):
             completion.ui.mark_recovery_triggered()
@@ -787,7 +792,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         violations = [] if state.turn_contract is not None else await asyncio.to_thread(
             self._spec_audit, active_response.text, artifacts)
         self.spec_violations = violations
-        if (violations and not self._spec_repair_used and not final_round and state.turn_contract is None
+        if (is_legacy() and violations and not self._spec_repair_used and not final_round and state.turn_contract is None
                 and state.mode is PlanMode.NORMAL and iteration < self.max_iterations):
             self._spec_repair_used = True
             self._spec_note = (checklist_reminder(self._spec_constraints())
@@ -931,7 +936,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._turn_tool_ids = {call.tool_use_id for message in conv.history for call in message.tool_uses if call.tool_use_id}
         if self.permission_engine.mode == "plan":
             mode = PlanMode.PLAN
-        if mode is PlanMode.NORMAL and not self.resume_execution_id:
+        from ..harness_profile import is_legacy
+        if is_legacy() and mode is PlanMode.NORMAL and not self.resume_execution_id:
             probe = FirstProbe.parse(self._task_goal)
             if (probe and self.registry.is_read_only(probe.name) and self._tool_allowed(probe.name)
                     and (self.tool_filter is None or self.tool_filter(probe.name))):
@@ -1055,7 +1061,17 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 status='blocked' if deadline else 'cancelled', defer_replace=True,
             )
             if replaced is not None:
-                await asyncio.to_thread(conv.replace_messages, replaced)
+                expected_version = getattr(self, "_deferred_replace_version", None)
+                self._deferred_replace_version = None
+                target_status = 'blocked' if deadline else 'cancelled'
+                if expected_version is not None:
+                    applied = await asyncio.to_thread(conv.compare_and_replace, replaced, expected_version=expected_version)
+                    if not applied:
+                        latest = conv.messages()
+                        if latest and latest[-1].role == "assistant" and latest[-1].turn_status != target_status:
+                            await asyncio.to_thread(conv.patch_message, -1, turn_status=target_status)
+                else:
+                    await asyncio.to_thread(conv.replace_messages, replaced)
             yield Event(text=notice, done=True, outcome=state.outcome,
                         stop_reason='turn_deadline' if deadline else 'cancelled',
                         notice_kind='execution_limit' if deadline else '')
@@ -1204,9 +1220,16 @@ async def run_hook_subagent(
     except Exception:
         pass
 
+    from ..harness_profile import is_slim
+    from ..prompt import compose_light_role_prompt
+
     base_system = system_prompt or build_system_prompt()
     try:
-        review_system = compose_role_prompt(base_system, role_prompt, source=f"hook:{action.agent_name}")
+        review_system = (
+            compose_light_role_prompt(role_prompt, source=f"hook:{action.agent_name}")
+            if (is_slim() and not system_prompt)
+            else compose_role_prompt(base_system, role_prompt, source=f"hook:{action.agent_name}")
+        )
     except ValueError:
         review_system = base_system
 

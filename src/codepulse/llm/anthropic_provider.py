@@ -73,18 +73,16 @@ if TYPE_CHECKING:
 
 
 def _supports_adaptive_thinking(model: str) -> bool:
-    """前缀匹配 + 主版本号检查：claude-opus-4-6 及以后走自适应思考预算。
+    """前缀匹配 + 主/次版本号检查：claude-opus/sonnet-4-6 及以后走自适应思考预算。
 
-    用前缀匹配而非精确匹配：模型 ID 的日期戳后缀会随版本更新变化，
-    family 名 + 主版本号对上就够了。自适应模式由模型自己分配思考预算。
+    用完整数字捕获而非单字符切片：避免 4-10、5-0 等版本号误判。
     """
+    import re
     model = model.lower().split('/')[-1].replace('.', '-')
-    for family in ("claude-opus-4-", "claude-sonnet-4-"):
-        if model.startswith(family):
-            rest = model[len(family):]
-            if rest and rest[0].isdigit() and int(rest[0]) >= 6:
-                return True
-    return False
+    match = re.match(r"^claude-(?:opus|sonnet)-(\d+)-(\d+)(?:$|-)", model)
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= (4, 6)
 
 
 def _mark_last_user_tail_for_cache(messages: list[dict[str, Any]]) -> None:
@@ -238,7 +236,8 @@ class AnthropicProvider:
             "messages": messages,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 messages。
-        options = self._routine_gen_options if req.routine_continuation else self._gen_options
+        from ..harness_profile import is_legacy
+        options = self._routine_gen_options if (req.routine_continuation and is_legacy()) else self._gen_options
         kwargs = {**options, **kwargs}
         # 3. system：顶层独立参数（与 OpenAI 系"塞 messages 首条"不同）+ 缓存断点。
         #    只放会话级稳定内容；每轮变化的上下文已在消息尾部（见 _append_context_tail）。
@@ -354,6 +353,19 @@ class AnthropicProvider:
                 raise PromptTooLongError("Anthropic 请求超过上下文窗口")
             if stop_reason == "max_tokens":
                 raise ResponseIncompleteError(f"Anthropic 响应不完整：{stop_reason}")
+            if stop_reason == "refusal":
+                # Keep refusal distinguishable from normal completion for upstream UI/reporting.
+                yield StreamEnd(
+                    stop_reason="refusal",
+                    input_tokens=usage_in,
+                    output_tokens=usage_out,
+                    cache_read=cache_read,
+                    cache_creation=cache_creation,
+                    cache_write=cache_creation,
+                    usage_available=usage_available,
+                    cache_read_available=cache_read_available,
+                )
+                return
             if blocks:
                 raise UpstreamError("Anthropic 响应有未结束的内容块")
             if has_tool_calls and stop_reason == "end_turn":

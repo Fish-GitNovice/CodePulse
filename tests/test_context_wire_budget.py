@@ -219,6 +219,7 @@ def test_old_turn_reasoning_is_stripped_in_wire_and_estimate_sync(monkeypatch):
         Message("assistant", "working", thinking_blocks=[ThinkingBlock(cur_thought)]),
     ])
     req = Request(messages=conv.messages(), tools=[{"name": "read"}], chat_reasoning=True)
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", "legacy")
     wire = build_chat_completion_messages(req.messages, include_reasoning=True, strip_old_reasoning=True)
     assert wire[1]["role"] == "assistant" and wire[1]["reasoning_content"] == ""
     assert wire[3]["role"] == "assistant" and wire[3]["reasoning_content"] == cur_thought

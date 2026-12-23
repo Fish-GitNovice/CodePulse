@@ -354,7 +354,8 @@ def test_failed_downshift_closes_sibling_before_returning(tmp_path):
     asyncio.run(run())
 
 
-def test_missing_summary_end_tag_retries_without_committing_partial_text(tmp_path):
+def test_missing_summary_end_tag_retries_without_committing_partial_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", "legacy")
     provider = ScriptProvider([
         [TextDelta("<summary>partial response"), StreamEnd(stop_reason="stop")],
         [TextDelta("<summary>early constraint</summary>"), StreamEnd()],

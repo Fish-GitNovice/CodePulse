@@ -67,7 +67,16 @@ def evaluate(results: list[TaskResult], rules: dict | None = None) -> dict:
         "requests": sum(item.requests for item in results),
         "usage_missing_requests": sum(item.usage_missing_requests for item in results),
         "elapsed_s": round(sum(item.elapsed_s for item in results), 2),
+        "wall_seconds": round(sum(item.wall_seconds or item.elapsed_s for item in results), 2),
         "tool_errors": sum(item.tool_errors for item in results),
+        "repair_retries": sum(item.repair_retries for item in results),
+        "blocked_calls": sum(item.blocked_calls for item in results),
+        "cache_read_ratio": round(
+            sum(item.cache_read for item in results) / sum(item.input_tokens for item in results), 4
+        ) if sum(item.input_tokens for item in results) else None,
+        "ttft_ms_median": round(statistics.median(
+            [item.ttft_ms for item in results if item.ttft_ms is not None]
+        ), 1) if any(item.ttft_ms is not None for item in results) else None,
         "context": _context_summary(results),
         "rules": rules,
     }
@@ -144,27 +153,29 @@ def render(results: list[TaskResult], report: dict) -> str:
     return "\n".join(lines)
 
 
-def compare(results: list[TaskResult], rules: dict | None = None) -> dict:
-    """Pair repetitions by task, preserving execution order within each strategy."""
-    strategies = {mode: evaluate([r for r in results if r.tool_loading == mode], rules)
-                  for mode in ('full', 'adaptive')}
+def compare(results: list[TaskResult], rules: dict | None = None, *, group_by: str = 'tool_loading',
+            modes: tuple[str, str] = ('full', 'adaptive')) -> dict:
+    """Pair repetitions by task across two tool_loading or harness_profile modes."""
+    baseline_mode, candidate_mode = modes
+    strategies = {mode: evaluate([r for r in results if getattr(r, group_by) == mode], rules)
+                  for mode in modes}
     pairs, unpaired = [], []
     for task_id in sorted({r.task_id for r in results}):
-        groups = {mode: [r for r in results if r.task_id == task_id and r.tool_loading == mode]
+        groups = {mode: [r for r in results if r.task_id == task_id and getattr(r, group_by) == mode]
                   for mode in strategies}
         for index in range(max(map(len, groups.values()))):
             if any(index >= len(group) for group in groups.values()):
                 unpaired.append({'task': task_id, 'repeat': index + 1})
                 continue
-            full, adaptive = groups['full'][index], groups['adaptive'][index]
+            left, right = groups[baseline_mode][index], groups[candidate_mode][index]
             pairs.append({'task': task_id, 'repeat': index + 1,
-                          'regressed': full.passed and not adaptive.passed,
-                          'improved': adaptive.passed and not full.passed,
-                          'token_delta': adaptive.total_tokens - full.total_tokens,
-                          'request_delta': adaptive.requests - full.requests,
-                          'elapsed_delta_s': round(adaptive.elapsed_s - full.elapsed_s, 2)})
-    baseline = strategies['full']['tokens']['total']
-    candidate = strategies['adaptive']['tokens']['total']
+                          'regressed': left.passed and not right.passed,
+                          'improved': right.passed and not left.passed,
+                          'token_delta': right.total_tokens - left.total_tokens,
+                          'request_delta': right.requests - left.requests,
+                          'elapsed_delta_s': round(right.elapsed_s - left.elapsed_s, 2)})
+    baseline = strategies[baseline_mode]['tokens']['total']
+    candidate = strategies[candidate_mode]['tokens']['total']
     regressions = [pair for pair in pairs if pair['regressed']]
     usage_complete = not any(s['usage_missing_requests'] for s in strategies.values())
     observed_reduction = round(1 - candidate / baseline, 4) if baseline else None

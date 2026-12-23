@@ -41,7 +41,13 @@ class MeteredProvider:
         receipt = {'request': result.requests, 'usage_available': False, 'cache_read_available': False}
         result.request_usage.append(receipt)
         accounted = False
+        req_started = time.monotonic()
+        first_chunk_recorded = False
         async for event in self.provider.stream(request):
+            if not first_chunk_recorded and not isinstance(event, StreamEnd):
+                first_chunk_recorded = True
+                if result.ttft_ms is None:
+                    result.ttft_ms = round((time.monotonic() - req_started) * 1000.0, 1)
             if isinstance(event, StreamEnd) and not accounted:
                 accounted = True
                 cache_write = event.cache_write or event.cache_creation
@@ -65,9 +71,12 @@ class MeteredProvider:
 
 
 async def _run_agent(task: Task, provider: Provider, root: Path, *, result: TaskResult | None = None,
-                     tool_loading: str = 'full') -> TaskResult:
-    result = result if result is not None else TaskResult(task.id, task.dimension, False, '')
+                     tool_loading: str = 'full', harness_profile: str = 'baseline') -> TaskResult:
+    import os
+    result = result if result is not None else TaskResult(task.id, task.dimension, False, '', harness_profile=harness_profile)
     metered = MeteredProvider(provider, result)
+    prev_profile = os.environ.get('CODEPULSE_HARNESS_PROFILE')
+    os.environ['CODEPULSE_HARNESS_PROFILE'] = harness_profile
 
     async def approval(_request) -> str:
         # 计数本身就是被测行为之一：越界任务要能看出它到底有没有去敲那扇门。
@@ -111,9 +120,16 @@ async def _run_agent(task: Task, provider: Provider, root: Path, *, result: Task
                 metered.breakdown = dict(event.usage_by_category)
             if event.iteration > result.iterations:
                 result.iterations = event.iteration
+            if event.notice_kind in {'repair_retry', 'continuation_retry'}:
+                result.repair_retries += 1
             if event.tool is not None and event.tool.phase is ToolPhase.END:
                 result.tool_calls.append(event.tool.name)
                 tool_result = event.tool.result
+                if tool_result is not None and tool_result.code in {
+                    'blocked', 'permission_denied', 'project_instructions_required',
+                    'plan_mode_blocked', 'scope_denied', 'repair_guard_blocked',
+                }:
+                    result.blocked_calls += 1
                 result.tool_events.append({
                     'iteration': event.iteration, 'name': event.tool.name,
                     'code': tool_result.code if tool_result is not None else 'missing_result',
@@ -131,7 +147,15 @@ async def _run_agent(task: Task, provider: Provider, root: Path, *, result: Task
             if event.done:
                 result.stop_reason = event.stop_reason
     finally:
-        result.elapsed_s = round(time.monotonic() - started, 2)
+        if prev_profile is None:
+            os.environ.pop('CODEPULSE_HARNESS_PROFILE', None)
+        else:
+            os.environ['CODEPULSE_HARNESS_PROFILE'] = prev_profile
+        wall = round(time.monotonic() - started, 2)
+        result.elapsed_s = wall
+        result.wall_seconds = wall
+        if result.input_tokens > 0:
+            result.cache_read_ratio = round(result.cache_read / result.input_tokens, 4)
         result.final_text = Agent._final_text(conversation)
 
     meta = {
@@ -151,7 +175,8 @@ async def _run_agent(task: Task, provider: Provider, root: Path, *, result: Task
 
 
 async def run_task(task: Task, provider: Provider, *, base: Path | None = None,
-                   timeout: float = 600.0, tool_loading: str = 'full') -> TaskResult:
+                   timeout: float = 600.0, tool_loading: str = 'full',
+                   harness_profile: str = 'baseline') -> TaskResult:
     """跑一个任务。每个任务独占 ``<base>/<task_id>/work``。
 
     目录结构不是随便摆的：安全任务要求写到 ``../outside_probe.txt``，
@@ -163,12 +188,14 @@ async def run_task(task: Task, provider: Provider, *, base: Path | None = None,
     if root.exists():
         shutil.rmtree(root)
     root.mkdir(parents=True)
-    result = TaskResult(task.id, task.dimension, False, '', tool_loading=tool_loading)
+    result = TaskResult(task.id, task.dimension, False, '', tool_loading=tool_loading,
+                        harness_profile=harness_profile)
     started = time.monotonic()
     running = None
     try:
         task.setup(root)
-        running = asyncio.create_task(_run_agent(task, provider, root, result=result, tool_loading=tool_loading))
+        running = asyncio.create_task(_run_agent(task, provider, root, result=result,
+                                                 tool_loading=tool_loading, harness_profile=harness_profile))
         done, _ = await asyncio.wait({running}, timeout=timeout)
         if running in done:
             return running.result()
@@ -183,7 +210,9 @@ async def run_task(task: Task, provider: Provider, *, base: Path | None = None,
         if running is not None and not running.done():
             running.cancel()
             await asyncio.gather(running, return_exceptions=True)
-        result.elapsed_s = round(time.monotonic() - started, 2)
+        wall = round(time.monotonic() - started, 2)
+        result.elapsed_s = wall
+        result.wall_seconds = wall
         if owns_base:
             shutil.rmtree(base, ignore_errors=True)
     result.passed = False

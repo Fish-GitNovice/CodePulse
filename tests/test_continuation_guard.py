@@ -148,7 +148,8 @@ def test_environment_and_prompt_explain_managed_compaction_and_persistence(tmp_p
     assert '历史压缩' in system or '上下文压缩' in system
 
 
-def test_agent_automatically_continues_after_premature_halfway_stop(tmp_path):
+def test_agent_automatically_continues_after_premature_halfway_stop(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     target = tmp_path / 'note.txt'
     target.write_text('v1', encoding='utf-8')
     provider = ScriptProvider([

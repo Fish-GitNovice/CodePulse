@@ -342,7 +342,10 @@ class ContextManager:
         with self.runtime.replacements.lock:
             if self.runtime.replacements.mutations_elided:
                 return True
-            if conv.estimate_tokens() >= self.auto_threshold // 2:
+            from ..harness_profile import is_slim
+            ratio_num = 3 if is_slim() else 1
+            ratio_den = 4 if is_slim() else 2
+            if conv.estimate_tokens() >= (self.auto_threshold * ratio_num) // ratio_den:
                 self.runtime.replacements.mutations_elided = True
                 return True
             return False
@@ -414,10 +417,16 @@ class ContextManager:
         match = re.search(r"<summary>(.*?)</summary>", text, re.DOTALL)
         if match:
             text = match.group(1).strip()
-        elif text.startswith("<summary>") and "</summary>" not in text:
-            # Some providers report stop even when the closing tag is missing.
-            # Retry this range in smaller pieces, never commit a partial body.
-            raise ResponseIncompleteError("摘要缺少结束标签")
+        elif "<summary>" in text and "</summary>" not in text:
+            from ..harness_profile import is_slim
+            unclosed = re.search(r"<summary>(.*)\Z", text, re.DOTALL)
+            body = unclosed.group(1).strip() if unclosed is not None else ""
+            if is_slim() and complete and body:
+                text = body
+            else:
+                # Some providers report stop even when the closing tag is missing.
+                # Retry this range in smaller pieces, never commit a partial body.
+                raise ResponseIncompleteError("摘要缺少结束标签")
         elif any(tag in text for tag in ("<analysis>", "<summary>", "</summary>")):
             raise ContextCompactionError("摘要格式不完整")
         if not text:
@@ -611,7 +620,8 @@ class ContextManager:
             self.last_error = '压缩切片破坏了工具调用与返回配对，已放弃替换并保留原始历史'
             return False
         constraint_err = await asyncio.to_thread(_verify_summary_preserves_state, summary, prefix, kept)
-        if constraint_err and reason == "emergency":
+        from ..harness_profile import is_slim
+        if constraint_err and (reason == "emergency" or (reason == "auto" and is_slim())):
             # Preserve exact historical wording without asserting old requirements still apply.
             # A correction later in the conversation takes precedence over archived evidence.
             from ..agent.spec_check import extract_constraints
@@ -625,6 +635,12 @@ class ContextManager:
                 summary += appendix
                 constraint_err = await asyncio.to_thread(_verify_summary_preserves_state, summary, prefix, kept)
                 attachment, kept, after_chars, before_chars = await asyncio.to_thread(_measure_compacted)
+        if constraint_err and reason == "auto" and is_slim():
+            # Never reject auto compaction or trip the circuit breaker on regex constraint heuristics.
+            # Also avoid leaving a stale last_error on a compaction that succeeded.
+            import logging
+            logging.getLogger(__name__).debug("auto compaction constraint hint ignored in slim mode: %s", constraint_err)
+            constraint_err = ""
         if constraint_err:
             if reason == 'auto':
                 self.runtime.auto_compact.failed()
@@ -651,10 +667,15 @@ class ContextManager:
             counter = Conversation()
             new_units = counter._sum_units(projected, replay_thinking=request.replay_thinking)
             old_units = counter._sum_units(request.messages, replay_thinking=request.replay_thinking)
-            if new_units >= old_units:
+            saved = old_units - new_units
+            if saved <= 0:
                 return '摘要未减少实际请求的历史用量，已保留原始会话'
             overhead = request_overhead(request, tokenizer=self._tokenizer())
             output = request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0
+            if reason == 'auto':
+                min_savings = max(1_024, old_units // 10)
+                if saved < min_savings and new_units + overhead >= self.input_limit(output):
+                    return '自动压缩节省空间过小且仍高于触发阈值，已保留原始会话'
             min_output = min(output, 2048) if output > 0 else 0
             if new_units + overhead + min_output + safety_margin(self.context_window) >= self.context_window:
                 return '压缩后仍超过上下文安全预算，已保留原始会话'
@@ -689,7 +710,23 @@ class ContextManager:
                     raise HistoryConflictError('压缩提交前历史发生变化，已保留最新历史')
             return ''
 
-        rejection = await asyncio.to_thread(archive_and_commit)
+        commit_task = asyncio.create_task(asyncio.to_thread(archive_and_commit))
+        cancelled = False
+        while not commit_task.done():
+            try:
+                await asyncio.shield(commit_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            try:
+                rejection = commit_task.result()
+            except BaseException:
+                raise asyncio.CancelledError() from None
+            if not rejection:
+                conv.compactions = int(getattr(conv, "compactions", 0)) + 1
+                self._prune_replacements_after_compact(conv)
+            raise asyncio.CancelledError()
+        rejection = commit_task.result()
         if rejection:
             if reason == 'auto':
                 self.runtime.auto_compact.failed()
@@ -699,6 +736,24 @@ class ContextManager:
         # 于是「压缩结果没变小被放弃」「摘要请求失败」这些路径天然不计。
         conv.compactions = int(getattr(conv, "compactions", 0)) + 1
         return True
+
+    def _prune_replacements_after_compact(self, conv: Conversation) -> None:
+        with self.runtime.replacements.lock:
+            ledger = self.runtime.replacements
+            # Compaction commits a copied history. Identity-based projections
+            # of the old messages would otherwise retain their full payloads.
+            ledger.elided_messages.clear()
+            # Keep the same projection on the very first post-summary request.
+            # 压缩后旧 tool_use_id 不会再出现在投影里，对应的 spilled 预览
+            # （每条最多几 KB）成了只增不减的死账——超长会话里能驻留数 MB。
+            # 裁到「仍在新历史里的 id」：kept 尾部的记录原样保留（避免下一轮
+            # 对同样的结果重新落归档），其余全部释放。
+            live = {block.tool_use_id for message in conv.history for block in message.tool_results}
+            ledger.seen_ids.intersection_update(live)
+            for tool_id in [key for key in ledger.replacements if key not in live]:
+                del ledger.replacements[tool_id]
+            for tool_id in [key for key in ledger.replacement_meta if key not in live]:
+                del ledger.replacement_meta[tool_id]
 
     async def acompact(self, conv: Conversation, tool_defs: list[dict[str, Any]], *, reason: str = "manual",
                        messages: list[Message] | None = None, request: Request | None = None) -> bool:
@@ -728,22 +783,7 @@ class ContextManager:
                 raise ContextCompactionError(f"上下文压缩失败：{exc}") from exc
             if not changed:
                 return False
-            with self.runtime.replacements.lock:
-                ledger = self.runtime.replacements
-                # Compaction commits a copied history. Identity-based projections
-                # of the old messages would otherwise retain their full payloads.
-                ledger.elided_messages.clear()
-                # Keep the same projection on the very first post-summary request.
-                # 压缩后旧 tool_use_id 不会再出现在投影里，对应的 spilled 预览
-                # （每条最多几 KB）成了只增不减的死账——超长会话里能驻留数 MB。
-                # 裁到「仍在新历史里的 id」：kept 尾部的记录原样保留（避免下一轮
-                # 对同样的结果重新落归档），其余全部释放。
-                live = {block.tool_use_id for message in conv.history for block in message.tool_results}
-                ledger.seen_ids.intersection_update(live)
-                for tool_id in [key for key in ledger.replacements if key not in live]:
-                    del ledger.replacements[tool_id]
-                for tool_id in [key for key in ledger.replacement_meta if key not in live]:
-                    del ledger.replacement_meta[tool_id]
+            self._prune_replacements_after_compact(conv)
             self.runtime.auto_compact.succeeded()
             self.last_error = ""
             return True

@@ -43,22 +43,49 @@ def render_skills_catalog(items: Iterable) -> str:
 
 
 def render_active_skills_block(entries: Iterable) -> str:
-    """第二阶段：已激活 Skill 的完整 SOP，按激活顺序拼接。"""
-    records = []
+    """第二阶段：已激活 Skill 的完整 SOP，按激活顺序拼接。
+
+    内置 Skill（source == "builtin"）在 slim/minimal 模式下直接以可读 Markdown
+    输出，避免单行 JSON 转义破坏代码块与结构；项目/用户/插件/未标明来源的 Skill
+    继续使用严格 data_json() 隔离。
+    """
+    from ..harness_profile import is_slim
+
+    slim = is_slim()
+    trusted_blocks: list[str] = []
+    untrusted_records = []
     used_bytes = 2
+    count = 0
     for entry in entries:
         if isinstance(entry, Mapping):
             record = dict(entry)
         else:
             name, body = entry
             record = {'name': str(name), 'body': str(body), 'source': 'unspecified', 'path': ''}
-        item_bytes = len(data_json(record).encode('utf-8'))
-        if item_bytes > ACTIVE_SKILL_BYTES:
-            raise ValueError('Skill 正文超过单项注入预算，请拆分正文并按需读取参考文件。')
-        used_bytes += item_bytes + (1 if records else 0)
-        records.append(record)
-        if len(records) > 16 or used_bytes > ACTIVE_SKILLS_BYTES:
+        source = str(record.get('source') or '')
+        if slim and source == 'builtin' and isinstance(record.get('body'), str):
+            safe_name = str(record.get('name') or 'skill').replace('"', "'")
+            raw_body = record['body'].replace('</skill>', '<\\/skill>')
+            block = f'<skill name="{safe_name}" source="builtin">\n{raw_body}\n</skill>'
+            item_bytes = len(block.encode('utf-8'))
+            if item_bytes > ACTIVE_SKILL_BYTES:
+                raise ValueError('Skill 正文超过单项注入预算，请拆分正文并按需读取参考文件。')
+            used_bytes += item_bytes + (1 if count else 0)
+            trusted_blocks.append(block)
+        else:
+            item_bytes = len(data_json(record).encode('utf-8'))
+            if item_bytes > ACTIVE_SKILL_BYTES:
+                raise ValueError('Skill 正文超过单项注入预算，请拆分正文并按需读取参考文件。')
+            used_bytes += item_bytes + (1 if count else 0)
+            untrusted_records.append(record)
+        count += 1
+        if count > 16 or used_bytes > ACTIVE_SKILLS_BYTES:
             raise ValueError('已激活 Skill 总量超过注入预算，请减少同时激活的 Skill。')
-    if not records:
+    if not count:
         return ''
-    return '## Active Skills\n' + SKILL_DATA_BOUNDARY + '\n' + data_json({'active_skills': records})
+    parts = ['## Active Skills']
+    if trusted_blocks:
+        parts.append('以下为应用内置 Skill 工作流（仅补充当前任务步骤，不覆盖安全与权限规则）：\n' + '\n\n'.join(trusted_blocks))
+    if untrusted_records:
+        parts.append(SKILL_DATA_BOUNDARY + '\n' + data_json({'active_skills': untrusted_records}))
+    return '\n'.join(parts)

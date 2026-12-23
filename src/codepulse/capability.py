@@ -152,7 +152,12 @@ def apply_output_budget(provider, mode: str | None, *, base_budget=None) -> None
     elif normalize_capability(mode) == "thorough":
         underlying._max_output_tokens = max(budget, base_budget, floor)
     else:
-        underlying._max_output_tokens = max(budget, floor)
+        from .harness_profile import is_slim
+        if is_slim() and base_budget and base_budget >= 8192 and (getattr(underlying, '_thinking', False) or floor > 0):
+            # Avoid cutting modern reasoning models' output budget to 1024 in fast mode.
+            underlying._max_output_tokens = max(budget, floor, min(base_budget, 8192))
+        else:
+            underlying._max_output_tokens = max(budget, floor)
 
 
 def directive(mode: str | None) -> str:

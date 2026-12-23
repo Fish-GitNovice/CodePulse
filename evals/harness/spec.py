@@ -77,7 +77,13 @@ class TaskResult:
     stop_reason: str = ""
     error: str = ""
     tool_loading: str = 'full'
+    harness_profile: str = 'baseline'
     usage_missing_requests: int = 0
+    cache_read_ratio: float | None = None
+    repair_retries: int = 0
+    blocked_calls: int = 0
+    ttft_ms: float | None = None
+    wall_seconds: float = 0.0
     request_tools: list[list[str]] = field(default_factory=list)
     request_schema_bytes: list[int] = field(default_factory=list)
     # Isolated evaluation diagnostics; never used as grading evidence.

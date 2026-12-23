@@ -11,7 +11,8 @@ from codepulse.llm import new_provider
 
 
 @pytest.mark.parametrize('protocol', ['openai', 'openai-compat', 'anthropic'])
-def test_200k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
+def test_200k_configuration_reaches_provider_and_compaction(tmp_path, monkeypatch, protocol):
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     config = ProviderConfig('qwen', protocol, 'offline-key', 'qwen3.6-flash',
                             context_window=200_000)
     path = save_providers(tmp_path, [config])
@@ -28,8 +29,9 @@ def test_200k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
         asyncio.run(provider._client.close())
 
 
-def test_300k_configuration_reaches_provider_and_compaction(tmp_path):
+def test_300k_configuration_reaches_provider_and_compaction(tmp_path, monkeypatch):
     """300K 不是「改个分母」：磁盘配置 → provider → 压缩阈值 → 请求预算都要跟着走。"""
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     config = ProviderConfig('dashscope', 'openai-compat', 'offline-key',
                             'deepseek-v4.1-flash-1017', context_window=300_000,
                             max_output_tokens=32_768)
@@ -50,8 +52,9 @@ def test_300k_configuration_reaches_provider_and_compaction(tmp_path):
 
 
 @pytest.mark.parametrize('protocol', ['openai', 'openai-compat', 'anthropic'])
-def test_512k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
+def test_512k_configuration_reaches_provider_and_compaction(tmp_path, monkeypatch, protocol):
     """512K 全链路：磁盘配置 → provider → 压缩阈值 → 请求预算 → 环境提示与后台摘要上限。"""
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     from codepulse.prompt.environment import gather_environment
     from codepulse.reasoning import output_budget
 
@@ -90,7 +93,8 @@ def test_512k_configuration_reaches_provider_and_compaction(tmp_path, protocol):
     (512_000, 131_072, 349_928),
     (10_000, 10_000, 0),
 ])
-def test_input_limit_reserves_output_and_safety(window, output, expected):
+def test_input_limit_reserves_output_and_safety(monkeypatch, window, output, expected):
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     assert input_limit(window, output) == expected
     assert expected + output + safety_margin(window) <= window or expected == 0
 
@@ -128,6 +132,7 @@ def test_agent_uses_available_window_without_premature_compaction(tmp_path, wind
 
 def test_512k_desktop_and_tui_meters_and_turn_sync(tmp_path, monkeypatch):
     """512K 在桌面端弹窗（191.1K / 512K）、TurnStateSync 同步与 TUI 状态栏均保持同一口径。"""
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     from types import SimpleNamespace
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication

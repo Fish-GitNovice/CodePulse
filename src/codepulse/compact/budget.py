@@ -90,9 +90,17 @@ def stage_reserve(window_tokens: int) -> int:
 
 def input_limit(window_tokens: int, output_tokens: int = 0) -> int:
     """Reserve generation space, safety margin and next-stage headroom before input."""
+    from ..harness_profile import is_slim
+
     window = max(1, int(window_tokens))
     out = max(0, int(output_tokens))
-    return max(0, window - out - safety_margin(window) - stage_reserve(window))
+    safety = safety_margin(window)
+    stage = stage_reserve(window)
+    if is_slim() and window >= 64_000 and out > DEFAULT_OUTPUT_RESERVE:
+        # High-output reasoning defaults already provide spare headroom; avoid
+        # double-reserving full stage_reserve while preserving input + out + safety <= window.
+        stage = max(0, stage - (out - DEFAULT_OUTPUT_RESERVE))
+    return max(0, window - out - safety - stage)
 
 
 def compaction_threshold(window_tokens: int, output_tokens: int | None = None) -> int:

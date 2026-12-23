@@ -46,28 +46,33 @@ def _project_modules(names: frozenset[str]) -> list:
     return modules
 
 
-@lru_cache(maxsize=1)
-def _core():
+@lru_cache(maxsize=4)
+def _core(profile: str):
     from . import assemble_system
     return assemble_system(fixed_modules())
 
 
-@lru_cache(maxsize=1)
-def _stable_core():
+@lru_cache(maxsize=4)
+def _stable_core(profile: str):
     """工具集无关的稳定前缀：固定模块剔除全部随工具集变化的部分。"""
     from . import assemble_system
     return assemble_system([m for m in fixed_modules() if m.name not in TOOL_SCOPED_MODULES])
 
 
 @lru_cache(maxsize=64)
-def _tool_guidance(names: frozenset[str]) -> str:
+def _tool_guidance(profile: str, names: frozenset[str]) -> str:
     from . import assemble_system
     return assemble_system(_project_modules(names))
 
 
+def _active_profile() -> str:
+    from ..harness_profile import harness_profile
+    return harness_profile()
+
+
 def is_builtin_system_prompt(system: str) -> bool:
     """会话系统是否以内置固定模块开头；只有内置提示词才需要拆出工具边界。"""
-    return system.startswith(_core())
+    return system.startswith(_core(_active_profile()))
 
 
 def project_system_prompt(system: str) -> str:
@@ -75,12 +80,13 @@ def project_system_prompt(system: str) -> str:
 
     不再接受工具名：逐轮变化的工具边界已移到 ``render_tool_guidance``，留在稳定
     前缀里会让每次工具集变化都打断整段缓存。"""
-    core = _core()
+    profile = _active_profile()
+    core = _core(profile)
     if not system.startswith(core):
         return system
-    return _stable_core() + system[len(core):]
+    return _stable_core(profile) + system[len(core):]
 
 
 def render_tool_guidance(tool_names) -> str:
     """仅按当前工具集选择本地内置说明，不插入外部工具描述。"""
-    return _tool_guidance(frozenset(tool_names))
+    return _tool_guidance(_active_profile(), frozenset(tool_names))

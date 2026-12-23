@@ -110,7 +110,8 @@ async def test_execution_journal_error_is_not_downgraded(tmp_path):
             pass
 
 
-def test_reply_reminder_cadence_does_not_delay_hook_prompts(tmp_path):
+def test_reply_reminder_cadence_does_not_delay_hook_prompts(tmp_path, monkeypatch):
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     agent = Agent(ScriptProvider([]), Registry(tmp_path))
     from codepulse.prompt.reminder import reply_reminder
     reminder = reply_reminder()

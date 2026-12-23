@@ -446,8 +446,7 @@ class _AgentPhasesMixin:
         notice_text: str,
     ) -> list[Event]:
         active_response.text = notice_text
-        # 清掉被拦截回复的旧思考块，避免 DeepSeek 等回传 reasoning_content 的模型
-        # 把上一轮“上下文快满了/必须停下”的误判推理再次喂回下一轮。
+        # 正文已被替换为重试提示时，必须同步清空旧思考块，避免推理与正文语义错配。
         active_response.thinking.clear()
         if active_response.end is not None:
             active_response.end = replace(active_response.end, response_items=[])
@@ -887,6 +886,8 @@ class _AgentPhasesMixin:
         state.reuse_budget = True
         if state.auto_compaction_failed or not auto_compact_enabled():
             return
+        if state.auto_compaction_transient_failures >= 2 or time.monotonic() < state.auto_compaction_retry_at:
+            return
         if not manager.should_auto_compact(state.conv, budget_request.messages, full_input, input_limit):
             return
         state.reuse_budget = False
@@ -914,8 +915,12 @@ class _AgentPhasesMixin:
                     "auto", "failed", before,
                     error=manager.last_error or "未产生更小的上下文，已保留原对话"))
         except ContextCompactionError as exc:
-            # 本次请求避免立即重复摘要。暂态失败可在下一轮成功取回工具结果后重试。
-            state.auto_compaction_failed = not _is_transient_compaction_error(exc)
+            # 本次请求避免立即重复摘要。暂态失败在退避窗口后有限次重试，避免每轮重跑摘要。
+            if _is_transient_compaction_error(exc):
+                state.auto_compaction_transient_failures += 1
+                state.auto_compaction_retry_at = time.monotonic() + 60.0
+            else:
+                state.auto_compaction_failed = True
             state.skip_emergency_compaction = True
             state.auto_compaction_transient = not manager.runtime.auto_compact.tripped()
             after = before

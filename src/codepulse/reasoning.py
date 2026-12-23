@@ -651,7 +651,10 @@ def with_reasoning_level(config, requested=""):
 # 是三档：不思考 8192、思考 65536、思考 max effort 131072。CodePulse 原来的 4096
 # 会被推理过程本身吃光——正文还没开始就撞 length，协议层抛"输出被截断"，
 # 用户看到的现象是"一开思考就报错"。
-DEFAULT_OUTPUT_BUDGET = 4096           # 目录没信息、也没配置时的保守值
+from .harness_profile import is_slim
+
+DEFAULT_OUTPUT_BUDGET = 4096           # 目录没信息、也没配置时的保守值（legacy）
+SLIM_DEFAULT_OUTPUT_BUDGET = 16_384    # 现代模型的默认输出上限（slim）
 DASHSCOPE_OUTPUT_BUDGET = 32_768       # 百炼通义（qwen3.6-flash）非思考轮的上限
 DASHSCOPE_THINKING_OUTPUT_BUDGET = 65_536   # 思考轮：思考与正文共用这一份额度
 DEEPSEEK_OUTPUT_BUDGET = 8192          # 非思考轮
@@ -775,9 +778,10 @@ def output_budget(config) -> int:
     elif reasoning_active(config):
         level = effective_reasoning_level(config)
         reserve = EFFORT_RESERVE.get(level, EFFORT_RESERVE["high"])
-        budget = max(DEFAULT_OUTPUT_BUDGET, reserve + MIN_ANSWER_BUDGET)
+        base_default = SLIM_DEFAULT_OUTPUT_BUDGET if is_slim() else DEFAULT_OUTPUT_BUDGET
+        budget = max(base_default, reserve + MIN_ANSWER_BUDGET)
     else:
-        budget = DEFAULT_OUTPUT_BUDGET
+        budget = SLIM_DEFAULT_OUTPUT_BUDGET if is_slim() else DEFAULT_OUTPUT_BUDGET
     window = _effective_context_window(config)
     if window:
         budget = min(budget, max(MIN_OUTPUT_BUDGET, window // 2))

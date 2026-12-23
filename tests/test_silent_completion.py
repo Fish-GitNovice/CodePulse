@@ -11,6 +11,12 @@ SUMMARY = "计算过程中用错了运算符。"
 SECOND = "先润色第一屏，再调整重试页，两处都直接改到文件里。"
 
 
+@pytest.fixture(autouse=True)
+def _legacy_profile(monkeypatch):
+    # 本文件验证 legacy 模式的 inspect_gap / partial_edit 强制复核回滚契约。
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", "legacy")
+
+
 @pytest.mark.parametrize(
     "goal,answer",
     [

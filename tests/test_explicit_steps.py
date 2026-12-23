@@ -17,6 +17,12 @@ from test_tool_loading import Provider, agent_for, call, finish, run
 GOAL = '验证旧接口。先用 lookup_record 原样调用一次 {"id":true}，若失败再用当前参数。'
 
 
+@pytest.fixture(autouse=True)
+def _legacy_profile(monkeypatch):
+    # 本文件验证 legacy 模式的 FirstProbe 原样首步拦截契约。
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", "legacy")
+
+
 @pytest.mark.parametrize("goal", [
     "沿 deploy.md 查清上线的配置。",
     "读 manual.md，再定位现用产品里所有旧文案。",

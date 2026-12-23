@@ -142,7 +142,8 @@ class OpenAIProvider:
             "stream": True,
         }
         # 采样参数先铺底、结构字段后覆盖：用户 params 能调 temperature，但不能顶掉 input。
-        options = self._routine_gen_options if req.routine_continuation else self._gen_options
+        from ..harness_profile import is_legacy
+        options = self._routine_gen_options if (req.routine_continuation and is_legacy()) else self._gen_options
         kwargs = {**options, **kwargs}
         instructions = req.system.stable
         if instructions:

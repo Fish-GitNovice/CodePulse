@@ -123,6 +123,27 @@ _DEFERABLE = frozenset({
 })
 
 
+FULL_TOOL_SCHEMA_LIMIT_CHARS = 48_000
+FULL_TOOL_MIN_WINDOW = 64_000
+
+
+def select_tool_loading_mode(
+    defs: Sequence[dict[str, Any]],
+    context_window: int,
+    explicit: str | None = None,
+) -> str:
+    """Shared tool-loading strategy used by both Desktop runner and overhead estimator."""
+    if explicit in {'full', 'adaptive', 'guided'}:
+        return explicit
+    if not context_window or context_window < FULL_TOOL_MIN_WINDOW:
+        return 'adaptive'
+    schema_chars = sum(len(json.dumps(defn, ensure_ascii=False)) for defn in defs)
+    if schema_chars > FULL_TOOL_SCHEMA_LIMIT_CHARS:
+        return 'adaptive'
+    names = {str(item.get('name', '')) for item in defs}
+    return 'guided' if {'Agent', 'TeamCreate'} <= names else 'full'
+
+
 def guided_tools(goal: str, available: set[str]) -> set[str] | None:
     """Return initial names, or None to keep full disclosure for ambiguous work."""
     if not goal or len(goal) > 512 or re.search(
