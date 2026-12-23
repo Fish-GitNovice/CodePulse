@@ -66,11 +66,13 @@ def test_catalog_builtin_and_project_user_precedence(tmp_path):
     user = tmp_path / "user-skills"
     work = tmp_path / "work"
     write_skill(user, "commit", "user commit")
+    write_skill(user, "custom", "user custom")
     write_skill(work / ".codepulse" / "skills", "commit", "project commit")
     write_skill(work / ".codepulse" / "skills", "custom", "custom skill")
     catalog = Catalog.load(work, user_dir=user)
     assert catalog.names() == ["commit", "custom", "documents", "frontend", "game-2d", "graphics", "homework", "person", "research", "review", "spreadsheets", "test", "writing"]
-    assert catalog.get("commit").meta.description == "project commit"
+    assert catalog.get("commit").source is SkillSource.BUILTIN
+    assert catalog.get("custom").meta.description == "custom skill"
     catalog.reload(work, user_dir=user)
     assert catalog.get("custom") is not None
 
@@ -143,11 +145,16 @@ def test_skill_commands_bind_each_skill_and_protect_builtins():
     assert runner.calls == [("alpha", "one"), ("beta", "two")]
 
 
-def test_skill_tool_keeps_path_commands_relative_but_resolves_bare_executables(tmp_path):
-    local = ToolSpec("local", ["./script.py"], base_dir=str(tmp_path))
-    bare = ToolSpec("bare", ["python", "script.py"], base_dir=str(tmp_path))
-    assert SkillTool(local)._argv()[0] == str((tmp_path / "script.py").resolve())
-    assert SkillTool(bare)._argv() == ["python", "script.py"]
+def test_skill_tool_keeps_path_commands_relative_but_resolves_bare_executables(tmp_path, monkeypatch):
+    import os
+    name = "test-runner.exe" if os.name == "nt" else "test-runner"
+    runner = tmp_path / name
+    runner.touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    local = ToolSpec("local", ["./" + name], base_dir=str(tmp_path))
+    bare = ToolSpec("bare", [name, "script.py"], base_dir=str(tmp_path))
+    assert SkillTool(local)._argv() == [str(runner)]
+    assert SkillTool(bare)._argv() == [str(runner), "script.py"]
 
 
 def test_zip_validation_and_atomic_extract_require_one_skill_root(tmp_path):
@@ -312,7 +319,9 @@ def test_tui_confirms_a_project_skill_by_name(monkeypatch, tmp_path):
 
     assert [item.meta.name for item in app.pending_skills] == ["deploy"]
     assert "deploy" not in [item.name for item in app.skill_summaries()]
+    original = app.skills_catalog
     assert app.allow_skill("deploy") is not None
+    assert app.skills_catalog is original and original.get("deploy") is not None
     assert app.pending_skills == []
     assert "deploy" in [item.name for item in app.skill_summaries()]
 

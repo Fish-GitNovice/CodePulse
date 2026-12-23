@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Literal
+from ..plugin_approval import PluginApproval
 
 from ..permission.models import PermissionMode
 
@@ -50,6 +51,7 @@ class Definition:
     system_prompt: str = ""
     file_path: str = ""
     source: Source = Source.BUILTIN
+    plugin_approval: PluginApproval | None = field(default=None, repr=False, compare=False)
 
     def is_fork(self) -> bool:
         return self.name == FORK_NAME

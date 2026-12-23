@@ -19,6 +19,89 @@ def policy(engine, scope="project"):
     return next(item for item in engine.rules.policies if item.scope == scope)
 
 
+def test_policy_yaml_allows_ordinary_aliases_but_limits_expansion(tmp_path, monkeypatch):
+    from codepulse import bounded_yaml
+    from codepulse.permission import persist
+    project = tmp_path / "project"
+    path = write_policy(project, "local")
+    path.write_text("one: &rule {rule: run, effect: deny}\nrules: [*rule]\n", encoding="utf-8")
+    engine = PermissionEngine(project, "bypassPermissions", user_dir=tmp_path / "user")
+    assert engine.check("run", {"command": "echo public"}).effect == "deny"
+    many = "a: &a [one, two]\n" + "".join(
+        f"{i}: &{i} [*{i-1 if i else 'a'}, *{i-1 if i else 'a'}]\n" for i in range(18)
+    )
+    for invalid in ("nested: " + "[" * 70 + "]" * 70, "rules: &rules [*rules]", many):
+        path.write_text(invalid, encoding="utf-8")
+        with pytest.raises(ValueError, match="保留原文件"):
+            persist.persist_local_allow(project, "run", "echo test")
+        assert path.read_text(encoding="utf-8") == invalid
+    monkeypatch.setattr(bounded_yaml, "MAX_BYTES", 64)
+    path.write_bytes(b"#" + b"x" * 65)
+    with pytest.raises(ValueError, match="保留原文件"):
+        persist.persist_local_allow(project, "run", "echo test")
+    assert path.stat().st_size == 66
+    path.write_text("rules: []", encoding="utf-8")
+    with pytest.raises(ValueError, match="保留原文件"):
+        persist.persist_local_allow(project, "run", "echo " + "a" * 100)
+    assert path.read_text(encoding="utf-8") == "rules: []"
+
+
+def test_plan_file_exception_checks_effective_target(tmp_path):
+    from codepulse.tool import with_cwd
+    engine = PermissionEngine(tmp_path, "plan", user_dir=tmp_path / "user")
+    args = {"path": ".codepulse/plans/plan.md", "content": "plan"}
+    assert engine.check("write", args).code == "plan_file"
+    with with_cwd(str(tmp_path / "nested")):
+        assert engine.check("write", args).effect == "deny"
+        assert engine.check("write", {**args, "path": "../.codepulse/plans/plan.md"}).code == "plan_file"
+
+
+def test_scope_and_automation_use_effective_directory_for_checks_and_grants(tmp_path):
+    from codepulse.permission.scope import TaskScope
+    from codepulse.tool import with_cwd
+    root = tmp_path / "project"
+    root.mkdir()
+    engine = PermissionEngine(root, "bypassPermissions", user_dir=tmp_path / "user")
+    engine.set_scope(TaskScope(True, allow_paths=(root / "source.py",)))
+    with with_cwd(str(root / "nested")):
+        assert engine.check("write", {"path": "source.py", "content": "data"}).code == "task_scope"
+    engine = PermissionEngine(root, "default", user_dir=tmp_path / "user")
+    browser = {"action": "screenshot", "path": "output.png"}
+    terminal = {"command": "echo ok", "path": "output.png"}
+    for tool, args in (("browser", browser), ("terminal_screenshot", terminal)):
+        engine.allow_for_session(tool, args)
+        assert engine.check(tool, args).code == "session_allow"
+        with with_cwd(str(root / "nested")):
+            assert engine.check(tool, args).code != "session_allow"
+        with with_cwd(str(tmp_path)):
+            assert engine.check(tool, args).code == "path_outside_project"
+            assert engine.check("start_preview", {"path": "index.html"}).code == "path_outside_project"
+
+
+def test_native_shell_prefix_rejects_segments_and_implicit_shell(tmp_path):
+    from codepulse.shell_runtime import native_shell
+    shell = native_shell()
+    write_policy(tmp_path, rules=[{"rule": f"run([{shell}] echo private*)", "effect": "deny"}])
+    engine = PermissionEngine(tmp_path, "bypassPermissions", user_dir=tmp_path / "user")
+    assert engine.check("run", {"command": "echo private"}).code == "rule"
+    assert engine.check("run", {"command": "echo ok && echo private", "shell": shell}).code == "rule"
+    assert engine.check("run", {"command": "echo public"}).allowed
+
+
+@pytest.mark.parametrize("pattern", ["~^private", "!!~^private"])
+def test_regex_deny_waits_for_approval_without_running_or_permitting(tmp_path, pattern, monkeypatch):
+    from codepulse.permission import rule
+    write_policy(tmp_path, rules=[{"rule": f"run({pattern})", "effect": "deny"}])
+    with monkeypatch.context() as patch:
+        patch.setattr(rule, "compile_matcher", lambda *a, **kw: pytest.fail("untrusted matcher"))
+        engine = PermissionEngine(tmp_path, "bypassPermissions", user_dir=tmp_path / "user")
+        assert policy(engine).pending
+        assert engine.check("run", {"command": "echo public"}).effect == "deny"
+    engine.rules.trust_config("project", policy(engine).fingerprint)
+    assert engine.check("run", {"command": "echo public"}).allowed
+    assert engine.check("run", {"command": "private command"}).effect == "deny"
+
+
 @pytest.mark.parametrize("scope", ["project", "local"])
 def test_untrusted_repository_policy_can_only_deny(tmp_path, scope):
     project, outside = tmp_path/"project", tmp_path/"outside"
@@ -96,7 +179,11 @@ def test_permanent_directory_approval_only_trusts_the_requested_directory(tmp_pa
     write_policy(project, "local", additionalDirectories=[str(other)])
     engine = PermissionEngine(project, user_dir=tmp_path/"user")
     engine.allow_always("find", {"pattern": "*", "path": str(wanted)})
-    assert engine.sandbox.contains(wanted) and not engine.sandbox.contains(other)
+    assert not engine.sandbox.contains(wanted) and not engine.sandbox.contains(other)
+    assert engine.check("find", {"pattern": "*", "path": str(wanted)}).allowed
+    assert not engine.check("find", {"pattern": "*", "path": str(other)}).allowed
+    engine.set_mode("acceptEdits")
+    assert not engine.check("write", {"path": str(wanted / "new"), "content": "x"}).allowed
 
 
 @pytest.mark.parametrize("scope", ["project", "local"])

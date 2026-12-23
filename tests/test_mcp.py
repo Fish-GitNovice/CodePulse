@@ -45,6 +45,49 @@ def test_stdio_cleanup_drains_pipes_if_child_exits_at_kill_boundary():
     assert transport.process is None
 
 
+def test_mcp_configured_call_timeout_and_invalid_values(tmp_path):
+    from codepulse.mcp.client import MCPClient, MCPTool, MCPToolInfo
+    from codepulse.mcp.manager import LazyMCPTool
+
+    (tmp_path / ".codepulse.yaml").write_text(
+        "mcp_servers:\n  slow: {type: stdio, command: local, call_timeout: 240}\n"
+        "  bad: {type: stdio, command: local, call_timeout: .nan}\n", encoding="utf-8")
+    servers = load_mcp_servers(tmp_path, user_config=tmp_path / "user.yaml", include_plugins=False)
+    assert len(servers) == 1 and servers[0].call_timeout == 240
+    config = servers[0]
+    info = MCPToolInfo("run", "", {}, False)
+    assert MCPTool(MCPClient(config), info).timeout > config.call_timeout
+    assert LazyMCPTool(MCPManager(servers), config, info).timeout > config.call_timeout
+
+
+def test_close_during_mcp_connect_never_repopulates_clients(monkeypatch):
+    from codepulse.config import MCPServerConfig
+    from codepulse.mcp.client import MCPClient
+
+    async def check():
+        started, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def connect(self):
+            started.set()
+            await release.wait()
+
+        async def close(self):
+            closed.set()
+
+        monkeypatch.setattr(MCPClient, "connect", connect)
+        monkeypatch.setattr(MCPClient, "close", close)
+        manager = MCPManager([MCPServerConfig("late", "stdio", command="local")])
+        task = asyncio.create_task(manager.ensure_connected("late"))
+        await asyncio.wait_for(started.wait(), 2)
+        await manager.close()
+        release.set()
+        assert await task is None
+        assert closed.is_set() and not manager.clients
+        assert await manager.ensure_connected("late", force=True) is None
+
+    asyncio.run(check())
+
+
 def test_mcp_config_merges_and_expands_only_secret_values(monkeypatch, tmp_path):
     monkeypatch.setenv("MCP_TOKEN", "secret")
     user = tmp_path / "user.yaml"
@@ -943,7 +986,7 @@ def test_migrate_legacy_account_mcp_servers_does_not_resurrect_removed_server(mo
     assert load_mcp_servers(proj, include_plugins=False) == []
 
 
-def test_http_mcp_allows_domain_resolved_proxy_fake_ip_but_blocks_literal(monkeypatch):
+def test_http_mcp_blocks_resolved_and_literal_fake_ip(monkeypatch):
     import socket
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -978,8 +1021,9 @@ def test_http_mcp_allows_domain_resolved_proxy_fake_ip_but_blocks_literal(monkey
         async with transport._open_stream(None, "POST", cfg.url, content=b"{}", headers={}) as resp:
             assert resp.status_code == 200
 
-    asyncio.run(check_domain())
-    assert seen_pinned == [("mcp.tavily.com", "198.18.0.136")]
+    with pytest.raises(MCPError, match="fake-ip"):
+        asyncio.run(check_domain())
+    assert seen_pinned == []
 
     literal_cfg = MCPServerConfig(name="bad", type="http", url="https://198.18.0.136/mcp/")
     literal_transport = _HTTPTransport(literal_cfg)
@@ -992,14 +1036,12 @@ def test_http_mcp_allows_domain_resolved_proxy_fake_ip_but_blocks_literal(monkey
         asyncio.run(check_literal())
 
 
-def test_http_mcp_falls_back_to_system_proxy_and_formats_empty_timeout(monkeypatch):
+def test_http_mcp_preserves_pinning_and_formats_empty_timeout(monkeypatch):
     import socket
     from contextlib import asynccontextmanager
-    from types import SimpleNamespace
     import httpx
     import pytest
     from codepulse.config import MCPServerConfig
-    from codepulse.mcp import client as mcp_client
 
     monkeypatch.setattr(
         socket,
@@ -1008,7 +1050,7 @@ def test_http_mcp_falls_back_to_system_proxy_and_formats_empty_timeout(monkeypat
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
         ],
     )
-    monkeypatch.setattr(mcp_client, "proxy_url_for", lambda url: "http://127.0.0.1:7897")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
 
     class FailingPinnedClient:
         is_closed = False
@@ -1018,32 +1060,8 @@ def test_http_mcp_falls_back_to_system_proxy_and_formats_empty_timeout(monkeypat
             raise httpx.ConnectTimeout("")
             yield  # pragma: no cover
 
-    proxy_calls = []
-
-    class WorkingProxyClient:
-        is_closed = False
-
-        @asynccontextmanager
-        async def stream(self, method, url, *, content=None, headers=None):
-            proxy_calls.append(url)
-            yield SimpleNamespace(status_code=200, is_redirect=False, headers={})
-
     cfg = MCPServerConfig(name="tavily", type="http", url="https://mcp.tavily.com/mcp/")
     transport = _HTTPTransport(cfg)
     monkeypatch.setattr(transport, "_ensure_pinned_client", lambda host, addr: FailingPinnedClient())
-    monkeypatch.setattr(transport, "_ensure_proxy_client", lambda proxy: WorkingProxyClient())
-
-    async def check_fallback():
-        async with transport._open_stream(None, "POST", cfg.url, content=b"{}", headers={}) as resp:
-            assert resp.status_code == 200
-
-    asyncio.run(check_fallback())
-    assert proxy_calls == [cfg.url]
-    assert transport._proxy_hosts["mcp.tavily.com"] == "http://127.0.0.1:7897"
-
-    # When no proxy is configured, empty ConnectTimeout still reports its exception class name.
-    monkeypatch.setattr(mcp_client, "proxy_url_for", lambda url: None)
-    no_proxy_transport = _HTTPTransport(cfg)
-    monkeypatch.setattr(no_proxy_transport, "_ensure_pinned_client", lambda host, addr: FailingPinnedClient())
     with pytest.raises(MCPError, match="ConnectTimeout"):
-        asyncio.run(no_proxy_transport._request_pooled({"id": 1, "method": "initialize"}))
+        asyncio.run(transport._request_pooled({"id": 1, "method": "initialize"}))

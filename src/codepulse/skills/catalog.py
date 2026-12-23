@@ -1,8 +1,4 @@
-"""Skill 目录（Catalog）：三层路径扫描、同名覆盖与 fail-fast 依赖检查。
-
-扫描顺序 builtin → user → project，后扫到的同名 Skill 覆盖前者，
-最终优先级为项目级 > 用户级 > 内置，与 npm / Git 的配置层级一致。
-"""
+"""Skill 目录保留内置名称。其他同名技能按项目、用户、插件的顺序优先。"""
 from __future__ import annotations
 
 import threading
@@ -106,12 +102,11 @@ class Catalog:
         pending: list[Skill] = []
         trust = skill_trust.load_trust(self.trust_path)
         for skill in scanned:
-            if skill.source is SkillSource.PROJECT and not skill_trust.is_trusted(
-                trust, root, skill.meta.name, skill_trust.skill_fingerprint(skill)
-            ):
+            approved = skill_trust.approved_skill(skill, trust, root, self.trust_path)
+            if approved is None:
                 pending.append(skill)
             else:
-                kept.append(skill)
+                kept.append(approved)
         self.replace_all(kept)
         self.pending = pending
 
@@ -139,8 +134,16 @@ def scan_skills(work_dir: str | Path, *, user_dir: Path | None = None,
         include_plugins = user_dir is None
     if include_plugins:
         from codepulse.plugins.store import PluginStore
-        for plugin_skills_dir in PluginStore().enabled_skill_dirs():
-            _load_dir_into(skills, seen, plugin_skills_dir, SkillSource.PLUGIN)
+        for plugin_skills_dir, approval in PluginStore().approved_components("skills"):
+            loaded: list[Skill] = []
+            _load_dir_into(loaded, {}, plugin_skills_dir, SkillSource.PLUGIN)
+            if not approval.current():
+                continue
+            for skill in loaded:
+                skill.plugin_approval = approval
+                for spec in skill.tool_specs:
+                    spec.plugin_approval = approval
+            _merge_skills(skills, seen, loaded)
     for root, source in (
         (user_dir if user_dir is not None else Path.home() / ".codepulse" / "skills", SkillSource.USER),
         (Path(work_dir) / ".codepulse" / "skills", SkillSource.PROJECT),
@@ -186,7 +189,8 @@ def _load_dir_into(skills: list[Skill], seen: dict[str, int], base_dir: str | Pa
     except OSError:
         return
     with _DIR_SKILLS_LOCK:
-        cached = _DIR_SKILLS_CACHE.get(key)
+        # Plugin approval covers the exact bytes. A timestamp can survive an update.
+        cached = None if source is SkillSource.PLUGIN else _DIR_SKILLS_CACHE.get(key)
         if cached is not None and cached[0] == stamp:
             parsed = cached[1]
         else:
@@ -201,13 +205,20 @@ def _load_dir_into(skills: list[Skill], seen: dict[str, int], base_dir: str | Pa
             except (OSError, UnicodeError, ValueError) as exc:
                 warn(f"跳过 {candidate}：{exc}")
                 continue
-        with _DIR_SKILLS_LOCK:
-            _DIR_SKILLS_CACHE[key] = (stamp, parsed)
-            while len(_DIR_SKILLS_CACHE) > 64:
-                _DIR_SKILLS_CACHE.pop(next(iter(_DIR_SKILLS_CACHE)))
+        if source is not SkillSource.PLUGIN:
+            with _DIR_SKILLS_LOCK:
+                _DIR_SKILLS_CACHE[key] = (stamp, parsed)
+                while len(_DIR_SKILLS_CACHE) > 64:
+                    _DIR_SKILLS_CACHE.pop(next(iter(_DIR_SKILLS_CACHE)))
+    _merge_skills(skills, seen, parsed)
+
+
+def _merge_skills(skills: list[Skill], seen: dict[str, int], parsed: list[Skill]) -> None:
     for skill in parsed:
         position = seen.get(skill.meta.name)
         if position is not None:
+            if skills[position].source is SkillSource.BUILTIN:
+                continue
             skills[position] = skill  # 同名覆盖：保留原位置，来源换成更高优先级
         else:
             seen[skill.meta.name] = len(skills)
@@ -232,22 +243,7 @@ def load_catalog_with_pending(
     """
     from . import trust as skill_trust
 
-    skills = scan_skills(work_dir, user_dir=user_dir)
-    trust = skill_trust.load_trust(trust_path)
-    root = str(Path(work_dir).resolve())
-    kept: list[Skill] = []
-    pending: list[Skill] = []
-    for skill in skills:
-        if skill.source is SkillSource.PROJECT and not skill_trust.is_trusted(
-            trust, root, skill.meta.name, skill_trust.skill_fingerprint(skill)
-        ):
-            pending.append(skill)
-        else:
-            kept.append(skill)
     catalog = Catalog()
-    catalog.replace_all(kept)
     catalog.trust_path = Path(trust_path) if trust_path is not None else skill_trust.DEFAULT_TRUST_PATH
-    catalog.work_dir = Path(work_dir)
-    catalog.user_dir = user_dir
-    catalog.pending = pending
-    return catalog, pending
+    catalog.reload(work_dir, user_dir=user_dir)
+    return catalog, catalog.pending

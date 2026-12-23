@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from . import bounded_yaml
 from filelock import FileLock
 
 from . import userdirs
@@ -67,6 +68,8 @@ def routing_payload(data: Any) -> dict[str, Any]:
             "headers": sorted((str(key), str(value))
                               for key, value in headers.items())
             if isinstance(headers, dict) else [],
+            # 保留没有扩展参数的旧指纹。YAML 也能稳定表示非 JSON 标量。
+            **({"params": yaml.safe_dump(item["params"], sort_keys=True)} if item.get("params") else {}),
             "env_refs": _env_refs(item),
         })
     payload: dict[str, Any] = {"providers": providers}
@@ -99,18 +102,29 @@ def fingerprint(data: Any, section: str | None = None) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def load_trust(path: str | Path | None = None) -> dict[str, TrustRecord]:
+def load_trust(path: str | Path | None = None, *, strict: bool = False) -> dict[str, TrustRecord]:
     target = Path(path) if path is not None else default_path()
     try:
-        data = yaml.safe_load(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
+        data = bounded_yaml.load(target)
+    except FileNotFoundError:
         return {}
-    if not isinstance(data, dict):
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        if strict:
+            raise ValueError("路由信任记录不可读，已保留原文件") from exc
         return {}
-    return {str(root): value if isinstance(value, str) else {
-        section: digest for section, digest in value.items()
-        if section in ROUTING_SECTIONS and isinstance(digest, str)
-    } for root, value in data.items() if isinstance(value, (str, dict))}
+    if not isinstance(data, dict) or any(
+        not isinstance(root, str) or not isinstance(record, (str, dict))
+        or (isinstance(record, dict) and any(
+            not isinstance(key, str) or not isinstance(value, str)
+            or (key not in ROUTING_SECTIONS and not re.fullmatch(r"providers\[[0-9]+\]", key))
+            for key, value in record.items()
+        ))
+        for root, record in data.items()
+    ):
+        if strict:
+            raise ValueError("路由信任记录损坏，已保留原文件")
+        return {}
+    return data
 
 
 def is_trusted(trust: dict[str, TrustRecord], project_root: str | Path, value: str) -> bool:
@@ -127,21 +141,41 @@ def trusted_sections(trust, project_root, data) -> set[str]:
             if record.get(section) == fingerprint(data, section)}
 
 
+def approved_provider_indices(trust, project_root, data) -> set[int]:
+    """A reviewed connection can coexist with other, still-disabled project entries."""
+    record = trust.get(str(Path(project_root).resolve()))
+    rows = data.get("providers") if isinstance(data, dict) else None
+    if not isinstance(record, dict) or not isinstance(rows, list):
+        return set()
+    return {i for i, row in enumerate(rows) if isinstance(row, dict)
+            and f"providers[{i}]" in record
+            and record[f"providers[{i}]"] == fingerprint({"providers": [row]}, "providers")}
+
+
 def _trust_lock(target: Path) -> FileLock:
     target.parent.mkdir(parents=True, exist_ok=True)
     return FileLock(str(target) + ".lock", thread_local=False)
 
 
-def remember_sections(path, project_root, before, after, sections) -> None:
+def remember_sections(path, project_root, before, after, sections, *, pending_providers=()) -> None:
     """局部保存只确认指定区域；仅迁移仍匹配保存前快照的旧授权。"""
     sections = set(sections)
     if not sections <= ROUTING_SECTIONS:
         raise ValueError("未知路由配置区域")
     target = Path(path) if path is not None else default_path()
     with _trust_lock(target):
-        trust = load_trust(target)
+        trust = load_trust(target, strict=True)
         approved = trusted_sections(trust, project_root, before)
         record = {section: fingerprint(before, section) for section in approved}
+        if "providers" not in sections:
+            for i in approved_provider_indices(trust, project_root, before):
+                record[f"providers[{i}]"] = fingerprint({"providers": [before["providers"][i]]}, "providers")
+        elif pending_providers:
+            sections.discard("providers")
+            record.pop("providers", None)
+            for i, row in enumerate(after.get("providers", [])):
+                if i not in pending_providers:
+                    record[f"providers[{i}]"] = fingerprint({"providers": [row]}, "providers")
         record.update({section: fingerprint(after, section) for section in sections})
         trust[str(Path(project_root).resolve())] = record
         _write_trust(target, trust)
@@ -150,7 +184,7 @@ def remember_sections(path, project_root, before, after, sections) -> None:
 def remember_trust(path: str | Path | None, project_root: str | Path, value: str) -> None:
     target = Path(path) if path is not None else default_path()
     with _trust_lock(target):
-        trust = load_trust(target)
+        trust = load_trust(target, strict=True)
         trust[str(Path(project_root).resolve())] = value
         _write_trust(target, trust)
 
@@ -158,18 +192,18 @@ def remember_trust(path: str | Path | None, project_root: str | Path, value: str
 def _write_trust(target, trust) -> None:
     from .mutations import atomic_write
 
-    atomic_write(Path(target), yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), mode=0o600)
+    atomic_write(Path(target), bounded_yaml.dump(trust), mode=0o600)
 
 
 def forget_project(path: str | Path | None, project_root: str | Path) -> None:
     target = Path(path) if path is not None else default_path()
     with _trust_lock(target):
-        trust = load_trust(target)
+        trust = load_trust(target, strict=True)
         if trust.pop(str(Path(project_root).resolve()), None) is not None:
             _write_trust(target, trust)
 
 
-def sanitize(data: Any, *, approved=()) -> tuple[Any, list[str]]:
+def sanitize(data: Any, *, approved=(), approved_providers=()) -> tuple[Any, list[str]]:
     """Drop untrusted routing fields and return a human-readable field list.
 
     The input mapping is copied; callers keep using their parsed snapshot.
@@ -178,28 +212,26 @@ def sanitize(data: Any, *, approved=()) -> tuple[Any, list[str]]:
         return data, []
     result = copy.deepcopy(data)
     dropped: list[str] = []
+
+    def strip(block, prefix, keys):
+        if isinstance(block, dict):
+            for key in keys:
+                if key in block:
+                    block.pop(key)
+                    dropped.append(f"{prefix}.{key}")
+
     rows = result.get("providers") if "providers" not in approved else None
     if isinstance(rows, list):
         for index, item in enumerate(rows):
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or index in approved_providers:
                 continue
-            if "base_url" in item:
-                item.pop("base_url", None)
-                dropped.append(f"providers[{index}].base_url")
-            if "headers" in item:
-                item.pop("headers", None)
-                dropped.append(f"providers[{index}].headers")
+            if not item.get("name") and isinstance(item.get("use"), str):
+                item["name"] = item["use"]
+            strip(item, f"providers[{index}]", ("base_url", "headers", "params", "use", "protocol", "api_key"))
     image = result.get("image_generation") if "image_generation" not in approved else None
     if isinstance(image, dict):
-        if "base_url" in image:
-            image.pop("base_url", None)
-            dropped.append("image_generation.base_url")
-        comfyui = image.get("comfyui")
-        if isinstance(comfyui, dict) and "base_url" in comfyui:
-            comfyui.pop("base_url", None)
-            dropped.append("image_generation.comfyui.base_url")
+        strip(image, "image_generation", ("base_url", "provider", "backend", "api_key"))
+        strip(image.get("comfyui"), "image_generation.comfyui", ("base_url", "auth_user", "auth_password"))
     video = result.get("video_generation") if "video_generation" not in approved else None
-    if isinstance(video, dict) and "base_url" in video:
-        video.pop("base_url", None)
-        dropped.append("video_generation.base_url")
+    strip(video, "video_generation", ("base_url", "auth_user", "auth_password"))
     return result, dropped

@@ -18,20 +18,22 @@ r"""规则加载：扫描两层 YAML、逐条校验、编译匹配器、合并�
 
 from __future__ import annotations
 
+import math
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import yaml
-from yaml.events import CollectionEndEvent, CollectionStartEvent
+from .. import bounded_yaml
 
 from ..permission.matcher import ExactMatcher, GlobMatcher, Matcher, NotMatcher, RegexMatcher
 from .. import userdirs
 from .engine import Engine
 from .event import Event, is_blocking, parse_event
 from .matcher import to_text
-from .trust import is_trusted, load_trust, needs_trust, rule_fingerprint
+from .trust import is_trusted, load_trust, needs_trust, remember_trust, rule_fingerprint
 from .rule import (
     ACTION_HTTP,
     ACTION_PROMPT,
@@ -99,10 +101,10 @@ def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None =
     project_file = Path(project_root).resolve() / CONFIG_DIR / CONFIG_NAME
     if include_plugins is None:
         include_plugins = user_dir is None
-    plugin_files: list[Path] = []
+    plugin_files = {}
     if include_plugins:
         from codepulse.plugins.store import PluginStore
-        plugin_files = PluginStore().enabled_hook_files()
+        plugin_files = dict(PluginStore().approved_components("hooks"))
     sources = [str(path) for path in (project_file, home / CONFIG_NAME, *plugin_files) if path.is_file()]
     project_rules = _load_file(project_file) if project_file.is_file() else []
     user_rules = _load_file(home / CONFIG_NAME) if (home / CONFIG_NAME).is_file() else []
@@ -111,10 +113,13 @@ def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None =
     kept: list[Rule] = []
     pending: list[Rule] = []
     for rule in project_rules:
-        if (rule.source == str(project_file) and needs_trust(rule)
-                and not is_trusted(trust, project_key, rule.name, rule_fingerprint(rule))):
-            pending.append(rule)
-            continue
+        if rule.source == str(project_file) and needs_trust(rule):
+            digest = rule_fingerprint(rule)
+            if not is_trusted(trust, project_key, rule.name, digest):
+                pending.append(replace(rule, pending_digest=digest))
+                continue
+            path = str(Path(trust_path).absolute()) if trust_path is not None else None
+            rule = replace(rule, project_approval=(project_key, path, digest))
         kept.append(rule)
     rules = kept
     taken = {rule.name for rule in kept}
@@ -124,38 +129,45 @@ def load_with_pending(project_root: str | Path, *, user_dir: str | Path | None =
             continue
         taken.add(rule.name)
         rules.append(rule)
-    for plugin_file in plugin_files:
-        for rule in _load_file(plugin_file):
+    for plugin_file, approval in plugin_files.items():
+        loaded = _load_file(plugin_file)
+        if not approval.current():
+            _warn("插件在加载期间发生变化，已跳过相关 Hook")
+            continue
+        for rule in loaded:
             if rule.name in taken:
                 _warn(f'hook "{rule.name}": duplicate name in {rule.source}, skipped')
                 continue
             taken.add(rule.name)
-            rules.append(rule)
+            rules.append(replace(rule, plugin_approval=approval))
     return Engine(rules, sources), pending
+
+
+def approve_pending(rule: Rule, project_root: str | Path, trust_path: str | Path | None) -> bool:
+    """只保存列入待确认列表时的指纹，拒绝确认期间被替换的项目、规则或脚本。"""
+    try:
+        root = Path(project_root).resolve()
+        source = root / CONFIG_DIR / CONFIG_NAME
+        if not rule.pending_digest or rule.source != str(source) or not source.is_file():
+            return False
+        current = next((item for item in _load_file(source) if item.name == rule.name), None)
+        if current is None or rule_fingerprint(current, strict=True) != rule.pending_digest:
+            return False
+        remember_trust(Path(trust_path) if trust_path is not None else None,
+                       str(root), rule.name, rule.pending_digest)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def activated_pending(engine: Engine, rule: Rule) -> bool:
+    """重载后必须是刚确认的项目规则，不能误认用户的同名规则。"""
+    return any(item.name == rule.name and item.source == rule.source and item.project_approval
+               and item.project_approval[2] == rule.pending_digest for item in engine.rules)
 
 
 def _warn(message: str) -> None:
     print(f"[hook] {message}", file=sys.stderr)
-
-
-class _BoundedSafeLoader(yaml.SafeLoader):
-    """Single-pass SafeLoader that enforces nesting depth and event count limits."""
-
-    def __init__(self, stream: str) -> None:
-        super().__init__(stream)
-        self._depth = 0
-        self._count = 0
-
-    def get_event(self):
-        event = super().get_event()
-        self._count += 1
-        if isinstance(event, CollectionStartEvent):
-            self._depth += 1
-        elif isinstance(event, CollectionEndEvent):
-            self._depth -= 1
-        if self._depth > 64 or self._count > 100000:
-            raise ValueError("Hook YAML 嵌套或节点数量超过安全上限")
-        return event
 
 
 def _load_file(path: Path) -> list[Rule]:
@@ -168,7 +180,7 @@ def _load_file(path: Path) -> list[Rule]:
             raise ValueError("Hook 配置超过 1 MiB 上限")
         text = raw.decode("utf-8")
         # Single-pass parse + compose with bounded depth and event count.
-        data = yaml.load(text, Loader=_BoundedSafeLoader)
+        data = bounded_yaml.loads(text)
     except (OSError, UnicodeError, yaml.YAMLError, RecursionError, ValueError) as exc:
         _warn(f"{path}: 无法解析，已跳过：{exc}")
         return []
@@ -221,13 +233,16 @@ def _parse_duration(raw: Any, name: str) -> float:
     if isinstance(raw, bool):
         raise ValueError(f'hook "{name}": timeout 必须是时长字符串，如 "30s"')
     if isinstance(raw, (int, float)):
-        seconds = float(raw)
+        try:
+            seconds = float(raw)
+        except OverflowError as exc:
+            raise ValueError(f'hook "{name}" 的 timeout 超出范围') from exc
     else:
         match = _DURATION.match(str(raw))
         if not match:
             raise ValueError(f'hook "{name}": timeout {raw!r} 无法解析，已跳过')
         seconds = float(match.group(1)) * _DURATION_UNITS[(match.group(2) or "s").lower()]
-    if seconds <= 0:
+    if not math.isfinite(seconds) or seconds <= 0:
         # timeout: 0 会让动作必然立刻超时，几乎肯定是写错了。
         raise ValueError(f'hook "{name}": timeout 必须大于 0，已跳过')
     return seconds

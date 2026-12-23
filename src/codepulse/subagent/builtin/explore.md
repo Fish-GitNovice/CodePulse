@@ -4,6 +4,7 @@ description: 只读检索资料、阅读文件与探索代码
 disallowedTools:
   - write
   - edit
+permissionMode: plan
 maxTurns: 30
 ---
 

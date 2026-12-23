@@ -23,6 +23,7 @@ from pathlib import Path
 
 from .. import trust_store
 from ..config import MCPServerConfig
+from ..child_env import is_credential
 from .. import userdirs
 
 DEFAULT_TRUST_PATH = userdirs.path("mcp_trust.yaml")
@@ -82,7 +83,7 @@ def server_fingerprint(config: MCPServerConfig) -> str:
 
 
 def _shown_value(name: str, value: str) -> str:
-    return "***" if _SECRET_NAME.search(name) else value
+    return "***" if is_credential(name) or _SECRET_NAME.search(name) else value
 
 
 def describe_config(config: MCPServerConfig) -> str:

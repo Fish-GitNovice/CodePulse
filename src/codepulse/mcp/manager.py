@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 _LOG = logging.getLogger(__name__)
 
-from ..config import MCPServerConfig
+from ..config import DEFAULT_MCP_CALL_TIMEOUT, MCPServerConfig
 from ..tool.base import Result
 from .catalog_cache import (
     clear_server_cooldown,
@@ -43,11 +43,11 @@ class LazyMCPTool:
     """Proxy tool populated from cached MCP metadata; spawns server on first real call."""
 
     requires_permission = True
-    timeout = 65.0
 
     def __init__(self, manager: MCPManager, config: MCPServerConfig, info: MCPToolInfo) -> None:
         self._manager = manager
         self.config = config
+        self.timeout = getattr(config, "call_timeout", DEFAULT_MCP_CALL_TIMEOUT) + 35.0
         self.info = info
         self.name = f"mcp__{config.name}__{info.name}"
         self.description = info.description
@@ -97,6 +97,7 @@ class MCPManager:
         self._connect_locks: dict[str, asyncio.Lock] = {}
         self._lock_owners: dict[str, asyncio.Task[Any] | None] = {}
         self._disconnect_gen: dict[str, int] = {}
+        self._closed = False
 
     def _cooldown_key(self, config: MCPServerConfig) -> tuple[str, str, str]:
         root = str(Path(self.cwd).resolve()) if self.cwd is not None else ""
@@ -149,6 +150,8 @@ class MCPManager:
 
     def register_lazy(self, config: MCPServerConfig, infos: Sequence[MCPToolInfo]) -> list[LazyMCPTool]:
         """Register proxy tools from cached metadata without launching the server process."""
+        if self._closed:
+            return []
         self.errors.pop(config.name, None)
         self.lazy_servers[config.name] = config
         self.tools = [tool for tool in self.tools if _tool_server_name(tool) != config.name]
@@ -163,13 +166,15 @@ class MCPManager:
 
         供启动时的 connect_all、延迟激活与运行时的 /mcp add 共用。
         """
+        if self._closed:
+            return []
         current = asyncio.current_task()
         if self._lock_owners.get(config.name) is current and current is not None:
             return await self._connect_one_unlocked(config, force=force)
         gen_before = self._disconnect_gen.get(config.name, 0)
         lock = self._connect_locks.setdefault(config.name, asyncio.Lock())
         async with lock:
-            if self._disconnect_gen.get(config.name, 0) != gen_before:
+            if self._closed or self._disconnect_gen.get(config.name, 0) != gen_before:
                 return []
             self._lock_owners[config.name] = current
             try:
@@ -178,6 +183,7 @@ class MCPManager:
                 self._lock_owners.pop(config.name, None)
 
     async def _connect_one_unlocked(self, config: MCPServerConfig, *, force: bool = False) -> list[MCPTool]:
+        generation = self._disconnect_gen.get(config.name, 0)
         if not force:
             cooled = self._active_cooldown(config)
             if cooled is not None:
@@ -189,6 +195,8 @@ class MCPManager:
                 await asyncio.wait_for(previous.close(), 5)
             except (asyncio.TimeoutError, Exception):
                 pass
+        if self._closed or generation != self._disconnect_gen.get(config.name, 0):
+            return []
         client = MCPClient(config, cwd=self.cwd)
         try:
             await asyncio.wait_for(client.connect(), 30)
@@ -201,6 +209,9 @@ class MCPManager:
             self.errors[config.name] = reason
             self._record_failure(config, reason)
             print(f"[mcp] warning: skip server {config.name}: {detail or type(exc).__name__}", file=sys.stderr)
+            await client.close()
+            return []
+        if self._closed or generation != self._disconnect_gen.get(config.name, 0):
             await client.close()
             return []
         self._clear_cooldown(config)
@@ -224,11 +235,16 @@ class MCPManager:
 
     async def ensure_connected(self, name: str, *, force: bool = False) -> MCPClient | None:
         """Lazily start a configured or cached MCP server on demand, coalescing concurrent callers."""
+        if self._closed:
+            return None
+        generation = self._disconnect_gen.get(name, 0)
         existing = self.clients.get(name)
         if _client_alive(existing):
             return existing
         lock = self._connect_locks.setdefault(name, asyncio.Lock())
         async with lock:
+            if self._closed or generation != self._disconnect_gen.get(name, 0):
+                return None
             existing = self.clients.get(name)
             if _client_alive(existing):
                 return existing
@@ -296,6 +312,7 @@ class MCPManager:
                 print(f"[mcp] warning: timed out while closing server {name}", file=sys.stderr)
 
     async def close(self) -> None:
+        self._closed = True
         self.lazy_servers.clear()
         if self.clients:
             clients = list(self.clients.values())

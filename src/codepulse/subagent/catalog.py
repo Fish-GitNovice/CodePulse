@@ -51,14 +51,12 @@ class Catalog:
             return None
         with self._lock:
             direct = self._defs.get(name)
-            if direct is not None:
-                return direct
-            # 角色名大小写不敏感：定义里写 Explore，模型可能给 explore。
-            lowered = name.strip().lower()
-            for key, definition in self._defs.items():
-                if key.lower() == lowered:
-                    return definition
-        return None
+            if direct is None:
+                lowered = name.strip().lower()
+                direct = next((d for key, d in self._defs.items() if key.lower() == lowered), None)
+        if direct is not None and direct.plugin_approval is not None and not direct.plugin_approval.current():
+            return None
+        return direct
 
     def list(self) -> list[Definition]:
         with self._lock:
@@ -119,12 +117,14 @@ def load_catalog_with_pending(root: str | Path, *, user_dir: str | Path | None =
         include_plugins = user_dir is None
     if include_plugins:
         from codepulse.plugins.store import PluginStore
-        for plugin_agents_dir in PluginStore().enabled_agent_dirs():
+        for plugin_agents_dir, approval in PluginStore().approved_components("agents"):
             plugin_defs = [
                 d for d in _load_from_dir(plugin_agents_dir, Source.PLUGIN)
                 if d.name.lower() not in builtin_names
             ]
-            if plugin_defs:
+            if plugin_defs and approval.current():
+                for definition in plugin_defs:
+                    definition.plugin_approval = approval
                 catalog.add_all(plugin_defs, Source.PLUGIN)
 
     home = Path(user_dir).expanduser() if user_dir is not None else Path.home()

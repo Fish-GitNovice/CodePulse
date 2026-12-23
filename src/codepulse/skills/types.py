@@ -5,8 +5,12 @@ import json
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from pathlib import Path
+from ..plugin_approval import PluginApproval
+
+if TYPE_CHECKING:
+    from .trust import ProjectSkillApproval
 
 # Skill 名同时是 Slash Command 命令名，因此只允许小写标识符。
 NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -15,7 +19,7 @@ VALID_FORK_CONTEXTS = {"none", "recent", "full"}
 
 
 class SkillSource(str, Enum):
-    """四级来源；扫描顺序为 builtin → plugin → user → project，后者覆盖前者。"""
+    """扫描顺序为 builtin → plugin → user → project。内置名称保留，其余来源按顺序覆盖。"""
 
     BUILTIN = "builtin"
     PLUGIN = "plugin"
@@ -50,6 +54,8 @@ class ToolSpec:
     description: str = ""
     input_schema: dict[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
     base_dir: Path = Path(".")   # exec 的 cwd，固定为 Skill 目录
+    plugin_approval: PluginApproval | None = field(default=None, repr=False, compare=False)
+    project_approval: ProjectSkillApproval | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -61,6 +67,7 @@ class Skill:
     source_dir: str
     source: SkillSource
     tool_specs: list[ToolSpec] = field(default_factory=list)
+    plugin_approval: PluginApproval | None = field(default=None, repr=False, compare=False)
 
 
 class ActiveEntry(NamedTuple):

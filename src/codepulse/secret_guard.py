@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import threading
+from typing import Any
 
 MASK = "[redacted]"
 # 太短的值（"local"、占位串、"true"）登记进来会把正常文本切得满目疮痍。
@@ -58,6 +59,8 @@ def registered_count() -> int:
 # 命中）。贪婪会把紧跟的句子句号一并掩进 [redacted]——多掩一个无害，漏掩
 # 才是事故。
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:cpa|cpr)_[A-Za-z0-9_-]{16,}"), MASK),
+    (re.compile(r"(?im)^([ \t]*(?:set-cookie|cookie|proxy-authorization):[ \t]*)(?!\[redacted\])\S[^\r\n]*"), r"\1" + MASK),
     (re.compile(r"\bsk-[A-Za-z0-9_.\-]{16,}"), MASK),
     (re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9_.\-]{15,}"), MASK),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), MASK),
@@ -78,7 +81,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # URL 查询参数凭据（保留 & / # 分隔符，避免误伤后续正常 query 参数）。
     (re.compile(
         r"(?i)([?&][A-Za-z0-9_.\-]*(?:api[_-]?key|apikey|auth[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token"
-        r"|client[_-]?secret|token|secret|password|passwd|pass|pwd|credential|key)=)"
+        r"|client[_-]?secret|token|secret|password|passwd|pass|pwd|credential|key|x-amz-signature)=)"
         r"(?!\[redacted\])([^&\s\"'#]{8,})"
     ), r"\1" + MASK),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"), MASK),
@@ -102,16 +105,25 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 # 纯字母口令、带 `!@#` 的口令过去全部漏网。字符集放开到非空白可打印串。
 # 键名允许带前后缀（`DB_PASSWORD=`、`OPENAI_API_KEY=`），且允许 `--` 前缀
 # （`mysql --password=xxx` 的 lookbehind 不能被 `-` 卡住）。
+# Build both checks from the same required literal endings. Keep the full
+# case-insensitive regex for Unicode (including special case-fold mappings).
+_FIELD_ENDINGS = {
+    "key": r"(?:api|access|secret|private|signing|encryption|master)[_-]?",
+    "secret": r"(?:(?:client|session)[_-]?)?",
+    "token": r"(?:(?:auth|access|refresh)[_-]?)?",
+    "authorization": "", "password": "", "passwd": "", "pwd": "", "credential": "",
+}
+_SECRET_FIELD = re.compile(
+    r"[A-Za-z0-9_.\-]*(?:" + "|".join(prefix + end for end, prefix in _FIELD_ENDINGS.items()) + ")"
+    r"(?:[_-](?:v\d+|prod|dev|test|live|staging|primary|secondary|backup))?",
+    re.IGNORECASE,
+)
 _ASSIGNMENT = re.compile(
-    r"(?i)(?P<head>(?<![A-Za-z0-9_.])[A-Za-z0-9_.\-]*"
-    r"(?:api[_-]?key|apikey|access[_-]?key|secret[_-]?key|client[_-]?secret"
-    r"|private[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|session[_-]?secret"
-    r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|authorization|password|passwd|pwd"
-    r"|token|secret|credential)"
-    r"(?![A-Za-z])\s*[:=]\s*)"
+    r"(?i)(?P<head>(?<![A-Za-z0-9_.])" + _SECRET_FIELD.pattern
+    + r"(?![A-Za-z])(?P<key_quote>[\"']?)\s*[:=]\s*)"
     r"(?:"
     r"(?P<quote>[\"'])(?P<qvalue>(?:(?!(?P=quote))[^\r\n]){8,})(?P=quote)"
-    r"|(?P<value>[^\s\"']{8,})"
+    r"|(?P<value>[^\s\"',{}]{8,})"
     r")"
 )
 
@@ -121,15 +133,23 @@ def _mask_assignment(match: re.Match[str]) -> str:
     value = match.group("qvalue") if quote else match.group("value")
     if value == MASK or value.startswith((MASK + "&", MASK + "#")):
         return match.group(0)
+    quote = quote or match.group("key_quote")
     return f"{match.group('head')}{quote}{MASK}{quote}"
 
 
-_ANY_PATTERN_HINT = re.compile(
-    r"sk[-_]|A(?:KIA|SIA|KID|Iza)|gh[pousr]_|github_pat_|glpat-|xox[abprs]-"
-    r"|hooks\.slack\.com/services/|ya29\.|hf_|npm_|LTAI|eyJ|-----BEGIN "
-    r"|://|[?&][^&\s\"'#]{1,96}=|\b(?:bearer|basic)\s+|\bauthorization\s*:",
-    re.IGNORECASE,
-)
+# A necessary literal per hint lets the common all-ASCII log with no
+# credentials use native substring searches. Never split multiline secrets.
+_HINTS = {
+    "cpa_": "cpa_", "cpr_": "cpr_", "cookie": r"cookie\s*:", "sk-": "sk-", "sk_": "sk_",
+    "aki": r"AKI[AD]", "asia": "ASIA", "aiza": "AIza",
+    "gh": r"gh[pousr]_", "github_pat_": "github_pat_", "glpat-": "glpat-",
+    "xox": r"xox[abprs]-", "hooks.": r"hooks\.slack\.com/services/",
+    "ya29.": r"ya29\.", "hf_": "hf_", "npm_": "npm_", "ltai": "LTAI",
+    "eyj": "eyJ", "-----begin ": "-----BEGIN ", "://": "://",
+    "?": r"\?[^&\s\"'#]{1,96}=", "&": r"&[^&\s\"'#]{1,96}=", "bearer": r"\bbearer\s+",
+    "basic": r"\bbasic\s+", "authorization": r"\bauthorization\s*:",
+}
+_ANY_PATTERN_HINT = re.compile("|".join(_HINTS.values()), re.IGNORECASE)
 
 
 def redact(text: str) -> tuple[str, int]:
@@ -143,14 +163,17 @@ def redact(text: str) -> tuple[str, int]:
         if value in text:
             hits += text.count(value)
             text = text.replace(value, MASK)
-    if _ANY_PATTERN_HINT.search(text) is not None:
+    lower = text.lower() if 4096 <= len(text) <= 4 * 1024 * 1024 and text.isascii() else None
+    if (lower is None or any(key in lower for key in _HINTS)) and _ANY_PATTERN_HINT.search(text) is not None:
         for pattern, template in _PATTERNS:
             text, count = pattern.subn(template, text)
             hits += count
+            if count:
+                lower = None
     # 这里不能用 subn：`_mask_assignment` 对"看着像占位符"的值会原样返回，
     # 而 subn 把它也算作一次替换，于是文本没变却多报一处命中。
     assignment_hits = 0
-    if ":" in text or "=" in text:
+    if (":" in text or "=" in text) and (lower is None or any(key in lower for key in _FIELD_ENDINGS)):
         def replace(match: re.Match[str]) -> str:
             nonlocal assignment_hits
             masked = _mask_assignment(match)
@@ -160,6 +183,20 @@ def redact(text: str) -> tuple[str, int]:
 
         text = _ASSIGNMENT.sub(replace, text)
     return text, hits + assignment_hits
+
+
+def redact_json_value(value: Any, *, key: str = "") -> Any:
+    """保留 JSON 值类型与容器结构，单独替换敏感字段。"""
+    if key and (key.lower() in {"cookie", "set-cookie", "x-amz-signature"}
+                or _SECRET_FIELD.fullmatch(key)):
+        return MASK
+    if isinstance(value, dict):
+        return {name: redact_json_value(item, key=str(name)) for name, item in value.items()}
+    if isinstance(value, list):
+        return [redact_json_value(item) for item in value]
+    if isinstance(value, str):
+        return redact(value)[0]
+    return value
 
 
 def redact_with_notice(text: str) -> str:

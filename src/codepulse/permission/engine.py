@@ -10,14 +10,13 @@ from typing import Any, Awaitable, Callable
 from .blacklist import _split_unquoted, dangerous_command_reason
 from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
-from ..shell_runtime import SHELL_NAMES, command_identity, validate_run_options
+from ..shell_runtime import SHELL_NAMES, command_identity, native_shell, validate_run_options
 from .models import PermissionDecision, PermissionMode
 from .models import PermissionRequest as PermissionRequest
 from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
 from .sandbox import PathSandbox
 from .scope import TaskScope, gate as scope_gate
-from .trust import config_fingerprint
 from ..git_specs import GIT_TOOL_NAMES, GIT_READ_TOOLS, validate_git
 from ..toolnames import (
     AUTOMATION_TOOLS,
@@ -39,6 +38,10 @@ _SENSITIVE_CONFIG_FILES = {
     "permissions.local.yaml": "本地权限规则文件",
     "config.yaml": "模型路由配置（决定请求与密钥发往哪里）",
     "hooks.yaml": "Hook 定义（内容会在本机执行）",
+    **{name: "CodePulse 信任记录" for name in (
+        "permission_trust.yaml", "hook_trust.yaml", "skill_trust.yaml", "agent_trust.yaml", "context_trust.yaml",
+        "config_trust.yaml", "plugin-trust.yaml", "marketplace-keys.json", "marketplace-index-keys.json", "mcp_trust.yaml",
+    )},
 }
 # 项目根下的 .codepulse.yaml 是 MCP 服务定义；SKILL.md / tool.json 及
 # .codepulse/skills|hooks|agents 下的定义与辅助脚本、项目指令文件也会直接
@@ -46,6 +49,7 @@ _SENSITIVE_CONFIG_FILES = {
 _MCP_DEFINITION = ".codepulse.yaml"
 _INSTRUCTION_FILES = {"codepulse.md", "agents.md"}
 _SENSITIVE_CODEPULSE_DIRS = {
+    "plugins": "插件内容与启用状态（会影响本机执行）",
     "skills": "Skill 定义或辅助脚本（会影响系统提示词或在本机执行）",
     "hooks": "Hook 辅助脚本（会在本机执行）",
     "agents": "子 Agent 角色定义（会影响提示词与能力边界）",
@@ -160,6 +164,84 @@ _GIT_VERB_ALIASES = {
 }
 
 
+def _git_deny_commands(tool: str, args: dict[str, Any]) -> set[str]:
+    """Include common short forms and the flags/refs used by structured Git operations.
+
+    These spellings can only deny a request. Grants still bind to the complete
+    structured arguments and effective repository.
+    """
+    verb = _GIT_VERB_ALIASES.get(tool[4:], tool[4:])
+    paths = " ".join(args.get("paths", []))
+    name = args.get("name", "")
+    remote = args.get("remote", "origin")
+    branch = args.get("branch", "")
+    target = args.get("remote_branch", branch)
+    forms = {f"git {verb}"}
+    if not (paths or name or args.get("remote") or args.get("message")) and tool not in {"git_push", "git_pull", "git_fetch"}:
+        forms.add(f"git {verb} .")
+
+    def add(*items: str) -> None:
+        forms.add(" ".join(("git", verb, *(item for item in items if item))))
+
+    if tool in {"git_fetch", "git_pull", "git_push"}:
+        add(remote)
+        add(remote, branch)
+        if tool == "git_push":
+            add(remote, target)
+            refspec = f"{branch or 'HEAD'}:{target}" if target else branch
+            add(remote, refspec)
+            upstream = "--set-upstream" if args.get("set_upstream") else ""
+            add(upstream, remote, refspec)
+            if upstream:
+                add("-u", remote, branch)
+            full = f"refs/heads/{branch}:refs/heads/{target}" if branch else refspec
+            add("--porcelain", "--no-force", upstream, "--", remote, full)
+        elif tool == "git_pull":
+            add("--ff-only", remote, branch)
+            add("--ff-only", "--no-rebase", "--no-autostash", "--", remote, branch)
+        else:
+            add("--", remote, branch)
+    elif tool in {"git_stage", "git_unstage", "git_diff"}:
+        flags = "--staged" if tool == "git_unstage" or args.get("staged") else ""
+        ref = args.get("ref", "")
+        for path in {paths, *args.get("paths", [])}:
+            add(path)
+            add(flags, ref, path)
+            add(flags, ref, "--", path)
+            if tool == "git_unstage":
+                forms.add(f"git rm --cached -r -f --ignore-unmatch -- {path}")
+    elif tool == "git_branch":
+        add(name)
+        flag = "-d" if args["action"] == "delete" else ""
+        start = "" if flag else args.get("start_point", "HEAD")
+        add(flag, name, start)
+        add(flag, "--", name, start)
+    elif tool == "git_remote":
+        add(name)
+        add(args["action"], name)
+        add(args["action"], name, args.get("url", ""))
+    elif tool == "git_clone":
+        add(args["url"])
+        add("--branch" if branch else "", branch, args["url"], args["path"])
+        add("--branch" if branch else "", branch, "--", args["url"], args["path"])
+    elif tool == "git_init":
+        add("--initial-branch=" + (branch or "main"))
+    elif tool == "git_log":
+        add(args.get("ref", ""), paths)
+        add("-n", str(args.get("limit", 20)), args.get("ref", ""), "--", paths)
+    elif tool == "git_commit":
+        add(args["message"])
+        add("--file=-", "--cleanup=verbatim")
+    elif tool == "git_remotes":
+        add("-v")
+    elif tool == "git_switch":
+        add(name)
+        add("--", name)
+    else:
+        add(".")
+    return forms
+
+
 class PermissionEngine:
     def __init__(self, cwd: str | Path, mode: PermissionMode | None = None, *, user_dir: str | Path | None = None, sandbox: PathSandbox | None = None, parent: PermissionEngine | None = None) -> None:
         self.cwd = Path(cwd).resolve()
@@ -205,11 +287,8 @@ class PermissionEngine:
         self.set_mode(modes[(modes.index(self.mode) + 1) % len(modes)])
         return self.mode
 
-    def _plan_file(self, path: str) -> bool:
-        try:
-            return Path(self.sandbox.resolve(path)).is_relative_to(self.cwd / ".codepulse" / "plans")
-        except (OSError, ValueError, RuntimeError):
-            return False
+    def _plan_file(self, path: Path | None) -> bool:
+        return path is not None and path.is_relative_to(self.cwd / ".codepulse" / "plans")
 
     def reload_rules(self) -> None:
         """重新读取规则文件，并让沙箱同步最新的 additionalDirectories。"""
@@ -240,6 +319,10 @@ class PermissionEngine:
             from ..tool.ctx import resolve_path
             repository = str(self.sandbox.resolve(resolve_path(args.get('path', '.'))))
             return _content(tool, {**args, 'path': repository})
+        if tool in {"terminal_screenshot", "browser", "start_preview"} and args.get("path"):
+            from ..tool.ctx import resolve_path
+            target = str(self.sandbox.resolve(resolve_path(args["path"])))
+            return _content(tool, {**args, "path": target})
         return _content(tool, args)
 
     def check(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision:
@@ -253,6 +336,11 @@ class PermissionEngine:
         external = tool in self.external_tools
         dynamic = tool in self.skill_tools
         managed = tool in self.agent_tools
+        boundary = self.sandbox.worktree_execution_error(tool, extension=external or dynamic)
+        if boundary:
+            return PermissionDecision("deny", boundary, "worktree_boundary")
+        if not isinstance(args, dict):
+            return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
         if tool == "deliver":
             if self.mode == "plan":
                 return PermissionDecision("deny", "规划模式下禁止交付产物声明", "plan_mode")
@@ -260,12 +348,20 @@ class PermissionEngine:
             #（桌面上的作业），不能进 FILE_TOOLS——那会触发沙箱外路径确认。
             if not isinstance(args.get("path"), str) or not args["path"].strip():
                 return PermissionDecision("deny", "参数 path 必须为有效字符串", "invalid_arguments")
+            if self.sandbox.root_only:
+                from ..tool.ctx import resolve_path
+                if not self.sandbox.contains(resolve_path(args["path"])):
+                    return PermissionDecision("deny", "隔离任务只允许交付当前 Worktree 内的文件", "worktree_boundary")
             return PermissionDecision("allow", "产物交付声明", "deliver_declaration")
         known_builtin = FILE_TOOLS | COMMAND_TOOLS | SKILL_TOOLS | NETWORK_TOOLS | AUTOMATION_TOOLS
         if tool not in known_builtin and not external and not dynamic and not managed:
             return PermissionDecision("deny", f"未知工具：{tool_name}", "unknown_tool")
-        if not isinstance(args, dict):
-            return PermissionDecision("deny", "工具参数必须是对象", "invalid_arguments")
+        if self.sandbox.root_only and (tool in FILE_TOOLS or tool in GIT_TOOL_NAMES):
+            from ..tool.ctx import resolve_path
+            for key in ("path", "reference_path", "previous_path"):
+                value = args.get(key)
+                if isinstance(value, str) and value and not self.sandbox.contains(resolve_path(value)):
+                    return PermissionDecision("deny", "隔离任务只允许访问当前 Worktree", "worktree_boundary")
         if tool in GIT_TOOL_NAMES:
             return self._check_git(tool, args)
         if tool == "terminal_screenshot":
@@ -295,14 +391,7 @@ class PermissionEngine:
         value = self._grant_value(tool, args)
         rule = self.rules.evaluate(tool, value)
         # Respect broad existing shell Git denies as well as typed tool rules.
-        verb = _GIT_VERB_ALIASES.get(tool[4:], tool[4:])
-        suffix = (
-            " ".join(args.get("paths", []))
-            or args.get("name")
-            or args.get("remote")
-            or ("origin" if tool in {"git_push", "git_pull", "git_fetch"} else args.get("message", "."))
-        )
-        shell_rules = [self.rules.evaluate("run", command) for command in ("git " + verb, "git " + verb + " " + suffix)]
+        shell_rules = (self.rules.evaluate("run", command) for command in _git_deny_commands(tool, args))
         if (rule and rule[0] == "deny") or any(item and item[0] == "deny" for item in shell_rules):
             return PermissionDecision("deny", "Git 操作被权限规则拒绝", "rule")
         if self.mode == "plan" and tool not in GIT_READ_TOOLS:
@@ -320,6 +409,7 @@ class PermissionEngine:
         return PermissionDecision("ask", "将执行指定 Git 操作；请核对仓库、文件、分支或远端", "command_confirmation")
 
     def _check_terminal_screenshot(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
+        from ..tool.ctx import resolve_path
         from ..tool.terminal import validate_terminal
 
         try:
@@ -335,9 +425,9 @@ class PermissionEngine:
         denied = next((item for item in decisions if item.effect == "deny"), None)
         if denied:
             return denied
-        if not self.sandbox.contains(args["path"]):
+        if not self.sandbox.contains(resolve_path(args["path"])):
             return PermissionDecision("deny", "截图请保存到项目或受信任目录。", "path_outside_project")
-        value = _content(tool, args)
+        value = self._grant_value(tool, args)
         rule = self.rules.evaluate(tool, value)
         if rule and rule[0] == "deny":
             return PermissionDecision("deny", rule[1], "rule")
@@ -373,6 +463,7 @@ class PermissionEngine:
 
     def _check_automation(self, tool: str, args: dict[str, Any]) -> PermissionDecision:
         from ..automation.specs import validate
+        from ..tool.ctx import resolve_path
 
         try:
             if tool == "open_preview":
@@ -383,13 +474,13 @@ class PermissionEngine:
                 from ..tool.static_preview import validate_preview_path
 
                 validate_preview_path(args)
-                if not self.sandbox.contains(self.sandbox.resolve(args["path"]).parent):
+                if not self.sandbox.contains(self.sandbox.resolve(resolve_path(args["path"])).parent):
                     return PermissionDecision("deny", "静态预览目录不在项目或受信任目录内", "path_outside_project")
             else:
                 validate(tool, args)
         except ValueError as exc:
             return PermissionDecision("deny", str(exc), "invalid_arguments")
-        value = _content(tool, args)
+        value = self._grant_value(tool, args)
         rule = self.rules.evaluate(tool, value)
         if rule and rule[0] == "deny":
             return PermissionDecision("deny", rule[1], "rule")
@@ -397,19 +488,19 @@ class PermissionEngine:
             return PermissionDecision("allow", "只读自动化状态", "read_only")
         if self.mode == "plan":
             return PermissionDecision("deny", "规划模式不能控制浏览器或修改定时任务", "plan_mode_blocked")
-        if rule:
-            return PermissionDecision(rule[0], rule[1], "rule")
         if tool == "browser":
             # 下载与截图的落盘目标：与 write 的越界语义一致，项目外路径要确认。
             # 系统持久化目录（登录启动项、System32 等）在工具层硬拒，到不了这里。
             target = args.get("path")
-            if isinstance(target, str) and target and not self.sandbox.contains(target):
+            if isinstance(target, str) and target and not self.sandbox.contains(resolve_path(target)):
                 return PermissionDecision(
                     "ask",
                     f"浏览器将把内容写入工作目录之外：{target}；"
                     "确认后执行，或将目标目录加入 permissions.yaml 的 additionalDirectories",
                     "path_outside_project",
                 )
+        if rule:
+            return PermissionDecision(rule[0], rule[1], "rule")
         if tool == "start_preview":
             return PermissionDecision("allow", "仅在本机提供项目内静态页面预览", "local_preview")
         if (tool, value) in self._session_allows:
@@ -584,8 +675,15 @@ class PermissionEngine:
             # first segment. All denies still precede mode and reusable grants.
             shell_only_value = command_identity(args["command"], shell=args.get("shell"))
             raw_segments = [seg.lstrip(";&|\n \t") for seg in _split_unquoted(args["command"])]
-            for part in dict.fromkeys([value, shell_only_value, args["command"], *parts, *(seg for seg in raw_segments if seg)]):
+            segments = [args["command"], *parts, *(seg for seg in raw_segments if seg)]
+            shell = args.get("shell") or native_shell()
+            for part in dict.fromkeys([value, shell_only_value, *segments]):
                 part_rule = self.rules.evaluate(tool, part)
+                if part_rule and part_rule[0] == "deny":
+                    return PermissionDecision("deny", part_rule[1], "rule")
+            # A synthetic prefix must not change ordinary negated/anchored rules.
+            for part in dict.fromkeys(segments):
+                part_rule = self.rules.evaluate(tool, f"[{shell}] {part}", shell_prefix_only=True)
                 if part_rule and part_rule[0] == "deny":
                     return PermissionDecision("deny", part_rule[1], "rule")
 
@@ -596,6 +694,8 @@ class PermissionEngine:
             try:
                 resolved_target = self.sandbox.resolve(_resolve_ctx_path(str(args.get("path", "."))))
                 outside = not self.sandbox.contains_resolved(resolved_target)
+                if outside and tool in {"find", "search"}:
+                    outside = not any(resolved_target.is_relative_to(root) for root in self.rules.search_directories)
             except (OSError, ValueError, RuntimeError):
                 outside = True
         else:
@@ -629,7 +729,7 @@ class PermissionEngine:
         if rule and rule[0] == "deny":
             return PermissionDecision("deny", rule[1], "rule")
 
-        if tool in {"write", "edit"} and self.mode == "plan" and self._plan_file(str(args.get("path", ""))):
+        if tool in {"write", "edit"} and self.mode == "plan" and self._plan_file(resolved_target):
             return PermissionDecision("allow", "规划文件例外", "plan_file")
         if self.mode == "plan" and tool not in READ_TOOLS:
             return PermissionDecision("deny", "规划模式只允许读取项目和写入 .codepulse/plans 规划文件", "plan_mode_blocked")
@@ -686,15 +786,21 @@ class PermissionEngine:
         return PermissionDecision("ask", "该操作需要确认", f"{category}_confirmation")
 
     def request(self, tool_name: str, args: dict[str, Any], decision: PermissionDecision) -> PermissionRequest:
-        category = "network" if tool_name in NETWORK_TOOLS else "read" if tool_name in READ_TOOLS else "write" if tool_name in WRITE_TOOLS else "command"
+        tool = normalize_tool(tool_name)
+        category = (
+            "network" if (tool in NETWORK_TOOLS or tool == "install_skill")
+            else "read" if tool in READ_TOOLS
+            else "write" if tool in WRITE_TOOLS
+            else "command"
+        )
         content = _content(tool_name, args)
-        if tool_name in GIT_TOOL_NAMES:
+        if tool in GIT_TOOL_NAMES:
             from ..tool.ctx import resolve_path
             repository = str(self.sandbox.resolve(resolve_path(args.get('path', '.'))))
             content = tool_name + '\n' + json.dumps({**args, 'path': repository}, ensure_ascii=False, indent=2)
-        if normalize_tool(tool_name) == 'terminal_screenshot':
+        if tool == 'terminal_screenshot':
             content = f"{args.get('command', '')}\n截图：{args.get('path', '')}\n解释器：{args.get('shell', 'cmd')}"
-        if normalize_tool(tool_name) == 'review_ui':
+        if tool == 'review_ui':
             if args.get('reference_path'):
                 content += '\n参考图：' + args['reference_path']
             if args.get('previous_path'):
@@ -732,29 +838,6 @@ class PermissionEngine:
         """
         self._session_allows |= set(other.session_grants())
 
-    def _should_preserve_local_trust(self) -> bool:
-        local_path = self.rules.paths[2]
-        if not local_path.exists():
-            return True
-        try:
-            raw = local_path.read_bytes()
-        except OSError:
-            return False
-        approvals = self.rules.trust.approvals()
-        record = approvals.get("local")
-        if not isinstance(record, dict):
-            return False
-        expected = record.get("fingerprint")
-        return bool(isinstance(expected, str) and expected == config_fingerprint(local_path, raw))
-
-    def _refresh_local_trust_fingerprint(self) -> None:
-        local_path = self.rules.paths[2]
-        try:
-            raw = local_path.read_bytes()
-        except OSError:
-            return
-        self.rules.trust.remember("local", fingerprint=config_fingerprint(local_path, raw))
-
     def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
         from ..tool.ctx import resolve_path as _resolve_ctx_path
 
@@ -770,28 +853,18 @@ class PermissionEngine:
         if tool in WRITE_TOOLS | PATH_READ_TOOLS:
             value = str(self.sandbox.resolve(_resolve_ctx_path(value)))
         elif tool in {"find", "search"}:
-            # find / search 是只读工具，本来就会走 READ_TOOLS 自动放行；唯一会弹窗的
-            # 是"搜索路径在项目外"这条检查，而它排在规则放行之前。所以对它们而言
-            # 存一条 pattern 规则永远轮不到生效——用户点了"永久允许"下次照样弹窗。
-            # 真正有效的持久化是把搜索根目录挂成受信任目录（范围比"该 pattern 全局
-            # 生效"更小，也没有放松任何写入权限）。
+            # 只免去此目录的搜索确认。工具执行时仍使用单次路径授权。
             target = _resolve_ctx_path(str(args.get("path") or "."))
             if not self.sandbox.contains(target):
                 directory = self.sandbox.resolve(target)
                 if directory.is_file():
                     directory = directory.parent
-                preserve_trust = self._should_preserve_local_trust()
-                path = persist_local_directory(self.cwd, directory)
-                self.rules.approve_local_directory(directory)
-                if preserve_trust:
-                    self._refresh_local_trust_fingerprint()
+                path = persist_local_directory(self.cwd, directory, search_only=True, trust=self.rules.trust)
+                self.rules.approve_local_directory(directory, search_only=True)
                 self.reload_rules()
                 return path
-        preserve_trust = self._should_preserve_local_trust()
-        path = persist_local_allow(self.cwd, tool, value)
+        path = persist_local_allow(self.cwd, tool, value, trust=self.rules.trust)
         self.rules.approve_local_rule(tool, value)
-        if preserve_trust:
-            self._refresh_local_trust_fingerprint()
         self.reload_rules()
         return path
 

@@ -7,6 +7,39 @@ import pytest
 from codepulse.permission import blacklist, persist
 
 
+def test_import_rules_and_directories_keep_original_on_write_failure(tmp_path, monkeypatch):
+    target = persist.persist_user_rule(tmp_path, "deny", "run", "old *")
+    directories = persist.persist_local_directory(tmp_path, "old")
+    initial = target.read_bytes(), directories.read_bytes()
+    assert persist.import_user_rules(tmp_path, [{"tool": "edit", "effect": "allow"}]) == ["edit"]
+    assert target.read_bytes() == initial[0]
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(persist, "_write", fail)
+    with pytest.raises(OSError):
+        persist.import_user_rules(tmp_path, [{"tool": "run", "effect": "deny", "pattern": "new *"}])
+    with pytest.raises(OSError):
+        persist.replace_local_directories(tmp_path, ["new"])
+    assert initial == (target.read_bytes(), directories.read_bytes())
+
+
+def test_import_sections_preserves_metadata_and_resolves_paths_from_project(tmp_path):
+    target = persist.user_permissions_path(tmp_path)
+    original = {"rule": "run(check)", "effect": "allow", "match": "exact"}
+    target.write_text(yaml.safe_dump({"rules": original, "defaultMode": "plan"}), encoding="utf-8")
+    deny = {"rule": "write", "effect": "deny"}
+    assert not persist.import_user_rules(tmp_path, [{"rule": "run(check)"}, deny])
+    assert yaml.safe_load(target.read_text(encoding="utf-8")) == {"rules": [original, deny], "defaultMode": "plan"}
+    with pytest.raises(ValueError):
+        persist.import_user_rules(tmp_path, [{"rule": "write", "tool": "read"}])
+    persist.replace_local_directories(tmp_path, ["folder", str(tmp_path / "folder")])
+    assert persist.local_directories(tmp_path) == [tmp_path / "folder"]
+    persist.replace_local_directories(tmp_path, [])
+    assert persist.local_directories(tmp_path) == []
+
+
 def test_local_allow_persistence_upgrades_legacy_and_deduplicates(tmp_path):
     local = tmp_path / ".codepulse" / "permissions.local.yaml"
     local.parent.mkdir(parents=True)

@@ -6,7 +6,7 @@
 亲手维护的，不做信任门。
 """
 
-from codepulse.hook.loader import load, load_with_pending
+from codepulse.hook.loader import approve_pending, load, load_with_pending
 from codepulse.hook.trust import (
     forget_project,
     is_trusted,
@@ -74,6 +74,99 @@ def test_remembering_trust_activates_the_rule(tmp_path):
                                               trust_path=trust)
     assert [rule.name for rule in engine.rules] == ["greeter", "noter"]
     assert pending_after == []
+
+
+def test_pending_approval_is_bound_to_project_rule_and_script(tmp_path):
+    trust = tmp_path / "trust.yaml"
+    script = tmp_path / "review.py"
+    script.write_text("print(1)", encoding="utf-8")
+    config = PROJECT_SHELL.replace("echo hello", "python review.py")
+    write_hooks(tmp_path, config)
+    _, pending = load_with_pending(tmp_path, user_dir=tmp_path / "home", trust_path=trust)
+    rule = pending[0]
+    assert rule.pending_digest == rule_fingerprint(rule)
+
+    other = tmp_path / "other"
+    write_hooks(other, config)
+    (other / "review.py").write_text("print(1)", encoding="utf-8")
+    assert not approve_pending(rule, other, trust)
+    script.write_text("print(2)", encoding="utf-8")
+    assert not approve_pending(rule, tmp_path, trust)
+    script.write_text("print(1)", encoding="utf-8")
+    write_hooks(tmp_path, config.replace("SessionStart", "Stop"))
+    assert not approve_pending(rule, tmp_path, trust)
+    assert not trust.exists()
+
+    write_hooks(tmp_path, config)
+    assert approve_pending(rule, tmp_path, trust)
+    assert is_trusted(load_trust(trust), str(tmp_path.resolve()), rule.name, rule.pending_digest)
+
+
+def test_pending_http_preview_shows_trigger_and_sent_fields_without_secrets(tmp_path):
+    from codepulse.command.builtin_hook import _describe
+
+    config = PROJECT_HTTP.replace("event: Stop", """event: PreToolUse
+    if: 'tool == "write"'
+    only_once: true
+    reject: true
+    timeout: 5s""").replace("/notify", "/private-path?token=private-query")
+    config = config.replace("X-Token: abc", "X-Token: private-header")
+    config = config.replace('"{event}"', r'"private-body \u007btool_input.path\u007d"')
+    write_hooks(tmp_path, config)
+    _, pending = load_with_pending(tmp_path, user_dir=tmp_path / "home", trust_path=tmp_path / "trust")
+    preview = _describe(pending[0])
+    for field in ("PreToolUse", "write", "仅一次", "reject=true", "5s", "https://example.com",
+                  "X-Token", "tool_input.path", pending[0].pending_digest[:12]):
+        assert field in preview
+    assert "private-" not in preview
+
+
+def test_loaded_hook_rechecks_project_script_and_revocation_on_each_dispatch(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    script = tmp_path / "review.py"
+    script.write_text("print(1)")
+    write_hooks(tmp_path, PROJECT_SHELL.replace("echo hello", "python review.py"))
+    trust = tmp_path / "hook_trust.yaml"
+    project = str(tmp_path.resolve())
+    options = {"user_dir": tmp_path / "no-user", "trust_path": trust}
+    _, pending = load_with_pending(tmp_path, **options)
+    for rule in pending:
+        remember_trust(trust, project, rule.name, rule_fingerprint(rule))
+    engine, _ = load_with_pending(tmp_path, **options)
+    executed = []
+
+    async def record(**kwargs):
+        executed.append(kwargs["cwd"])
+        return SimpleNamespace(timed_out=False, exit_code=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("codepulse.hook.executor.run_process", record)
+    asyncio.run(engine.dispatch("SessionStart"))
+    assert executed == [project]
+    script.write_text("print(2)")
+    asyncio.run(engine.dispatch("SessionStart"))
+    forget_project(trust, project)
+    script.write_text("print(1)")
+    asyncio.run(engine.dispatch("SessionStart"))
+    asyncio.run(engine.dispatch("Stop"))
+    assert executed == [project]
+
+
+def test_helper_files_share_a_bounded_budget_and_reject_unc(tmp_path, monkeypatch):
+    import pytest
+    from codepulse import project_scripts
+
+    monkeypatch.setattr(project_scripts, "MAX_SCRIPT_BYTES", 8)
+    (tmp_path / "one.py").write_bytes(b"first")
+    (tmp_path / "two.py").write_bytes(b"second")
+    command = ["python", "one.py", "two.py"]
+    hashes = project_scripts.script_hashes(tmp_path, tmp_path, command, strict=False)
+    assert len(hashes["one.py"]) == 64 and hashes["two.py"] == "unverified"
+    with pytest.raises(ValueError):
+        project_scripts.script_hashes(tmp_path, tmp_path, command, strict=True)
+    with pytest.raises(ValueError):
+        project_scripts.script_hashes(tmp_path, tmp_path, [r"\\host\share\script.py"], strict=True)
 
 
 def test_changed_command_relocks_the_rule(tmp_path):

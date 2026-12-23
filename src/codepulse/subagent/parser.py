@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from .. import bounded_yaml
 
 from .definition import Definition, Source, VALID_ISOLATION, VALID_MODELS
 
@@ -41,7 +42,7 @@ def split_frontmatter_and_body(data: str) -> tuple[dict[str, Any], str]:
     except StopIteration:
         raise ValueError("frontmatter 没有闭合的 --- 分隔行") from None
     try:
-        raw = yaml.safe_load("\n".join(lines[1:close])) or {}
+        raw = bounded_yaml.loads("\n".join(lines[1:close])) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"frontmatter YAML 无效：{exc}") from exc
     if not isinstance(raw, dict):

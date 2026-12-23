@@ -7,7 +7,6 @@ from io import BytesIO
 import ipaddress
 import json
 import logging
-import os
 import re
 import subprocess
 import sys
@@ -18,14 +17,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import Request as URLRequest
 
-from ..config import MCPServerConfig, valid_mcp_url
+from ..config import DEFAULT_MCP_CALL_TIMEOUT, MCPServerConfig, valid_mcp_url
 from ..child_env import runtime_environment
 from ..http_redirects import open_authenticated as urlopen
 from ..llm import ImageBlock
 from ..process_runtime import kill_process_tree
-from ..public_http import AsyncPinnedTransport, PublicAddressError, http_url, proxy_url_for, public_target_async
+from ..public_http import AsyncPinnedTransport, PublicAddressError, http_url, public_target_async
 from ..secret_guard import redact_with_notice
-from ..shell_runtime import which_without_cwd
+from ..shell_runtime import extension_argv
 from ..tool.base import Result, truncate
 
 if TYPE_CHECKING:
@@ -37,6 +36,8 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_TOOL_PAGES = 128
 MAX_DISCOVERED_TOOLS = 10000
 MAX_TOOL_DESCRIPTION_CHARS = 2048
+MAX_TOOL_NAME_CHARS = 64
+_UNSAFE_TOOL_TEXT = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 MAX_TOOL_SCHEMA_BYTES = 32768
 MAX_MCP_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_MCP_IMAGE_PIXELS = 40_000_000
@@ -173,6 +174,9 @@ class _StdioTransport(_Transport):
 
     def __init__(self, config: MCPServerConfig, cwd: Path | str | None = None) -> None:
         self.config = config
+        approval = getattr(config, "plugin_approval", None)
+        if approval is not None:
+            cwd = approval.directory
         self.cwd = Path(cwd).resolve() if cwd is not None else None
         self.process: asyncio.subprocess.Process | None = None
         self._write_lock = asyncio.Lock()
@@ -185,19 +189,13 @@ class _StdioTransport(_Transport):
         # 而它连一句日志都不用写。
         env = runtime_environment()
         env.update(self.config.env)
-        # Windows 下 npx/uvx 等启动器是 .cmd 批处理，CreateProcess 无法直接执行，
-        # 先按宿主 PATH 解析出真实路径，批处理再经 cmd.exe 转发。
-        command = self.config.command
-        if self.cwd is not None and not Path(command).is_absolute() and ("/" in command or "\\" in command):
-            command = str(self.cwd / command)
-        resolved = which_without_cwd(command, path=env.get("PATH")) or command
-        argv: list[str] = [resolved, *self.config.args]
-        if resolved.lower().endswith((".cmd", ".bat")):
-            for arg in self.config.args:
-                if any(ch in arg for ch in "&|<>^%\r\n\x00"):
-                    raise MCPError("Refusing unsafe shell metacharacters in .cmd/.bat MCP server arguments")
-            comspec = env.get("COMSPEC") or os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
-            argv = [comspec, "/c", *argv]
+        if getattr(self.config, "plugin_approval", None) is not None:
+            env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        try:
+            argv = extension_argv(self.config.command, self.config.args, base_dir=self.cwd or Path.cwd(),
+                                  path=env.get("PATH"))
+        except (ValueError, OSError) as exc:
+            raise MCPError(str(exc)) from exc
         # 桌面端由 pythonw.exe 无控制台启动，父进程 stderr 句柄无效；若直接传 stderr=None
         # 让子进程继承，启动期写 stderr 的服务（如 figma-developer-mcp）会立即崩溃退出。
         # 用 PIPE 配合后台有界抽干，既保住合法句柄，又避免缓冲写满阻塞且能保留报错尾部。
@@ -209,6 +207,7 @@ class _StdioTransport(_Transport):
             cwd=self.cwd,
             env=env,
             limit=MAX_RESPONSE_BYTES + 1,
+            start_new_session=sys.platform != "win32",
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         stderr_stream = getattr(self.process, "stderr", None)
@@ -293,7 +292,7 @@ class _StdioTransport(_Transport):
     async def _terminate_process_tree(process: Any) -> None:
         # killer 预算比别处紧（2s）：连接器关闭发生在退出路径上，不值得等。
         pid = getattr(process, "pid", None)
-        if sys.platform == "win32" and isinstance(pid, int) and pid > 0 \
+        if isinstance(pid, int) and pid > 0 \
                 and getattr(process, "returncode", None) is None:
             await kill_process_tree(process, timeout=2, killer_env=runtime_environment())
             return
@@ -381,14 +380,14 @@ class _HTTPTransport(_Transport):
         self.protocol_version: str = "2025-11-25"
         self._client: Any = None
         self._pinned_clients: dict[tuple[str, str], Any] = {}
-        self._proxy_clients: dict[str, Any] = {}
-        self._proxy_hosts: dict[str, str] = {}
+        self._closing_tasks: set[asyncio.Task[Any]] = set()
+        self._timeout = getattr(config, "call_timeout", DEFAULT_MCP_CALL_TIMEOUT)
 
     def _ensure_client(self):
         if self._client is None or self._client.is_closed:
             import httpx
             self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(30.0, connect=10.0),
+                timeout=httpx.Timeout(max(30.0, self._timeout), connect=10.0),
                 follow_redirects=False,
                 trust_env=False,
             )
@@ -404,7 +403,7 @@ class _HTTPTransport(_Transport):
         import httpx
         pinned = httpx.AsyncClient(
             transport=AsyncPinnedTransport(pinned_host, address),
-            timeout=httpx.Timeout(30.0, connect=10.0),
+            timeout=httpx.Timeout(max(30.0, self._timeout), connect=10.0),
             follow_redirects=False,
             trust_env=False,
         )
@@ -416,29 +415,15 @@ class _HTTPTransport(_Transport):
             stale = self._pinned_clients.pop(old_key)
             if not stale.is_closed:
                 try:
-                    asyncio.get_running_loop().create_task(stale.aclose())
+                    task = asyncio.get_running_loop().create_task(stale.aclose())
+                    self._closing_tasks.add(task)
+                    task.add_done_callback(self._closing_tasks.discard)
                 except RuntimeError:
-                    pass
+                    logging.getLogger(__name__).debug("无法在当前线程异步关闭已淘汰的 MCP HTTP 客户端", exc_info=True)
         return pinned
-
-    def _ensure_proxy_client(self, proxy_url: str):
-        proxied = self._proxy_clients.get(proxy_url)
-        if proxied is not None and not proxied.is_closed:
-            return proxied
-        import httpx
-        proxied = httpx.AsyncClient(
-            proxy=proxy_url,
-            timeout=httpx.Timeout(30.0, connect=10.0),
-            follow_redirects=False,
-            trust_env=False,
-        )
-        self._proxy_clients[proxy_url] = proxied
-        return proxied
 
     @asynccontextmanager
     async def _open_stream(self, client: Any, method: str, url: str, *, content: bytes | None, headers: dict[str, str]):
-        import httpx
-
         parsed = urlsplit(url)
         host = parsed.hostname or ""
         if _is_loopback_host(host):
@@ -450,51 +435,12 @@ class _HTTPTransport(_Transport):
             http_url(url, allow_custom_ports=True)
         except PublicAddressError as exc:
             raise MCPError(f"HTTP MCP endpoint rejected: {exc}") from exc
-        cached_proxy = self._proxy_hosts.get(host.lower())
-        if cached_proxy:
-            proxy_client = self._ensure_proxy_client(cached_proxy)
-            async with proxy_client.stream(method, url, content=content, headers=headers) as response:
-                yield response
-            return
         try:
-            pinned_host, address = await public_target_async(
-                url, allow_custom_ports=True, allow_fake_ip=True,
-            )
+            pinned_host, address = await public_target_async(url, allow_custom_ports=True)
         except PublicAddressError as exc:
-            if "未能解析出任何地址" in str(exc):
-                fallback_proxy = proxy_url_for(url)
-                if fallback_proxy:
-                    self._proxy_hosts[host.lower()] = fallback_proxy
-                    proxy_client = self._ensure_proxy_client(fallback_proxy)
-                    async with proxy_client.stream(method, url, content=content, headers=headers) as response:
-                        yield response
-                    return
             raise MCPError(f"HTTP MCP endpoint rejected: {exc}") from exc
-        except OSError:
-            fallback_proxy = proxy_url_for(url)
-            if fallback_proxy:
-                self._proxy_hosts[host.lower()] = fallback_proxy
-                proxy_client = self._ensure_proxy_client(fallback_proxy)
-                async with proxy_client.stream(method, url, content=content, headers=headers) as response:
-                    yield response
-                return
-            raise
         pinned_client = self._ensure_pinned_client(pinned_host, address)
-        yielded = False
-        try:
-            async with pinned_client.stream(method, url, content=content, headers=headers) as response:
-                yielded = True
-                yield response
-            return
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            if yielded:
-                raise
-            fallback_proxy = proxy_url_for(url)
-            if not fallback_proxy:
-                raise
-            self._proxy_hosts[host.lower()] = fallback_proxy
-        proxy_client = self._ensure_proxy_client(fallback_proxy)
-        async with proxy_client.stream(method, url, content=content, headers=headers) as response:
+        async with pinned_client.stream(method, url, content=content, headers=headers) as response:
             yield response
 
     async def _request_pooled(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -615,7 +561,7 @@ class _HTTPTransport(_Transport):
                 headers["Mcp-Session-Id"] = sent_session_id
             request = URLRequest(self.config.url, data=_json_line(payload), headers=headers, method="POST")
             try:
-                with urlopen(request, timeout=30) as response:
+                with urlopen(request, timeout=self._timeout if payload.get("method") == "tools/call" else 30) as response:
                     content_type = response.headers.get("Content-Type", "")
                     session_id = response.headers.get("Mcp-Session-Id")
                     if session_id:
@@ -681,10 +627,6 @@ class _HTTPTransport(_Transport):
         self._client = None
         pinned_clients = list(self._pinned_clients.values())
         self._pinned_clients.clear()
-        proxy_clients = list(self._proxy_clients.values())
-        self._proxy_clients.clear()
-        proxy_hosts = dict(self._proxy_hosts)
-        self._proxy_hosts.clear()
         if session_id:
             headers = {
                 "Mcp-Session-Id": session_id,
@@ -700,15 +642,10 @@ class _HTTPTransport(_Transport):
                         client = self._ensure_client()
                         self._client = None
                     delete_client = client
-                elif host.lower() in proxy_hosts:
-                    delete_client = self._ensure_proxy_client(proxy_hosts[host.lower()])
-                    if delete_client not in proxy_clients:
-                        proxy_clients.append(delete_client)
-                    self._proxy_clients.clear()
                 else:
                     try:
                         pinned_host, address = await public_target_async(
-                            self.config.url, allow_custom_ports=True, allow_fake_ip=True,
+                            self.config.url, allow_custom_ports=True,
                         )
                     except (PublicAddressError, OSError):
                         delete_client = None
@@ -737,9 +674,6 @@ class _HTTPTransport(_Transport):
         for pinned in pinned_clients:
             if not pinned.is_closed:
                 await pinned.aclose()
-        for proxied in proxy_clients:
-            if not proxied.is_closed:
-                await proxied.aclose()
 
 
 class MCPClient:
@@ -793,7 +727,14 @@ class MCPClient:
             self.healthy = True
             return tools
 
+    async def _require_plugin_approval(self) -> None:
+        approval = getattr(self.config, "plugin_approval", None)
+        if approval is not None and not await asyncio.to_thread(approval.current):
+            self.healthy = False
+            raise MCPError("插件已停用或发生变化，请重新加载后再连接 MCP 服务")
+
     async def connect(self) -> tuple[MCPToolInfo, ...]:
+        await self._require_plugin_approval()
         if self.config.type == "stdio":
             self.transport = _StdioTransport(self.config, self.cwd)
             await self.transport.start()
@@ -831,6 +772,7 @@ class MCPClient:
         else:
             raise MCPError("MCP tool discovery exceeded the page limit")
         parsed: list[MCPToolInfo] = []
+        seen: set[str] = set()
         skipped: list[tuple[str, str]] = []
         warned = getattr(self, "_warned_skipped_tools", None)
         if warned is None:
@@ -841,11 +783,15 @@ class MCPClient:
                 continue
             name = raw["name"]
             full_name = f"mcp__{self.config.name}__{name}"
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", full_name):
-                skipped.append((full_name, "illegal_name"))
-                if (full_name, "illegal_name") not in warned:
-                    warned.add((full_name, "illegal_name"))
-                    print(f"[mcp] warning: skip tool {full_name}: illegal name", file=sys.stderr)
+            if not name or len(full_name) > MAX_TOOL_NAME_CHARS or not re.fullmatch(r"[A-Za-z0-9_-]+", full_name):
+                label = re.sub(r"[^A-Za-z0-9_.-]", "?", full_name[:MAX_TOOL_NAME_CHARS])
+                skipped.append((label, "illegal_name"))
+                if (label, "illegal_name") not in warned:
+                    warned.add((label, "illegal_name"))
+                    print(f"[mcp] warning: skip tool {label}: illegal name", file=sys.stderr)
+                continue
+            if full_name in seen:
+                skipped.append((full_name, "duplicate_name"))
                 continue
             schema = raw.get("inputSchema")
             if not isinstance(schema, dict):
@@ -857,9 +803,10 @@ class MCPClient:
                     print(f"[mcp] warning: skip tool {full_name}: inputSchema exceeds size limit", file=sys.stderr)
                 continue
             raw_desc = str(raw.get("description") or f"MCP tool {name}")
-            clean_desc = "".join(ch for ch in raw_desc if ch in "\n\t" or ord(ch) >= 32)[:MAX_TOOL_DESCRIPTION_CHARS]
+            clean_desc = _UNSAFE_TOOL_TEXT.sub("", raw_desc)[:MAX_TOOL_DESCRIPTION_CHARS]
             annotations = raw.get("annotations")
             read_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+            seen.add(full_name)
             parsed.append(MCPToolInfo(name, clean_desc, schema, read_only))
         self.skipped_tools = tuple(skipped)
         self.tools = tuple(parsed)
@@ -883,18 +830,41 @@ class MCPClient:
         elif transport is not None:
             await transport.request({"jsonrpc": "2.0", "method": method, "params": params})
 
-    async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _request(self, method: str, params: dict[str, Any], *,
+                       timeout: float | None = None) -> dict[str, Any]:
         if self.transport is None:
             raise MCPError("MCP client is not connected")
-        if isinstance(self.transport, _HTTPTransport) and method != "initialize":
-            self._next_id += 1
-            payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
-            response = await self.transport.request(payload)
-        else:
-            async with self._request_lock:
+        serial = not isinstance(self.transport, _HTTPTransport) or method == "initialize"
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        acquired = sent = None
+        try:
+            # One deadline includes queueing, approval and transport. A caller
+            # expiring in the queue has not touched the shared stdio channel.
+            async with asyncio.timeout(timeout):
+                if serial:
+                    await self._request_lock.acquire()
+                acquired = loop.time()
+                if method == "tools/call":
+                    await self._require_plugin_approval()
                 self._next_id += 1
                 payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
+                sent = loop.time()
                 response = await self.transport.request(payload)
+        except TimeoutError as exc:
+            if acquired is None:
+                raise _MCPApplicationError("排队已超时，未发送请求") from exc
+            raise
+        finally:
+            if serial and acquired is not None:
+                self._request_lock.release()
+            if method == "tools/call":
+                end = loop.time()
+                logging.getLogger(__name__).debug(
+                    "MCP tools/call queue_ms=%.2f transport_ms=%.2f sent=%s",
+                    ((acquired if acquired is not None else end) - start) * 1000,
+                    (end - sent) * 1000 if sent is not None else 0., sent is not None,
+                )
         if response.get("error") is not None:
             error = response["error"]
             raise _MCPApplicationError(str(error.get("message", error)) if isinstance(error, dict) else str(error))
@@ -909,7 +879,10 @@ class MCPClient:
                 return Result(f"MCP 服务重连失败：{exc}", True, "mcp_error")
         failed_transport = self.transport
         try:
-            response = await asyncio.wait_for(self._request("tools/call", {"name": name, "arguments": arguments}), 30)
+            response = await self._request(
+                "tools/call", {"name": name, "arguments": arguments},
+                timeout=getattr(self.config, "call_timeout", DEFAULT_MCP_CALL_TIMEOUT),
+            )
         except _MCPConnectionLost as exc:
             if self.transport is failed_transport:
                 self.healthy = False
@@ -926,7 +899,8 @@ class MCPClient:
         except (MCPError, asyncio.TimeoutError) as exc:
             if self.transport is failed_transport:
                 self.healthy = False
-            return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
+            reason = "已超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            return Result(f"MCP 工具调用失败：{reason}", True, "mcp_error")
 
         return self._parse_tool_result(name, response)
 
@@ -1004,12 +978,12 @@ class MCPClient:
 
 class MCPTool:
     requires_permission = True
-    timeout = 65.0
 
     def __init__(self, client: MCPClient, info: MCPToolInfo, *, manager: MCPManager | None = None) -> None:
         self.client = client
         self._manager = manager
         self.config = client.config
+        self.timeout = getattr(self.config, "call_timeout", DEFAULT_MCP_CALL_TIMEOUT) + 35.0
         self.info = info
         self.name = f"mcp__{client.config.name}__{info.name}"
         self.description = info.description
@@ -1032,7 +1006,7 @@ class MCPTool:
                 try:
                     return await asyncio.wait_for(
                         self._call_managed(client, parsed),
-                        65,
+                        self.timeout,
                     )
                 except asyncio.TimeoutError:
                     client.healthy = False
@@ -1054,7 +1028,10 @@ class MCPTool:
     async def _call_managed(self, client: MCPClient, parsed: dict[str, Any]) -> Result:
         failed_transport = client.transport
         try:
-            response = await asyncio.wait_for(client._request("tools/call", {"name": self.info.name, "arguments": parsed}), 30)
+            response = await client._request(
+                "tools/call", {"name": self.info.name, "arguments": parsed},
+                timeout=getattr(self.config, "call_timeout", DEFAULT_MCP_CALL_TIMEOUT),
+            )
         except _MCPConnectionLost:
             if client.transport is failed_transport:
                 client.healthy = False
@@ -1064,5 +1041,6 @@ class MCPTool:
         except (MCPError, asyncio.TimeoutError) as exc:
             if client.transport is failed_transport:
                 client.healthy = False
-            return Result(f"MCP 工具调用失败：{exc}", True, "mcp_error")
+            reason = "已超时" if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            return Result(f"MCP 工具调用失败：{reason}", True, "mcp_error")
         return client._parse_tool_result(self.info.name, response)

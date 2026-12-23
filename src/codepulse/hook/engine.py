@@ -18,13 +18,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from collections.abc import Iterable
 
 from .event import Event, is_blocking, parse_event
 from .executor import ExecutionResult, Executor, SubagentRunner
 from .matcher import eval_condition
-from .rule import DispatchResult, Payload, Rule
+from .rule import ACTION_SHELL, ACTION_SUBAGENT, DispatchResult, Payload, Rule
+from .trust import project_approval_current
 
 
 class Engine:
@@ -32,10 +34,17 @@ class Engine:
         self.rules: list[Rule] = list(rules)
         self.sources: list[str] = list(sources)
         self.executor = executor or Executor()
+        self._isolated_worktree = False
         self._fired: set[str] = set()
         self._pending: set[asyncio.Task] = set()
         # async 动作的结果没有调用方在等，先攒起来，下一次 dispatch 时一起交出去。
         self._deferred_prompts: list[str] = []
+
+    def for_worktree(self) -> Engine:
+        """Share rule definitions only. Pending tasks, prompts and once flags belong to one session."""
+        child = Engine(self.rules, self.sources)
+        child._isolated_worktree = True
+        return child
 
     def set_subagent_runner(self, runner: SubagentRunner | None) -> None:
         """Bind or clear the runtime callback used for ``subagent`` hook actions."""
@@ -59,6 +68,17 @@ class Engine:
         """等异步动作跑完；测试与退出前用它保证日志不丢。"""
         while self._pending:
             await asyncio.gather(*tuple(self._pending), return_exceptions=True)
+
+    async def drain_on_exit(self, timeout: float = 5.0) -> None:
+        """Give worker notifications time to finish before their event loop closes."""
+        try:
+            await asyncio.wait_for(self.wait_for_pending(), timeout)
+        except TimeoutError:
+            self.cancel_pending()
+            logging.getLogger(__name__).warning("等待异步 Hook 完成超时，已取消未完成的动作")
+        except Exception:
+            self.cancel_pending()
+            logging.getLogger(__name__).warning("收尾异步 Hook 失败", exc_info=True)
 
     def cancel_pending(self) -> None:
         """取消还在跑的异步动作。
@@ -125,6 +145,15 @@ class Engine:
 
     async def _execute(self, rule: Rule, payload: Payload, blocking: bool) -> ExecutionResult:
         try:
+            if self._isolated_worktree and rule.action.type in {ACTION_SHELL, ACTION_SUBAGENT}:
+                # Neither a shell command nor the parent's review agent is
+                # confined to this checkout. Never skip a required decision.
+                reason = "隔离 Worktree 无法安全运行主会话的命令或子 Agent Hook"
+                return ExecutionResult(blocked=blocking, reason=reason, error=reason)
+            if rule.plugin_approval is not None and not await asyncio.to_thread(rule.plugin_approval.current):
+                return ExecutionResult(error="插件已停用或发生变化，已拒绝执行，请重新加载")
+            if rule.project_approval is not None and not await asyncio.to_thread(project_approval_current, rule):
+                return ExecutionResult(error="项目 Hook 的授权或脚本已变更，已拒绝执行，请重新确认")
             return await self.executor.run(rule, payload, blocking=blocking)
         except asyncio.CancelledError:
             raise

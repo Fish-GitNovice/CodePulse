@@ -1,7 +1,6 @@
 """User-owned automation data is kept out of project/repository files."""
 from __future__ import annotations
 
-import logging
 import os
 from pathlib import Path
 import subprocess
@@ -40,8 +39,7 @@ def restrict_to_current_user(path: Path) -> None:
         except Exception:
             account = ''
     if not account:
-        logging.getLogger(__name__).warning('无法确定当前用户名，跳过收紧 %s 的访问权限', path)
-        return
+        raise PermissionError('无法确定当前用户名，无法保护自动化数据')
     principal = f'{domain}\\{account}' if domain else account
     grant = f'{principal}:(OI)(CI)F' if resolved.is_dir() else f'{principal}:F'
     from .spawn import windows_hidden_process_kwargs
@@ -52,14 +50,12 @@ def restrict_to_current_user(path: Path) -> None:
             env=runtime_environment(),
             **windows_hidden_process_kwargs(),
         )
-        if res.returncode != 0:
-            logging.getLogger(__name__).warning(
-                '无法收紧 %s 的访问权限：icacls 退出码 %s', path, res.returncode
-            )
-        elif cache_key and fingerprint is not None:
-            _RESTRICTED_PATHS[cache_key] = fingerprint
     except (OSError, subprocess.SubprocessError) as exc:
-        logging.getLogger(__name__).warning('无法收紧 %s 的访问权限：%s', path, exc)
+        raise PermissionError(f'无法保护自动化数据文件 {path}') from exc
+    if res.returncode != 0:
+        raise PermissionError(f'无法收紧 {path} 的访问权限，icacls 退出码 {res.returncode}')
+    if cache_key and fingerprint is not None:
+        _RESTRICTED_PATHS[cache_key] = fingerprint
 
 
 def automation_home() -> Path:

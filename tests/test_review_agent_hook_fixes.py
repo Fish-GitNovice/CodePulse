@@ -306,8 +306,8 @@ def test_tools_outside_the_allowed_list_fire_neither_hook(tmp_path):
     assert json.loads(conv.history[2].tool_results[0].content)["code"] == "tool_filtered"
 
 
-def test_tools_rejected_by_tool_filter_fire_both_hooks(tmp_path):
-    """tool_filter 的拒绝发生在 PreToolUse 之后：Pre / Post 必须成对出现。"""
+def test_tools_rejected_by_tool_filter_skip_both_hooks(tmp_path):
+    """团队过滤应先于两种工具 Hook 生效。"""
     provider = ScriptedProvider([
         [ToolCallComplete("a", "write", {"path": "a.txt", "content": "x"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
@@ -316,8 +316,9 @@ def test_tools_rejected_by_tool_filter_fire_both_hooks(tmp_path):
 
     conv, _ = run_turn(tmp_path, provider, hook_engine=engine, tool_filter=lambda name: name != "write")
 
-    assert engine.events.count(HookEvent.PRE_TOOL_USE) == 1
-    assert engine.events.count(HookEvent.POST_TOOL_USE) == 1
+    assert HookEvent.PRE_TOOL_USE not in engine.events
+    assert HookEvent.POST_TOOL_USE not in engine.events
+    assert json.loads(conv.history[2].tool_results[0].content)["code"] == "tool_filtered"
     assert not (tmp_path / "a.txt").exists()
 
 

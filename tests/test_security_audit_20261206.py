@@ -512,6 +512,7 @@ def test_deep_adversarial_bypasses_and_guards(tmp_path, monkeypatch):
         def set_default_navigation_timeout(self, ms): pass
         def on(self, ev, cb): pass
         def route(self, pattern, cb): captured_routes.append((pattern, cb))
+        def route_web_socket(self, pattern, cb): pass
         def close(self): pass
 
     exe = tmp_path / "chrome.exe"

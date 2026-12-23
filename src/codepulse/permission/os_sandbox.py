@@ -4,7 +4,7 @@ Windows uses per-run nested Job Objects (kernel-enforced UI isolation, active
 process & memory caps, breakaway disallowed, and atomic kernel tree kill on
 timeout/cancellation while preserving intentionally backgrounded launchers on
 normal exit). POSIX uses ``bwrap`` (Linux) or ``sandbox-exec`` (macOS) when
-present, falling back cleanly to application-level PathSandbox otherwise.
+present. Missing isolation primitives prevent sandboxed command execution.
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
 _JOB_OBJECT_UILIMIT_HANDLES = 0x00000001
+_JOB_OBJECT_UILIMIT_READCLIPBOARD = 0x00000002
+_JOB_OBJECT_UILIMIT_WRITECLIPBOARD = 0x00000004
 _JOB_OBJECT_UILIMIT_DISPLAYSETTINGS = 0x00000010
 _JOB_OBJECT_UILIMIT_GLOBALATOMS = 0x00000020
 _JOB_OBJECT_UILIMIT_DESKTOP = 0x00000040
@@ -39,6 +41,8 @@ _JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS = 0x00000008
 
 _UI_RESTRICTIONS_DEFAULT = (
     _JOB_OBJECT_UILIMIT_HANDLES
+    | _JOB_OBJECT_UILIMIT_READCLIPBOARD
+    | _JOB_OBJECT_UILIMIT_WRITECLIPBOARD
     | _JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
     | _JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
     | _JOB_OBJECT_UILIMIT_GLOBALATOMS
@@ -200,21 +204,25 @@ def create_run_job(
             flags |= _JOB_OBJECT_LIMIT_JOB_MEMORY
             ext.JobMemoryLimit = int(memory_limit_bytes)
         ext.BasicLimitInformation.LimitFlags = flags
-        kernel32.SetInformationJobObject(
+        if not kernel32.SetInformationJobObject(
             ctypes.c_void_p(handle),
             _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
             ctypes.byref(ext),
             ctypes.sizeof(ext),
-        )
+        ):
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return None
 
         ui = ui_cls()
         ui.UIRestrictionsClass = _UI_RESTRICTIONS_DEFAULT
-        kernel32.SetInformationJobObject(
+        if not kernel32.SetInformationJobObject(
             ctypes.c_void_p(handle),
             _JOB_OBJECT_BASIC_UI_RESTRICTIONS,
             ctypes.byref(ui),
             ctypes.sizeof(ui),
-        )
+        ):
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+            return None
         return WindowsRunJob(int(handle), kernel32)
     except (OSError, AttributeError, TypeError):
         return None
@@ -246,8 +254,11 @@ def _allowed_roots(sandbox: PathSandbox | None, cwd: str) -> list[Path]:
     roots: list[Path] = []
     candidates: list[Path] = [Path(cwd).resolve(strict=False)]
     if sandbox is not None:
+        if sandbox.root_only and not sandbox.contains(cwd):
+            raise PermissionError("进程工作目录超出隔离工作树")
         candidates.append(sandbox.root)
-        candidates.extend(sandbox.extra_roots)
+        if not sandbox.root_only:
+            candidates.extend(sandbox.extra_roots)
     seen: set[str] = set()
     for root in candidates:
         key = str(root)
@@ -267,49 +278,51 @@ def wrap_posix_command(
     sandbox: PathSandbox | None,
     cwd: str,
     read_only: bool = False,
+    runtime_roots: tuple[Path, ...] = (),
+    required: bool = False,
 ) -> list[str]:
     """Wrap POSIX command argv in bwrap (Linux) or sandbox-exec (macOS) when usable."""
-    if _is_nt() or not argv or not sandbox_enabled():
+    if _is_nt() or not argv or (not required and not sandbox_enabled()):
         return argv
     roots = _allowed_roots(sandbox, cwd)
     if sys.platform.startswith("linux"):
         bwrap = _bwrap_available()
         if not bwrap:
-            return argv
+            raise PermissionError("系统命令沙箱不可用，无法启动 bubblewrap")
         wrapped: list[str] = [
-            bwrap,
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
+            bwrap, "--die-with-parent", "--unshare-pid", "--unshare-net", "--unshare-ipc",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
         ]
-        if read_only:
-            wrapped.append("--unshare-net")
-        else:
-            for root in roots:
-                wrapped.extend(["--bind", str(root), str(root)])
+        # Mount the runtime, not the host filesystem or the user's home.
+        for name in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache",
+                     "/etc/alternatives", "/etc/passwd", "/etc/group", "/etc/localtime", "/etc/ssl/certs",
+                     *map(str, runtime_roots)):
+            if Path(name).exists():
+                wrapped.extend(["--ro-bind", name, name])
+        for root in roots:
+            wrapped.extend(["--ro-bind" if read_only else "--bind", str(root), str(root)])
         wrapped.extend(["--chdir", str(Path(cwd).resolve(strict=False)), "--"])
         wrapped.extend(argv)
         return wrapped
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
-        rules = ["(version 1)", "(allow default)", "(deny file-write*)"]
+        rules = ["(version 1)", "(allow default)", "(deny file-write*)", "(deny file-read*)", "(deny network*)"]
+        for allowed in ["/System", "/usr", "/bin", "/sbin", "/dev", "/private/etc", "/Library/Frameworks",
+                        "/private/tmp", "/tmp", *map(str, runtime_roots), *map(str, roots)]:
+            rules.append(f'(allow file-read* (subpath "{_sbpl_quote(allowed)}"))')
         write_roots = ["/tmp", "/private/tmp", "/private/var/folders"]
         if not read_only:
             write_roots.extend(str(root) for root in roots)
         for root in write_roots:
             rules.append(f'(allow file-write* (subpath "{_sbpl_quote(root)}"))')
-        if read_only:
-            rules.append("(deny network*)")
         return ["/usr/bin/sandbox-exec", "-p", " ".join(rules), *argv]
-    return argv
+    raise PermissionError("当前平台无法启动系统命令沙箱")
 
 
 def restricted_token_enabled() -> bool:
     """Return whether Windows CreateRestrictedToken privilege stripping is enabled."""
-    if not _is_nt() or not sandbox_enabled():
-        return False
-    raw = os.environ.get(OS_SANDBOX_ENV, "").strip().lower()
-    return raw not in {"job_only", "job-only"}
+    # Legacy "job_only" still enables the sandbox and must not silently
+    # downgrade it to an unrestricted job attached after process startup.
+    return _is_nt() and sandbox_enabled()
 
 
 def os_sandbox_capabilities() -> dict[str, Any]:
@@ -343,10 +356,11 @@ _DEFAULT_DENY_SIDS: tuple[str, ...] = (
 )
 _TOKEN_ACCESS = 0x00EB  # DUPLICATE | QUERY | ADJUST_PRIVILEGES | ADJUST_GROUPS | ASSIGN_PRIMARY
 _DISABLE_MAX_PRIVILEGE = 0x1
-_SANDBOX_INERT = 0x2
 _CREATE_SUSPENDED = 0x00000004
 _CREATE_UNICODE_ENVIRONMENT = 0x00000400
 _CREATE_NO_WINDOW = 0x08000000
+_EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+_PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 _STARTF_USESTDHANDLES = 0x00000100
 _HANDLE_FLAG_INHERIT = 0x00000001
 _GENERIC_READ = 0x80000000
@@ -412,10 +426,12 @@ def create_restricted_token() -> tuple[int, Any, Any, Any] | None:
                     deny_sids[count].Sid = ptr
                     deny_sids[count].Attributes = 0
                     count += 1
+            if count != len(_DEFAULT_DENY_SIDS):
+                return None
             restricted = wintypes.HANDLE()
             ok = advapi32.CreateRestrictedToken(
                 current_token,
-                _DISABLE_MAX_PRIVILEGE | _SANDBOX_INERT,
+                _DISABLE_MAX_PRIVILEGE,
                 count,
                 deny_sids if count else None,
                 0,
@@ -486,6 +502,36 @@ def _format_win_env_block(env: dict[str, str] | None) -> Any:
     return ctypes.create_unicode_buffer(pairs)
 
 
+def _windows_handle_list(kernel32: Any, handles: Any) -> Any:
+    """Create a single handle-list attribute. Keep both buffers alive through process creation."""
+    from ctypes import wintypes
+
+    initialize = kernel32.InitializeProcThreadAttributeList
+    initialize.argtypes = (wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t))
+    initialize.restype = wintypes.BOOL
+    update = kernel32.UpdateProcThreadAttribute
+    update.argtypes = (wintypes.LPVOID, wintypes.DWORD, ctypes.c_size_t, wintypes.LPVOID, ctypes.c_size_t,
+                       wintypes.LPVOID, ctypes.POINTER(ctypes.c_size_t))
+    update.restype = wintypes.BOOL
+    delete = kernel32.DeleteProcThreadAttributeList
+    delete.argtypes = (wintypes.LPVOID,)
+    delete.restype = None
+    size = ctypes.c_size_t()
+    # The size query must fail with ERROR_INSUFFICIENT_BUFFER.
+    if initialize(None, 1, 0, ctypes.byref(size)) or ctypes.get_last_error() != 122 or not size.value:
+        raise PermissionError("无法确定 Windows 进程句柄列表大小")
+    attributes = ctypes.create_string_buffer(size.value)
+    if not initialize(attributes, 1, 0, ctypes.byref(size)):
+        raise PermissionError("无法初始化 Windows 进程句柄列表")
+    try:
+        if not update(attributes, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, ctypes.sizeof(handles), None, None):
+            raise PermissionError("无法限定 Windows 进程可继承的句柄")
+        return attributes
+    except BaseException:
+        delete(attributes)
+        raise
+
+
 def spawn_restricted_windows(
     loop: Any,
     protocol_factory: Any,
@@ -500,9 +546,8 @@ def spawn_restricted_windows(
 ) -> tuple[_RestrictedWindowsTransport, Any] | None:
     """Spawn a Windows child under CreateRestrictedToken + suspended Job assignment.
 
-    Returns ``None`` if a restricted token cannot be created so the caller can
-    fall back cleanly to standard ``loop.subprocess_*`` + Job assignment. Raises
-    ``OSError`` when the target binary or working directory itself fails to start.
+    Returns None if no restricted token was created. Callers requiring
+    isolation must refuse to start the command in that case.
     """
     token_bundle = create_restricted_token()
     if token_bundle is None:
@@ -541,6 +586,9 @@ def spawn_restricted_windows(
             ("hStdOutput", wintypes.HANDLE),
             ("hStdError", wintypes.HANDLE),
         ]
+
+    class _STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [("StartupInfo", _STARTUPINFOW), ("lpAttributeList", wintypes.LPVOID)]
 
     class _PROCESS_INFORMATION(ctypes.Structure):
         _fields_ = [
@@ -625,23 +673,28 @@ def spawn_restricted_windows(
             raise ctypes.WinError(ctypes.get_last_error())
         if not kernel32.CreatePipe(ctypes.byref(r_err), ctypes.byref(w_err), ctypes.byref(sa), 0):
             raise ctypes.WinError(ctypes.get_last_error())
-        kernel32.SetHandleInformation(r_out, _HANDLE_FLAG_INHERIT, 0)
-        kernel32.SetHandleInformation(r_err, _HANDLE_FLAG_INHERIT, 0)
+        for handle in (r_out, r_err):
+            if not kernel32.SetHandleInformation(handle, _HANDLE_FLAG_INHERIT, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
 
         if stdin is not None:
             if not kernel32.CreatePipe(ctypes.byref(r_in), ctypes.byref(w_in), ctypes.byref(sa), 0):
                 raise ctypes.WinError(ctypes.get_last_error())
-            kernel32.SetHandleInformation(w_in, _HANDLE_FLAG_INHERIT, 0)
+            if not kernel32.SetHandleInformation(w_in, _HANDLE_FLAG_INHERIT, 0):
+                raise ctypes.WinError(ctypes.get_last_error())
             stdin_child = r_in
         else:
             nul_raw = kernel32.CreateFileW(
                 "NUL", _GENERIC_READ, _FILE_SHARE_RW, ctypes.byref(sa), _OPEN_EXISTING, 0, None
             )
+            if not nul_raw or nul_raw == wintypes.HANDLE(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
             nul_handle = wintypes.HANDLE(nul_raw)
             stdin_child = nul_handle
 
-        si = _STARTUPINFOW()
-        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        extended = _STARTUPINFOEXW()
+        si = extended.StartupInfo
+        si.cb = ctypes.sizeof(extended)
         si.dwFlags = _STARTF_USESTDHANDLES
         si.hStdInput = stdin_child
         si.hStdOutput = w_out
@@ -650,29 +703,27 @@ def spawn_restricted_windows(
 
         cmd_buf = ctypes.create_unicode_buffer(cmd_line)
         env_buf = _format_win_env_block(env)
-        flags = _CREATE_NO_WINDOW | _CREATE_UNICODE_ENVIRONMENT | _CREATE_SUSPENDED
+        flags = _CREATE_NO_WINDOW | _CREATE_UNICODE_ENVIRONMENT | _CREATE_SUSPENDED | _EXTENDED_STARTUPINFO_PRESENT
         cwd_arg = str(cwd) if cwd is not None else None
 
-        ok = advapi32.CreateProcessAsUserW(
-            ctypes.c_void_p(token_handle),
-            app_name,
-            cmd_buf,
-            None,
-            None,
-            True,
-            flags,
-            env_buf,
-            cwd_arg,
-            ctypes.byref(si),
-            ctypes.byref(pi),
-        )
-        if not ok:
-            err = ctypes.get_last_error()
-            if err == _ERROR_INVALID_PARAMETER:
-                return None
-            raise ctypes.WinError(err)
+        # bInheritHandles must be TRUE for the three standard handles. Without
+        # this explicit list a concurrent spawn could also inherit other pipes.
+        handles = (wintypes.HANDLE * 3)(si.hStdInput, si.hStdOutput, si.hStdError)
+        attributes = _windows_handle_list(kernel32, handles)
+        try:
+            extended.lpAttributeList = ctypes.addressof(attributes)
+            ok = advapi32.CreateProcessAsUserW(
+                ctypes.c_void_p(token_handle), app_name, cmd_buf, None, None, True,
+                flags, env_buf, cwd_arg, ctypes.byref(si), ctypes.byref(pi),
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                if err == _ERROR_INVALID_PARAMETER:
+                    raise PermissionError("Windows 拒绝受限进程的启动参数，命令未执行")
+                raise ctypes.WinError(err)
+        finally:
+            kernel32.DeleteProcThreadAttributeList(attributes)
 
-        spawn_ok = True
         # Close child-side handle copies in the parent immediately so pipe EOF fires cleanly.
         _safe_close_handle(w_out)
         _safe_close_handle(w_err)
@@ -681,10 +732,18 @@ def spawn_restricted_windows(
 
         proc_handle = int(pi.hProcess)
         thread_handle = int(pi.hThread)
-        if run_job is not None:
-            run_job.assign_handle(proc_handle)
-        kernel32.ResumeThread(ctypes.c_void_p(thread_handle))
-        kernel32.CloseHandle(ctypes.c_void_p(thread_handle))
+        try:
+            if run_job is None or not run_job.assign_handle(proc_handle):
+                raise PermissionError("无法将挂起的命令加入 Windows 作业对象")
+            if kernel32.ResumeThread(ctypes.c_void_p(thread_handle)) == 0xFFFFFFFF:
+                raise ctypes.WinError(ctypes.get_last_error())
+            spawn_ok = True
+        except BaseException:
+            kernel32.TerminateProcess(ctypes.c_void_p(proc_handle), 1)
+            _safe_close_handle(proc_handle)
+            raise
+        finally:
+            _safe_close_handle(thread_handle)
 
         protocol = protocol_factory()
         transport = _RestrictedWindowsTransport(int(pi.dwProcessId), proc_handle, kernel32, run_job)
@@ -714,7 +773,9 @@ def spawn_restricted_windows(
 
         def _call_loop(fn: Any, *args: Any) -> None:
             try:
-                if not loop.is_closed():
+                if loop is None:
+                    fn(*args)
+                elif not loop.is_closed():
                     loop.call_soon_threadsafe(fn, *args)
             except RuntimeError:
                 pass

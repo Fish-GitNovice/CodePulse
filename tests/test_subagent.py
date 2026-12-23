@@ -199,6 +199,7 @@ def test_builtin_definitions_are_shipped_with_the_package():
     # （可能是 gpt-5.5 之类），写死一个 Anthropic 档位会让别的端点直接报错。
     assert definitions["Explore"].model == "inherit"
     assert definitions["Explore"].disallowed_tools == ["write", "edit"]
+    assert definitions["Explore"].permission_mode == "plan"
     assert definitions["Plan"].permission_mode == "plan" and definitions["Plan"].max_turns == 15
     assert definitions["general-purpose"].disallowed_tools == []
     assert definitions["Explore"].source is Source.BUILTIN
@@ -270,7 +271,8 @@ def test_apply_agent_tool_filter_layers():
     assert "Agent" not in plain and "TaskList" in plain and "read" in plain
 
     background = apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, background=True))
-    assert set(background) == {"read", "write", "edit", "run", "find", "search", "load_skill", "install_skill", "mcp__docs__search"}
+    assert set(background) == {"read", "write", "edit", "run", "find", "search", "load_skill", "mcp__docs__search"}
+    assert "install_skill" not in ASYNC_AGENT_ALLOWED_TOOLS
 
     forked = apply_agent_tool_filter(FilterParams(all=ALL_TOOLS, background=True, fork=True))
     assert "Agent" in forked  # Fork 保留 Agent 工具，靠调用入口拦截
@@ -801,8 +803,8 @@ def test_launch_fork_shares_the_subagent_base(tmp_path):
         return await launch_fork(ForkLaunchOpts(provider=provider, registry=new_default_registry(tmp_path), conversation=conv, allowed_tools=["read"], events=events, origin="skill", cwd=str(tmp_path)))
 
     assert asyncio.run(run()) == "fork 文本"
-    # System metadata tools remain visible through the existing whitelist policy.
-    assert [item["name"] for item in provider.requests[0].tools] == ["read", "update_plan"]
+    # A forked Skill may update the plan only if its own manifest permits it.
+    assert [item["name"] for item in provider.requests[0].tools] == ["read"]
     assert provider.requests[0].messages[0].content == "渲染后的 SOP"
 
 

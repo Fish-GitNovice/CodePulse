@@ -93,6 +93,8 @@ _ENC_FLAG = r'-(?:en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?
 
 
 def check_process_command(command: str) -> None:
+    if len(command) > 100_000 and any(marker in command for marker in ("|", "$(", "`")):
+        raise ProcessProtectionError("嵌套命令超过安全检查上限")
     if not re.search(rf'taskkill|stop-process|spps|kill|tskill|{_ENC_FLAG}', command, re.I):
         return
     from .permission.blacklist import _mask_text_sink_variants
@@ -130,17 +132,27 @@ def _check_process_command_source(command: str) -> None:
         extra = []
         for source in sources:
             for item in _piped_sink_payloads(source):
-                if len(item) <= 100000 and item not in sources and item not in extra:
+                if len(item) > 100_000:
+                    raise ProcessProtectionError("嵌套命令超过安全检查上限")
+                if item not in sources and item not in extra:
                     extra.append(item)
             for _, _, inner in _find_balanced_substitutions(source):
-                if len(inner) <= 100000 and inner not in sources and inner not in extra:
+                if len(inner) > 100_000:
+                    raise ProcessProtectionError("嵌套命令超过安全检查上限")
+                if inner not in sources and inner not in extra:
                     extra.append(inner)
             for match in re.finditer(rf'{_ENC_FLAG}\s+["\']?([A-Za-z0-9+/=]+)', source, re.I):
                 try:
+                    if len(match[1]) > 266_668:
+                        raise ProcessProtectionError("编码命令超过安全检查上限")
                     decoded = base64.b64decode(match[1], validate=True).decode('utf-16-le')
-                except (ValueError, UnicodeError):
-                    continue
-                if len(decoded) <= 100000 and decoded not in sources and decoded not in extra:
+                except ProcessProtectionError:
+                    raise
+                except (ValueError, UnicodeError) as exc:
+                    raise ProcessProtectionError("无法校验编码命令") from exc
+                if len(decoded) > 100_000:
+                    raise ProcessProtectionError("嵌套命令超过安全检查上限")
+                if decoded not in sources and decoded not in extra:
                     extra.append(decoded)
         if not extra:
             break

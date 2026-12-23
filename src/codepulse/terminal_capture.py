@@ -164,7 +164,7 @@ async def _worker(request: Path) -> None:
         # 而画面会作为图片进入模型上下文。与 run 用同一套凭据过滤。
         base_env = filtered_environment()
         if command_kind(args['command'], PathSandbox(args['cwd'])) == 'read_only':
-            env = inspection_environment(base_env)
+            env = inspection_environment(base_env, work_dir=args['cwd'] if 'git' in args['command'].casefold() else None)
         else:
             env = command_environment(args['cwd'], base_env)
         env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')

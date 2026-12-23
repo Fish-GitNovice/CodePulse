@@ -16,15 +16,26 @@ from pathlib import Path
 
 import yaml
 
+from . import bounded_yaml
 from .mutations import atomic_write, file_lock
 
 
-def load(path: str | Path) -> dict[str, dict[str, str]]:
+def load(path: str | Path, *, strict: bool = False) -> dict[str, dict[str, str]]:
     """读信任库；文件缺失/损坏按空表处理（重新确认一次，不阻断启动）。"""
     try:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, yaml.YAMLError):
+        data = bounded_yaml.load(Path(path))
+    except FileNotFoundError:
         return {}
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        if strict:
+            raise ValueError("无法读取信任库，已保留原文件") from exc
+        return {}
+    if strict and (not isinstance(data, dict) or any(
+        not isinstance(root, str) or not isinstance(entries, dict)
+        or any(not isinstance(name, str) or not isinstance(value, str) for name, value in entries.items())
+        for root, entries in data.items()
+    )):
+        raise ValueError("信任库格式无效，已保留原文件")
     if not isinstance(data, dict):
         return {}
     return {str(root): dict(entries) for root, entries in data.items() if isinstance(entries, dict)}
@@ -36,17 +47,21 @@ def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, f
 
 def remember(path: str | Path, project_root: str, name: str, fingerprint: str) -> None:
     """记录一条信任：加文件锁并原子替换写入，避免并发丢数据或半截文件。"""
+    remember_many(path, project_root, {name: fingerprint})
+
+
+def remember_many(path: str | Path, project_root: str, fingerprints: dict[str, str]) -> None:
     trust_path = Path(path)
     with file_lock(trust_path):
-        trust = load(trust_path)
-        trust.setdefault(project_root, {})[name] = fingerprint
-        atomic_write(trust_path, yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), mode=0o600)
+        trust = load(trust_path, strict=True)
+        trust.setdefault(project_root, {}).update(fingerprints)
+        atomic_write(trust_path, bounded_yaml.dump(trust), mode=0o600)
 
 
 def forget(path: str | Path, project_root: str) -> None:
     """项目被删除/迁移时可以调用；未提供调用方时保留（记录体积可忽略）。"""
     trust_path = Path(path)
     with file_lock(trust_path):
-        trust = load(trust_path)
+        trust = load(trust_path, strict=True)
         if trust.pop(project_root, None) is not None:
-            atomic_write(trust_path, yaml.safe_dump(trust, allow_unicode=True, sort_keys=True), mode=0o600)
+            atomic_write(trust_path, bounded_yaml.dump(trust), mode=0o600)

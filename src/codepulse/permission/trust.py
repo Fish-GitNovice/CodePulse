@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 from filelock import FileLock
 
-from .. import userdirs
+from .. import bounded_yaml, userdirs
 
 DEFAULT_TRUST_PATH = userdirs.path("permission_trust.yaml")
 
@@ -26,8 +26,8 @@ def entry_key(kind: str, value: object) -> str:
     return hashlib.sha256(json.dumps([kind, value], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def directory_key(path: Path) -> str:
-    return entry_key("directory", os.path.normcase(str(path.resolve())))
+def directory_key(path: Path, *, search_only: bool = False) -> str:
+    return entry_key("search" if search_only else "directory", os.path.normcase(str(path.resolve())))
 
 
 class PolicyTrust:
@@ -37,7 +37,7 @@ class PolicyTrust:
 
     def _load(self, *, strict: bool = False) -> dict[str, Any]:
         try:
-            data = yaml.safe_load(self.path.read_text(encoding="utf-8"))
+            data = bounded_yaml.load(self.path)
             if not isinstance(data, dict):
                 raise ValueError("权限信任记录格式无效")
             return data
@@ -73,6 +73,21 @@ class PolicyTrust:
             record["entries"] = sorted(set(item for item in approved if isinstance(item, str)) | set(entries))
             self._write(data)
 
+    def advance_local(self, target: Path, before: bytes | None, after: bytes) -> None:
+        """只延续写入前仍有效的整文件信任，按写入快照计算指纹。"""
+        with self._file_lock():
+            data = self._load(strict=True)
+            root = data.setdefault(self.root, {})
+            if not isinstance(root, dict):
+                raise ValueError("权限信任记录格式无效")
+            record = root.setdefault("local", {})
+            if not isinstance(record, dict):
+                raise ValueError("权限信任记录格式无效")
+            if before is not None and record.get("fingerprint") != config_fingerprint(target, before):
+                return
+            record["fingerprint"] = config_fingerprint(target, after)
+            self._write(data)
+
     def revoke(self, scope: str) -> None:
         with self._file_lock():
             data = self._load(strict=True)
@@ -88,7 +103,7 @@ class PolicyTrust:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
                                              prefix="permission-trust-", suffix=".tmp", delete=False) as stream:
                 temporary = Path(stream.name)
-                stream.write(yaml.safe_dump(data, allow_unicode=True, sort_keys=True))
+                stream.write(bounded_yaml.dump(data))
                 stream.flush()
                 os.fsync(stream.fileno())
             temporary.replace(self.path)

@@ -61,7 +61,8 @@ CREDENTIAL_NAMES = frozenset({
     "AWS_SECURITY_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
     "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_API_KEY", "GCLOUD_API_KEY",
     "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT", "GITLAB_TOKEN", "GITLAB_PAT",
-    "NPM_TOKEN", "PYPI_TOKEN", "_AUTHTOKEN",
+    "NPM_TOKEN", "PYPI_TOKEN", "_AUTHTOKEN", "YARN_NPM_AUTH_IDENT",
+    "PRIVATE_KEY", "CLIENT_SECRET", "GOOGLE_APPLICATION_CREDENTIALS_JSON",
     "TWINE_PASSWORD", "DOCKER_AUTH_CONFIG", "PGPASSWORD", "PGPASSFILE",
     "MYSQL_PWD", "SSH_AUTH_SOCK", "GIT_ASKPASS", "NETRC",
     "ANSIBLE_VAULT_PASSWORD", "DATABASE_URL", "DB_URL", "REDIS_URL",
@@ -104,8 +105,8 @@ def _strip_proxy_userinfo(value: str) -> str:
     return value[:scheme_end] + authority[at + 1:] + head[len(authority):]
 
 # 代理变量名（含小写族）：下发前剥 userinfo。
-_PROXY_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                         "http_proxy", "https_proxy", "all_proxy"})
+_PROXY_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NPM_CONFIG_PROXY",
+                         "NPM_CONFIG_HTTP_PROXY", "NPM_CONFIG_HTTPS_PROXY", "YARN_HTTP_PROXY", "YARN_HTTPS_PROXY"})
 
 
 def is_credential(name: str) -> bool:
@@ -114,6 +115,8 @@ def is_credential(name: str) -> bool:
     if upper in CREDENTIAL_NAMES:
         return True
     if upper.startswith(CREDENTIAL_PREFIXES):
+        return True
+    if upper.startswith("NPM_CONFIG_") and re.search(r"[:_](?:_?AUTH(?:TOKEN)?|_?PASSWORD)$", upper):
         return True
     return upper.endswith(CREDENTIAL_SUFFIXES)
 
@@ -128,20 +131,22 @@ def runtime_environment(base: Mapping[str, str] | None = None) -> dict[str, str]
             continue
         if is_credential(key):
             continue
-        if key in _PROXY_KEYS or key.lower() in _PROXY_KEYS:
+        if key.upper() in _PROXY_KEYS:
             value = _strip_proxy_userinfo(value)
         env[key] = value
     return env
 
 
-def filtered_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
-    """全继承但剔除凭据：给用户直接批准过的 ``run`` 命令。"""
+def filtered_environment(base: Mapping[str, str] | None = None, *, internal_worker: bool = False) -> dict[str, str]:
+    """剔除凭据，内部工作进程还会隔离宿主的 Python 运行时配置。"""
     source = os.environ if base is None else base
     env: dict[str, str] = {}
     for key, value in source.items():
+        if internal_worker and key.upper().startswith("PYTHON"):
+            continue
         if is_credential(key):
             continue
-        if key in _PROXY_KEYS or key.lower() in _PROXY_KEYS:
+        if key.upper() in _PROXY_KEYS:
             value = _strip_proxy_userinfo(value)
         env[key] = value
     return env
@@ -179,10 +184,12 @@ def referenced_env_names(*config_paths: str | Path) -> frozenset[str]:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for line in text.splitlines():
-            if line.lstrip().startswith("#"):
-                continue
-            names.update(ENV_REF_PATTERN.findall(line))
+        import yaml
+        try:
+            data = yaml.safe_load(text)
+            names.update(ENV_REF_PATTERN.findall(yaml.safe_dump(data, allow_unicode=True)))
+        except (yaml.YAMLError, RecursionError, ValueError):
+            continue
     return frozenset(names)
 
 
@@ -203,9 +210,10 @@ def _trusted_project_env_names(config_path: Path, project_root: Path | None = No
         return set()
     trust = config_trust.load_trust()
     approved = config_trust.trusted_sections(trust, root, data)
-    if not approved:
-        return set()
     names: set[str] = set()
+    if "providers" not in approved:
+        for i in config_trust.approved_provider_indices(trust, root, data):
+            names.update(ENV_REF_PATTERN.findall(yaml.safe_dump(data["providers"][i], allow_unicode=True)))
     for section in approved:
         if section in data:
             names.update(ENV_REF_PATTERN.findall(yaml.safe_dump(data[section], allow_unicode=True)))

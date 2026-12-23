@@ -86,7 +86,7 @@ def test_allow_always_for_outside_search_trusts_the_directory(tmp_path):
     assert after.allowed and after.code == "read_only"
     # 持久化的应是受信任目录，而不是一条永远排不上队的 pattern 规则。
     persisted = (project / ".codepulse" / "permissions.local.yaml").read_text(encoding="utf-8")
-    assert "additionalDirectories" in persisted
+    assert "searchDirectories" in persisted and "additionalDirectories" not in persisted
     assert "find(" not in persisted
 
 
@@ -148,7 +148,7 @@ def test_legacy_flat_rule_file_upgrades_without_losing_rules(tmp_path):
     engine.allow_always("find", {"pattern": "*", "path": str(outside)})
 
     text = local.read_text(encoding="utf-8")
-    assert "run(ls)" in text and "additionalDirectories" in text
+    assert "run(ls)" in text and "searchDirectories" in text
     assert engine.check("run", {"command": "ls"}).allowed
 
 

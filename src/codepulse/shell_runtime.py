@@ -5,7 +5,9 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
+from typing import Sequence
 
 SHELL_NAMES = ("cmd", "powershell", "pwsh", "sh", "bash")
 
@@ -90,6 +92,30 @@ def which_without_cwd(command: str, path: str | None = None) -> str | None:
         if os.path.isfile(full) and os.access(full, os.X_OK):
             return full
     return None
+
+
+def extension_argv(command: str, args: Sequence[str], *, base_dir: Path, path: str | None = None) -> list[str]:
+    """Resolve a trusted extension's declared executable before handing it to the OS."""
+    if not command or any("\0" in value for value in (command, *args)):
+        raise ValueError("扩展命令为空或含有空字符")
+    if os.path.dirname(command) or Path(command).drive:
+        command = str((base_dir / command).absolute())
+    search = os.environ.get("PATH", "") if path is None else path
+    directories = [entry for entry in search.split(os.pathsep) if os.path.isabs(entry)]
+    resolved = which_without_cwd(command, path=os.pathsep.join(directories))
+    if not resolved or not os.path.isabs(resolved):
+        raise FileNotFoundError(f"未找到扩展可执行文件：{command}")
+    argv = [resolved, *args]
+    if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+        # Batch files are reparsed by cmd, which does not use CRT quote escaping.
+        if (any(ch in value for value in argv for ch in '&|<>^%!"\r\n')
+                or any(ch in arg for arg in args for ch in "()")):
+            raise ValueError("Refusing unsafe shell metacharacters in .cmd/.bat arguments")
+        interpreter = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+        if not interpreter.is_absolute() or not interpreter.is_file():
+            raise FileNotFoundError("未找到系统命令解释器")
+        return [str(interpreter), "/d", "/v:off", "/c", "call", *argv]
+    return argv
 
 
 def shell_argv(command: str, shell: str | None = None) -> tuple[str, list[str]]:

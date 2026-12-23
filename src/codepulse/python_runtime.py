@@ -2,9 +2,10 @@
 from pathlib import Path
 import os
 import sys
+import shutil
 
 
-def command_python(cwd: str | Path) -> Path:
+def command_python(cwd: str | Path) -> Path | None:
     for relative in ('.venv/Scripts/python.exe', '.venv/bin/python', 'venv/Scripts/python.exe', 'venv/bin/python'):
         candidate = Path(cwd) / relative
         if candidate.is_file():
@@ -12,6 +13,12 @@ def command_python(cwd: str | Path) -> Path:
             # to the base interpreter would silently leave the virtualenv.
             return candidate.absolute()
     runtime = Path(sys.executable)
+    if getattr(sys, 'frozen', False):
+        for name in ('python', 'python3'):
+            found = shutil.which(name)
+            if found and Path(found) != runtime and 'windowsapps' not in Path(found).parent.name.lower():
+                return Path(found).absolute()
+        return None
     if runtime.name.lower() == 'pythonw.exe' and runtime.with_name('python.exe').is_file():
         runtime = runtime.with_name('python.exe')
     return runtime.absolute()
@@ -19,6 +26,8 @@ def command_python(cwd: str | Path) -> Path:
 
 def command_environment(cwd: str | Path, env: dict[str, str]) -> dict[str, str]:
     executable = command_python(cwd)
+    if executable is None:
+        return dict(env)
     path_key = next((k for k in env if k.upper() == 'PATH'), 'PATH')
     result = dict(env)
     result[path_key] = str(executable.parent) + os.pathsep + result.get(path_key, '')

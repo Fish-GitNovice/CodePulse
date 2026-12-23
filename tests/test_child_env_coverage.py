@@ -54,7 +54,6 @@ SINGLE_POLICY = {
 # 「允许条数」让同一个函数里新增第二处未传参调用时仍然会失败。
 EXEMPT: dict[tuple[str, str], tuple[int, str]] = {
     ("desktop/workspace/desktop_workspace_terminal.py", "_kill_process"): (1, "taskkill 超时兜底，同上"),
-    ("process_runtime.py", "_stop"): (1, "taskkill 超时兜底，同上"),
     ("automation/__main__.py", "main"): (
         1,
         "playwright install chromium 要读 PLAYWRIGHT_BROWSERS_PATH；"

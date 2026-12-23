@@ -9,6 +9,8 @@ from typing import Any
 
 import yaml
 
+from codepulse.safe_paths import plain_child
+
 PLUGIN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
 MANIFEST_NAMES = ("plugin.json", ".codepulse-plugin/plugin.json")
 
@@ -28,11 +30,10 @@ def _safe_relative(base: Path, raw: str | None, *, field_name: str) -> Path | No
     rel = Path(cleaned)
     if rel.is_absolute() or ".." in rel.parts or ":" in cleaned:
         raise PluginManifestError(f"plugin.json 字段 {field_name!r} 包含不安全路径：{raw!r}")
-    resolved_base = base.resolve()
-    resolved = (resolved_base / rel).resolve()
-    if resolved != resolved_base and resolved_base not in resolved.parents:
-        raise PluginManifestError(f"plugin.json 字段 {field_name!r} 越出插件目录：{raw!r}")
-    return resolved
+    try:
+        return plain_child(base, rel)
+    except ValueError as exc:
+        raise PluginManifestError(f"plugin.json 字段 {field_name!r} 路径无效：{exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class PluginInspection:
     mcp_names: tuple[str, ...] = ()
     has_theme: bool = False
     risk_warnings: tuple[str, ...] = ()
+    publisher_verified: bool = False
 
     @property
     def has_risks(self) -> bool:
@@ -104,8 +106,8 @@ class PluginInspection:
 def find_manifest_file(plugin_dir: Path) -> Path | None:
     """Locate `plugin.json` inside a plugin root directory."""
     for rel in MANIFEST_NAMES:
-        candidate = plugin_dir / rel
-        if candidate.is_file():
+        candidate = _safe_relative(plugin_dir, rel, field_name="manifest")
+        if candidate is not None and candidate.is_file():
             return candidate
     return None
 
@@ -219,13 +221,10 @@ def parse_theme_file(plugin_dir: Path, theme_rel: str) -> ThemeSpec:
 def resolve_component_paths(plugin_dir: Path, manifest: PluginManifest) -> dict[str, Path | None]:
     """Resolve optional skills/agents/hooks/theme paths, falling back to convention names."""
     def _pick(explicit: str, default_rel: str, *, expect_dir: bool) -> Path | None:
-        if explicit:
-            target = _safe_relative(plugin_dir, explicit, field_name=default_rel)
-            if target is None:
-                return None
-            return target if (target.is_dir() if expect_dir else target.is_file()) else None
-        candidate = plugin_dir / default_rel
-        return candidate if (candidate.is_dir() if expect_dir else candidate.is_file()) else None
+        target = _safe_relative(plugin_dir, explicit or default_rel, field_name=default_rel)
+        if target is None:
+            return None
+        return target if (target.is_dir() if expect_dir else target.is_file()) else None
 
     return {
         "skills": _pick(manifest.skills, "skills", expect_dir=True),
@@ -259,14 +258,14 @@ def inspect_plugin_dir(plugin_dir: Path) -> PluginInspection:
     hook_count = 0
     hooks_file = paths["hooks"]
     if hooks_file is not None:
-        from codepulse.hook.loader import _BoundedSafeLoader
+        from codepulse import bounded_yaml
 
         try:
             with hooks_file.open("rb") as handle:
                 raw_hooks = handle.read(1024 * 1024 + 1)
             if len(raw_hooks) > 1024 * 1024:
                 raise PluginManifestError("插件 hooks.yaml 超过 1 MiB 安全上限")
-            doc = yaml.load(raw_hooks.decode("utf-8"), Loader=_BoundedSafeLoader) or {}
+            doc = bounded_yaml.loads(raw_hooks.decode("utf-8")) or {}
         except PluginManifestError:
             raise
         except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, RecursionError):

@@ -9,47 +9,71 @@
 
 指纹覆盖 SKILL.md 正文、frontmatter 的 mode 与 allowedTools、以及每个
 tool.json 工具的命令与参数约束；任何一处改动都会改变指纹、触发重新确认。
-指纹取的是启动扫描时的缓存正文：会话内热加载的正文改动要到下次启动重扫
-才会重新触发确认，与 hooks「重载时重验」的粒度一致。
+激活时复核正文。专属工具运行前还要从磁盘重读技能定义，复核脚本和当前授权。
 """
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import sys
 from pathlib import Path
 
 from .. import trust_store, userdirs
-from .types import Skill
+from ..project_scripts import script_hashes
+from .types import Skill, SkillSource, ToolSpec
 
 DEFAULT_TRUST_PATH = userdirs.path("skill_trust.yaml")
 
 
-def _script_hashes(base_dir: Path, command: list[str]) -> dict[str, str]:
+@dataclass(frozen=True)
+class ProjectSkillApproval:
+    project_root: str
+    path: Path
+    name: str
+    digest: str
+
+    def current(self, spec: ToolSpec) -> bool:
+        from ..safe_paths import plain_child
+        from .parser import parse_skill_dir
+
+        try:
+            if not is_trusted(load_trust(self.path), self.project_root, self.name, self.digest):
+                return False
+            root = Path(self.project_root)
+            directory = plain_child(root, Path(spec.base_dir).relative_to(root))
+            plain_child(directory, Path("SKILL.md"))
+            plain_child(directory, Path("tool.json"))
+            live = parse_skill_dir(directory, SkillSource.PROJECT, use_cache=False)
+            return spec in live.tool_specs and skill_fingerprint(live, strict=True) == self.digest
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+
+def approved_skill(skill: Skill, trust: dict[str, dict[str, str]], root: str, path: Path) -> Skill | None:
+    if skill.source is not SkillSource.PROJECT:
+        return skill
+    digest = skill_fingerprint(skill)
+    if not is_trusted(trust, root, skill.meta.name, digest):
+        return None
+    # The directory cache is shared across sessions and trust stores.
+    approval = ProjectSkillApproval(root, path.absolute(), skill.meta.name, digest)
+    return replace(skill, tool_specs=[replace(spec, project_approval=approval) for spec in skill.tool_specs])
+
+
+def _script_hashes(base_dir: Path, command: list[str], *, strict: bool = False) -> dict[str, str]:
     """Hash local helper script files referenced in a Skill tool command."""
-    hashes: dict[str, str] = {}
     root = base_dir.resolve()
     # Project skills live at <project>/.codepulse/skills/<name>; also hash relative
     # scripts located elsewhere inside <project> so `../../../scripts/tool.py` cannot evade tampering checks.
     project_boundary = root
     if root.parent.name.lower() == "skills" and root.parent.parent.name.lower() == ".codepulse":
         project_boundary = root.parent.parent.parent.resolve()
-    for token in command:
-        if not token or token.startswith("-"):
-            continue
-        candidate = Path(token)
-        target = candidate if candidate.is_absolute() else (root / candidate)
-        try:
-            resolved = target.resolve()
-            if resolved.is_file() and (resolved.is_relative_to(root) or resolved.is_relative_to(project_boundary)):
-                hashes[token] = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        except OSError:
-            continue
-    return hashes
+    return script_hashes(root, project_boundary, command, strict=strict)
 
 
-def skill_fingerprint(skill: Skill, *, body: str | None = None) -> str:
+def skill_fingerprint(skill: Skill, *, body: str | None = None, strict: bool = False) -> str:
     """计算项目级 Skill 的信任指纹。
 
     ``body`` 用于"磁盘现值"复核：信任批准时指纹取扫描快照，而 load_skill
@@ -58,9 +82,7 @@ def skill_fingerprint(skill: Skill, *, body: str | None = None) -> str:
     审计 H-6）。默认取快照，保持批准路径的行为不变。
     """
     payload = {
-        "name": skill.meta.name,
-        "mode": skill.meta.mode,
-        "allowed_tools": sorted(skill.meta.allowed_tools),
+        "meta": {**asdict(skill.meta), "allowed_tools": sorted(skill.meta.allowed_tools)},
         "body": skill.prompt_body if body is None else body,
         "tools": [
             {
@@ -68,7 +90,7 @@ def skill_fingerprint(skill: Skill, *, body: str | None = None) -> str:
                 "command": list(spec.command),
                 "description": spec.description,
                 "input_schema": spec.input_schema,
-                "scripts": _script_hashes(spec.base_dir, list(spec.command)),
+                "scripts": _script_hashes(spec.base_dir, list(spec.command), strict=strict),
             }
             for spec in skill.tool_specs
         ],
@@ -87,16 +109,18 @@ def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, f
 
 def verify_project_body(skill: Skill, body: str, *, trust_path: str | Path | None, work_dir: str | Path | None) -> None:
     """复核磁盘现行正文与已批准指纹；未信任或已被改动时抛 ValueError。"""
-    from .types import SkillSource
-
+    if skill.source is SkillSource.PLUGIN:
+        if skill.plugin_approval is None or not skill.plugin_approval.current() or body != skill.prompt_body:
+            raise ValueError("插件已停用或发生变化，请重新加载并确认后再使用技能")
+        return
     if skill.source is not SkillSource.PROJECT or trust_path is None or work_dir is None:
         return
     trust = load_trust(Path(trust_path))
-    fingerprint = skill_fingerprint(skill, body=body)
+    fingerprint = skill_fingerprint(skill, body=body, strict=True)
     root = str(Path(work_dir).resolve())
     if not is_trusted(trust, root, skill.meta.name, fingerprint):
         raise ValueError(
-            f"Skill {skill.meta.name} 的正文在确认后被改动过（指纹不一致），"
+            f"Skill {skill.meta.name} 的内容或配置在确认后被改动过（指纹不一致），"
             "已拒绝执行；确认新内容请运行 /skill allow " + skill.meta.name
         )
 

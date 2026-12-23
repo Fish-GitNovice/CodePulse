@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from .. import bounded_yaml
 
 from .types import NAME_PATTERN, Skill, SkillMeta, SkillSource, ToolSpec, VALID_FORK_CONTEXTS, VALID_MODES
 from ..prompt.budget import SKILL_FILE_BYTES
@@ -30,7 +31,7 @@ def warn(message: str) -> None:
 _SKILL_DIR_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int, int], Skill]] = {}
 
 
-def parse_skill_dir(dir_path: str | Path, source: SkillSource) -> Skill:
+def parse_skill_dir(dir_path: str | Path, source: SkillSource, *, use_cache: bool = True) -> Skill:
     """解析一个 Skill 目录；缺 SKILL.md 或 frontmatter 非法时抛 ValueError。"""
     raw_key = (str(dir_path), source.value)
     base = Path(dir_path)
@@ -42,7 +43,7 @@ def parse_skill_dir(dir_path: str | Path, source: SkillSource) -> Skill:
         tool_st = (base / TOOL_JSON).stat()
     except OSError:
         tool_st = None
-    if md_st is not None:
+    if use_cache and md_st is not None and source is not SkillSource.PLUGIN:
         stamp = (
             md_st.st_mtime_ns,
             md_st.st_size,
@@ -95,7 +96,7 @@ def parse_frontmatter_and_body(data: str) -> tuple[SkillMeta, str]:
     except StopIteration:
         raise ValueError("SKILL.md 的 frontmatter 没有闭合的 --- 分隔行") from None
     try:
-        raw = yaml.safe_load("\n".join(lines[1:close])) or {}
+        raw = bounded_yaml.loads("\n".join(lines[1:close])) or {}
     except yaml.YAMLError as exc:
         raise ValueError(f"frontmatter YAML 无效：{exc}") from exc
     if not isinstance(raw, dict):
@@ -164,6 +165,9 @@ def parse_tool_json(data: str | bytes, *, base_dir: str | Path) -> list[ToolSpec
 
 def fresh_body(skill: Skill) -> str:
     """执行/激活时重读磁盘上的 SKILL.md（热加载）；失败回退缓存版本。"""
+    if skill.source is SkillSource.PLUGIN:
+        # Only the body parsed during the verified plugin scan may be used.
+        return skill.prompt_body
     try:
         _, body = parse_frontmatter_and_body(read_skill_text(Path(skill.source_dir) / "SKILL.md"))
         return body

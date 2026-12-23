@@ -46,9 +46,25 @@ class PathSandbox:
     def __init__(self, root: str | Path, extra_roots: list[Path | str] | tuple[Path | str, ...] = ()) -> None:
         self.root = Path(root).expanduser().resolve()
         self.extra_roots: list[Path] = [Path(item).expanduser().resolve() for item in extra_roots]
+        self.root_only = False
         self._root_norm = os.path.normcase(str(self.root))
         self._cached_extra_key: tuple[Path, ...] = ()
         self._cached_extra_norms: tuple[tuple[str, str], ...] = ()
+
+    def worktree_execution_error(self, tool: str, *, extension: bool = False) -> str:
+        if not self.root_only:
+            return ""
+        if extension or tool == "terminal_screenshot":
+            return "隔离 Worktree 不允许启动无法限定文件访问范围的外部工具。"
+        if tool.startswith("git_"):
+            from ..git_specs import GIT_READ_TOOLS, GIT_TOOL_NAMES
+            if tool in GIT_TOOL_NAMES and tool not in GIT_READ_TOOLS:
+                return "隔离 Worktree 只允许查询 Git。提交、切换分支和同步等操作会影响共享仓库或启动外部程序，请交由主会话执行。"
+        if tool == "run":
+            from .os_sandbox import sandbox_enabled
+            if os.name == "nt" or not sandbox_enabled():
+                return "当前命令环境不能隔离 Worktree 文件访问，请使用受限文件工具，或由主会话核对后执行命令。"
+        return ""
 
     def _norm_roots(self) -> tuple[tuple[str, str], ...]:
         extra = tuple(self.extra_roots)
@@ -68,6 +84,13 @@ class PathSandbox:
         return candidate.resolve(strict=False)
 
     def contains_resolved(self, candidate: Path) -> bool:
+        if self.root_only:
+            if not candidate.is_relative_to(self.root):
+                return False
+            # Linked worktrees use a .git file to point at shared metadata.
+            # A child must not replace it or address repository-private files.
+            return not any(part.split(":", 1)[0].rstrip(". ").casefold() == ".git"
+                           for part in candidate.relative_to(self.root).parts)
         candidate_str = str(candidate)
         for root_str, root_norm in self._norm_roots():
             try:

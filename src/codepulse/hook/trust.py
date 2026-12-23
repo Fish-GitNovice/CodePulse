@@ -21,6 +21,7 @@ from pathlib import Path
 
 from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, Rule
 from .. import trust_store, userdirs
+from ..project_scripts import script_hashes
 
 DEFAULT_TRUST_PATH = userdirs.path("hook_trust.yaml")
 
@@ -33,7 +34,7 @@ def needs_trust(rule: Rule) -> bool:
     return rule.action.type in GATED_ACTIONS
 
 
-def _hook_script_hashes(rule: Rule) -> dict[str, str]:
+def _hook_script_hashes(rule: Rule, *, strict: bool = False) -> dict[str, str]:
     """Hash local project script files referenced by a shell hook command."""
     if rule.action.shell is None or not rule.source:
         return {}
@@ -45,23 +46,10 @@ def _hook_script_hashes(rule: Rule) -> dict[str, str]:
         tokens = shlex.split(rule.action.shell.command, posix=False)
     except ValueError:
         return {}
-    hashes: dict[str, str] = {}
-    for token in tokens:
-        clean = token.strip('"\'')
-        if not clean or clean.startswith("-"):
-            continue
-        candidate = Path(clean)
-        target = candidate if candidate.is_absolute() else (project_root / candidate)
-        try:
-            resolved = target.resolve()
-            if resolved.is_file() and resolved.is_relative_to(project_root):
-                hashes[clean] = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        except OSError:
-            continue
-    return hashes
+    return script_hashes(project_root, project_root, [token.strip('"\'') for token in tokens], strict=strict)
 
 
-def rule_fingerprint(rule: Rule) -> str:
+def rule_fingerprint(rule: Rule, *, strict: bool = False) -> str:
     # 触发条件与行为开关也在指纹内（2026-11-17 审计 P2-1）：改 `if:` 扩大触发面、
     # 加 `reject: true` 让 stdout 变成回灌模型的否决原因、调大 timeout、
     # 换 header 值（换数据去向），任何一处都必须重新确认。
@@ -83,7 +71,7 @@ def rule_fingerprint(rule: Rule) -> str:
     }
     if rule.action.shell is not None:
         payload["command"] = rule.action.shell.command
-        scripts = _hook_script_hashes(rule)
+        scripts = _hook_script_hashes(rule, strict=strict)
         if scripts:
             payload["scripts"] = scripts
     if rule.action.http is not None:
@@ -114,6 +102,14 @@ def load_trust(path: Path | None = None) -> dict[str, dict[str, str]]:
 
 def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, fingerprint: str) -> bool:
     return trust_store.is_trusted(trust, project_root, name, fingerprint)
+
+
+def project_approval_current(rule: Rule) -> bool:
+    if rule.project_approval is None:
+        return True
+    root, path, expected = rule.project_approval
+    current = load_trust(Path(path) if path is not None else None)
+    return is_trusted(current, root, rule.name, expected) and rule_fingerprint(rule, strict=True) == expected
 
 
 def remember_trust(path: Path | None, project_root: str, name: str, fingerprint: str) -> None:

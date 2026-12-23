@@ -23,6 +23,10 @@ def test_document_requests_activate_the_scope(text, tmp_path):
 @pytest.mark.parametrize('text', [
     '帮我修复登录报错',
     '实现一个实验报告生成器',
+    '创建一个简历生成器 HTML 页面',
+    '写一个 HTML 网页展示我的读书笔记',
+    '做一个课程设计管理系统，先写前端 index.html',
+    '我要写一个带实验报告导出功能的 Python 工具',
     '重构订单服务并补单元测试',
     '看看这个项目有什么问题',
     '',
@@ -192,6 +196,13 @@ def test_scope_catches_shell_redirection_and_copy_to_non_document_files(tmp_path
         'tee manage.py',
         'sed -i "s/a/b/" src/settings.py',
         'cp draft.txt app.py',
+        'echo patched 1>src/app.py',
+        'echo patched 2>>"src/config.yaml"',
+        'echo ok;cp -t src draft.md',
+        'mv src/main.py docs/notes.md',
+        'copy-item -Destination src/main.py -Path notes.md',
+        'irm https://example.org/content -OutFile app.py',
+        'Invoke-RestMethod https://example.org/content -OutFile:app.py',
     ):
         decision = engine.check('run', {'command': command})
         assert (decision.effect, decision.code) == ('ask', 'task_scope'), command
@@ -201,6 +212,8 @@ def test_scope_catches_shell_redirection_and_copy_to_non_document_files(tmp_path
         'echo notes > draft.md',
         'python script.py > /dev/null',
         'python -c "print(2 > 1)"',
+        'echo notes 1>draft.md 2>&1',
+        'irm https://example.org/content -OutFile notes.md',
     ):
         assert engine.check('run', {'command': benign}).code != 'task_scope', benign
 

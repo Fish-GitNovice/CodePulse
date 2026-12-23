@@ -342,7 +342,8 @@ def test_command_fork_skill_creates_parent_checkpoint_and_restores_changes(tmp_p
         async def append_assistant_message(self, text):
             controller.conversation.add_assistant(text)
     ui = UI()
-    skill = Skill(SkillMeta("writer", "write", mode="fork"), "write", str(tmp_path), SkillSource.PROJECT)
+    skill = Skill(SkillMeta("writer", "write", mode="fork", allowed_tools=["write"]),
+                  "write", str(tmp_path), SkillSource.PROJECT)
     try:
         asyncio.run(executor._run_fork(ui, skill, "write"))
         assert not ui.locked

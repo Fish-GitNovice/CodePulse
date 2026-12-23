@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from ..command.ui import UI
 
 FORK_RECENT_MESSAGES = 5
+FORK_TIMEOUT_SECONDS = 300.0
 
 
 class Executor:
@@ -107,7 +108,9 @@ class Executor:
         fork_provider: Provider | None = None
         try:
             if self._make_checkpoint is not None:
-                await self._make_checkpoint(f"/skill {skill.meta.name}")
+                warning = await self._make_checkpoint(f"/skill {skill.meta.name}")
+                if warning:
+                    ui.error(warning)
             fork_provider = self._provider_for(skill)
             conversation = Conversation()
             context_mode = skill.meta.fork_context
@@ -125,12 +128,12 @@ class Executor:
             events: asyncio.Queue = asyncio.Queue()
             failure = ""
             try:
-                final_text = await launch_fork(
+                final_text = await asyncio.wait_for(launch_fork(
                     ForkLaunchOpts(
                         provider=fork_provider,
                         registry=self.registry,
                         conversation=conversation,
-                        allowed_tools=skill.meta.allowed_tools or None,
+                        allowed_tools=list(skill.meta.allowed_tools),
                         system_prompt=self.system_builder(),
                         version=self.version,
                         permission_engine=self._resolve(self.permission_engine),
@@ -144,11 +147,13 @@ class Executor:
                         origin="skill",
                         file_history=self._file_history() if self._file_history is not None else None,
                     )
-                )
+                ), timeout=FORK_TIMEOUT_SECONDS)
             except asyncio.CancelledError:
                 raise
+            except TimeoutError:
+                final_text, failure = "", f"独立执行超时（{FORK_TIMEOUT_SECONDS:g} 秒），已停止等待"
             except Exception as exc:
-                final_text, failure = "", str(exc)
+                final_text, failure = "", str(exc) or type(exc).__name__
             input_tokens, output_tokens = _drain_usage(events)
             if input_tokens or output_tokens:
                 ui.add_usage(input_tokens, output_tokens)

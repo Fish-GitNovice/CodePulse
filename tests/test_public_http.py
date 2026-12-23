@@ -87,9 +87,10 @@ def test_lookup_failure_reaches_the_reader_with_the_resolved_address(monkeypatch
     message = str(exc.value)
     assert "198.18.0.187" in message and "fake-ip" in message
 
-    # Public domain names resolving to a local TUN proxy fake-ip are permitted by default.
-    assert asyncio.run(public_target_async("https://www.deepseek.com/")) == ("www.deepseek.com", "198.18.0.187")
-    assert public_target("https://www.deepseek.com/") == ("www.deepseek.com", "198.18.0.187")
+    with pytest.raises(PublicAddressError, match="fake-ip"):
+        asyncio.run(public_target_async("https://www.deepseek.com/"))
+    with pytest.raises(PublicAddressError, match="fake-ip"):
+        public_target("https://www.deepseek.com/")
 
 
 def test_the_short_row_reason_keeps_the_whole_sentence(tmp_path, monkeypatch):
@@ -119,7 +120,7 @@ def test_proxy_url_for_normalizes_and_skips_private_or_bypassed_hosts(monkeypatc
     assert proxy_url_for("https://198.18.0.136/") is None
 
 
-def test_open_public_stream_falls_back_to_proxy_and_never_bypasses_ssrf(monkeypatch):
+def test_open_public_stream_never_retries_without_pinning(monkeypatch):
     import httpx
     from codepulse import public_http
 
@@ -150,13 +151,10 @@ def test_open_public_stream_falls_back_to_proxy_and_never_bypasses_ssrf(monkeypa
             return nullcontext(httpx.Response(200, content=b"ok"))
 
     monkeypatch.setattr(public_http.httpx, "Client", FakeClient)
-    with public_http.open_public_stream("https://example.com/archive.zip", timeout=5.0) as resp:
-        assert resp.status_code == 200
-        assert resp.content == b"ok"
-    assert seen == [
-        ("GET", "https://example.com/archive.zip", None),
-        ("GET", "https://example.com/archive.zip", "http://127.0.0.1:7897"),
-    ]
+    with pytest.raises(httpx.ConnectTimeout):
+        with public_http.open_public_stream("https://example.com/archive.zip", timeout=5.0):
+            pytest.fail("unvalidated proxy connection")
+    assert seen == [("GET", "https://example.com/archive.zip", None)]
 
     # SSRF private/metadata target must still fail before any proxy is used.
     monkeypatch.setattr(
@@ -185,7 +183,7 @@ def test_ipv6_fake_ip_classification_and_problem_message(monkeypatch):
             (socket.AF_INET6, socket.SOCK_STREAM, 17, "", ("2001:2::6c", 0, 0, 0)),
         ],
     )
-    assert classify_browser_host("example.com") == "public"
+    assert classify_browser_host("example.com") == "metadata"
 
 
 def test_public_target_async_allow_fake_ip_permits_domain_only(monkeypatch):
@@ -215,3 +213,46 @@ def test_public_target_async_allow_fake_ip_permits_domain_only(monkeypatch):
     )
     with pytest.raises(PublicAddressError, match="元数据"):
         asyncio.run(public_target_async("https://mcp.tavily.com/mcp", allow_custom_ports=True, allow_fake_ip=True))
+
+
+def test_classify_browser_host_allow_fake_ip_domain_only(monkeypatch):
+    from codepulse.public_http import classify_browser_host
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.97", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 17, "", ("2001:2::6c", 0, 0, 0)),
+        ],
+    )
+    # Default contract remains strict.
+    assert classify_browser_host("cdn.jsdelivr.net") == "metadata"
+    # Embedded browser opts in to domain-resolved proxy fake-ip.
+    assert classify_browser_host("cdn.jsdelivr.net", allow_fake_ip_domain=True) == "public"
+
+    # Literal fake-ip URLs (including IPv4-mapped IPv6) remain blocked.
+    assert classify_browser_host("198.18.0.97", allow_fake_ip_domain=True) == "metadata"
+    assert classify_browser_host("2001:2::6c", allow_fake_ip_domain=True) == "metadata"
+    assert classify_browser_host("::ffff:198.18.0.97", allow_fake_ip_domain=True) == "metadata"
+
+    # Mixed fake-ip + metadata or private IPs remain strictly classified.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.97", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0)),
+        ],
+    )
+    assert classify_browser_host("rebind.example", allow_fake_ip_domain=True) == "metadata"
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.97", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ],
+    )
+    assert classify_browser_host("local-rebind.example", allow_fake_ip_domain=True) == "local"

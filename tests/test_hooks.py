@@ -10,8 +10,6 @@ import json
 import shutil
 import sys
 import threading
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -242,10 +240,15 @@ def test_bad_permission_rule_reports_and_skips_only_itself(tmp_path, capsys):
         {"rule": "Bash(git *)", "effect": "deny"},
     ])
     engine = PermissionEngine(tmp_path, user_dir=tmp_path / "no-user")
+    # An unreviewed project regex is not compiled, even for diagnostics.
+    project = next(item for item in engine.rules.policies if item.scope == "project")
+    assert project.pending and engine.check("run", {"command": "echo ok"}).effect == "deny"
+    engine.rules.trust_config("project", project.fingerprint)
     err = capsys.readouterr().err
     assert "parse failed" in err and "Bash(~[invalid)" in err
     # 非法规则被跳过，同一份文件里的其它规则照常生效。
     assert engine.check("run", {"command": "git log"}).effect == "deny"
+    assert engine.check("run", {"command": "echo ok"}).effect != "deny"
 
 
 def test_legacy_glob_and_persisted_exact_rules_still_work(tmp_path):
@@ -705,6 +708,65 @@ def http_stub(replies):
         server.server_close()
 
 
+def test_http_hook_cancellation_closes_inflight_response():
+    async def check():
+        started, closed = asyncio.Event(), asyncio.Event()
+
+        async def partial(reader, writer):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n{")
+                await writer.drain()
+                started.set()
+                await reader.read()
+            except ConnectionError:
+                pass
+            finally:
+                writer.close()
+                closed.set()
+
+        server = await asyncio.start_server(partial, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            action = HttpAction(f"http://127.0.0.1:{port}/pending")
+            task = asyncio.create_task(Executor()._run_http(action, 10, {}, True, False))
+            await asyncio.wait_for(started.wait(), 4)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(closed.wait(), 2)
+    asyncio.run(check())
+
+
+def test_http_hook_local_scope_and_response_limit(tmp_path):
+    from dataclasses import replace
+    from codepulse.plugin_approval import PluginApproval
+    with http_stub({"/large": (200, "x" * 65537)}) as (server, base):
+        rule = Rule("local", Event.PRE_TOOL_USE, Action("http", http=HttpAction(base + "/large")))
+        for untrusted in (
+            replace(rule, project_approval=(str(tmp_path), None, "digest")),
+            replace(rule, plugin_approval=PluginApproval(str(tmp_path), "test", "digest")),
+        ):
+            result = asyncio.run(Executor().run(untrusted, {}, blocking=True))
+            assert result.error and not server.requests
+        oversized = asyncio.run(Executor().run(rule, {}, blocking=True))
+        assert oversized.error and len(server.requests) == 1
+
+
+def test_http_hook_timeout_includes_address_lookup(monkeypatch):
+    from codepulse.hook import executor
+    cancelled = []
+    async def slow_lookup(*args, **kwargs):
+        try:
+            await asyncio.sleep(10)
+        finally:
+            cancelled.append(True)
+    monkeypatch.setattr(executor, "public_target_async", slow_lookup)
+    action = HttpAction("https://example.org/hook?token=never-log-this")
+    result = asyncio.run(Executor()._run_http(action, 0.1, {}, True, True))
+    assert "timed out" in result.error and "never-log-this" not in result.error and cancelled
+
+
 def test_http_action_blocking_template_and_failures(tmp_path, monkeypatch):
     executor = Executor()
     replies = {
@@ -740,14 +802,11 @@ def test_http_action_blocking_template_and_failures(tmp_path, monkeypatch):
         assert headers["Content-Type"] == "application/json"
 
         # 网络不可达：记失败、不拦截。
-        # 不能盯着 127.0.0.1:1 断言：机器上配了 http_proxy 时 urllib 会走代理，
-        # 拿到的是一个 502 而不是连接失败，测的就不是"网络不可达"了。这里让
-        # urlopen 直接抛 URLError，断言与代理环境无关。
-        def unreachable(*_args, **_kwargs):
-            raise urllib.error.URLError(ConnectionRefusedError(10061, "connection refused"))
+        async def unreachable(*_args, **_kwargs):
+            raise ConnectionRefusedError(10061, "connection refused")
 
         offline = Rule("offline", Event.PRE_TOOL_USE, Action("http", http=HttpAction("http://127.0.0.1:1/nope")))
-        monkeypatch.setattr('codepulse.hook.executor.open_authenticated', unreachable)
+        monkeypatch.setattr('codepulse.hook.executor._send_http', unreachable)
         outcome = asyncio.run(executor.run(offline, {}, blocking=True))
         assert not outcome.blocked and "http request failed" in outcome.error
         monkeypatch.undo()

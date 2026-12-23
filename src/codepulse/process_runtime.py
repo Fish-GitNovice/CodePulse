@@ -17,7 +17,7 @@ from collections.abc import Callable
 from .child_env import runtime_environment
 from .permission.os_sandbox import (
     create_run_job,
-    restricted_token_enabled,
+    sandbox_enabled,
     spawn_restricted_windows,
 )
 from .process_guard import check_process_command
@@ -25,6 +25,34 @@ from .process_guard import check_process_command
 OUTPUT_DRAIN_SECONDS = 0.25
 CLEANUP_SECONDS = 5.0
 _pending_cleanup: set[asyncio.Task] = set()
+
+
+def _taskkill_argv(pid: int) -> list[str]:
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    if not os.path.isabs(root) or not isinstance(pid, int) or pid <= 0:
+        raise OSError("无法确定系统进程清理程序或目标进程")
+    return [os.path.join(root, "System32", "taskkill.exe"), "/PID", str(pid), "/T", "/F"]
+
+
+async def _terminate_windows_tree(pid: int, timeout: float, env: dict[str, str] | None) -> bool:
+    """Bound both waits, leaving the caller responsible for the parent fallback."""
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            *_taskkill_argv(pid), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, env=env if env is not None else runtime_environment(),
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            return await asyncio.wait_for(killer.wait(), timeout) == 0
+        except TimeoutError:
+            try:
+                killer.kill()
+                await asyncio.wait_for(killer.wait(), timeout)
+            except (OSError, TimeoutError):
+                pass
+            return False
+    except OSError:
+        return False
 
 
 def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
@@ -41,14 +69,16 @@ def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
     """
     if process.poll() is not None:
         return True
+    complete = True
     if os.name == 'nt':
         try:
-            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
-                           capture_output=True, timeout=timeout,
-                           env=killer_env if killer_env is not None else runtime_environment(),
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+            result = subprocess.run(
+                _taskkill_argv(process.pid), capture_output=True, timeout=timeout,
+                env=killer_env if killer_env is not None else runtime_environment(),
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            complete = result.returncode == 0
         except (OSError, subprocess.SubprocessError):
-            pass
+            complete = False
     else:
         try:
             pgid = os.getpgid(process.pid)
@@ -79,7 +109,7 @@ def kill_process_tree_sync(process: subprocess.Popen, *, timeout: float = 10.0,
             pass
     try:
         process.wait(timeout=timeout)
-        return True
+        return complete
     except subprocess.TimeoutExpired:
         return False
 
@@ -172,27 +202,8 @@ async def kill_process_tree(process, *, timeout: float = CLEANUP_SECONDS,
     complete = True
     pid = getattr(process, 'pid', None)
     if getattr(process, 'returncode', None) is None:
-        if os.name == 'nt' and isinstance(pid, int) and pid > 0:
-            try:
-                killer = await asyncio.create_subprocess_exec(
-                    'taskkill', '/PID', str(pid), '/T', '/F',
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, env=killer_env,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-                try:
-                    await asyncio.wait_for(killer.wait(), timeout)
-                except TimeoutError:
-                    complete = False
-                    try:
-                        killer.kill()
-                        await killer.wait()
-                    except (OSError, ProcessLookupError):
-                        pass
-                if killer.returncode != 0 and getattr(process, 'returncode', None) is None:
-                    complete = False
-            except OSError:
-                complete = False
+        if os.name == 'nt':
+            complete = await _terminate_windows_tree(pid, timeout, killer_env)
         else:
             # 非进程组长（没 start_new_session）时 killpg 找不到组，落到 kill()。
             try:
@@ -213,38 +224,29 @@ async def kill_process_tree(process, *, timeout: float = CLEANUP_SECONDS,
     return complete
 
 
-async def _stop(transport, protocol) -> bool:
+async def _stop(transport, protocol, *, job_terminated: bool = False) -> bool:
     """Kill a still-running foreground tree, then reap it within a bound."""
     complete = True
     try:
-        if transport.get_returncode() is None:
+        # Job termination covers all descendants. The exit notification may
+        # still be queued, so don't issue a second kill against a stale PID.
+        if not job_terminated and transport.get_returncode() is None:
             if os.name == 'nt':
-                try:
-                    killer = await asyncio.create_subprocess_exec(
-                        'taskkill', '/PID', str(transport.get_pid()), '/T', '/F',
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
-                    )
-                    try:
-                        await asyncio.wait_for(killer.wait(), CLEANUP_SECONDS)
-                    except TimeoutError:
-                        killer.kill()
-                        await killer.wait()
-                        complete = False
-                    if killer.returncode != 0 and transport.get_returncode() is None:
-                        complete = False
-                except OSError:
-                    complete = False
+                complete = await _terminate_windows_tree(transport.get_pid(), CLEANUP_SECONDS, None)
             else:
                 try:
                     os.killpg(transport.get_pid(), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except OSError:
+                    complete = False
             if transport.get_returncode() is None:
                 try:
                     transport.kill()
                 except ProcessLookupError:
                     pass
+                except OSError:
+                    complete = False
         try:
             await asyncio.wait_for(asyncio.shield(protocol.exited), CLEANUP_SECONDS)
         except TimeoutError:
@@ -254,7 +256,8 @@ async def _stop(transport, protocol) -> bool:
     return complete
 
 
-async def _stop_spawn(spawn) -> bool:
+async def _stop_spawn(spawn, run_job=None) -> bool:
+    job_terminated = bool(run_job is not None and run_job.assigned and run_job.terminate(1))
     try:
         transport, protocol = await asyncio.wait_for(asyncio.shield(spawn), CLEANUP_SECONDS)
     except TimeoutError:
@@ -262,12 +265,26 @@ async def _stop_spawn(spawn) -> bool:
         def late_cleanup(done):
             if done.cancelled() or done.exception() is not None:
                 return
-            _own_cleanup(asyncio.create_task(_stop(*done.result())))
+            _own_cleanup(asyncio.create_task(_stop(*done.result(), job_terminated=job_terminated)))
         spawn.add_done_callback(late_cleanup)
         return False
     except OSError:
         return True
-    return await _stop(transport, protocol)
+    return await _stop(transport, protocol, job_terminated=job_terminated)
+
+
+async def _spawn_command(*, loop, protocol, command, argv, executable, stdin, run_job, options):
+    if run_job is not None:
+        restricted = spawn_restricted_windows(
+            loop, lambda: protocol, command=command, argv=argv, executable=executable,
+            cwd=options["cwd"], env=options["env"], stdin=stdin, run_job=run_job,
+        )
+        if restricted is None:
+            raise PermissionError("无法创建受限令牌，命令未启动")
+        return restricted
+    if command is not None:
+        return await loop.subprocess_shell(lambda: protocol, command, executable=executable, **options)
+    return await loop.subprocess_exec(lambda: protocol, *argv, **options)
 
 
 async def run_process(*, command: str | None = None, argv: list[str] | None = None,
@@ -292,34 +309,14 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     options.update({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt'
                    else {'start_new_session': True})
-    run_job = create_run_job() if (sandbox_job and os.name == 'nt') else None
-
-    async def _spawn_process():
-        if (
-            os.name == 'nt'
-            and sandbox_job
-            and restricted_token_enabled()
-            and 'subprocess_shell' not in loop.__dict__
-            and 'subprocess_exec' not in loop.__dict__
-        ):
-            restricted = spawn_restricted_windows(
-                loop,
-                lambda: protocol,
-                command=command,
-                argv=argv,
-                executable=executable,
-                cwd=cwd,
-                env=env,
-                stdin=stdin,
-                run_job=run_job,
-            )
-            if restricted is not None:
-                return restricted
-        if command is not None:
-            return await loop.subprocess_shell(lambda: protocol, command, executable=executable, **options)
-        return await loop.subprocess_exec(lambda: protocol, *argv, **options)
-
-    spawn = asyncio.ensure_future(_spawn_process())
+    require_job = sandbox_job and os.name == 'nt' and sandbox_enabled()
+    run_job = create_run_job() if require_job else None
+    if require_job and run_job is None:
+        raise PermissionError("无法创建 Windows 作业对象，命令未启动")
+    spawn = asyncio.ensure_future(_spawn_command(
+        loop=loop, protocol=protocol, command=command, argv=argv, executable=executable,
+        stdin=stdin, run_job=run_job, options=options,
+    ))
     transport = None
     timed_out = False
     cleanup_complete = True
@@ -328,8 +325,6 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
         try:
             async with asyncio.timeout(timeout):
                 transport, _ = await asyncio.shield(spawn)
-                if run_job is not None:
-                    run_job.assign_pid(transport.get_pid())
                 await asyncio.shield(protocol.exited)
         except TimeoutError:
             exited = protocol.exited.done() and protocol.exited.result() is not None
@@ -342,9 +337,7 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
                         pass
             elif transport is None or transport.get_returncode() is None:
                 timed_out = True
-                if run_job is not None and run_job.assigned:
-                    run_job.terminate(1)
-                cleanup_complete = await _stop_spawn(spawn)
+                cleanup_complete = await _stop_spawn(spawn, run_job)
         if not timed_out:
             try:
                 await asyncio.wait_for(asyncio.shield(protocol.drained), OUTPUT_DRAIN_SECONDS)
@@ -354,9 +347,7 @@ async def run_process(*, command: str | None = None, argv: list[str] | None = No
         else:
             output_complete = protocol.drained.done() and not protocol.pipe_error
     except asyncio.CancelledError:
-        if run_job is not None and run_job.assigned:
-            run_job.terminate(1)
-        cleanup = _own_cleanup(asyncio.create_task(_stop_spawn(spawn)))
+        cleanup = _own_cleanup(asyncio.create_task(_stop_spawn(spawn, run_job)))
         # Repeated user cancellation must not cancel the tree cleanup itself.
         while not cleanup.done():
             try:

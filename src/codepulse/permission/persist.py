@@ -12,7 +12,8 @@ from filelock import FileLock
 
 from .rule import normalize_tool
 from .sandbox import PathSandbox
-from .. import userdirs
+from .trust import PolicyTrust
+from .. import bounded_yaml, userdirs
 
 
 def _local_path(cwd: str | Path) -> Path:
@@ -20,8 +21,21 @@ def _local_path(cwd: str | Path) -> Path:
 
 
 def _load(target: Path) -> dict[str, Any]:
+    return _parse(_read_raw(target))
+
+
+def _read_raw(target: Path) -> bytes | None:
     try:
-        data = yaml.safe_load(target.read_text(encoding="utf-8")) if target.exists() else None
+        return bounded_yaml.read_bytes(target)
+    except FileNotFoundError:
+        return None
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError("现有权限配置无法读取，已保留原文件") from exc
+
+
+def _parse(raw: bytes | None) -> dict[str, Any]:
+    try:
+        data = bounded_yaml.loads(raw.decode("utf-8")) if raw is not None else None
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValueError("现有权限配置无法读取，已保留原文件") from exc
     if data is None:
@@ -35,16 +49,18 @@ def _load(target: Path) -> dict[str, Any]:
     return data
 
 
-def _write(target: Path, data: dict[str, Any]) -> None:
+def _write(target: Path, data: dict[str, Any]) -> bytes:
+    content: bytes = bounded_yaml.dump(data, sort_keys=False).encode("utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, prefix="permissions-", suffix=".tmp", delete=False) as stream:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, prefix="permissions-", suffix=".tmp", delete=False) as stream:
             temporary = Path(stream.name)
-            stream.write(yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+            stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(target)
+        return content
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -57,12 +73,14 @@ def _target_lock(target: Path) -> FileLock:
     return FileLock(str(lock_dir / f"perm-{digest}.lock"), thread_local=False)
 
 
-def persist_local_allow(cwd: str | Path, tool_name: str, content: str) -> Path:
+def persist_local_allow(cwd: str | Path, tool_name: str, content: str,
+                        *, trust: PolicyTrust | None = None) -> Path:
     target = _local_path(cwd)
     if not PathSandbox(cwd).contains(target):
         raise ValueError("权限配置路径超出项目，无法保存永久授权")
     with _target_lock(target):
-        data = _load(target)
+        before = _read_raw(target)
+        data = _parse(before)
         rules = data.get("rules")
         if rules is None:
             rules = data["rules"] = []
@@ -80,17 +98,16 @@ def persist_local_allow(cwd: str | Path, tool_name: str, content: str) -> Path:
             entry = {"rule": f"{normalized_tool}({content})", "effect": "allow", "match": "exact"}
         if entry not in rules:
             rules.append(entry)
-        _write(target, data)
+        after = _write(target, data)
+        if trust is not None:
+            trust.advance_local(target, before, after)
     return target
 
 
-def persist_local_directory(cwd: str | Path, directory: str | Path) -> Path:
-    """把目录写进本地权限文件的 additionalDirectories（受信任目录）。
-
-    glob / grep 是只读工具，本来就会被自动放行；唯一会弹窗的是"搜索路径在项目
-    之外"。这条检查排在规则放行之前，所以对它们而言存一条 pattern 规则永远轮不到
-    生效——真正有用的"永久允许"是把搜索根目录挂成受信任目录。
-    """
+def persist_local_directory(cwd: str | Path, directory: str | Path, *,
+                            search_only: bool = False, trust: PolicyTrust | None = None) -> Path:
+    """搜索授权单独保存，不能扩大普通读写工具的沙箱。"""
+    field = "searchDirectories" if search_only else "additionalDirectories"
     target = _local_path(cwd)
     if not PathSandbox(cwd).contains(target):
         raise ValueError("权限配置路径超出项目，无法保存永久授权")
@@ -99,14 +116,15 @@ def persist_local_directory(cwd: str | Path, directory: str | Path) -> Path:
         resolved = Path(cwd).resolve() / resolved
     resolved = resolved.resolve(strict=False)
     with _target_lock(target):
-        data = _load(target)
-        directories = data.get("additionalDirectories")
+        before = _read_raw(target)
+        data = _parse(before)
+        directories = data.get(field)
         if directories is None:
-            directories = data["additionalDirectories"] = []
+            directories = data[field] = []
         if isinstance(directories, str):
-            directories = data["additionalDirectories"] = [directories]
+            directories = data[field] = [directories]
         if not isinstance(directories, list):
-            raise ValueError("现有 additionalDirectories 必须为列表，已保留原文件")
+            raise ValueError(f"现有 {field} 必须为列表，已保留原文件")
         known = set()
         for item in directories:
             if isinstance(item, str) and item.strip():
@@ -119,8 +137,31 @@ def persist_local_directory(cwd: str | Path, directory: str | Path) -> Path:
                     continue
         if os.path.normcase(str(resolved)) not in known:
             directories.append(str(resolved))
-        _write(target, data)
+        after = _write(target, data)
+        if trust is not None:
+            trust.advance_local(target, before, after)
     return target
+
+
+def replace_local_directories(cwd: str | Path, directories: list[str]) -> None:
+    """Resolve the complete import before replacing this section in one write."""
+    target = _local_path(cwd)
+    if not PathSandbox(cwd).contains(target):
+        raise ValueError("权限配置路径超出项目，无法修改永久授权")
+    resolved: dict[str, str] = {}
+    for directory in directories:
+        path = Path(directory.strip()).expanduser()
+        if not path.is_absolute():
+            path = Path(cwd).resolve() / path
+        value = str(path.resolve(strict=False))
+        resolved.setdefault(os.path.normcase(value), value)
+    with _target_lock(target):
+        data = _load(target)
+        if not isinstance(data.get("additionalDirectories", []), (list, str)):
+            raise ValueError("现有 additionalDirectories 格式无效，已保留原文件")
+        if resolved or "additionalDirectories" in data:
+            data["additionalDirectories"] = list(resolved.values())
+            _write(target, data)
 
 
 def local_directories(cwd: str | Path) -> list[Path]:
@@ -248,6 +289,44 @@ def list_user_rules(user_dir: str | Path | None = None) -> list[dict[str, str]]:
         if rule_text and effect in {"allow", "deny"}:
             result.append({"rule": rule_text, "effect": effect})
     return result
+
+
+def snapshot_rule(item: dict[str, str]) -> dict[str, str]:
+    """Validate the exported expression and its optional display fields together."""
+    from .rule import _parse_entry
+
+    tool = item.get("tool", "").strip()
+    pattern = item.get("pattern") or "*"
+    expr = item.get("rule", "").strip() or (tool if pattern == "*" else f"{tool}({pattern})")
+    entry = {"rule": expr, "effect": item.get("effect", "allow")}
+    parsed = _parse_entry(entry, Path("permissions.yaml"))
+    if (parsed is None or (tool and normalize_tool(tool) != parsed.tool)
+            or ("pattern" in item and pattern != parsed.pattern)):
+        raise ValueError("权限规则格式无效或与显示字段不一致")
+    return entry
+
+
+def import_user_rules(user_dir: str | Path | None, items: list[dict[str, str]]) -> list[str]:
+    """Replace a complete rules section or preserve it when any grant is unavailable."""
+    entries = [snapshot_rule(item) for item in items]
+    target = user_permissions_path(user_dir)
+    with _target_lock(target):
+        data = _load(target)
+        rules = data.get("rules", [])
+        if isinstance(rules, dict):
+            rules = [rules]
+        if not isinstance(rules, list) or any(not isinstance(r, dict) for r in rules):
+            raise ValueError("现有规则格式无效，已保留原文件")
+        existing = {(str(r.get("effect", "")).lower(), str(r.get("rule", "")).strip()): r for r in rules}
+        skipped = [e["rule"] for e in entries if e["effect"] == "allow" and ("allow", e["rule"]) not in existing]
+        if skipped:
+            return skipped
+        # Preserve local match mode and other metadata omitted from the snapshot.
+        updated = [existing.get((e["effect"], e["rule"]), e) for e in entries]
+        if updated != rules:
+            data["rules"] = updated
+            _write(target, data)
+    return []
 
 
 def persist_user_rule(

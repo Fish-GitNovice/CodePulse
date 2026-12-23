@@ -1,4 +1,4 @@
-"""Secure plugin archive inspector and installer (local .zip, directory, or HTTP/HTTPS URL).
+"""Secure plugin archive inspector and installer (local .zip, directory, or HTTPS URL).
 
 Protects against zip-slip path traversal, symlinks, archive bombs, and SSRF via
 CodePulse's `public_http` transport.
@@ -7,14 +7,16 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from io import BytesIO
-import os
+import hashlib
 from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 import zipfile
 
 
+from codepulse.safe_paths import is_link
+from .integrity import MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES, fingerprint, require_https
 from codepulse.plugins.manifest import (
     PluginInspection,
     PluginManifestError,
@@ -22,11 +24,9 @@ from codepulse.plugins.manifest import (
     inspect_plugin_dir,
 )
 from codepulse.plugins.store import InstalledPlugin, PluginStore
-from codepulse.public_http import PublicAddressError, http_url, open_public_stream
+from codepulse.public_http import http_url, open_public_stream
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
-MAX_EXTRACTED_BYTES = 100 * 1024 * 1024
-MAX_ARCHIVE_ENTRIES = 2_000
 DOWNLOAD_TIMEOUT = 60.0
 EXTRACT_CHUNK_BYTES = 64 * 1024
 S_IFLNK = 0o120000
@@ -36,12 +36,14 @@ class PluginInstallError(ValueError):
     """Raised when downloading, validating, or extracting a plugin fails."""
 
 
-def download_bytes(source: str, *, timeout: float = DOWNLOAD_TIMEOUT) -> bytes:
-    """Download a remote plugin archive or marketplace index over SSRF-safe public HTTP(S)."""
-    cleaned = source.strip()
-    if urlsplit(cleaned).scheme.lower() not in {"http", "https"}:
-        raise PluginInstallError("插件地址必须是 http(s) URL")
-    url = http_url(cleaned)
+def download_bytes(source: str, *, timeout: float = DOWNLOAD_TIMEOUT,
+                   max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
+    """Download only over public HTTPS, including every redirect."""
+    limit = min(max_bytes, MAX_DOWNLOAD_BYTES)
+    try:
+        url = http_url(require_https(source.strip()))
+    except ValueError as exc:
+        raise PluginInstallError(str(exc)) from exc
     for _ in range(5):
         try:
             with open_public_stream(url, timeout=timeout) as response:
@@ -49,22 +51,22 @@ def download_bytes(source: str, *, timeout: float = DOWNLOAD_TIMEOUT) -> bytes:
                     location = response.headers.get("location")
                     if not location:
                         raise PluginInstallError("下载返回了无目标的重定向")
-                    url = http_url(urljoin(url, location))
+                    url = http_url(require_https(urljoin(url, location)))
                     continue
                 if not response.is_success:
                     raise PluginInstallError(f"下载返回 HTTP {response.status_code}：{source}")
                 declared = response.headers.get("content-length", "")
-                if declared.isdigit() and int(declared) > MAX_DOWNLOAD_BYTES:
-                    raise PluginInstallError(f"插件包超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 下载上限")
+                if declared.isdigit() and int(declared) > limit:
+                    raise PluginInstallError(f"下载内容超过 {limit:,} 字节上限")
                 chunks: list[bytes] = []
                 total = 0
                 for chunk in response.iter_bytes(EXTRACT_CHUNK_BYTES):
                     total += len(chunk)
-                    if total > MAX_DOWNLOAD_BYTES:
-                        raise PluginInstallError(f"插件包超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 下载上限")
+                    if total > limit:
+                        raise PluginInstallError(f"下载内容超过 {limit:,} 字节上限")
                     chunks.append(chunk)
                 return b"".join(chunks)
-        except PublicAddressError as exc:
+        except ValueError as exc:
             raise PluginInstallError(f"下载失败：{exc}") from exc
     raise PluginInstallError("下载重定向次数过多")
 
@@ -151,64 +153,78 @@ def inspect_zip_file(zip_path: Path | str) -> PluginInspection:
     return inspect_archive_bytes(path.read_bytes())
 
 
+def _check_store(store: PluginStore) -> None:
+    if is_link(store.root) or is_link(store.installed_dir):
+        raise PluginInstallError("拒绝安装到链接目录")
+    store.installed_dir.mkdir(parents=True, exist_ok=True)
+
+
 def _commit_staged_dir(
     plugin_root: Path,
     store: PluginStore,
     *,
-    enable: bool = True,
+    enable: bool = False,
     source: str = "",
+    archive_sha256: str = "",
 ) -> InstalledPlugin:
+    _check_store(store)
     try:
-        inspection = inspect_plugin_dir(plugin_root)
-    except PluginManifestError as exc:
+        digest = fingerprint(plugin_root)
+        if store.installed_dir.resolve().is_relative_to(plugin_root.resolve()):
+            raise PluginManifestError("插件源目录不能包含安装目录")
+        with tempfile.TemporaryDirectory(prefix=".install-", dir=store.installed_dir) as tmp:
+            staged = Path(tmp) / "new"
+            shutil.copytree(plugin_root, staged, symlinks=True)
+            if fingerprint(staged) != digest:
+                raise PluginManifestError("复制期间插件内容发生变化")
+            inspection = inspect_plugin_dir(staged)
+            plugin_id = inspection.manifest.id
+            target = store.installed_dir / plugin_id
+            backup = Path(tmp) / "old"
+            with store._lock, store._file_lock():
+                store._read_state(strict=True)
+                if is_link(target):
+                    raise PluginManifestError("拒绝覆盖链接目录")
+                if target.exists():
+                    target.replace(backup)
+                try:
+                    staged.replace(target)
+                    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    store._record_install_locked(plugin_id, enabled=enable, source=source,
+                                                 installed_at=timestamp, digest=digest, archive_sha256=archive_sha256)
+                except Exception:
+                    if not staged.exists() and target.exists():
+                        target.replace(staged)
+                    if backup.exists():
+                        backup.replace(target)
+                    raise
+                installed = store.get(plugin_id)
+                if installed is None or installed.fingerprint != digest:
+                    raise PluginManifestError("安装后插件内容发生变化，请重新检查")
+                return installed
+    except (ValueError, OSError) as exc:
         raise PluginInstallError(str(exc)) from exc
-    plugin_id = inspection.manifest.id
-    store.installed_dir.mkdir(parents=True, exist_ok=True)
-    target = store.installed_dir / plugin_id
-    staging_copy = Path(tempfile.mkdtemp(prefix=f".install-{plugin_id}-", dir=store.installed_dir))
-    backup: Path | None = None
-    try:
-        shutil.rmtree(staging_copy)
-        shutil.copytree(plugin_root, staging_copy, symlinks=False)
-        if target.exists():
-            backup = store.installed_dir / f".backup-{plugin_id}-{os.getpid()}"
-            if backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            target.replace(backup)
-        staging_copy.replace(target)
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-    except Exception:
-        shutil.rmtree(staging_copy, ignore_errors=True)
-        if backup is not None and backup.exists() and not target.exists():
-            backup.replace(target)
-        raise
-
-    timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    store.record_install(plugin_id, enabled=enable, source=source, installed_at=timestamp)
-    installed = store.get(plugin_id)
-    assert installed is not None
-    return installed
 
 
 def install_from_bytes(
     data: bytes,
     store: PluginStore,
     *,
-    enable: bool = True,
+    enable: bool = False,
     source: str = "",
 ) -> InstalledPlugin:
     try:
         archive = zipfile.ZipFile(BytesIO(data))
     except zipfile.BadZipFile as exc:
         raise PluginInstallError(f"不是有效的 zip 压缩包：{exc}") from exc
-    store.installed_dir.mkdir(parents=True, exist_ok=True)
+    _check_store(store)
     staged: Path | None = None
     try:
         with archive:
             staged = _extract_zip_to_temp(archive, store.installed_dir)
         plugin_root = _locate_plugin_root(staged)
-        return _commit_staged_dir(plugin_root, store, enable=enable, source=source)
+        return _commit_staged_dir(plugin_root, store, enable=enable, source=source,
+                                  archive_sha256=hashlib.sha256(data).hexdigest())
     finally:
         if staged is not None and staged.exists():
             shutil.rmtree(staged, ignore_errors=True)
@@ -218,7 +234,7 @@ def install_from_zip(
     zip_path: Path | str,
     store: PluginStore,
     *,
-    enable: bool = True,
+    enable: bool = False,
 ) -> InstalledPlugin:
     path = Path(zip_path)
     if not path.is_file():
@@ -232,33 +248,21 @@ def install_from_url(
     url: str,
     store: PluginStore,
     *,
-    enable: bool = True,
+    enable: bool = False,
     timeout: float = DOWNLOAD_TIMEOUT,
 ) -> InstalledPlugin:
     data = download_bytes(url, timeout=timeout)
     return install_from_bytes(data, store, enable=enable, source=url.strip())
 
 
-def _reject_symlinks(root: Path) -> None:
-    if root.is_symlink():
-        raise PluginInstallError(f"插件目录不允许包含符号链接：{root}")
-    for current, dirs, files in os.walk(root, followlinks=False):
-        cur = Path(current)
-        for name in (*dirs, *files):
-            candidate = cur / name
-            if candidate.is_symlink():
-                raise PluginInstallError(f"插件目录不允许包含符号链接：{candidate.relative_to(root)}")
-
-
 def install_from_directory(
     src_dir: Path | str,
     store: PluginStore,
     *,
-    enable: bool = True,
+    enable: bool = False,
     source: str = "",
 ) -> InstalledPlugin:
     directory = Path(src_dir)
     if not directory.is_dir():
         raise PluginInstallError(f"插件目录不存在：{directory}")
-    _reject_symlinks(directory)
     return _commit_staged_dir(directory, store, enable=enable, source=source or f"dir:{directory.name}")

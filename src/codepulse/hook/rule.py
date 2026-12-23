@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+from ..plugin_approval import PluginApproval
 
 from ..permission.matcher import Matcher
 from .event import Event
@@ -92,6 +93,9 @@ class Rule:
     # 拦截标记：动作输出即拒绝原因。等价的写法是 shell `exit 2`，
     # 两种都支持；只允许出现在 PreToolUse 上。
     reject: bool = False
+    plugin_approval: PluginApproval | None = field(default=None, repr=False, compare=False)
+    project_approval: tuple[str, str | None, str] | None = field(default=None, repr=False, compare=False)
+    pending_digest: str = field(default="", repr=False, compare=False)
 
     def flags(self) -> str:
         parts = [flag for flag, on in (("[once]", self.only_once), ("[async]", self.is_async), ("[reject]", self.reject)) if on]

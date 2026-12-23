@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+import hashlib
 import json
 import zipfile
 
@@ -114,6 +115,69 @@ def test_inspection_detects_components_and_executable_risks():
     assert any("Hook 规则" in w for w in inspection.risk_warnings)
 
 
+@pytest.mark.parametrize("change", ["disable", "revoke", "rewrite", "reapprove"])
+def test_loaded_extensions_stop_on_approval_change(tmp_path, monkeypatch, change):
+    import asyncio
+    import os
+    from types import SimpleNamespace
+    from codepulse.mcp.client import MCPClient, MCPError, _StdioTransport
+    from codepulse.skills import trust
+    from codepulse.tool.skill_tool import SkillTool
+
+    monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "home"))
+    files = _full_bundle_files()
+    files["demo-suite/skills/demo-check/tool.json"] = json.dumps({
+        "tools": [{"name": "demo-check-tool", "command": ["python", "check.py"]}],
+    })
+    files["demo-suite/skills/demo-check/check.py"] = "print(1)"
+    package = tmp_path / "bundle.zip"
+    package.write_bytes(_make_zip(files))
+    store = PluginStore()
+    installed = install_from_zip(package, store, enable=True)
+    skill = next(s for s in scan_skills(tmp_path) if s.meta.name == "demo-check")
+    tool = SkillTool(skill.tool_specs[0])
+    catalog = load_subagent_catalog(tmp_path)
+    hooks, _ = load_hooks(tmp_path)
+    cfg = next(s for s in load_mcp_servers(tmp_path) if s.name == "demo-stdio")
+    client = MCPClient(cfg)
+    assert _StdioTransport(cfg, tmp_path).cwd == installed.root.resolve()
+    calls = []
+
+    async def run(**kwargs):
+        calls.append(kwargs["cwd"])
+        return SimpleNamespace(timed_out=False, exit_code=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("codepulse.hook.executor.run_process", run)
+    monkeypatch.setattr("codepulse.tool.skill_tool.run_process", lambda **_: pytest.fail("stale script"))
+    trust.verify_project_body(skill, skill.prompt_body, trust_path=None, work_dir=None)
+    assert catalog.resolve("Demo-Reviewer") is not None
+    asyncio.run(hooks.dispatch("PreToolUse", {"tool_name": "write"}))
+    assert calls == [str(installed.root)]
+    if change == "disable":
+        assert store.set_enabled(installed.id, False)
+    elif change == "revoke":
+        store.trust_file.unlink()
+    else:
+        script = installed.root / "skills/demo-check/check.py"
+        stamp = script.stat()
+        script.write_bytes(b"print(2)")
+        os.utime(script, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        if change == "reapprove":
+            assert store.set_enabled(installed.id, True)
+            assert load_subagent_catalog(tmp_path).resolve("demo-reviewer") is not None
+    with pytest.raises(ValueError, match="插件"):
+        trust.verify_project_body(skill, skill.prompt_body, trust_path=None, work_dir=None)
+    assert asyncio.run(tool.execute({})).code == "plugin_untrusted"
+    assert catalog.resolve("Demo-Reviewer") is None
+    asyncio.run(hooks.dispatch("PreToolUse", {"tool_name": "write"}))
+    assert len(calls) == 1
+    with pytest.raises(MCPError, match="插件"):
+        asyncio.run(client.connect())
+    client.transport = object()
+    result = asyncio.run(client.call_tool("test", {}, allow_reconnect=False))
+    assert result.is_error and "插件" in result.content
+
+
 def test_unified_plugin_wires_skills_agents_hooks_and_mcp_with_toggle_and_uninstall(monkeypatch, tmp_path):
     codepulse_home = tmp_path / "cp_home"
     project = tmp_path / "project"
@@ -166,14 +230,16 @@ def test_unified_plugin_wires_skills_agents_hooks_and_mcp_with_toggle_and_uninst
 
 def test_marketplace_parsing_and_starter_bundle_install(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "cp_home"))
+    bundle_bytes = _make_zip(_full_bundle_files())
     raw = json.dumps(
         {
             "name": "社区测试源",
             "plugins": [
                 {
-                    "id": "remote-helper",
+                    "id": "demo-suite",
+                    "sha256": hashlib.sha256(bundle_bytes).hexdigest(),
                     "name": "远程助手",
-                    "version": "2.0.0",
+                    "version": "1.2.0",
                     "description": "来自远程市场源的插件",
                     "capabilities": ["Skill", "MCP"],
                     "download_url": "https://example.com/remote-helper.zip",
@@ -183,12 +249,10 @@ def test_marketplace_parsing_and_starter_bundle_install(monkeypatch, tmp_path):
     ).encode("utf-8")
     entries = parse_marketplace_json(raw)
     assert len(entries) == 1
-    assert entries[0].id == "remote-helper"
+    assert entries[0].id == "demo-suite"
     assert entries[0].registry_name == "社区测试源"
 
-    from codepulse.plugins import installer as inst_mod
-
-    bundle_bytes = _make_zip(_full_bundle_files("remote-helper/"))
+    from codepulse.plugins import marketplace as inst_mod
     monkeypatch.setattr(inst_mod, "download_bytes", lambda _url, **_kw: bundle_bytes)
     store = PluginStore()
     installed = install_marketplace_entry(entries[0], store, enable=True)
@@ -199,6 +263,7 @@ def test_marketplace_parsing_and_starter_bundle_install(monkeypatch, tmp_path):
 def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstall(window, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "cp_home"))
     from codepulse.desktop.settings import desktop_plugins as dp_mod
+    monkeypatch.setattr(dp_mod.QMessageBox, "question", lambda *args: dp_mod.QMessageBox.StandardButton.Yes)
     from codepulse.plugins import marketplace as mp_mod
 
     remote_skill_zip = _make_zip(
@@ -252,6 +317,7 @@ def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstal
                     "version": "1.0.0",
                     "description": "测试远程市场安装",
                     "download_url": "https://example.com/remote-kit.zip",
+                    "sha256": hashlib.sha256(remote_skill_zip).hexdigest(),
                 },
                 {
                     "id": "remote-theme",
@@ -259,6 +325,7 @@ def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstal
                     "version": "1.0.0",
                     "description": "测试声明式主题",
                     "download_url": "https://example.com/remote-theme.zip",
+                    "sha256": hashlib.sha256(remote_theme_zip).hexdigest(),
                 },
             ],
         },
@@ -296,7 +363,20 @@ def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstal
         settle(window)
         assert "remote-kit" in catalog.market_cards
         remote_kit_entry = next(e for e in catalog.market_entries if e.id == "remote-kit")
-        assert page.install_market_entry(remote_kit_entry, confirm_remote=False, async_mode=False) is True
+        key_file = tmp_path / "cp_home" / "marketplace-index-keys.json"
+
+        def change_key_during_confirmation(*args):
+            key_file.parent.mkdir(exist_ok=True, parents=True)
+            key_file.write_text(json.dumps({remote_kit_entry.registry_url: "new-pin"}))
+            return dp_mod.QMessageBox.StandardButton.Yes
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dp_mod.QMessageBox, "question", change_key_during_confirmation)
+            assert not page.install_market_entry(remote_kit_entry, confirm_remote=True, async_mode=False)
+            assert "刷新市场" in page.error.text()
+            assert page.store.get("remote-kit") is None
+        key_file.unlink()
+        assert page.install_market_entry(remote_kit_entry, confirm_remote=True, async_mode=False) is True
         settle(window)
 
         # Installed immediately & reflected in both Marketplace badge and All Plugins tab
@@ -319,7 +399,7 @@ def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstal
 
         # Install zero-code declarative theme pack from Marketplace
         theme_entry = next(e for e in catalog.market_entries if e.id == "remote-theme")
-        assert page.install_market_entry(theme_entry, confirm_remote=False, async_mode=False) is True
+        assert page.install_market_entry(theme_entry, confirm_remote=True, async_mode=False) is True
         settle(window)
         assert theme.animation_enabled() is True
         expected_accent = "#2dd4bf" if theme.is_dark() else "#0d9488"
@@ -331,6 +411,7 @@ def test_desktop_plugins_page_marketplace_install_declarative_theme_and_uninstal
         assert page.install_zip_path(str(zip_path), confirm=False) is True
         settle(window)
         assert "demo-suite" in page.catalog.cards
+        assert not page.store.get("demo-suite").enabled
 
         # Uninstall all user-installed plugins cleanly
         for pid in ("demo-suite", "remote-theme", "remote-kit"):
@@ -351,6 +432,7 @@ def test_async_url_install_version_update_and_registry_management(window, monkey
     from PySide6.QtWidgets import QApplication
 
     from codepulse.desktop.settings import desktop_plugins as dp_mod
+    monkeypatch.setattr(dp_mod.QMessageBox, "question", lambda *args: dp_mod.QMessageBox.StandardButton.Yes)
     from codepulse.plugins import MarketplaceEntry, is_newer_version
 
     assert is_newer_version("1.10.0", "1.2.0") is True
@@ -377,6 +459,7 @@ def test_async_url_install_version_update_and_registry_management(window, monkey
                     "description": "升级版插件",
                     "capabilities": ["1 技能", "2 MCP"],
                     "download_url": "https://example.com/demo-suite-v2.zip",
+                    "sha256": hashlib.sha256(v2_zip).hexdigest(),
                 }
             ],
         }
@@ -411,7 +494,7 @@ def test_async_url_install_version_update_and_registry_management(window, monkey
         page = window._plugins_page
 
         # 1. Async URL install of v1.2.0 off GUI thread
-        assert page.install_url_direct("https://example.com/demo-suite-v1.zip", confirm=False, async_mode=True) is True
+        assert page.install_url_direct("https://example.com/demo-suite-v1.zip", confirm=True, async_mode=True) is True
         _wait_tasks(page)
         assert not page.catalog.busy_banner.isVisible()
         assert page.store.get("demo-suite").manifest.version == "1.2.0"
@@ -437,8 +520,9 @@ def test_async_url_install_version_update_and_registry_management(window, monkey
             version="2.1.0",
             description="升级版插件",
             download_url="https://example.com/demo-suite-v2.zip",
+            sha256=hashlib.sha256(v2_zip).hexdigest(),
         )
-        assert page.install_market_entry(entry, confirm_remote=False, async_mode=True) is True
+        assert page.install_market_entry(entry, confirm_remote=True, async_mode=True) is True
         _wait_tasks(page)
         updated = page.store.get("demo-suite")
         assert updated is not None and updated.manifest.version == "2.1.0"

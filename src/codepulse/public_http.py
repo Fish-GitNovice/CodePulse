@@ -29,9 +29,9 @@ def http_url(value: str, *, allow_custom_ports: bool = False) -> str:
         url = urlsplit(stripped)
         port = url.port
         if (url.scheme not in {"http", "https"} or not url.hostname
-                or url.username or url.password or "@" in url.netloc
+                or url.username or url.password or "@" in url.netloc or "\\" in url.netloc
                 or (not allow_custom_ports and port not in {None, 80, 443})
-                or any(ord(c) < 32 for c in value)):
+                or any(ord(c) < 32 or ord(c) == 127 for c in value)):
             raise ValueError
         return url.geturl()
     except ValueError:
@@ -65,7 +65,13 @@ def is_safe_markdown_href(href: str) -> bool:
     return True
 
 
-def classify_browser_host(hostname: str, *, resolve: bool = True, empty_kind: str = "metadata") -> str:
+def classify_browser_host(
+    hostname: str,
+    *,
+    resolve: bool = True,
+    empty_kind: str = "metadata",
+    allow_fake_ip_domain: bool = False,
+) -> str:
     """Classify a browser target hostname/IP into ``metadata``, ``local``, or ``public``."""
     host = (hostname or "").strip("[]").lower()
     if not host:
@@ -73,32 +79,37 @@ def classify_browser_host(hostname: str, *, resolve: bool = True, empty_kind: st
     if host == "localhost" or host.endswith(".localhost"):
         return "local"
     ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-    literal = True
     try:
         ips.append(ipaddress.ip_address(host))
     except ValueError:
-        literal = False
         if not resolve:
             return "public"
         try:
             for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
                 addr = item[4][0].split("%", 1)[0]
                 ips.append(ipaddress.ip_address(addr))
-        except OSError:
-            return "public"
+        except (OSError, ValueError):
+            return "metadata"
+    if not ips:
+        return "metadata"
     normalized = [
         ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
         for ip in ips
     ]
+    skip_fake_ip = allow_fake_ip_domain and not _is_literal_ip(host)
     for check in normalized:
+        is_fake_ip = any(check in net for net in _FAKE_IP_NETWORKS)
+        if is_fake_ip and skip_fake_ip:
+            continue
         if (str(check) in _METADATA_ADDRESSES or check.is_link_local
                 or any(check in net for net in _SHARED_NETWORKS)
-                or (literal and any(check in net for net in _FAKE_IP_NETWORKS))):
+                or check.is_multicast or is_fake_ip):
             return "metadata"
     for check in normalized:
+        # 198.18.0.0/15 is treated as is_private=True by stdlib ipaddress.
+        if skip_fake_ip and any(check in net for net in _FAKE_IP_NETWORKS):
+            continue
         if check.is_loopback or check.is_private or check.is_unspecified or check.is_reserved:
-            if not literal and any(check in net for net in _FAKE_IP_NETWORKS):
-                continue
             return "local"
     return "public"
 
@@ -178,10 +189,15 @@ def _is_fake_ip_address(value: str) -> bool:
 
 def _is_literal_ip(hostname: str) -> bool:
     try:
-        ipaddress.ip_address((hostname or "").strip("[]"))
+        host = (hostname or "").strip("[]")
+        ipaddress.ip_address(host)
         return True
     except ValueError:
-        return False
+        try:
+            socket.inet_aton(host.rstrip("."))
+            return True
+        except OSError:
+            return False
 
 
 def _checked(addresses: list[str], *, allow_fake_ip: bool = False) -> str:
@@ -193,7 +209,7 @@ def _checked(addresses: list[str], *, allow_fake_ip: bool = False) -> str:
         problem = address_problem(address)
         if problem:
             raise PublicAddressError(problem)
-    return addresses[0]
+    return next((ip for ip in addresses if not _is_fake_ip_address(ip)), addresses[0])
 
 
 def proxy_url_for(url: str) -> str | None:
@@ -225,7 +241,7 @@ def proxy_url_for(url: str) -> str | None:
     return proxy
 
 
-def public_target(url: str, *, allow_custom_ports: bool = False, allow_fake_ip: bool = True) -> tuple[str, str]:
+def public_target(url: str, *, allow_custom_ports: bool = False, allow_fake_ip: bool = False) -> tuple[str, str]:
     """同步解析并校验目标，返回 (主机名, 已验证的 IP)。线程内下载用它。"""
     parsed = urlsplit(http_url(url, allow_custom_ports=allow_custom_ports))
     answers = socket.getaddrinfo(
@@ -241,7 +257,7 @@ async def public_target_async(
     url: str,
     *,
     allow_custom_ports: bool = False,
-    allow_fake_ip: bool = True,
+    allow_fake_ip: bool = False,
 ) -> tuple[str, str]:
     parsed = urlsplit(http_url(url, allow_custom_ports=allow_custom_ports))
     answers = await asyncio.get_running_loop().getaddrinfo(
@@ -298,65 +314,16 @@ def open_public_stream(
     timeout: float = 30.0,
     method: str = "GET",
     headers: dict[str, str] | None = None,
+    content: bytes | None = None,
     allow_custom_ports: bool = False,
 ):
-    """同步请求公网 URL：优先校验并 pin IP 直连，遇连接失败或 DNS 缺失时自动回退系统代理。
-
-    绝不绕过 SSRF 拒绝（内网、回环、云元数据、字面 fake-ip 均直接抛出 PublicAddressError）。
-    """
+    """Only connect to a validated address, including on DNS and transport failures."""
     validated = http_url(url, allow_custom_ports=allow_custom_ports)
-    proxy_fallback: str | None = None
-    try:
-        host, address = public_target(validated, allow_custom_ports=allow_custom_ports)
-    except OSError:
-        proxy_fallback = proxy_url_for(validated)
-        if not proxy_fallback:
-            raise
-        host = address = ""
-    except PublicAddressError as exc:
-        if "未能解析出任何地址" in str(exc):
-            proxy_fallback = proxy_url_for(validated)
-        if not proxy_fallback:
-            raise
-        host = address = ""
-
-    if proxy_fallback:
-        with httpx.Client(
-            proxy=proxy_fallback,
-            trust_env=False,
-            timeout=timeout,
-            follow_redirects=False,
-            headers=headers,
-        ) as client:
-            with client.stream(method, validated) as response:
-                yield response
-        return
-
-    yielded = False
-    try:
-        with httpx.Client(
-            transport=PinnedTransport(host, address),
-            trust_env=False,
-            timeout=timeout,
-            follow_redirects=False,
-            headers=headers,
-        ) as client:
-            with client.stream(method, validated) as response:
-                yielded = True
-                yield response
-        return
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        if yielded:
-            raise
-        fallback = proxy_url_for(validated)
-        if not fallback:
-            raise
+    host, address = public_target(validated, allow_custom_ports=allow_custom_ports)
     with httpx.Client(
-        proxy=fallback,
-        trust_env=False,
-        timeout=timeout,
-        follow_redirects=False,
-        headers=headers,
-    ) as proxy_client:
-        with proxy_client.stream(method, validated) as response:
+        transport=PinnedTransport(host, address), trust_env=False,
+        timeout=timeout, follow_redirects=False, headers=headers,
+    ) as client:
+        kwargs = {"content": content} if content is not None else {}
+        with client.stream(method, validated, **kwargs) as response:
             yield response

@@ -20,7 +20,7 @@ import yaml
 from .matcher import ExactMatcher, Matcher, compile_matcher, matcher_any
 from .models import PermissionEffect, PermissionMode
 from .trust import PolicyTrust, config_fingerprint, directory_key, entry_key
-from .. import userdirs
+from .. import bounded_yaml, userdirs
 
 
 _COMMAND_TOOLS = {"run", "find", "search"}
@@ -72,6 +72,8 @@ def _file_name(value: str) -> tuple[str, str]:
     否则加个冒号或 ``/./`` 就能绕过。
     """
     normalized = str(value).replace("\\", "/").rstrip("/")
+    if len(normalized) > 1 and normalized[1] == ":" and normalized[0].isalpha():
+        normalized = normalized[2:]
     if normalized:
         normalized = posixpath.normpath(normalized)
     parts = [part for part in normalized.split("/") if part]
@@ -109,6 +111,10 @@ def secret_file_name(value: str) -> str | None:
     挡不住 grep 逐文件读内容，只能靠枚举端把凭据文件排除出候选。
     """
     name, parent = _file_name(value)
+    if name in {"quota_cookies.v1.json", "protector.v2.bin", "keyblob.v2"} or (
+        parent == "account" and name in {"protector.bin", "keyblob", "session.json", "accounts.json", "auth.json", "auth.db", "auth.db-wal", "auth.db-shm"}
+    ):
+        return "CodePulse 账号或配额凭据文件"
     if name == ".codepulse.yaml" or (name == "config.yaml" and parent == ".codepulse"):
         return "项目配置可能含明文密钥"
     if (name == "credentials" and parent == ".aws") or (name == "config.json" and parent == ".docker"):
@@ -151,7 +157,7 @@ class Rule:
     matcher: Matcher | None = None
 
 
-def _parse_entry(entry: Any, source: Path) -> Rule | None:
+def _parse_entry(entry: Any, source: Path, *, trusted: bool = True) -> Rule | None:
     if not isinstance(entry, dict):
         return None
     raw_rule = entry.get("rule")
@@ -171,6 +177,12 @@ def _parse_entry(entry: Any, source: Path) -> Rule | None:
         return Rule(tool, pattern, effect, source, True)
     if not pattern:
         raise ValueError(f"rule {raw_rule!r} parse failed: empty matcher pattern")
+    if not trusted and pattern.lstrip("!").startswith("~"):
+        # Keep the source for review. Never compile a repository regex merely
+        # because it was supplied as a deny (including negated expressions).
+        return Rule(tool, pattern, effect, source)
+    if pattern.startswith("!" * 32):
+        raise ValueError("权限规则的取反层数过多")
     try:
         is_path = tool in {"read", "read_image", "review_ui", "read_document_image", "validate_file", "write", "edit",
                            "generate_image", "generate_video"}
@@ -182,14 +194,14 @@ def _parse_entry(entry: Any, source: Path) -> Rule | None:
 
 def _read_policy(path: Path) -> tuple[Any, str]:
     try:
-        raw = path.read_bytes()
-        data = yaml.safe_load(raw.decode("utf-8"))
+        raw = bounded_yaml.read_bytes(path)
+        data = bounded_yaml.loads(raw.decode("utf-8"))
         return data, config_fingerprint(path, raw)
     except (OSError, UnicodeError, yaml.YAMLError):
         return None, ""
 
 
-def _rules_from_data(path: Path, data: Any) -> list[Rule]:
+def _rules_from_data(path: Path, data: Any, *, trusted: bool = True) -> list[Rule]:
     entries = data.get("rules", []) if isinstance(data, dict) else data
     if isinstance(entries, dict):
         entries = [entries]
@@ -198,7 +210,7 @@ def _rules_from_data(path: Path, data: Any) -> list[Rule]:
     rules: list[Rule] = []
     for item in entries:
         try:
-            rule = _parse_entry(item, path)
+            rule = _parse_entry(item, path, trusted=trusted)
         except ValueError as exc:
             # 单条规则写法非法只跳过这一条，其余规则照常加载。
             print(f"[permission] {exc}", file=sys.stderr)
@@ -244,10 +256,10 @@ class RuleSet:
         approvals = self.trust.approvals()
         self.default_mode: PermissionMode = "default"
         directories: list[Path] = []
+        self.search_directories: list[Path] = []
         seen: set[str] = set()
         for index, path in enumerate(self.paths):
             data, fingerprint = _read_policy(path)
-            rules = _rules_from_data(path, data)
             scope = ("user", "project", "local")[index]
             record = approvals.get(scope, {})
             if not isinstance(record, dict):
@@ -255,10 +267,23 @@ class RuleSet:
             approved = record.get("entries", [])
             approved = set(item for item in approved if isinstance(item, str)) if isinstance(approved, list) else set()
             trusted = index == 0 or bool(fingerprint and record.get("fingerprint") == fingerprint)
-            self.layers.append([rule for rule in rules
-                                if rule.effect == "deny" or trusted or _rule_key(rule) in approved])
-            pending = any(rule.effect == "allow" and _rule_key(rule) not in approved for rule in rules)
-            summary = [f"{rule.effect}: {rule.tool}({rule.pattern})" for rule in rules]
+            rules = _rules_from_data(path, data, trusted=trusted)
+            active: list[Rule] = []
+            summary: list[str] = []
+            pending = False
+            for rule in rules:
+                summary.append(f"{rule.effect}: {rule.tool}({rule.pattern})")
+                if not trusted and not rule.exact and rule.matcher is None and rule.pattern != "*":
+                    pending = True
+                    if rule.effect == "deny":
+                        # Fail closed without evaluating an unreviewed regex.
+                        active.append(Rule(rule.tool, "*", "deny", path))
+                        summary.append(f"确认正则表达式前暂时禁止 {rule.tool} 的所有调用")
+                elif rule.effect == "deny" or trusted or _rule_key(rule) in approved:
+                    active.append(rule)
+                else:
+                    pending = True
+            self.layers.append(active)
             mapping = data if isinstance(data, dict) else {}
             # defaultMode 只认用户自己的文件（user 层与不入库的 local 层）。
             # 项目自带的 permissions.yaml 会随仓库分发，克隆一个把它写成
@@ -269,27 +294,29 @@ class RuleSet:
                 pending = True
                 if trusted:
                     self.default_mode = cast(PermissionMode, mode)
-            raw_directories = mapping.get("additionalDirectories")
-            if isinstance(raw_directories, str):
-                raw_directories = [raw_directories]
-            for item in raw_directories if isinstance(raw_directories, list) else []:
-                if not isinstance(item, str) or not item.strip():
-                    continue
-                candidate = Path(item).expanduser()
-                if not candidate.is_absolute():
-                    candidate = self.cwd / candidate
-                try:
-                    resolved = candidate.resolve(strict=False)
-                except (OSError, ValueError, RuntimeError):
-                    continue
-                summary.append(f"additionalDirectory: {resolved}")
-                if not trusted and directory_key(resolved) not in approved:
-                    pending = True
-                    continue
-                key = os.path.normcase(str(resolved))
-                if key not in seen:
-                    seen.add(key)
-                    directories.append(resolved)
+            for field, roots in (("additionalDirectories", directories), ("searchDirectories", self.search_directories)):
+                search_only = field == "searchDirectories"
+                raw_directories = mapping.get(field)
+                if isinstance(raw_directories, str):
+                    raw_directories = [raw_directories]
+                for item in raw_directories if isinstance(raw_directories, list) else []:
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    candidate = Path(item).expanduser()
+                    if not candidate.is_absolute():
+                        candidate = self.cwd / candidate
+                    try:
+                        resolved = candidate.resolve(strict=False)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+                    summary.append(f"{field}: {resolved}")
+                    if not trusted and directory_key(resolved, search_only=search_only) not in approved:
+                        pending = True
+                        continue
+                    key = field + ":" + os.path.normcase(str(resolved))
+                    if key not in seen:
+                        seen.add(key)
+                        roots.append(resolved)
             if index and fingerprint:
                 self.policies.append(PolicyConfig(scope, path, fingerprint, trusted,
                                                   pending and not trusted, "\n".join(summary)))
@@ -315,8 +342,8 @@ class RuleSet:
         rule = Rule(tool, "*" if external else value, "allow", self.paths[2], exact=not external)
         self.trust.remember("local", entries=(_rule_key(rule),))
 
-    def approve_local_directory(self, directory: Path) -> None:
-        self.trust.remember("local", entries=(directory_key(directory),))
+    def approve_local_directory(self, directory: Path, *, search_only: bool = False) -> None:
+        self.trust.remember("local", entries=(directory_key(directory, search_only=search_only),))
 
     def _matches_rule(self, rule: Rule, tool: str, value: str, *,
                       path_values: list[str] | None = None,
@@ -390,6 +417,7 @@ class RuleSet:
         *,
         exact_only: bool = False,
         resolved_path: Path | None = None,
+        shell_prefix_only: bool = False,
     ) -> tuple[PermissionEffect, str] | None:
         normalized = normalize_tool(tool)
         is_path_tool = normalized in {"read", "read_image", "review_ui", "read_document_image",
@@ -413,6 +441,8 @@ class RuleSet:
         first_non_deny: Rule | None = None
         for layer in reversed(self.layers):
             for rule in reversed(layer):
+                if shell_prefix_only and not rule.pattern.removeprefix("=").startswith("["):
+                    continue
                 if exact_only and not (rule.exact or isinstance(rule.matcher, ExactMatcher)):
                     continue
                 if first_non_deny is not None and rule.effect != "deny":

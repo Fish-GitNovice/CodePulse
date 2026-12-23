@@ -28,10 +28,11 @@ _DOCUMENT_TASK = re.compile(
     r'课程设计|填报|表格填写|演示文稿|ppt\b|docx?\b|word\s*文档',
     re.I)
 
-# 同时要求改代码/工程的任务不是文档任务：范围契约不激活，避免挡住正常开发。
+# 同时要求改代码/工程或构建软件产物的任务不是文档任务：范围契约不激活，避免挡住正常开发。
 _CODE_TASK = re.compile(
     r'修复|调试|重构|实现|开发|编码|编译|写代码|改代码|单元测试|集成测试|'
-    r'部署|打包|接口实现|报错|\bbug\b|\bfix\b|\brefactor\b',
+    r'部署|打包|接口实现|报错|网页|前端|后端|页面|网站|应用|管理系统|生成器|小程序|插件|导出功能|脚本|程序|'
+    r'\bbug\b|\bfix\b|\brefactor\b',
     re.I)
 
 # 文档任务允许写出的后缀：正文、表格、演示稿、数据与配图。
@@ -63,7 +64,7 @@ _STATE_CHANGING = re.compile(
     r'|\.sqlite3?\b',
     re.I)
 
-_TOKEN_OR_OP = re.compile(r'"[^"]*"|\'[^\']*\'|[;&|]+|>>|>|\S+')
+_TOKEN_OR_OP = re.compile(r'''"[^"]*"|'[^']*'|>&[12]|[;&|]+|\r?\n|>>|>|[^\s;&|>"']+''')
 _WRITE_SINKS = frozenset({'tee', 'out-file', 'set-content', 'add-content'})
 _IGNORED_SINKS = frozenset({'/dev/null', 'nul', '/dev/stderr', '/dev/stdout', '&1', '&2'})
 
@@ -72,7 +73,7 @@ def _non_doc_write_target(command: str) -> str | None:
     """Detect shell redirections or file copies/edits that target non-document files."""
     segments: list[list[str]] = [[]]
     for token in _TOKEN_OR_OP.findall(command):
-        if token in {';', '&', '&&', '|', '||'}:
+        if token in {';', '&', '&&', '|', '||', '\n', '\r\n'}:
             segments.append([])
         else:
             segments[-1].append(token)
@@ -97,11 +98,20 @@ def _non_doc_write_target(command: str) -> str | None:
         elif head == 'sed' and any(t == '-i' or t.startswith('-i') for t in tokens[1:]):
             if len(tokens) > 2:
                 candidates.append(tokens[-1])
-        elif head in {'cp', 'mv', 'copy-item', 'move-item'}:
+        elif head in {'cp', 'mv', 'copy', 'move', 'copy-item', 'move-item'}:
             non_flags = [t for t in tokens[1:] if not t.startswith('-')]
             if len(non_flags) >= 2:
                 candidates.append(non_flags[-1])
-        elif head in {'curl', 'wget', 'invoke-webrequest', 'iwr'}:
+                if head in {'mv', 'move', 'move-item'}:
+                    candidates.extend(non_flags[:-1])
+            for index, option in enumerate(tokens[1:], 1):
+                if option.lower() in {'-t', '--target-directory', '-destination'} and index + 1 < len(tokens):
+                    candidates.append(tokens[index + 1])
+                elif option.lower().startswith(('--target-directory=', '-destination:')):
+                    candidates.append(option[option.index('=' if '=' in option else ':') + 1:])
+                elif option.startswith('-t') and len(option) > 2:
+                    candidates.append(option[2:])
+        elif head in {'curl', 'wget', 'invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm'}:
             # 下载器的落盘参数同样是写落地：curl 的 -o/--output、wget 的 -O/-o/
             # --output-document、Invoke-WebRequest 的 -OutFile。值可能空格分隔
             # （-o app.py）、等号连接（--output=app.py）或贴在短旗标上（-oapp.py）。
@@ -112,7 +122,7 @@ def _non_doc_write_target(command: str) -> str | None:
                 if lowered in {'-o', '--output', '--output-document', '-outfile'}:
                     if idx + 1 < len(tokens):
                         candidates.append(tokens[idx + 1])
-                elif lowered.startswith(('--output=', '--output-document=')):
+                elif lowered.startswith(('--output=', '--output-document=', '-outfile=')):
                     value = token.split('=', 1)[1]
                     if value:
                         candidates.append(value)
@@ -211,7 +221,8 @@ def gate(scope: TaskScope | None, tool: str, args: dict[str, Any], sandbox: Path
         if not isinstance(raw, str) or not raw.strip():
             return None
         try:
-            return scope.check_write(Path(sandbox.resolve(raw)))
+            from ..tool.ctx import resolve_path
+            return scope.check_write(Path(sandbox.resolve(resolve_path(raw))))
         except (OSError, ValueError, RuntimeError):
             return None
     if tool == 'run':

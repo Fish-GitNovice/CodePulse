@@ -41,8 +41,12 @@ def test_missing_browser_extra_gives_clear_hints(monkeypatch, tmp_path):
 
 
 def test_missing_ocr_and_documents_extras_give_clear_hints(monkeypatch, tmp_path):
+    from collections import OrderedDict
     from PIL import Image
 
+    # Exercise a cold import even if a preceding document test already ran OCR.
+    monkeypatch.setattr(document_images, "_engine", None)
+    monkeypatch.setattr(document_images, "_ocr_cache", OrderedDict())
     _block_imports(monkeypatch, {"rapidocr"})
     img = Image.new("RGB", (8, 8), (0, 0, 0))
     with pytest.raises(ValueError, match=r"codepulse\[ocr\]"):

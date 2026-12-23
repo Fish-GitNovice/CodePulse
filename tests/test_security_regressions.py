@@ -212,26 +212,28 @@ def test_skill_termination_cleans_process_tree(tmp_path, monkeypatch, stop):
         registry = new_default_registry(tmp_path)
         registry.register_skill_tool(SkillTool(ToolSpec("sleeper", [sys.executable, "-c", parent], base_dir=tmp_path)))
         spawned = []
-        loop = asyncio.get_running_loop()
-        original_spawn = loop.subprocess_exec
+        from codepulse import process_runtime
+        original_spawn = process_runtime._spawn_command
 
-        async def tracked_spawn(protocol_factory, *args, **kwargs):
-            transport, protocol = await original_spawn(protocol_factory, *args, **kwargs)
-            if args[0] == sys.executable:
+        async def tracked_spawn(**kwargs):
+            transport, protocol = await original_spawn(**kwargs)
+            if kwargs["argv"] and kwargs["argv"][0] == sys.executable:
                 spawned.append(transport)
             return transport, protocol
 
-        monkeypatch.setattr(loop, "subprocess_exec", tracked_spawn)
+        monkeypatch.setattr(process_runtime, "_spawn_command", tracked_spawn)
         if stop == "internal_timeout":
             monkeypatch.setattr("codepulse.tool.skill_tool.SKILL_TIMEOUT", 0.5)
         task = asyncio.create_task(registry.execute("sleeper", {}, timeout=0.5 if stop == "registry_timeout" else 10))
         try:
             if stop == "cancel":
-                for _ in range(500):
-                    if ready.exists() or task.done():
-                        break
-                    await asyncio.sleep(0.01)
-                assert ready.exists()
+                # Wait for the real launch, bounded by the registry's own deadline.
+                # A second, shorter polling budget used to fail on busy workers.
+                while not task.done() and not (spawned and ready.exists()):
+                    await asyncio.wait({task}, timeout=0.02)
+                if task.done():
+                    pytest.fail(f"skill exited before cancellation: {task.result()!r}")
+                assert ready.exists() and spawned
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task

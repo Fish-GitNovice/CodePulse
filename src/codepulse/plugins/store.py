@@ -4,16 +4,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import logging
-import os
 from pathlib import Path
 import shutil
-import tempfile
 import threading
 from typing import Any
 
 from filelock import FileLock
 
-from codepulse import userdirs
+from codepulse import trust_store, userdirs
+from codepulse.mutations import atomic_write, atomic_write_bytes, file_lock
+from codepulse.safe_paths import is_link
+from .integrity import fingerprint, require_https
+from ..plugin_approval import PluginApproval
 from codepulse.plugins.manifest import (
     PluginInspection,
     PluginManifest,
@@ -42,6 +44,8 @@ class InstalledPlugin:
     inspection: PluginInspection
     source: str = ""
     installed_at: str = ""
+    fingerprint: str = ""
+    trusted: bool = False
 
     @property
     def id(self) -> str:
@@ -50,6 +54,10 @@ class InstalledPlugin:
     @property
     def key(self) -> str:
         return self.manifest.id
+
+    @property
+    def approval(self) -> PluginApproval:
+        return PluginApproval(str(self.root.parent.parent.absolute()), self.id, self.fingerprint)
 
     def component_paths(self) -> dict[str, Path | None]:
         return resolve_component_paths(self.root, self.manifest)
@@ -73,66 +81,62 @@ class PluginStore:
         self.root = Path(root).expanduser() if root is not None else default_plugins_dir()
         self.installed_dir = self.root / "installed"
         self.state_file = self.root / "state.json"
+        self.trust_file = self.root.parent / "plugin-trust.yaml"
         self._lock = threading.RLock()
 
     def _file_lock(self) -> FileLock:
         self.root.mkdir(parents=True, exist_ok=True)
         return FileLock(str(self.root / ".state.lock"), thread_local=False)
 
-    def _read_state(self) -> dict[str, Any]:
-        if not self.state_file.is_file():
-            return {"enabled": {}, "sources": {}, "registries": []}
+    def _read_state(self, *, strict: bool = False) -> dict[str, Any]:
+        empty = {"enabled": {}, "sources": {}, "registries": []}
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return {"enabled": {}, "sources": {}, "registries": []}
-        if not isinstance(data, dict):
-            return {"enabled": {}, "sources": {}, "registries": []}
-        return {
-            "enabled": dict(data.get("enabled") or {}) if isinstance(data.get("enabled"), dict) else {},
-            "sources": dict(data.get("sources") or {}) if isinstance(data.get("sources"), dict) else {},
-            "registries": list(data.get("registries") or []) if isinstance(data.get("registries"), list) else [],
-        }
+            if not isinstance(data, dict) or any(not isinstance(data.get(k, v), type(v)) for k, v in empty.items()):
+                raise ValueError("invalid plugin state")
+            return {**empty, **data}
+        except FileNotFoundError:
+            return empty
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError("插件状态文件损坏或不可读，原文件已保留") from exc
+            return empty
 
     def _write_state(self, state: dict[str, Any]) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(state, ensure_ascii=False, indent=2)
-        fd, tmp_name = tempfile.mkstemp(prefix=".state-", suffix=".json", dir=self.root)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(tmp_name, self.state_file)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        atomic_write(self.state_file, json.dumps(state, ensure_ascii=False, indent=2), mode=0o600)
 
     def list_installed(self) -> list[InstalledPlugin]:
-        if not self.installed_dir.is_dir():
+        if is_link(self.root) or is_link(self.installed_dir) or not self.installed_dir.is_dir():
             return []
         state = self._read_state()
+        trust = trust_store.load(self.trust_file)
         enabled_map = state["enabled"]
         sources_map = state["sources"]
         plugins: list[InstalledPlugin] = []
         for entry in sorted(self.installed_dir.iterdir()):
-            if not entry.is_dir() or entry.name.startswith("."):
+            if entry.name.startswith(".") or is_link(entry) or not entry.is_dir():
                 continue
             try:
+                digest = fingerprint(entry)
                 inspection = inspect_plugin_dir(entry)
+                if inspection.manifest.id != entry.name:
+                    raise PluginManifestError("插件 ID 与安装目录不一致")
+                if enabled_map.get(entry.name) is True and fingerprint(entry) != digest:
+                    raise PluginManifestError("读取期间插件内容发生变化")
             except (PluginManifestError, OSError) as exc:
                 log.warning("跳过无效插件目录 %s：%s", entry, exc)
                 continue
             pid = inspection.manifest.id
-            enabled = bool(enabled_map.get(pid, False))
+            trusted = trust_store.is_trusted(trust, str(self.installed_dir.resolve()), pid, digest)
+            enabled = enabled_map.get(pid) is True and trusted
             meta = sources_map.get(pid) if isinstance(sources_map.get(pid), dict) else {}
             plugins.append(
                 InstalledPlugin(
                     manifest=inspection.manifest,
                     root=entry,
                     enabled=enabled,
-                    inspection=inspection,
+                    inspection=inspection, fingerprint=digest, trusted=trusted,
                     source=str(meta.get("source") or ""),
                     installed_at=str(meta.get("installed_at") or ""),
                 )
@@ -149,22 +153,48 @@ class PluginStore:
         plugin = self.get(plugin_id)
         return bool(plugin.enabled) if plugin is not None else False
 
-    def set_enabled(self, plugin_id: str, enabled: bool) -> bool:
+    def _persist_approval(self, state: dict[str, Any], plugin_id: str, digest: str) -> None:
+        if not state["enabled"].get(plugin_id):
+            self._write_state(state)
+            return
+        # Installation and approval are one operation for other cooperating writers.
+        with file_lock(self.trust_file):
+            previous = self.trust_file.read_bytes() if self.trust_file.exists() else None
+            trust_store.remember(self.trust_file, str(self.installed_dir.resolve()), plugin_id, digest)
+            try:
+                self._write_state(state)
+            except Exception:
+                if previous is None:
+                    self.trust_file.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(self.trust_file, previous, mode=0o600)
+                raise
+
+    def set_enabled(self, plugin_id: str, enabled: bool, *, expected: str | None = None) -> bool:
+        with self._lock, self._file_lock():
+            plugin = self.get(plugin_id)
+            if plugin is None or (enabled and expected is not None and expected != plugin.fingerprint):
+                return False
+            state = self._read_state(strict=True)
+            state["enabled"][plugin_id] = bool(enabled)
+            self._persist_approval(state, plugin_id, plugin.fingerprint)
+            return True
+
+    def _record_install_locked(self, plugin_id: str, *, enabled: bool, source: str, installed_at: str,
+                               digest: str, archive_sha256: str = "") -> None:
+        state = self._read_state(strict=True)
+        state["enabled"][plugin_id] = enabled
+        state["sources"][plugin_id] = {"source": source, "installed_at": installed_at,
+                                        "fingerprint": digest, "sha256": archive_sha256}
+        self._persist_approval(state, plugin_id, digest)
+
+    def record_install(self, plugin_id: str, *, enabled: bool = False, source: str = "", installed_at: str = "") -> None:
         with self._lock, self._file_lock():
             plugin = self.get(plugin_id)
             if plugin is None:
-                return False
-            state = self._read_state()
-            state["enabled"][plugin_id] = bool(enabled)
-            self._write_state(state)
-            return True
-
-    def record_install(self, plugin_id: str, *, enabled: bool = True, source: str = "", installed_at: str = "") -> None:
-        with self._lock, self._file_lock():
-            state = self._read_state()
-            state["enabled"][plugin_id] = bool(enabled)
-            state["sources"][plugin_id] = {"source": source, "installed_at": installed_at}
-            self._write_state(state)
+                raise ValueError("找不到有效的已安装插件")
+            self._record_install_locked(plugin_id, enabled=enabled, source=source, installed_at=installed_at,
+                                        digest=plugin.fingerprint)
 
     def uninstall(self, plugin_id: str) -> bool:
         with self._lock, self._file_lock():
@@ -175,8 +205,8 @@ class PluginStore:
             base = self.installed_dir.resolve()
             if base not in target.parents:
                 raise ValueError(f"拒绝删除插件目录外的路径：{target}")
+            state = self._read_state(strict=True)
             shutil.rmtree(target)
-            state = self._read_state()
             state["enabled"].pop(plugin_id, None)
             state["sources"].pop(plugin_id, None)
             self._write_state(state)
@@ -193,8 +223,9 @@ class PluginStore:
         cleaned = url.strip()
         if not cleaned:
             return False
+        require_https(cleaned)
         with self._lock, self._file_lock():
-            state = self._read_state()
+            state = self._read_state(strict=True)
             existing = [str(u).strip() for u in state["registries"] if isinstance(u, str) and u.strip()]
             if cleaned in existing:
                 return False
@@ -206,7 +237,7 @@ class PluginStore:
     def remove_registry(self, url: str) -> bool:
         cleaned = url.strip()
         with self._lock, self._file_lock():
-            state = self._read_state()
+            state = self._read_state(strict=True)
             existing = [str(u).strip() for u in state["registries"] if isinstance(u, str) and u.strip()]
             if cleaned not in existing:
                 return False
@@ -218,6 +249,14 @@ class PluginStore:
 
     def enabled_plugins(self) -> list[InstalledPlugin]:
         return [plugin for plugin in self.list_installed() if plugin.enabled]
+
+    def approved_components(self, kind: str) -> list[tuple[Path, PluginApproval]]:
+        result = []
+        for plugin in self.enabled_plugins():
+            component = plugin.component_paths()[kind]
+            if component is not None:
+                result.append((component, plugin.approval))
+        return result
 
     def enabled_skill_dirs(self) -> list[Path]:
         dirs: list[Path] = []
