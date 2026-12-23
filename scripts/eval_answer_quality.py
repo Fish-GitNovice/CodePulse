@@ -27,13 +27,17 @@ from codepulse.config import load_effective
 from codepulse.conversation import Conversation
 from codepulse.desktop.shell.desktop_runtime import DesktopProvider
 from codepulse.llm import ImageBlock, Request, StreamEnd, System, TextDelta, ToolResultBlock, ToolUseBlock, new_provider, summary_provider_for
-from codepulse.permission import PermissionEngine
 from codepulse.prompt import build_system_prompt
 from codepulse.reasoning import with_reasoning_level
 from codepulse.tool import Registry
 from codepulse.tool.documents import ValidateFile
 from codepulse.tool.files import ReadFile, WriteFile
 from codepulse.tool.verification import VerifyTask
+
+if __name__ == "__main__" or __name__ == "eval_answer_quality":
+    from eval_workspace import EvaluationPermissions, approve_local
+else:
+    from scripts.eval_workspace import EvaluationPermissions, approve_local
 
 
 def cases():
@@ -239,11 +243,9 @@ async def agent_answer(case, conversation, root, cfg, meter, capability, summary
         for tool in (ReadFile, WriteFile, ValidateFile, VerifyTask):
             registry.register(tool(root, sandbox=registry.sandbox))
     system = build_system_prompt(instructions=directive(capability))
-    async def approve(request):
-        return 'allow_once' if request.tool_name in {'read', 'write', 'validate_file', 'verify_task'} else 'deny'
-    permission = PermissionEngine(root, sandbox=registry.sandbox, user_dir=root/'.user')
+    permission = EvaluationPermissions(root, sandbox=registry.sandbox, user_dir=root/'.user')
     agent = Agent(meter, registry, system, cwd=str(root), max_iterations=8,
-                  permission_engine=permission, permission_prompt=approve, summary_provider=summary_provider)
+                  permission_engine=permission, permission_prompt=approve_local, summary_provider=summary_provider)
     events = []
     async with aclosing(agent.run(conversation)) as stream:
         async for event in stream:

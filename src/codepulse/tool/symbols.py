@@ -58,7 +58,8 @@ _JVM_KT_FUN_RE = re.compile(
 
 _C_TYPE_RE = re.compile(r"^\s*(?:typedef\s+)?(struct|class|enum|namespace)\s+([A-Za-z_]\w*)")
 _C_FUNC_RE = re.compile(
-    r"^(?:[A-Za-z_][\w:*&<>\s]+\s+)([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)\s*(\([^;{}]*\))\s*(?:const\s*)?(?:override\s*)?(?:noexcept\s*)?\{"
+    r"^\s*[A-Za-z_][\w:*&<>]*(?:\s+[\w:*&<>]+)*\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)"
+    r"\s*(\([^;{}]*\))\s*(?:const\s*)?(?:override\s*)?(?:noexcept\s*)?\{"
 )
 
 _GENERIC_DEF_RE = re.compile(
@@ -92,7 +93,7 @@ def _extract_python_ast(text: str) -> list[CodeSymbol] | None:
     """Extract top-level and nested symbols via Python's AST; return None on syntax error."""
     try:
         tree = ast.parse(text)
-    except SyntaxError:
+    except (SyntaxError, RecursionError):
         return None
     symbols: list[CodeSymbol] = []
 
@@ -112,7 +113,10 @@ def _extract_python_ast(text: str) -> list[CodeSymbol] | None:
                 )
                 visit(stmt.body, qualified)
 
-    visit(tree.body)
+    try:
+        visit(tree.body)
+    except RecursionError:
+        return None
     return symbols
 
 
@@ -352,6 +356,8 @@ def _extract_brace_symbols(suffix: str, text: str) -> list[CodeSymbol]:
                 symbols.append(CodeSymbol("function", qualified, lineno, end_line, f"fun {qualified}{params}"))
                 continue
         elif suffix in _C_CPP_SUFFIXES:
+            if len(line) > 4096:
+                continue
             m = _C_TYPE_RE.match(line)
             if m:
                 kind, name = m.group(1), m.group(2)
@@ -363,7 +369,7 @@ def _extract_brace_symbols(suffix: str, text: str) -> list[CodeSymbol]:
             m = _C_FUNC_RE.match(candidate_line)
             if not m:
                 joined = _join_signature_window(lines, idx)
-                if joined is not None:
+                if joined is not None and len(joined[0]) <= 4096:
                     candidate_line, header_end_idx = joined
                     m = _C_FUNC_RE.match(candidate_line)
             if m and m.group(1) not in _JS_CONTROL_KEYWORDS:

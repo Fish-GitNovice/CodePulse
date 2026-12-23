@@ -39,15 +39,35 @@ class VerifyTask(BaseTool):
                 'page_id': {'type': 'string'}, 'url': {'type': 'string'},
                 **{name: BROWSER_READ_SCHEMA['properties'][name]
                    for name in ('locator', 'offset', 'limit', 'snapshot_id')},
-                'tool_id': {'type': 'string', 'description': '可选：将文件或页面条件关联到实际产生该成果的已成功工具步骤 ID；tool_result 与 ui 必填（tool_result 须同时提供非空 contains）'},
+                'tool_id': {'type': 'string', 'description': '仅放在对应的 checks 数组项内，不能放顶层。文件或页面可关联其成功步骤 ID，tool_result 与 ui 必填，tool_result 还需非空 contains。'},
             }}}}}
+
+    @staticmethod
+    def argument_hint(args: dict[str, Any], path: list[Any]) -> str:
+        """Explain the relevant check without repeating submitted values."""
+        if not path or path == ['checks']:
+            return ' 顶层仅传 checks 数组，kind、path、tool_id 等属于各检查项。'
+        checks = args.get('checks')
+        if (path[0] == 'checks' and isinstance(checks, list) and isinstance(path[1], int)
+                and 0 <= path[1] < len(checks) and isinstance(checks[path[1]], dict)):
+            kind = checks[path[1]].get('kind')
+            if kind == 'json_value':
+                return ' json_value 使用 path、key（点分字段路径）、expected（原类型值），无需 locator。'
+            if kind == 'file_contains':
+                return ' file_contains 使用 path 和非空 contains，无需 locator。'
+        return ''
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..agent.context import current_caller
         caller = current_caller()
+        from ..secret_guard import redact_json_value
         reports = []
         for check in args['checks']:
             kind = check['kind']
+            condition = dict(check)
+            if kind == 'json_value' and 'expected' in check:
+                condition['expected'] = redact_json_value(
+                    check['expected'], key=str(check.get("key", "")).split(".")[-1])
             try:
                 record = None
                 if check.get('tool_id'):
@@ -98,13 +118,7 @@ class VerifyTask(BaseTool):
                             value = value[int(part)] if isinstance(value, list) else value[part]
                         passed = json.dumps(value, sort_keys=True, allow_nan=False) == json.dumps(
                             check['expected'], sort_keys=True, allow_nan=False)
-                        from ..secret_guard import redact
-                        if isinstance(value, str):
-                            redacted_actual: Any = redact(value)[0]
-                        elif isinstance(value, (dict, list)):
-                            redacted_actual = json.loads(redact(json.dumps(value, ensure_ascii=False))[0])
-                        else:
-                            redacted_actual = value
+                        redacted_actual = redact_json_value(value, key=check["key"].split(".")[-1])
                         return passed, {'path': str(path), 'key': check['key'], 'actual': redacted_actual}
                     passed, evidence = await _background(inspect_file)
                 elif kind == 'browser':
@@ -173,9 +187,9 @@ class VerifyTask(BaseTool):
                     evidence = {'path': evidence.get('path'), 'status': evidence.get('status'), 'tool_id': evidence.get('tool_id'),
                                 'details_truncated': True, 'sha256': hashlib.sha256(raw.encode()).hexdigest(),
                                 'preview': redact(raw)[0][:4000]}
-                reports.append({'kind': kind, 'passed': bool(passed), 'evidence': evidence, 'condition': dict(check)})
+                reports.append({'kind': kind, 'passed': bool(passed), 'evidence': evidence, 'condition': condition})
             except (ValueError, OSError, PermissionError, KeyError, IndexError, TypeError) as exc:
-                reports.append({'kind': kind, 'passed': False, 'error': str(exc)[:500], 'condition': dict(check)})
+                reports.append({'kind': kind, 'passed': False, 'error': str(exc)[:500], 'condition': condition})
         passed = all(report['passed'] for report in reports)
         report = {'status': 'passed' if passed else 'failed', 'checks': reports,
                   'not_checked': ['仅验证上述明确条件，不代表所有业务要求或整份内容均正确']}

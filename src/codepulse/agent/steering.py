@@ -72,6 +72,8 @@ class SteeringInbox:
     def __init__(self, persist: Callable[..., str] | None = None,
                  owner: Callable[[], str] | None = None) -> None:
         self._lock = Lock()
+        # Serialize producers and turn closure, but never hold the queue lock over disk I/O.
+        self._submit_lock = Lock()
         self._items: deque[SteeringEntry] = deque()
         self._closed = False
         self._persist = persist
@@ -92,8 +94,8 @@ class SteeringInbox:
     def subscribe_callback(self, loop: asyncio.AbstractEventLoop, key: object, callback: Callable[[], object]) -> None:
         with self._lock:
             self._callbacks[key] = (loop, callback)
-            if self._items:
-                loop.call_soon(callback)
+            if self._items and not loop.is_closed():
+                loop.call_soon_threadsafe(callback)
 
     def unsubscribe_callback(self, key: object) -> None:
         with self._lock:
@@ -116,9 +118,10 @@ class SteeringInbox:
     def submit(self, text: str, *, images: Sequence[ImageBlock] = (), attachment_context: str = '') -> SteerResult:
         if not isinstance(text, str) or not text.strip() or len(text) > 32000:
             return SteerResult(False, REASON_INVALID)
-        with self._lock:
-            if self._closed or len(self._items) >= 16:
-                return SteerResult(False, REASON_IDLE)
+        with self._submit_lock:
+            with self._lock:
+                if self._closed or len(self._items) >= 16:
+                    return SteerResult(False, REASON_IDLE)
             text = text.strip()
             payload = {'images': images, 'attachment_context': attachment_context} if images or attachment_context else {}
             identity = self._persist(text, **payload) if self._persist is not None else uuid4().hex
@@ -126,9 +129,10 @@ class SteeringInbox:
                 # 持久化失败时保留输入草稿：没有身份的插话无法在崩溃后恢复。
                 return SteerResult(False, REASON_INVALID)
             owner = self._owner() if self._owner is not None else ""
-            self._items.append(SteeringEntry(identity, text, owner,
-                                              images=tuple(images), attachment_context=attachment_context))
-            self._notify_waiters()
+            with self._lock:
+                self._items.append(SteeringEntry(identity, text, owner,
+                                                 images=tuple(images), attachment_context=attachment_context))
+                self._notify_waiters()
             return SteerResult(True, owner_execution_id=owner, steering_id=identity)
 
     def withdraw(self, identity: str, reject: Callable[[str], object] | None = None) -> bool:
@@ -157,16 +161,16 @@ class SteeringInbox:
             return items
 
     def finish_if_empty(self) -> bool:
-        with self._lock:
+        with self._submit_lock, self._lock:
             if self._items:
                 return False
             self._closed = True
             return True
 
     def open(self) -> None:
-        with self._lock:
+        with self._submit_lock, self._lock:
             self._closed = False
 
     def close(self) -> None:
-        with self._lock:
+        with self._submit_lock, self._lock:
             self._closed = True

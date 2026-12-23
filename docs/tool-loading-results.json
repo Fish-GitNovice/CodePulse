@@ -1,0 +1,587 @@
+{
+  "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+  "reasoning": "max",
+  "mode": "balanced",
+  "runs": {
+    "base": [
+      {
+        "case": "simple",
+        "arm": "full",
+        "passed": true,
+        "error": "",
+        "calls": [],
+        "invalid": [],
+        "rounds": 1,
+        "input_tokens": 13326,
+        "output_tokens": 2,
+        "cache_read": 0
+      },
+      {
+        "case": "simple",
+        "arm": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [],
+        "invalid": [],
+        "rounds": 1,
+        "input_tokens": 11083,
+        "output_tokens": 10,
+        "cache_read": 0
+      },
+      {
+        "case": "simple",
+        "arm": "candidate",
+        "passed": true,
+        "error": "",
+        "calls": [],
+        "invalid": [],
+        "rounds": 1,
+        "input_tokens": 11083,
+        "output_tokens": 31,
+        "cache_read": 8960
+      },
+      {
+        "case": "weather",
+        "arm": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "discover_tools",
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 3,
+        "input_tokens": 35610,
+        "output_tokens": 145,
+        "cache_read": 16896
+      },
+      {
+        "case": "weather",
+        "arm": "candidate",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 24112,
+        "output_tokens": 81,
+        "cache_read": 17408
+      },
+      {
+        "case": "weather",
+        "arm": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 26857,
+        "output_tokens": 69,
+        "cache_read": 10240
+      },
+      {
+        "case": "read",
+        "arm": "candidate",
+        "passed": false,
+        "error": "",
+        "calls": [
+          "read",
+          "find",
+          "run",
+          "run"
+        ],
+        "invalid": [
+          "read",
+          "find",
+          "run",
+          "run"
+        ],
+        "rounds": 4,
+        "input_tokens": 48585,
+        "output_tokens": 2125,
+        "cache_read": 26624
+      },
+      {
+        "case": "read",
+        "arm": "full",
+        "passed": false,
+        "error": "",
+        "calls": [
+          "read",
+          "read",
+          "find"
+        ],
+        "invalid": [
+          "read",
+          "find"
+        ],
+        "rounds": 3,
+        "input_tokens": 41424,
+        "output_tokens": 453,
+        "cache_read": 26112
+      },
+      {
+        "case": "read",
+        "arm": "adaptive",
+        "passed": false,
+        "error": "",
+        "calls": [
+          "read",
+          "run",
+          "find",
+          "search"
+        ],
+        "invalid": [
+          "read",
+          "run",
+          "find",
+          "search"
+        ],
+        "rounds": 4,
+        "input_tokens": 46987,
+        "output_tokens": 1097,
+        "cache_read": 35328
+      },
+      {
+        "case": "search",
+        "arm": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 26988,
+        "output_tokens": 351,
+        "cache_read": 15104
+      },
+      {
+        "case": "search",
+        "arm": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "discover_tools",
+          "web_search",
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 3,
+        "input_tokens": 36155,
+        "output_tokens": 578,
+        "cache_read": 22400
+      },
+      {
+        "case": "search",
+        "arm": "candidate",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_search",
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 24496,
+        "output_tokens": 372,
+        "cache_read": 16384
+      },
+      {
+        "case": "fetch",
+        "arm": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "discover_tools",
+          "web_fetch"
+        ],
+        "invalid": [],
+        "rounds": 3,
+        "input_tokens": 35229,
+        "output_tokens": 208,
+        "cache_read": 26496
+      },
+      {
+        "case": "fetch",
+        "arm": "candidate",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_fetch"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 23778,
+        "output_tokens": 560,
+        "cache_read": 17152
+      },
+      {
+        "case": "fetch",
+        "arm": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_fetch"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 27002,
+        "output_tokens": 179,
+        "cache_read": 20480
+      },
+      {
+        "case": "pair",
+        "arm": "candidate",
+        "passed": false,
+        "error": "",
+        "calls": [
+          "read",
+          "get_weather",
+          "find",
+          "read"
+        ],
+        "invalid": [
+          "read",
+          "find"
+        ],
+        "rounds": 3,
+        "input_tokens": 37173,
+        "output_tokens": 613,
+        "cache_read": 25600
+      },
+      {
+        "case": "pair",
+        "arm": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read",
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 27035,
+        "output_tokens": 317,
+        "cache_read": 21248
+      },
+      {
+        "case": "pair",
+        "arm": "adaptive",
+        "passed": false,
+        "error": "",
+        "calls": [
+          "read",
+          "discover_tools",
+          "read",
+          "get_weather",
+          "find"
+        ],
+        "invalid": [
+          "read",
+          "find"
+        ],
+        "rounds": 3,
+        "input_tokens": 36280,
+        "output_tokens": 589,
+        "cache_read": 26368
+      }
+    ],
+    "files": [
+      {
+        "case": "read",
+        "arm": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 27169,
+        "output_tokens": 169,
+        "cache_read": 21504
+      },
+      {
+        "case": "read",
+        "arm": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 22471,
+        "output_tokens": 109,
+        "cache_read": 16896
+      },
+      {
+        "case": "read",
+        "arm": "candidate",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 22507,
+        "output_tokens": 113,
+        "cache_read": 17408
+      },
+      {
+        "case": "pair",
+        "arm": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read",
+          "discover_tools",
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 3,
+        "input_tokens": 36006,
+        "output_tokens": 364,
+        "cache_read": 25088
+      },
+      {
+        "case": "pair",
+        "arm": "candidate",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read",
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 24247,
+        "output_tokens": 169,
+        "cache_read": 17408
+      },
+      {
+        "case": "pair",
+        "arm": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read",
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 27036,
+        "output_tokens": 242,
+        "cache_read": 21248
+      }
+    ],
+    "final": [
+      {
+        "case": "simple",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": true,
+        "error": "",
+        "calls": [],
+        "invalid": [],
+        "rounds": 1,
+        "input_tokens": 11084,
+        "output_tokens": 14,
+        "cache_read": 8960
+      },
+      {
+        "case": "weather",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 24113,
+        "output_tokens": 51,
+        "cache_read": 17408
+      },
+      {
+        "case": "read",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 22484,
+        "output_tokens": 83,
+        "cache_read": 17408
+      },
+      {
+        "case": "search",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": false,
+        "error": "",
+        "calls": [
+          "web_search",
+          "web_fetch",
+          "web_search"
+        ],
+        "invalid": [
+          "web_fetch"
+        ],
+        "rounds": 4,
+        "input_tokens": 50485,
+        "output_tokens": 1099,
+        "cache_read": 34048
+      },
+      {
+        "case": "fetch",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_fetch"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 23791,
+        "output_tokens": 278,
+        "cache_read": 17024
+      },
+      {
+        "case": "pair",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "read",
+          "get_weather"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 24324,
+        "output_tokens": 258,
+        "cache_read": 16384
+      }
+    ],
+    "search": [
+      {
+        "case": "search",
+        "arm": "full",
+        "loading": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_search",
+          "web_search",
+          "web_fetch",
+          "web_search",
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 3,
+        "input_tokens": 41678,
+        "output_tokens": 2915,
+        "cache_read": 30720
+      },
+      {
+        "case": "search",
+        "arm": "adaptive",
+        "loading": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "discover_tools",
+          "web_search",
+          "web_search",
+          "web_fetch",
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 4,
+        "input_tokens": 49067,
+        "output_tokens": 1863,
+        "cache_read": 33280
+      },
+      {
+        "case": "search",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_search",
+          "web_fetch",
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 3,
+        "input_tokens": 37295,
+        "output_tokens": 650,
+        "cache_read": 26880
+      },
+      {
+        "case": "search",
+        "arm": "adaptive",
+        "loading": "adaptive",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "discover_tools",
+          "web_search",
+          "web_fetch",
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 5,
+        "input_tokens": 62423,
+        "output_tokens": 1583,
+        "cache_read": 45440
+      },
+      {
+        "case": "search",
+        "arm": "desktop",
+        "loading": "guided",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "input_tokens": 24356,
+        "output_tokens": 284,
+        "cache_read": 17536
+      },
+      {
+        "case": "search",
+        "arm": "full",
+        "loading": "full",
+        "passed": true,
+        "error": "",
+        "calls": [
+          "web_search",
+          "web_fetch",
+          "web_search"
+        ],
+        "invalid": [],
+        "rounds": 3,
+        "input_tokens": 41209,
+        "output_tokens": 801,
+        "cache_read": 31488
+      }
+    ]
+  }
+}

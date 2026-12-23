@@ -130,14 +130,14 @@ def test_existing_file_and_competing_writer_never_overwritten(tmp_path, monkeypa
     target.write_bytes(b"original")
     def forbidden(request):
         pytest.fail("Must check existing file before any paid request")
-    mock_api(monkeypatch, forbidden)
-    result = asyncio.run(GenerateImage(tmp_path).execute({"prompt": "draw", "path": "existing.png"}))
+    with monkeypatch.context() as first_request:
+        mock_api(first_request, forbidden)
+        result = asyncio.run(GenerateImage(tmp_path).execute({"prompt": "draw", "path": "existing.png"}))
     assert result.code == "file_exists" and target.read_bytes() == b"original"
     def concurrent_write(request):
         target.write_bytes(b"competing")
         return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(pixels).decode()}]})
-    # Restore the factory before installing the second transport.
-    monkeypatch.undo()
+    # Only restore the HTTP factory. Keep the isolated home and its trust record.
     target.unlink()
     mock_api(monkeypatch, concurrent_write)
     result = asyncio.run(GenerateImage(tmp_path).execute({"prompt": "draw", "path": "existing.png"}))

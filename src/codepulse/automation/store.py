@@ -8,6 +8,8 @@ from pathlib import Path
 import sqlite3
 import uuid
 
+from filelock import FileLock, Timeout
+
 from .paths import ensure_home
 
 
@@ -42,6 +44,10 @@ class Store:
                     name TEXT NOT NULL, started TEXT NOT NULL, finished TEXT,
                     status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0,
                     artifacts TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE TABLE IF NOT EXISTS once_claims (
+                    task_id TEXT NOT NULL, revision TEXT NOT NULL, run_at TEXT NOT NULL,
+                    run_id TEXT NOT NULL UNIQUE, PRIMARY KEY(task_id,revision,run_at)
                 );
                 CREATE TABLE IF NOT EXISTS run_specs (
                     run_id TEXT PRIMARY KEY, spec TEXT NOT NULL
@@ -118,6 +124,7 @@ class Store:
     def delete(self, task_id):
         with self.connect() as db:
             db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
+            db.execute('DELETE FROM once_claims WHERE task_id=?', (task_id,))
 
     def begin(self, task, *, scheduled=False):
         run_id = uuid.uuid4().hex
@@ -128,18 +135,31 @@ class Store:
                 db.execute('BEGIN IMMEDIATE')
                 current = db.execute('SELECT state,spec FROM tasks WHERE id=?', (task['id'],)).fetchone()
                 if (current is None or current['state'] != 'active'
-                        or json.loads(current['spec']).get('revision') != task['spec'].get('revision')):
+                        or json.loads(current['spec']) != task['spec']):
                     return None
+                if task['spec'].get('trigger') == 'date':
+                    # Claim and run are committed together, before any side effect.
+                    claimed = db.execute('INSERT OR IGNORE INTO once_claims VALUES (?,?,?,?)',
+                                         (task['id'], task['spec'].get('revision') or '',
+                                          task['spec'].get('run_at') or '', run_id))
+                    if not claimed.rowcount:
+                        return None
             db.execute('INSERT INTO runs(id,task_id,project,name,started,status) VALUES (?,?,?,?,?,?)',
                        (run_id, task['id'], task['project'], name, utc_now(), 'running'))
             db.execute('INSERT INTO run_specs VALUES (?,?)', (run_id, json.dumps(task['spec'], ensure_ascii=False)))
         return run_id
 
     def complete_once(self, task, *, missed=False):
+        spec = task['spec']
         with self.connect() as db:
-            db.execute("UPDATE tasks SET state=?, updated=? WHERE id=? AND state='active' AND spec=?",
+            # A pause before the claim wins. After the claim it cannot undo
+            # the occurrence or make it eligible for another automatic run.
+            db.execute("""UPDATE tasks SET state=?, updated=?
+                WHERE id=? AND state IN ('active','paused') AND spec=?
+                AND EXISTS (SELECT 1 FROM once_claims
+                            WHERE task_id=tasks.id AND revision=? AND run_at=?)""",
                        ('missed' if missed else 'completed', utc_now(), task['id'],
-                        json.dumps(task['spec'], ensure_ascii=False)))
+                        json.dumps(spec, ensure_ascii=False), spec.get('revision') or '', spec.get('run_at') or ''))
 
     def run_spec(self, run_id):
         with self.connect() as db:
@@ -190,5 +210,41 @@ class Store:
         return [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in rows]
 
     def recover_interrupted(self):
+        lock_dir = self.home / 'running'
+        lock_dir.mkdir(exist_ok=True)
         with self.connect() as db:
-            db.execute("UPDATE runs SET status='interrupted', finished=?, result='后台服务已重启；上次执行结果无法确认，未自动重试。' WHERE status='running'", (utc_now(),))
+            db.execute('BEGIN IMMEDIATE')
+            live = set()
+            running = db.execute("SELECT DISTINCT task_id FROM runs WHERE status='running'").fetchall()
+            for item in running:
+                task_id = item['task_id']
+                if not isinstance(task_id, str) or not task_id.replace("-", "").replace("_", "").isalnum():
+                    continue
+                try:
+                    # The executor acquires its lock before beginning a run. Never
+                    # wait for it here while holding the SQLite write transaction.
+                    with FileLock(str(lock_dir / f'{task_id}.lock'), timeout=0):
+                        db.execute("UPDATE runs SET status='interrupted', finished=?, "
+                                   "result='后台服务已重启；上次执行结果无法确认，未自动重试。' "
+                                   "WHERE status='running' AND task_id=?", (utc_now(), task_id))
+                except (Timeout, OSError):
+                    live.add(task_id)
+            # A date job disappears from the scheduler as soon as it fires.
+            # Never re-create a claimed occurrence, even if finish() won the
+            # race against a crash but complete_once() did not.
+            rows = db.execute("""SELECT t.id,t.spec,c.revision,c.run_at,r.status
+                FROM tasks t JOIN once_claims c ON c.task_id=t.id
+                LEFT JOIN runs r ON r.id=c.run_id WHERE t.state IN ('active','paused')""").fetchall()
+            for row in rows:
+                if row['id'] in live:
+                    continue
+                try:
+                    spec = json.loads(row['spec'])
+                except (ValueError, TypeError):
+                    continue
+                if (isinstance(spec, dict) and spec.get('trigger') == 'date'
+                        and (spec.get('revision') or '') == row['revision']
+                        and (spec.get('run_at') or '') == row['run_at']):
+                    state = 'missed' if row['status'] == 'missed' else 'completed'
+                    db.execute('UPDATE tasks SET state=?, updated=? WHERE id=?',
+                               (state, utc_now(), row['id']))

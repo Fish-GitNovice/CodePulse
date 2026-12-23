@@ -150,6 +150,8 @@ def test_headless_denies_unapproved_writes_in_default_mode(tmp_path, monkeypatch
         )
     )
     assert not (tmp_path / "out.txt").exists()
+    assert res.status == "blocked" and res.exit_code == 1
+    assert res.to_dict()["completion_report"]["status"] == "needs_attention"
     assert "write" in res.blocked_tools
     assert res.tool_calls[0]["is_error"] is True
 
@@ -456,3 +458,57 @@ def test_headless_unknown_tool_limit_reports_blocked(tmp_path, monkeypatch):
     )
     assert res.status == "blocked"
     assert res.exit_code == 1
+
+
+@pytest.mark.parametrize("mode", ["text", "json", "jsonl"])
+def test_cli_denied_delivery_contract(tmp_path, monkeypatch, capsys, mode):
+    _write_config(tmp_path)
+    monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "home"))
+    provider = _FakeProvider("fake-model-a", [
+        [ToolCallComplete("w", "write", {"path": "out.txt", "content": "test"}), StreamEnd("tool_use", 10, 5)],
+        [TextDelta("写入被权限拒绝"), TextComplete(), StreamEnd("end_turn", 10, 5)],
+    ])
+    monkeypatch.setattr(headless, "new_provider", lambda cfg: provider)
+    monkeypatch.setattr(headless, "summary_provider_for", lambda cfg: None)
+    code = headless.main(["--cwd", str(tmp_path), "--no-mcp", "--no-session",
+                          "--output-format", mode, "写 out.txt"])
+    captured = capsys.readouterr()
+    assert code == 1 and not (tmp_path / "out.txt").exists()
+    if mode == "text":
+        assert "blocked" in captured.err
+    else:
+        result = json.loads(captured.out if mode == "json" else captured.out.splitlines()[-1])
+        assert result["outcome"] == "answered" and result["status"] == "blocked"
+        assert result["completion_report"]["status"] == "needs_attention"
+
+
+def test_verified_alternative_can_resolve_a_blocked_attempt():
+    from codepulse.verification import task_status
+
+    assert task_status({"status": "completed"}, blocked=True) == "completed"
+    assert task_status({"status": "answered"}, blocked=True) == "blocked"
+    assert task_status({"status": "completed", "spec_violations": ["missing"]}) == "partial"
+
+
+def test_answer_status_roundtrips_without_artifacts_or_tool_calls(tmp_path):
+    from codepulse.conversation import Conversation
+    from codepulse.sessions import load_session, save_session
+    from codepulse.verification import display_outcome, should_save_report
+
+    conversation = Conversation()
+    for report, expected in [
+        ({"status": "partial", "delivery": {}}, "partial"),
+        ({"status": "needs_attention"}, "blocked"),
+        ({"status": "answered", "pending_steering": 1}, "blocked"),
+        ({"checkpoint_error": "disk full"}, "answered"),
+        ({}, "answered"),
+    ]:
+        if expected != "answered":
+            assert should_save_report(report)
+        conversation.add_user("verify")
+        conversation.add_assistant("reply", turn_status="answered", completion_report=report)
+    save_session(str(tmp_path), "roundtrip", conversation)
+    _, restored = load_session(str(tmp_path), "roundtrip")
+    replies = restored.history[1::2]
+    assert all(m.turn_status == "answered" for m in replies)
+    assert [display_outcome(m) for m in replies] == ["partial", "blocked", "blocked", "answered", "answered"]

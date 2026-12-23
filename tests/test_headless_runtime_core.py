@@ -87,7 +87,7 @@ def test_headless_protocol_server_turn_permissions_cancel_and_serve_jsonl():
                 SimpleNamespace(tool_name="write", reason="need write", arguments={"path": "x.txt"})
             )
             yield Event(text=f"{mode.value}:{decision}:{len(conv.history)}", text_done=True)
-            yield Event(done=True, outcome="answered", stop_reason="end_turn")
+            yield Event(done=True, outcome="answered", task_status="partial", stop_reason="end_turn")
 
         def steer(self, text: str, *, images=(), attachment_context: str = "") -> SteerResult:
             self.steers.append(text)
@@ -140,6 +140,7 @@ def test_headless_protocol_server_turn_permissions_cancel_and_serve_jsonl():
         await server.wait_pending_turn()
         done_resp = next(f for f in frames if f.get("type") == "response" and f.get("id") == 4)
         assert done_resp["ok"] is True
+        assert (done_resp["outcome"], done_resp["task_status"]) == ("answered", "partial")
 
         await server.handle_line(json.dumps({"id": 8, "op": "unknown_thing"}))
         assert "unknown_op" in frames[-1]["error"]
@@ -186,10 +187,10 @@ def test_build_daemon_service_and_echo_main(tmp_path, monkeypatch):
     with pytest.raises(cfg_mod.ConfigError):
         hr._build_daemon_service(tmp_path)
 
-    monkeypatch.setattr(cfg_mod, "load_effective", lambda _cwd: SimpleNamespace(providers=[]))
-    with pytest.raises(RuntimeError, match="尚未配置"):
-        hr._build_daemon_service(tmp_path)
-    monkeypatch.undo()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(cfg_mod, "load_effective", lambda _cwd: SimpleNamespace(providers=[]))
+        with pytest.raises(RuntimeError, match="尚未配置"):
+            hr._build_daemon_service(tmp_path)
 
     cfg.write_text(
         "providers:\n"
@@ -202,8 +203,12 @@ def test_build_daemon_service_and_echo_main(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="未找到模型"):
         hr._build_daemon_service(tmp_path, model="nonexistent")
 
+    with pytest.raises(ValueError, match="尚未确认"):
+        hr._build_daemon_service(tmp_path, model="primary")
+    cfg_mod.config_trust.remember_sections(None, tmp_path, {}, cfg_mod._read_config_mapping(cfg), {"providers"})
     service, cleanup = hr._build_daemon_service(tmp_path, model="primary", permission_mode="acceptEdits", max_turns=3)
     assert service.agent.cwd == str(tmp_path)
+    assert "ask_user" in service.agent.denied_tools
     asyncio.run(cleanup())
 
     monkeypatch.setattr("sys.stdin", _io.StringIO(json.dumps({"id": 1, "op": "shutdown"}) + "\n"))

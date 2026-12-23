@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from typing import TYPE_CHECKING
 
 from ..skills import ActiveSkills, Catalog, fresh_body
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]+")
 
 if TYPE_CHECKING:  # pragma: no cover
     from . import Registry
@@ -29,6 +32,7 @@ class LoadSkillTool:
     parameters = schema(["name"], name="要激活的 Skill 名称，见 Available Skills 清单")
     requires_permission = False
     read_only = True
+    serial = True
     is_system = True
 
     def __init__(self, catalog: Catalog, active: ActiveSkills, registry: Registry) -> None:
@@ -57,9 +61,20 @@ class LoadSkillTool:
                 raise ValueError("参数 name 必须为非空字符串")
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             return Result(str(exc), True, "invalid_arguments")
-        skill = self.catalog.get(name.strip())
+        cleaned_name = _ZERO_WIDTH_RE.sub("", name).strip()
+        skill = self.catalog.get(cleaned_name)
         if skill is None:
-            return Result(f"unknown skill: {name}", True, "unknown_skill")
+            available: list[str] = sorted(self.catalog.names()) if hasattr(self.catalog, "names") else []
+            if available:
+                shown = ", ".join(available[:20])
+                extra = f" ...（共 {len(available)} 个）" if len(available) > 20 else ""
+                hint = f"；可用 Skill：{shown}{extra}"
+            else:
+                hint = "；当前没有已安装的可用 Skill，请不要继续猜测名称"
+            return Result(f"unknown skill: {cleaned_name or name}{hint}", True, "unknown_skill")
+        if skill.meta.is_fork():
+            return Result(f"Skill {skill.meta.name} 需要独立执行，请使用 /{skill.meta.name} 命令。",
+                          True, "skill_requires_fork")
         # 热加载语义：激活时重读磁盘最新正文，改完 SKILL.md 立即生效。
         try:
             body = fresh_body(skill)
@@ -83,14 +98,10 @@ class LoadSkillTool:
         except ValueError as exc:
             return Result(str(exc), True, "skill_modified")
         try:
-            for spec in skill.tool_specs:
-                existing = self.registry.get(spec.name)
-                if existing is not None and (not isinstance(existing, SkillTool)
-                        or Path(existing.spec.base_dir).resolve() != Path(spec.base_dir).resolve()):
-                    raise ValueError(f'工具名称已被其他工具占用：{spec.name}')
-            for spec in skill.tool_specs:
-                self.registry.register_skill_tool(SkillTool(spec))
-            self.active.activate(skill.meta.name, body, **provenance)
+            self.registry.register_skill_bundle(
+                (SkillTool(spec) for spec in skill.tool_specs),
+                lambda: self.active.activate(skill.meta.name, body, **provenance),
+            )
         except ValueError as exc:
             return Result(str(exc), True, "tool_name_conflict")
         return Result(

@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import locale
 import math
@@ -30,6 +31,7 @@ from .base import (
     MAX_BASH_TIMEOUT,
     BaseTool,
     Result,
+    archive_redacted_text,
     schema,
     truncate,
 )
@@ -45,9 +47,21 @@ from ..python_runtime import command_environment
 from ..secret_guard import redact
 
 OUTPUT_LIMIT = 60_000  # Characters across stdout/stderr; 30K per stream.
+ARCHIVE_STREAM_BYTES = 4 * 1024 * 1024  # Per stream, and only for an active session.
 # 外层护栏相对内层上限的余量（秒）。
 OUTER_GUARD_MARGIN = 30.0
 ENV_TIMEOUT = "CODEPULSE_BASH_TIMEOUT"
+
+
+def _prepare_stream(raw: bytes, shell: str, clipped: bool) -> tuple[str, int]:
+    return redact(_shell_output(raw, shell, truncated=clipped))
+
+
+def _archive_output(stdout: str, stderr: str, exit_code: int, shell: str, complete: bool) -> str:
+    return archive_redacted_text(json.dumps({
+        "stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell,
+        "output_complete": complete, "output_truncated": not complete,
+    }, ensure_ascii=False))
 
 
 def _env_timeout() -> float | None:
@@ -62,17 +76,19 @@ def _env_timeout() -> float | None:
     return value if value > 0 else None
 
 
-def _decode(buffer: bytes) -> str:
+def _decode(buffer: bytes, *, truncated: bool = False) -> str:
     # Python subprocess 常见为 UTF-8，cmd 内置命令可能使用 OEM 编码。
     raw = bytes(buffer)
     try:
         return raw.decode("utf-8")
-    except UnicodeDecodeError:
+    except UnicodeDecodeError as exc:
+        if truncated and exc.end == len(raw) and exc.reason == "unexpected end of data":
+            return raw[:exc.start].decode("utf-8")
         return raw.decode("oem" if os.name == "nt" else locale.getpreferredencoding(False), errors="replace")
 
 
-def _shell_output(raw: bytes, shell: str) -> str:
-    text = _decode(raw)
+def _shell_output(raw: bytes, shell: str, *, truncated: bool = False) -> str:
+    text = _decode(raw, truncated=truncated)
     # Windows PowerShell sends encoded-command errors as CLIXML despite text
     # output mode. Preserve diagnostics but omit progress serialization noise.
     marker = '#< CLIXML'
@@ -95,24 +111,21 @@ def _shell_output(raw: bytes, shell: str) -> str:
 class Bash(BaseTool):
     name = "run"
     description = (
-        "由 Agent 在当前工作目录直接执行命令，无需用户复制到终端。"
-        "默认 Windows 使用 cmd，其他系统使用 sh；可用 shell 参数选择 powershell、pwsh、cmd、sh 或 bash（须已安装）。"
-        "Windows 默认 cmd 不支持多行命令或跨行换行（换行后内容会被截断）；多行命令或脚本请务必设置 shell=powershell（无需再嵌套 powershell -Command 或手动转义外层引号）。"
-        "每次调用是独立进程；用 env 对象传入临时环境变量，避免 set/export 的引号与跨调用问题。"
-        "裸 python 优先使用项目 .venv/venv，否则使用 Agent 的 Python；env 中显式 PATH 可覆盖。"
-        "默认仅退出码 0 成功；查询工具以 1 表示无匹配时，可显式设置 expected_exit_codes=[0,1]，真实退出码仍返回。"
-        "需要长期运行、本轮不该阻塞等待的命令（dev server、watch、长构建、日志跟随）设置 run_in_background=true："
-        "命令立刻返回 terminal id，输出持续记录到「后台任务」，由用户在同一处查看或取消；"
-        "后台启动成功不等于服务已就绪，要另发命令检查进程、端口或健康接口，不要反复重跑启动命令。"
-        "一次性命令不要用 run_in_background——那样模型拿不到退出码和输出，还得再查一遍。"
-        "Windows 后台 Python 服务使用 python.exe（不要用 pythonw.exe 运行 http.server），"
-        "通过 Start-Process -WindowStyle Hidden -PassThru 启动并分别重定向 stdout/stderr 到日志，保存返回的 PID。"
-        "终止服务前先核实 PID、命令行和端口，再以明确 PID 结束；禁止按 python/pythonw 等进程名批量结束，"
-        "CodePulse 本身也是 Python 进程，这样会导致应用退出。不要使用 PowerShell 只读变量 $PID 作为循环变量。"
-        f"默认最长 {int(DEFAULT_BASH_TIMEOUT)} 秒，可用 timeout 参数申请更长时间（上限 {int(MAX_BASH_TIMEOUT)} 秒）；"
-        "返回 stdout、stderr、exit_code。构建 / 测试 / 安装这类长命令请一次写完并显式给出 timeout，"
-        "不要为了绕开超时把同一条命令拆成多次执行。"
-        "不要使用与当前操作系统不兼容的命令。只在确实需要命令时使用；规划模式下不可用。"
+        "在当前工作目录直接执行适配系统的命令，无需用户复制。"
+        "规划模式不可用。"
+        "Windows 默认 cmd，其他系统 sh。"
+        "Windows 多行命令必须设 shell=powershell，cmd 会截断，不嵌套 powershell -Command。"
+        "每次独立进程，临时变量用 env。"
+        "裸 python 优先项目 .venv/venv，再用 Agent Python，env.PATH 可覆盖。"
+        "默认仅退出码 0 成功，无匹配也算成功时可设 expected_exit_codes=[0,1]。"
+        "返回 stdout、stderr、真实 exit_code。"
+        "构建、测试、安装显式设 timeout，一次执行，不拆分绕过超时。"
+        "仅需持续运行且不阻塞本轮时用 run_in_background=true，一次性命令不用。"
+        "后台启动成功不等于服务已就绪，另查进程、端口或健康接口，勿重复启动。"
+        "Windows 后台 Python 服务用 python.exe 而非 pythonw.exe，通过 Start-Process -WindowStyle Hidden "
+        "-PassThru 启动，分别重定向 stdout/stderr 并保存 PID。"
+        "停止前核对 PID、命令行和端口，仅结束目标 PID，禁止按进程名批量结束。"
+        "勿用 PowerShell 只读变量 $PID 作循环变量。"
     )
     parameters = schema(
         ["command"],
@@ -186,13 +199,18 @@ class Bash(BaseTool):
         limit = self._limit(args.get("timeout"))
         # ctx cwd（Worktree 副本）优先：命令在哪个目录里跑是显式声明的，不依赖进程 cwd。
         work_dir = cwd_from_ctx() or str(self.cwd)
+        if self.sandbox is not None and self.sandbox.root_only:
+            boundary = self.sandbox.worktree_execution_error("run")
+            if boundary or not self.sandbox.contains(work_dir):
+                return Result(boundary or "当前工作目录超出隔离工作树", True, "worktree_boundary")
         shell = args.get("shell") or native_shell()
-        if os.name == "nt" and shell == "cmd" and "\n" in args["command"].strip():
+        if os.name == "nt" and shell == "cmd" and ("\n" in args["command"].strip() or "\r" in args["command"]):
             return Result(
                 json.dumps(
                     {
                         "error": "Windows 默认 cmd 不支持多行命令（换行后内容会被截断丢弃）；"
-                                 "请改用单行命令（可用 && / ;），或指定 shell=\"powershell\" 后再执行。",
+                                 "请改用单行命令（可用 && / ;），或指定 shell=\"powershell\" 后再执行；"
+                                 "若需执行多行 Python 代码，也可先 write 临时脚本再用 python 执行。",
                         "shell": shell,
                         "cwd": work_dir,
                     },
@@ -214,7 +232,11 @@ class Bash(BaseTool):
         )
         is_read_only = not args.get('env') and command_kind(args['command'], eval_sandbox) == 'read_only'
         if is_read_only:
-            child_env = inspection_environment(child_env)
+            try:
+                child_env = (await asyncio.to_thread(inspection_environment, child_env, work_dir=work_dir)
+                             if "git" in args["command"].casefold() else inspection_environment(child_env))
+            except OSError as exc:
+                return Result(str(exc), True, "git_filter_error")
         # Pipes on Chinese Windows otherwise make Python use GBK. A diagnostic
         # print containing an emoji must not abort the check it is reporting.
         # Scope this to the child; explicit per-command settings still win.
@@ -232,17 +254,21 @@ class Bash(BaseTool):
                 child_env = {key: value for key, value in child_env.items() if key.upper() not in overridden}
             child_env.update(args['env'])
         if os.name != 'nt' and shell != 'cmd':
-            argv = wrap_posix_command(argv, sandbox=self.sandbox, cwd=work_dir, read_only=is_read_only)
+            try:
+                argv = wrap_posix_command(argv, sandbox=self.sandbox, cwd=work_dir, read_only=is_read_only)
+            except PermissionError as exc:
+                return Result(str(exc), True, "sandbox_unavailable")
         if args.get('run_in_background') is True:
             return self._start_background(args, shell, argv, work_dir, child_env)
+        from ..agent.context import current_caller
+        caller = current_caller()
+        runtime = getattr(getattr(caller[0], "context_manager", None), "runtime", None) if caller else None
+        can_archive = bool(getattr(runtime, "session_id", "")) and not getattr(runtime, "preview_only", False)
         guarded_deliverables: dict[Path, tuple[int, int, str, bytes]] = {}
         if not is_read_only:
-            from ..agent.context import current_caller
             from ..artifacts import snapshot_protected_deliverables
-            caller = current_caller()
             if caller is not None:
                 agent, conversation = caller
-                runtime = getattr(getattr(agent, 'context_manager', None), 'runtime', None)
                 session_id = str(getattr(runtime, 'session_id', '') or '')
                 if session_id:
                     fh = getattr(agent, 'file_history', None)
@@ -259,8 +285,8 @@ class Bash(BaseTool):
             captured = await run_process(
                 command=args['command'] if shell == 'cmd' else None,
                 argv=argv if shell != 'cmd' else None, executable=argv[0] if shell == 'cmd' else None,
-                # Capture up to four UTF-8 bytes per displayed character in each stream.
-                cwd=work_dir, env=child_env, timeout=limit, output_limit=(OUTPUT_LIMIT // 2) * 4,
+                cwd=work_dir, env=child_env, timeout=limit,
+                output_limit=ARCHIVE_STREAM_BYTES if can_archive else (OUTPUT_LIMIT // 2) * 4,
             )
         except ProcessProtectionError as exc:
             return Result(str(exc), True, 'process_protected')
@@ -277,11 +303,14 @@ class Bash(BaseTool):
             violated_files = restore_violated_deliverables(guarded_deliverables)
         exit_code = captured.exit_code if captured.exit_code is not None else -1
         # 总输出上限分配给两个流，字段仍是完整的 JSON 结构。
-        out_text, err_text = _shell_output(captured.stdout, shell), _shell_output(captured.stderr, shell)
-        # 命令能打印任何东西，包括 printenv 与读文件；密钥在进上下文前先盖掉，
-        # 否则"跑一条命令看看"就是最省事的外带路径。
-        out_text, out_hits = redact(out_text)
-        err_text, err_hits = redact(err_text)
+        # Decode and mask before either writing an archive or clipping a preview.
+        async def prepare(data: bytes, clipped: bool) -> tuple[str, int]:
+            if len(data) > OUTPUT_LIMIT // 2:
+                return await asyncio.to_thread(_prepare_stream, data, shell, clipped)
+            return _prepare_stream(data, shell, clipped)
+
+        out_text, out_hits = await prepare(captured.stdout, captured.stdout_truncated)
+        err_text, err_hits = await prepare(captured.stderr, captured.stderr_truncated)
         stdout = truncate(out_text + ("\n[truncated]" if captured.stdout_truncated else ""), OUTPUT_LIMIT // 2)
         stderr = truncate(err_text + ("\n[truncated]" if captured.stderr_truncated else ""), OUTPUT_LIMIT // 2)
         metadata: dict[str, Any] = {'output_complete': captured.output_complete,
@@ -293,6 +322,15 @@ class Bash(BaseTool):
             metadata['output_note'] = '命令进程已结束或已停止等待，输出管道未完整关闭。后台任务请重定向日志并单独验证就绪状态；不要仅因此重跑启动命令。'
         was_truncated = bool(metadata['output_truncated'])
         raw_total = len(out_text) + len(err_text)
+        archive = ""
+        if was_truncated and can_archive:
+            complete = captured.output_complete and not (captured.stdout_truncated or captured.stderr_truncated)
+            path = await asyncio.to_thread(_archive_output, out_text, err_text, exit_code, shell, complete)
+            if path and complete:
+                archive = metadata["archive_path"] = path
+            elif path:
+                metadata["partial_archive_path"] = path
+            metadata["archive_complete"] = bool(archive)
         if violated_files:
             names = '、'.join(violated_files)
             payload = {
@@ -306,7 +344,8 @@ class Bash(BaseTool):
                 ),
             }
             encoded = json.dumps(payload, ensure_ascii=False)
-            return Result(encoded, True, 'deliverable_conflict', truncated=was_truncated, raw_size=raw_total, returned_size=len(encoded))
+            return Result(encoded, True, 'deliverable_conflict', truncated=was_truncated, raw_size=raw_total,
+                          returned_size=len(encoded), archive_path=archive)
         if captured.timed_out:
             payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                        **metadata, "timed_out": True, "timeout_seconds": limit,
@@ -314,12 +353,14 @@ class Bash(BaseTool):
             cleanup = '已终止' if captured.cleanup_complete else '清理尚未确认完成，请核对进程状态'
             payload['error'] = f"命令超过 {limit:g} 秒未结束，{cleanup}；需要更长时间请用 timeout 参数申请（上限 {int(self.max_timeout)} 秒）。"
             encoded = json.dumps(payload, ensure_ascii=False)
-            return Result(encoded, True, 'timeout', truncated=was_truncated, raw_size=raw_total, returned_size=len(encoded))
+            return Result(encoded, True, 'timeout', truncated=was_truncated, raw_size=raw_total,
+                          returned_size=len(encoded), archive_path=archive)
         accepted = exit_code in args.get('expected_exit_codes', [0])
         payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                    **metadata, 'exit_code_accepted': accepted}
         encoded = json.dumps(payload, ensure_ascii=False)
-        return Result(encoded, not accepted, "ok" if accepted else "nonzero_exit", truncated=was_truncated, raw_size=raw_total, returned_size=len(encoded))
+        return Result(encoded, not accepted, "ok" if accepted else "nonzero_exit", truncated=was_truncated,
+                      raw_size=raw_total, returned_size=len(encoded), archive_path=archive)
 
     def _start_background(self, args: dict[str, Any], shell: str, argv: list[str],
                           work_dir: str, child_env: dict[str, str]) -> Result:

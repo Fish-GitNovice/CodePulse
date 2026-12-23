@@ -1,0 +1,579 @@
+{
+  "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+  "mode": "balanced",
+  "reasoning": "max",
+  "rows": [
+    {
+      "stage": "before",
+      "case": "nested",
+      "arm": "control",
+      "passed": false,
+      "status": "partial",
+      "rounds": 7,
+      "input": 86404,
+      "output": 8084,
+      "calls": 7,
+      "errors": {
+        "missing_repair_target": 3,
+        "invalid_arguments": 1
+      },
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit!missing_repair_target",
+        "verify_task!invalid_arguments",
+        "edit!missing_repair_target",
+        "run!missing_repair_target",
+        "read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "nested",
+      "arm": "ready",
+      "passed": false,
+      "status": "partial",
+      "rounds": 8,
+      "input": 94162,
+      "output": 15425,
+      "calls": 9,
+      "errors": {
+        "missing_repair_target": 3
+      },
+      "discoveries": 2,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit!missing_repair_target",
+        "read",
+        "edit!missing_repair_target",
+        "verify_task+find",
+        "run!missing_repair_target",
+        "discover_tools",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "nested",
+      "arm": "fields",
+      "passed": false,
+      "status": "partial",
+      "rounds": 6,
+      "input": 79505,
+      "output": 11311,
+      "calls": 6,
+      "errors": {
+        "missing_repair_target": 3
+      },
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit!missing_repair_target",
+        "read",
+        "edit!missing_repair_target",
+        "run!missing_repair_target",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "sync",
+      "arm": "fields",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 59464,
+      "output": 3554,
+      "calls": 10,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "find+find+search",
+        "read+read",
+        "edit+edit",
+        "read+read+verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "sync",
+      "arm": "ready",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 57610,
+      "output": 3799,
+      "calls": 9,
+      "errors": {},
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "find",
+        "read+read",
+        "edit+edit+discover_tools",
+        "read+read+verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "sync",
+      "arm": "control",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 59944,
+      "output": 3924,
+      "calls": 9,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "read+read+verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "dependent",
+      "arm": "fields",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 46697,
+      "output": 1500,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "read",
+        "read",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "dependent",
+      "arm": "ready",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 47526,
+      "output": 2148,
+      "calls": 5,
+      "errors": {},
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "read",
+        "read",
+        "edit+discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "dependent",
+      "arm": "control",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 44656,
+      "output": 1116,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "read",
+        "read",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "locate",
+      "arm": "control",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 46169,
+      "output": 1747,
+      "calls": 6,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "find+search",
+        "read+read",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "locate",
+      "arm": "ready",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 60150,
+      "output": 6139,
+      "calls": 8,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "find+search",
+        "read+read",
+        "edit",
+        "read+verify_task+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "before",
+      "case": "locate",
+      "arm": "fields",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 59082,
+      "output": 3224,
+      "calls": 5,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "search",
+        "read",
+        "edit",
+        "verify_task+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "guard_and_examples",
+      "case": "nested",
+      "arm": "fields",
+      "passed": true,
+      "status": "completed",
+      "rounds": 4,
+      "input": 36562,
+      "output": 876,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "guard_and_examples",
+      "case": "nested",
+      "arm": "ready",
+      "passed": true,
+      "status": "completed",
+      "rounds": 4,
+      "input": 39214,
+      "output": 2546,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "guard_and_examples",
+      "case": "nested",
+      "arm": "control",
+      "passed": true,
+      "status": "completed",
+      "rounds": 4,
+      "input": 35926,
+      "output": 682,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "named_trial",
+      "case": "nested",
+      "arm": "named",
+      "passed": true,
+      "status": "completed",
+      "rounds": 4,
+      "input": 38737,
+      "output": 1480,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "find+read",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "compact_trial",
+      "case": "sync",
+      "arm": "compact",
+      "passed": true,
+      "status": "completed",
+      "rounds": 6,
+      "input": 62637,
+      "output": 3284,
+      "calls": 9,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "read+read",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "compact_trial",
+      "case": "nested",
+      "arm": "compact",
+      "passed": true,
+      "status": "completed",
+      "rounds": 4,
+      "input": 41038,
+      "output": 3010,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "compact_trial",
+      "case": "dependent",
+      "arm": "compact",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 49011,
+      "output": 2628,
+      "calls": 5,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "read",
+        "read",
+        "edit",
+        "read+verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "compact_trial",
+      "case": "locate",
+      "arm": "compact",
+      "passed": false,
+      "status": "answered",
+      "rounds": 3,
+      "input": 25175,
+      "output": 1803,
+      "calls": 2,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [],
+      "sequence": [
+        "search",
+        "read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "integrated",
+      "case": "nested",
+      "arm": "release",
+      "passed": true,
+      "status": "completed",
+      "rounds": 4,
+      "input": 37842,
+      "output": 1379,
+      "calls": 4,
+      "errors": {},
+      "discoveries": 1,
+      "already_exposed": 0,
+      "verify_exposed": [
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "integrated",
+      "case": "sync",
+      "arm": "release",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 47244,
+      "output": 1834,
+      "calls": 7,
+      "errors": {},
+      "discoveries": 0,
+      "already_exposed": 0,
+      "verify_exposed": [
+        4,
+        5
+      ],
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "verify_task",
+        "reply"
+      ]
+    }
+  ]
+}

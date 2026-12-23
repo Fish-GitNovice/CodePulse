@@ -17,11 +17,12 @@ from pathlib import Path
 import re
 import sys
 from typing import Literal, Any
+from .plugin_approval import PluginApproval
 from urllib.parse import urlsplit
 
 import yaml
 
-from . import config_trust, git_exclude, userdirs
+from . import bounded_yaml, config_trust, git_exclude, userdirs
 from .child_env import ENV_REF_PATTERN, is_credential
 from .secret_guard import redact, register_secret
 from .provider_catalog import (
@@ -57,7 +58,7 @@ def config_version(path: str | Path) -> str | None:
 @dataclass
 class ProviderConfig:
     name: str                                   # 状态栏左侧显示
-    protocol: Literal["anthropic", "openai", "openai-compat"]   # 走哪家协议
+    protocol: Literal["anthropic", "openai", "openai-compat", "unconfigured"]   # 未确认的项目连接只供展示
     api_key: str                                # 认证密钥
     model: str                                  # 模型名，状态栏右侧显示
     base_url: str | None = None                 # 自定义端点（中转站）；None 用 SDK 默认
@@ -197,6 +198,15 @@ class Config:
         return True if self.enable_subagent_background is None else self.enable_subagent_background
 
 
+DEFAULT_MCP_CALL_TIMEOUT = 120.0
+
+
+def _mcp_call_timeout(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 3600:
+        raise ValueError("call_timeout 必须是大于 0 且不超过 3600 的秒数")
+    return float(value)
+
+
 @dataclass(frozen=True)
 class MCPServerConfig:
     """A validated external MCP server definition.
@@ -215,12 +225,18 @@ class MCPServerConfig:
     headers: dict[str, str] = field(default_factory=dict)
     enabled: bool = True
     disabled_tools: tuple[str, ...] = ()
+    call_timeout: float = DEFAULT_MCP_CALL_TIMEOUT
+    plugin_approval: PluginApproval | None = field(default=None, repr=False)
 
 
 _PROTOCOLS = ("anthropic", "openai", "openai-compat")
 # 匹配 "${VAR_NAME}" 整体：变量名必须以下划线或字母开头。定义在 `child_env`，
 # 因为子进程环境过滤要按同一套语法判断"哪些变量是配置里指名要的"。
 _ENV_VAR_PATTERN = ENV_REF_PATTERN
+
+
+def _key_reference(value: str) -> re.Match[str] | None:
+    return _ENV_VAR_PATTERN.fullmatch(value) or re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)", value)
 
 
 def _expand_api_key(
@@ -235,13 +251,13 @@ def _expand_api_key(
     三个细节：
     - fullmatch：整串必须恰好是一个 ${VAR}，防止 "sk-abc${X}" 这类混写漏检；
     - 解析不到就报错而不是静默用空 key——401 报错比"莫名其妙没权限"好查得多；
-    - 非 ${VAR} 形式退回 expandvars，兼容写死 key 或 $VAR 风格的配置。
+    - 兼容完整的 $VAR 引用，明文中的美元符号保留原样。
 
     ``warn_plaintext=False`` 给不校验 key 的本地/自托管端点用：那里填的是
     ``"local"`` 占位串，不是密钥，按明文密钥告警只会每启动一次吓人一次。
     """
     raw = str(value).strip()
-    match = _ENV_VAR_PATTERN.fullmatch(raw)
+    match = _key_reference(raw)
     if match:
         env_name = match.group(1)
         resolved = os.environ.get(env_name, "").strip()
@@ -253,7 +269,7 @@ def _expand_api_key(
         # 不再依赖"读不到配置文件"这一道门。
         register_secret(resolved)
         return resolved
-    if warn_plaintext and "$" not in raw:
+    if warn_plaintext:
         # 明文 key 落盘即风险：配置文件会被备份/同步，同机其他账户也可能可读。
         # 保持兼容（不报错），但明确提示迁移到环境变量引用。
         msg = (
@@ -263,11 +279,10 @@ def _expand_api_key(
         print(f"[config] warning: {msg}", file=sys.stderr)
         if warnings_out is not None:
             warnings_out.append(msg)
-    expanded = os.path.expandvars(raw)
     # 明文 key 也登记：它本来就写在项目内的 config.yaml 里，只要有一次读取
     # 或一次 `run printenv` 就会外泄，登记后至少输出侧是干净的。
-    register_secret(expanded)
-    return expanded
+    register_secret(raw)
+    return raw
 
 
 def _expand_env_refs(value: str, where: str) -> str:
@@ -474,6 +489,8 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
         raise ValueError("stdio 类型必须提供 command")
     if kind == "http" and not valid_mcp_url(str(definition.get("url", ""))):
         raise ValueError("http 类型的 url 必须是不含账号密码的 http(s) 地址")
+    if "call_timeout" in definition:
+        _mcp_call_timeout(definition["call_timeout"])
     if not isinstance(definition.get("enabled", True), bool):
         raise ValueError("enabled 必须是 true 或 false")
     if layer == "project":
@@ -492,8 +509,8 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
         data: dict[str, Any] = {}
         if path.exists():
             try:
-                loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-            except yaml.YAMLError as exc:
+                loaded = bounded_yaml.load(path)
+            except (OSError, UnicodeError, yaml.YAMLError) as exc:
                 raise ValueError(f"现有 {path.name} 无法解析，请先手动修复：{exc}") from exc
             if loaded is not None:
                 if not isinstance(loaded, dict):
@@ -503,6 +520,8 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
         if not isinstance(servers, dict):
             raise ValueError("现有 mcp_servers 段必须是键值映射")
         existing_entry = servers.get(name)
+        if isinstance(existing_entry, dict) and "call_timeout" in existing_entry:
+            definition.setdefault("call_timeout", existing_entry["call_timeout"])
         if (
             isinstance(existing_entry, dict)
             and "disabled_tools" not in definition
@@ -540,7 +559,7 @@ def remove_mcp_server(root: str | Path, name: str, *, user_config: str | Path | 
         if not path.exists():
             return False
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            data = bounded_yaml.load(path)
         except (OSError, UnicodeError, yaml.YAMLError):
             return False
         if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
@@ -554,7 +573,8 @@ def remove_mcp_server(root: str | Path, name: str, *, user_config: str | Path | 
 
 def set_mcp_server_enabled(root: str | Path, name: str, enabled: bool, *,
                            user_config: str | Path | None = None,
-                           layer: str = "project") -> bool:
+                           layer: str = "project",
+                           expected_file: bytes | None = None) -> bool:
     """把某层里的一个 MCP server 标记为启用/停用；返回是否真的改到了。
 
     只动 ``mcp_servers[name].enabled`` 一个键：command/args/env/headers 原样保留
@@ -577,7 +597,10 @@ def set_mcp_server_enabled(root: str | Path, name: str, enabled: bool, *,
         if not path.exists():
             return False
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            raw = path.read_bytes()
+            if expected_file is not None and expected_file != raw:
+                return False
+            data = bounded_yaml.loads(raw.decode("utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError):
             return False
         if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
@@ -617,7 +640,7 @@ def set_mcp_tool_enabled(root: str | Path, name: str, tool_name: str, enabled: b
         if not path.exists():
             return False
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            data = bounded_yaml.load(path)
         except (OSError, UnicodeError, yaml.YAMLError):
             return False
         if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
@@ -664,7 +687,7 @@ def set_mcp_disabled_tools(root: str | Path, name: str, disabled_tools: list[str
         if not path.exists():
             return False
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            data = bounded_yaml.load(path)
         except (OSError, UnicodeError, yaml.YAMLError):
             return False
         if not isinstance(data, dict) or not isinstance(data.get("mcp_servers"), dict):
@@ -819,10 +842,10 @@ def _load_optional_layer(
     if allow_empty_providers:
         if data is None or (isinstance(data, dict) and not data.get("providers")):
             return None
-    cfg = _config_from_mapping(data)
     untrusted_indices: set[int] | frozenset[int] = (
         _untrusted_provider_indices(dropped) if project_root is not None else frozenset()
     )
+    cfg = _config_from_mapping(data, untrusted_indices=untrusted_indices)
     return _tag_config_origin(cfg, origin, untrusted_indices=untrusted_indices)
 
 
@@ -1092,7 +1115,7 @@ def _save_providers_locked(
     data: dict[str, Any] = {}
     if path.exists():
         try:
-            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            loaded = bounded_yaml.load(path)
         except (OSError, UnicodeError, yaml.YAMLError) as exc:
             raise ConfigError(f"现有 {path.name} 无法解析，请先手动修复：{exc}") from exc
         if loaded is not None:
@@ -1100,6 +1123,8 @@ def _save_providers_locked(
                 raise ConfigError(f"{path.name} 顶层必须是键值映射")
             data = loaded
     before = {**data}
+    pending_rows: set[int] = set()
+    project_root = _config_project_root(path, user_config)
     if not providers and allow_empty:
         data.pop("providers", None)
     else:
@@ -1113,17 +1138,32 @@ def _save_providers_locked(
                 sources_by_key[(item_name, item_model)] = item
         rows = []
         for cfg in providers:
-            row = provider_mapping(cfg)
             source = sources_by_key.get((cfg.name, cfg.model)) or sources_by_name.get(cfg.name, {})
+            if cfg.untrusted:
+                # Keep the original connection on disk without authorizing it
+                # when the user edits a label, model or a different connection.
+                if project_root is None or not source or not cfg.model.strip() or cfg.protocol != "unconfigured":
+                    raise ConfigError("请重新确认项目模型的连接设置后再保存。")
+                row = {**source, "model": cfg.model}
+                rows.append(row)
+                pending_rows.add(id(row))
+                continue
+            row = provider_mapping(cfg)
             raw_key = source.get('api_key', '')
             preset = resolve_provider(source.get('use', ''))
             if not raw_key and preset and preset.api_key_env:
                 raw_key = '${' + preset.api_key_env + '}'
-            if isinstance(raw_key, str) and '$' in raw_key and os.path.expandvars(raw_key) == cfg.api_key:
+            key_ref = _key_reference(raw_key.strip()) if isinstance(raw_key, str) else None
+            if key_ref and os.environ.get(key_ref.group(1), "").strip() == cfg.api_key:
                 row['api_key'] = raw_key
             for key, value in source.get('headers', {}).items() if isinstance(source.get('headers'), dict) else ():
-                if isinstance(value, str) and '$' in value and os.path.expandvars(value) == cfg.headers.get(key):
-                    row.setdefault('headers', {})[key] = value
+                if isinstance(value, str) and _ENV_VAR_PATTERN.search(value):
+                    try:
+                        expanded = _expand_env_refs(value, f"headers.{key}")
+                    except ConfigError:
+                        continue
+                    if expanded == cfg.headers.get(key):
+                        row.setdefault('headers', {})[key] = value
             rows.append(row)
         data["providers"] = rows
     if original_providers is not None:
@@ -1132,6 +1172,13 @@ def _save_providers_locked(
         )
         if retained:
             data["providers"] = retained
+            if project_root is not None:
+                # Rows omitted from this editor must keep their prior trust state.
+                trust = config_trust.load_trust(trust_path)
+                if "providers" not in config_trust.trusted_sections(trust, project_root, before):
+                    reviewed = config_trust.approved_provider_indices(trust, project_root, before)
+                    pending_rows.update(id(row) for i, row in enumerate(before.get("providers") or [])
+                                        if i not in reviewed)
     if image_provider is _UNSET_VERSION and original_providers is None:
         # Migrate the old role flag into a default-model reference, rather than
         # retaining a role that hides the model from one of the two callers.
@@ -1157,16 +1204,17 @@ def _save_providers_locked(
                                               if key in {"size", "quality", "timeout", "backend", "comfyui"}})
         data["image_generation"]["provider"] = image_provider
     # Validate the complete replacement before touching a working config file.
-    if not (allow_empty and not providers) and not _config_from_mapping(data).providers:
+    pending = {i for i, row in enumerate(data.get("providers") or []) if id(row) in pending_rows}
+    if not (allow_empty and not providers) and not _config_from_mapping(data, untrusted_indices=pending).providers:
         raise ConfigError("至少要保留一个模型。")
     _guard_secret_write(path, data)
-    project_root = _config_project_root(path, user_config)
     if project_root is not None:
         # 仅确认本次明确编辑的区域，保留但不授权其他媒体连接。
         # 先记录授权：信任库写入失败时不改变现有配置。
         try:
-            config_trust.remember_sections(trust_path, project_root, before, data, trusted_sections)
-        except OSError as exc:
+            config_trust.remember_sections(trust_path, project_root, before, data, trusted_sections,
+                                           pending_providers=pending)
+        except (OSError, ValueError) as exc:
             raise ConfigError(f"无法记录项目配置信任：{exc}") from exc
     _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
     return path
@@ -1179,21 +1227,44 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
     """Names (not values) of plaintext credentials that would land on disk."""
     found: list[str] = []
 
-    def plain(value: Any) -> bool:
-        return isinstance(value, str) and bool(value.strip()) and "$" not in value \
-            and value.strip().lower() not in {"local", "none"}
+    def plain(value: Any, *, api_key: bool = False, header: bool = False) -> bool:
+        if not isinstance(value, str):
+            return False
+        text = value.strip()
+        if not text or text.lower() in {"local", "none"}:
+            return False
+        if header:
+            text = re.sub(r"^(?:bearer|basic) +", "", text, flags=re.I)
+        return (_key_reference(text) if api_key else _ENV_VAR_PATTERN.fullmatch(text)) is None
 
     rows = data.get("providers")
     for index, item in enumerate(rows if isinstance(rows, list) else []):
         if not isinstance(item, dict):
             continue
-        if plain(item.get("api_key")):
+        if plain(item.get("api_key"), api_key=True):
             found.append(f"providers[{index}].api_key")
         headers = item.get("headers")
         if isinstance(headers, dict):
             for name, value in headers.items():
-                if _SECRET_HEADER.search(str(name)) and plain(value):
+                if _SECRET_HEADER.search(str(name)) and plain(value, header=True):
                     found.append(f"providers[{index}].headers.{name}")
+        pending = [(item.get("params"), f"providers[{index}].params")]
+        seen: set[int] = set()
+        while pending:
+            node, prefix = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, list):
+                pending.extend((v, f"{prefix}[{i}]") for i, v in enumerate(node))
+            if isinstance(node, dict):
+                for key, child in node.items():
+                    if key == "extra_headers" and isinstance(child, dict):
+                        for header, value in child.items():
+                            if plain(value, header=True) and (_SECRET_HEADER.search(str(header)) or is_credential(str(header))):
+                                found.append(f"{prefix}.extra_headers.{header}")
+                    if isinstance(child, (dict, list)):
+                        pending.append((child, f"{prefix}.{key}"))
     image = data.get("image_generation")
     if isinstance(image, dict):
         if plain(image.get("api_key")):
@@ -1270,7 +1341,7 @@ def load(path: str | Path, *, project_root: str | Path | None = None,
     data = apply_config_trust(data, path=p, project_root=project_root, trust_path=trust_path, dropped=dropped)
     if dropped_fields is not None:
         dropped_fields.extend(dropped)
-    cfg = _config_from_mapping(data)
+    cfg = _config_from_mapping(data, untrusted_indices=_untrusted_provider_indices(dropped))
     if project_root is not None and _same_path(p, project_config_path(project_root)):
         cfg = _tag_config_origin(cfg, "project", untrusted_indices=_untrusted_provider_indices(dropped))
     elif _same_path(p, user_config_path()):
@@ -1298,7 +1369,7 @@ def magpie_overlay_path() -> Path:
 
 def _magpie_provider() -> ProviderConfig | None:
     try:
-        data = yaml.safe_load(magpie_overlay_path().read_text(encoding="utf-8"))
+        data = bounded_yaml.load(magpie_overlay_path())
     except (OSError, UnicodeError, yaml.YAMLError):
         return None
     if not isinstance(data, dict):
@@ -1310,6 +1381,8 @@ def _magpie_provider() -> ProviderConfig | None:
     if not _valid_provider_base_url(base_url):
         return None
     api_key = str(data.get("api_key") or "").strip() or _MAGPIE_DEFAULT_API_KEY
+    if api_key != _MAGPIE_DEFAULT_API_KEY:
+        _register_credential_value("api_key", api_key)
     return ProviderConfig(
         name=_MAGPIE_PROVIDER_NAME,
         protocol="openai-compat",
@@ -1357,10 +1430,13 @@ def apply_config_trust(data: Any, *, path: str | Path, project_root: str | Path 
     """
     if project_root is None or not _same_path(path, project_config_path(project_root)):
         return data
-    approved = config_trust.trusted_sections(config_trust.load_trust(trust_path), project_root, data)
+    trust = config_trust.load_trust(trust_path)
+    approved = config_trust.trusted_sections(trust, project_root, data)
     if approved == config_trust.ROUTING_SECTIONS:
         return data
-    data, dropped_fields = config_trust.sanitize(data, approved=approved)
+    data, dropped_fields = config_trust.sanitize(
+        data, approved=approved, approved_providers=config_trust.approved_provider_indices(trust, project_root, data),
+    )
     if dropped is not None:
         dropped.extend(dropped_fields)
     for field_name in dropped_fields:
@@ -1369,8 +1445,8 @@ def apply_config_trust(data: Any, *, path: str | Path, project_root: str | Path 
             continue
         _WARNED_UNTRUSTED_FIELDS.add(warn_key)
         print(
-            f"[config] warning: 项目配置 {Path(path)} 中的 {field_name} 未受信任，已忽略；"
-            "请确认仓库可信后，在桌面端「设置 → 模型」中保存一次以记录信任",
+            f"[config] warning: 项目配置 {Path(path)} 中的 {field_name} 未受信任，已忽略。"
+            "请在桌面端设置中检查并保存对应连接。",
             file=sys.stderr,
         )
     return data
@@ -1380,7 +1456,7 @@ def _read_config_mapping(path: Path) -> Any:
     if not path.exists():
         raise ConfigError(f"配置文件不存在: {path}\n请参考 .codepulse/config.yaml.example 创建")
     try:
-        return yaml.safe_load(path.read_text(encoding="utf-8"))
+        return bounded_yaml.load(path)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfigError(f"读取或解析配置失败: {exc}") from exc
 
@@ -1393,7 +1469,7 @@ def _same_path(left: str | Path, right: str | Path) -> bool:
         return False
 
 
-def _config_from_mapping(data: Any) -> Config:
+def _config_from_mapping(data: Any, *, untrusted_indices: set[int] | frozenset[int] = frozenset()) -> Config:
 
     if not isinstance(data, dict) or "providers" not in data:
         raise ConfigError("配置缺少顶层 providers 列表")
@@ -1417,6 +1493,20 @@ def _config_from_mapping(data: Any) -> Config:
         for field_name in ('connection_id', 'display_name', 'model_label'):
             if item.get(field_name) is not None and not isinstance(item[field_name], str):
                 raise ConfigError(f"providers[{i}].{field_name} 必须是文字")
+
+        if i in untrusted_indices:
+            # Display metadata only. Never infer a preset from the name, expand
+            # an environment reference or pick the default endpoint of an SDK.
+            name = str(item.get("name") or item.get("use") or "").strip()
+            model = str(item.get("model") or "").strip()
+            if not name or not model:
+                raise ConfigError(f"providers[{i}] 缺少模型名称或标识")
+            providers.append(ProviderConfig(
+                name, "unconfigured", "", model, untrusted=True, purpose=purpose,
+                connection_id=item.get("connection_id") or "", display_name=item.get("display_name") or "",
+                model_label=item.get("model_label") or "",
+            ))
+            continue
 
         # ① 目录预设：`use: deepseek` 从内置目录补齐 protocol / base_url / 环境变量名。
         #    写错时列出可用项，而不是让人去翻文档。
@@ -1713,7 +1803,7 @@ def _expand_mcp_value(value: str, server: str, field: str) -> str:
     return _MCP_VAR_PATTERN.sub(replace, value)
 
 
-_MCP_LAYER_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+_MCP_LAYER_CACHE: dict[Path, tuple[bytes, dict[str, Any]]] = {}
 _LEGACY_MCP_MIGRATED_MARKER = ".legacy_account_mcp_migrated"
 _LEGACY_MCP_MIGRATION_DONE: set[Path] = set()
 
@@ -1747,7 +1837,7 @@ def migrate_legacy_account_mcp_servers(user_config: str | Path | None = None) ->
     legacy_servers: dict[str, dict[str, Any]] = {}
     for source in candidates:
         try:
-            loaded = yaml.safe_load(source.read_text(encoding="utf-8"))
+            loaded = bounded_yaml.load(source)
         except (OSError, UnicodeError, yaml.YAMLError):
             continue
         if not isinstance(loaded, dict):
@@ -1774,7 +1864,7 @@ def migrate_legacy_account_mcp_servers(user_config: str | Path | None = None) ->
             data: dict[str, Any] = {}
             if target.exists():
                 try:
-                    loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+                    loaded = bounded_yaml.load(target)
                 except (OSError, UnicodeError, yaml.YAMLError):
                     return []
                 if loaded is not None:
@@ -1823,16 +1913,16 @@ def _maybe_migrate_legacy_account_mcp(user_path: Path) -> None:
 
 def _read_mcp_layer(path: Path) -> dict[str, Any]:
     try:
-        st = path.stat()
+        raw = path.read_bytes()
     except OSError:
         _MCP_LAYER_CACHE.pop(path, None)
         return {}
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp = hashlib.sha256(raw).digest()
     cached = _MCP_LAYER_CACHE.get(path)
     if cached is not None and cached[0] == stamp:
         return dict(cached[1])
     try:
-        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+        value = bounded_yaml.loads(raw.decode("utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         print(f"[mcp] warning: ignoring invalid config {path}: {exc}", file=sys.stderr)
         return {}
@@ -1906,17 +1996,17 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
         _maybe_migrate_legacy_account_mcp(user_path)
     if include_plugins is None:
         include_plugins = user_config is None
-    plugin_layers: list[dict[str, Any]] = []
+    merged: dict[str, tuple[Any, PluginApproval | None]] = {}
     if include_plugins:
         from codepulse.plugins.store import PluginStore
-        plugin_layers = [servers for _pid, servers in PluginStore().enabled_mcp_layers()]
-    layers = (*plugin_layers, _read_mcp_layer(user_path), _read_mcp_layer(project_root / ".codepulse.yaml"))
-    merged: dict[str, Any] = {}
-    for layer in layers:
+        for plugin in PluginStore().enabled_plugins():
+            for name, definition in (plugin.manifest.mcp_servers or {}).items():
+                merged[str(name)] = definition, plugin.approval
+    for layer in (_read_mcp_layer(user_path), _read_mcp_layer(project_root / ".codepulse.yaml")):
         for name, definition in layer.items():
-            merged[str(name)] = definition
+            merged[str(name)] = definition, None
     servers: list[MCPServerConfig] = []
-    for name, raw in merged.items():
+    for name, (raw, approval) in merged.items():
         if not isinstance(raw, dict):
             print(f"[mcp] warning: skip server {name}: definition must be a map", file=sys.stderr)
             continue
@@ -1926,6 +2016,11 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
             continue
         enabled = _read_mcp_enabled(raw)
         if not enabled and not include_disabled:
+            continue
+        try:
+            call_timeout = _mcp_call_timeout(raw.get("call_timeout", DEFAULT_MCP_CALL_TIMEOUT))
+        except ValueError as exc:
+            print(f"[mcp] warning: skip server {name}: {exc}", file=sys.stderr)
             continue
         raw_disabled_tools = raw.get("disabled_tools")
         disabled_tools = tuple(sorted({
@@ -1951,7 +2046,8 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
                 _register_credential_value(k, v)
             servers.append(MCPServerConfig(
                 name, "stdio", command=command, args=tuple(args), env=expanded_env,
-                enabled=enabled, disabled_tools=disabled_tools,
+                plugin_approval=approval,
+                enabled=enabled, disabled_tools=disabled_tools, call_timeout=call_timeout,
             ))
         else:
             url = raw.get("url")
@@ -1967,6 +2063,7 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
                 _register_credential_value(k, v)
             servers.append(MCPServerConfig(
                 name, "http", url=url, headers=expanded_headers,
-                enabled=enabled, disabled_tools=disabled_tools,
+                plugin_approval=approval,
+                enabled=enabled, disabled_tools=disabled_tools, call_timeout=call_timeout,
             ))
     return servers

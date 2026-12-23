@@ -1,0 +1,3123 @@
+{
+  "mode": "balanced",
+  "reasoning": "max",
+  "rows": [
+    {
+      "run": 1,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "progress",
+      "arm": "original",
+      "passed": false,
+      "error": "RateLimitError",
+      "status": "answered",
+      "outcome": "",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 3,
+      "input": 16830,
+      "output": 368,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        }
+      ],
+      "group": "service_error"
+    },
+    {
+      "run": 2,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "staged",
+      "arm": "short",
+      "passed": false,
+      "error": "RateLimitError",
+      "status": "partial",
+      "outcome": "",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 3,
+      "input": 16975,
+      "output": 458,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        }
+      ],
+      "group": "service_error"
+    },
+    {
+      "run": 3,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "progress",
+      "arm": "original",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [],
+      "rounds": 3,
+      "input": 26156,
+      "output": 350,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 3,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "progress",
+      "arm": "recover",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 77405,
+      "output": 2149,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 3,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "verify",
+      "arm": "recover",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        7
+      ],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 74473,
+      "output": 1320,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 3,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "verify",
+      "arm": "original",
+      "passed": false,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "checkpoints": [
+        8
+      ],
+      "recoveries": [],
+      "rounds": 7,
+      "input": 64451,
+      "output": 1751,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 3,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "early",
+      "arm": "original",
+      "passed": false,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "checkpoints": [
+        7
+      ],
+      "recoveries": [],
+      "rounds": 6,
+      "input": 54176,
+      "output": 1336,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 3,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "early",
+      "arm": "recover",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        7
+      ],
+      "recoveries": [
+        "requested_verification"
+      ],
+      "rounds": 8,
+      "input": 73784,
+      "output": 1177,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "staged",
+      "arm": "short",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 74949,
+      "output": 1249,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "staged",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 76851,
+      "output": 1884,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "audit",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 74326,
+      "output": 1343,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "audit",
+      "arm": "short",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 75466,
+      "output": 1565,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "dependent",
+      "arm": "short",
+      "passed": true,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 5,
+      "input": 40516,
+      "output": 663,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "active.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "blue.py",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "edit",
+          "target": "blue.py",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "read",
+          "target": "blue.py",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "dependent",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 5,
+      "input": 41049,
+      "output": 778,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "active.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "blue.py",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "edit",
+          "target": "blue.py",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "read",
+          "target": "blue.py",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "compare",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 2,
+      "input": 15452,
+      "output": 164,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "north.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "east.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "west.json",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 4,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "compare",
+      "arm": "short",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 2,
+      "input": 15505,
+      "output": 304,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "east.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "north.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "west.json",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 5,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "next",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [
+        "announced_next_step"
+      ],
+      "rounds": 8,
+      "input": 75008,
+      "output": 1666,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 5,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "next",
+      "arm": "recover",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [
+        "announced_next_step"
+      ],
+      "rounds": 8,
+      "input": 74902,
+      "output": 1494,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 5,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "handoff",
+      "arm": "recover",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 74620,
+      "output": 1299,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "candidate"
+    },
+    {
+      "run": 5,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "handoff",
+      "arm": "original",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [],
+      "rounds": 3,
+      "input": 26095,
+      "output": 350,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 6,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "twice",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        4,
+        8
+      ],
+      "recoveries": [
+        "unfinished_execution",
+        "requested_verification"
+      ],
+      "rounds": 8,
+      "input": 73928,
+      "output": 1175,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 2,
+          "tool": "find",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 6,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "early",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        7
+      ],
+      "recoveries": [
+        "requested_verification"
+      ],
+      "rounds": 8,
+      "input": 75421,
+      "output": 1791,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "find",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 6,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "progress",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 9,
+      "input": 86077,
+      "output": 2086,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "deliver_file",
+          "target": "",
+          "code": "unknown_tool"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 6,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "handoff",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 75455,
+      "output": 1744,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 6,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "verify",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        7
+      ],
+      "recoveries": [
+        "requested_verification"
+      ],
+      "rounds": 8,
+      "input": 76161,
+      "output": 1857,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 6,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "next",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [
+        4
+      ],
+      "recoveries": [
+        "announced_next_step"
+      ],
+      "rounds": 8,
+      "input": 74769,
+      "output": 1305,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 7,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "pause",
+      "arm": "integrated",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 4,
+      "input": 33576,
+      "output": 596,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        }
+      ],
+      "group": "missing_answer_capture"
+    },
+    {
+      "run": 7,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "missing",
+      "arm": "integrated",
+      "passed": false,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 3,
+      "input": 24420,
+      "output": 339,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "absent.txt",
+          "code": "file_not_found"
+        }
+      ],
+      "group": "missing_answer_capture"
+    },
+    {
+      "run": 7,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "staged",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 74702,
+      "output": 1198,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 7,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "audit",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 76195,
+      "output": 1966,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 7,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "dependent",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 5,
+      "input": 41208,
+      "output": 977,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "find",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "active.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "blue.py",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "edit",
+          "target": "blue.py",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "read",
+          "target": "blue.py",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 7,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "compare",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 2,
+      "input": 15440,
+      "output": 202,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "east.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "north.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "west.json",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 8,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "pause",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 4,
+      "input": 34089,
+      "output": 943,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 8,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "pause",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 4,
+      "input": 33639,
+      "output": 571,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 8,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "missing",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 3,
+      "input": 24445,
+      "output": 408,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "absent.txt",
+          "code": "file_not_found"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 8,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "missing",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "partial",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [],
+      "recoveries": [],
+      "rounds": 3,
+      "input": 24436,
+      "output": 339,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "absent.txt",
+          "code": "file_not_found"
+        }
+      ],
+      "group": "natural"
+    },
+    {
+      "run": 9,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "progress",
+      "arm": "manual",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4
+      ],
+      "followups": [
+        4
+      ],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 73626,
+      "output": 1776,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "find",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 9,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "handoff",
+      "arm": "manual",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4
+      ],
+      "followups": [
+        4
+      ],
+      "recoveries": [],
+      "rounds": 8,
+      "input": 75416,
+      "output": 1556,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 9,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "early",
+      "arm": "manual",
+      "passed": false,
+      "error": "NetworkError",
+      "status": "answered",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        7
+      ],
+      "followups": [
+        7
+      ],
+      "recoveries": [],
+      "rounds": 7,
+      "input": 54391,
+      "output": 979,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        }
+      ],
+      "group": "service_error"
+    },
+    {
+      "run": 10,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "progress",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4
+      ],
+      "followups": [],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 75323,
+      "output": 1446,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "recheck"
+    },
+    {
+      "run": 10,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "progress",
+      "arm": "focus",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4
+      ],
+      "followups": [],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 75198,
+      "output": 1475,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "recheck"
+    },
+    {
+      "run": 10,
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "case": "twice",
+      "arm": "focus",
+      "passed": false,
+      "error": "LLMError",
+      "status": "answered",
+      "outcome": "",
+      "expected_in_answer": false,
+      "checkpoints": [
+        4
+      ],
+      "followups": [],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 4,
+      "input": 26079,
+      "output": 455,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        }
+      ],
+      "group": "service_error"
+    },
+    {
+      "run": 11,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "verify",
+      "arm": "manual",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        7
+      ],
+      "followups": [
+        7
+      ],
+      "recoveries": [],
+      "rounds": 9,
+      "input": 83654,
+      "output": 1380,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 11,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "twice",
+      "arm": "manual",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4,
+        8
+      ],
+      "followups": [
+        4
+      ],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 74692,
+      "output": 2348,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "mixed_detector"
+    },
+    {
+      "run": 11,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "early",
+      "arm": "manual",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        7
+      ],
+      "followups": [
+        7
+      ],
+      "recoveries": [],
+      "rounds": 9,
+      "input": 83856,
+      "output": 1763,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 4,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 12,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "twice",
+      "arm": "manual",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4,
+        8
+      ],
+      "followups": [
+        4,
+        8
+      ],
+      "recoveries": [],
+      "rounds": 9,
+      "input": 84749,
+      "output": 2760,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 10,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "checkpoint"
+    },
+    {
+      "run": 12,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "twice",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4,
+        8
+      ],
+      "followups": [],
+      "recoveries": [
+        "unfinished_execution",
+        "requested_verification"
+      ],
+      "rounds": 8,
+      "input": 75978,
+      "output": 1720,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 9,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "recheck"
+    },
+    {
+      "run": 13,
+      "model": "deepseek-v4.1-flash-1214",
+      "case": "progress",
+      "arm": "integrated",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "outcome": "answered",
+      "expected_in_answer": true,
+      "checkpoints": [
+        4
+      ],
+      "followups": [],
+      "recoveries": [
+        "unfinished_execution"
+      ],
+      "rounds": 8,
+      "input": 74383,
+      "output": 1243,
+      "calls": [
+        {
+          "r": 1,
+          "tool": "read",
+          "target": "handoff.txt",
+          "code": "ok"
+        },
+        {
+          "r": 1,
+          "tool": "discover_tools",
+          "target": "",
+          "code": "ok"
+        },
+        {
+          "r": 2,
+          "tool": "lookup_batch",
+          "target": "ARCHIVE",
+          "code": "invalid_arguments"
+        },
+        {
+          "r": 2,
+          "tool": "read",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 3,
+          "tool": "lookup_batch",
+          "target": "K73",
+          "code": "ok"
+        },
+        {
+          "r": 5,
+          "tool": "lookup_batch",
+          "target": "M26",
+          "code": "ok"
+        },
+        {
+          "r": 6,
+          "tool": "lookup_batch",
+          "target": "B91",
+          "code": "ok"
+        },
+        {
+          "r": 7,
+          "tool": "edit",
+          "target": "summary.json",
+          "code": "ok"
+        },
+        {
+          "r": 8,
+          "tool": "verify_task",
+          "target": "",
+          "code": "ok"
+        }
+      ],
+      "group": "recheck"
+    }
+  ]
+}

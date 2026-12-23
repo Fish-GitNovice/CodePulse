@@ -13,6 +13,8 @@ from time import monotonic
 IMAGE_PIXELS = 40_000_000
 RENDER_EDGE = 2200
 _pdf_lock = Lock()  # PDFium is process-global and must never run concurrently.
+OCR_MODEL_FILES = {'Det': 'PP-OCRv6_det_small.onnx', 'Rec': 'PP-OCRv6_rec_small.onnx',
+                   'Cls': 'ch_ppocr_mobile_v2.0_cls_mobile.onnx'}
 _ocr_lock = Lock()  # RapidOCR updates request parameters on the shared engine.
 _engine = None
 _ocr_cache = OrderedDict()
@@ -153,8 +155,7 @@ def recognize_image(image, cancelled=None):
             except ImportError as exc:
                 raise ValueError('需要安装可选依赖 codepulse[ocr]（pip install "codepulse[ocr]"）以启用本地 OCR 识别') from exc
             models = Path(rapidocr.__file__).parent / 'models'
-            files = {'Det': 'PP-OCRv6_det_small.onnx', 'Rec': 'PP-OCRv6_rec_small.onnx',
-                     'Cls': 'ch_ppocr_mobile_v2.0_cls_mobile.onnx'}
+            files = OCR_MODEL_FILES
             if not all((models / file).is_file() for file in files.values()):
                 raise ValueError('本地 OCR 模型缺失，请重新安装项目的 rapidocr 依赖')
             params = {f'{kind}.model_path': str(models / file) for kind, file in files.items()}

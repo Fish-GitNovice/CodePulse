@@ -13,6 +13,7 @@ from ..agent.agent_tool import AgentArgs, AgentTool
 from ..conversation import Conversation
 from ..task import Status
 from ..tool import new_default_registry, with_cwd
+from ..tool.filter import FilterParams, apply_agent_tool_filter
 from .manager import Member, Team, TeamContext, current_team, sanitize_team_name
 from .mailbox import atomic_json
 from .tools import COLLABORATION_TOOLS, SendMessageTool, TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool
@@ -35,9 +36,18 @@ to the lead for review and integration. Never merge peers' branches yourself.
 
 
 class TeammateAgent(Agent):
-    def __init__(self, *args, team_context: TeamContext, **kwargs):
+    def __init__(self, *args, team_context: TeamContext, role_mode, **kwargs):
         super().__init__(*args, **kwargs)
         self.team_context = team_context
+        self._role_mode = role_mode
+
+    def apply_plan_requirement(self, required: bool) -> None:
+        # Approval releases the temporary gate while preserving the role's own restrictions.
+        engine = self.permission_engine
+        mode = self._role_mode
+        if mode == "default" and engine.parent is not None:
+            mode = engine.parent.mode
+        engine.set_mode("plan" if required else mode)
 
     def _select_iteration_tools(self, mode):
         if self._tool_loading is not None:
@@ -82,6 +92,7 @@ class TeamRuntime:
         cwd = member.worktree_path or host.cwd
         # Each teammate owns file-read snapshots and a sandbox rooted at its cwd.
         registry = new_default_registry(cwd)
+        registry.sandbox.root_only = bool(member.worktree_path)
         for disabled_name in getattr(host.registry, "_disabled", ()):
             registry.disable(disabled_name)
         for tool_name, attrs in (
@@ -104,15 +115,18 @@ class TeamRuntime:
         child_host = replace(host, registry=registry, cwd=cwd)
         args = AgentArgs(model=member.model)
         base = self.agent_tool._build_child(child_host, definition, args, list(definition.tools), list(definition.disallowed_tools), False, False, member.name, cwd=cwd)
-        if host.permission_engine is not None and definition.permission_mode == "default":
-            base.permission_engine.set_mode(host.permission_engine.mode)
         system = base.system + TEAM_PROMPT
         system += f"\nYour team is {team.name}; your name is {member.name}; teammates: {', '.join(team.members)}."
         if member.plan_mode_required:
-            base.permission_engine.set_mode("plan")
             system += "\nFirst produce a plan. Wait for lead approval before implementing."
-        names = [str(d["name"]) for d in registry.definitions()]
-        allowed = [n for n in names if not definition.tools or n in definition.tools or n in COLLABORATION_TOOLS]
+        names = registry.names()
+        allowed = apply_agent_tool_filter(FilterParams(
+            all=names, source=int(definition.source), allowed=list(definition.tools),
+            disallowed=list(definition.disallowed_tools),
+        ))
+        # Only actual team members get the shared board and mailbox. A role's
+        # explicit deny list is still applied by the agent after this step.
+        allowed.extend(n for n in names if n in COLLABORATION_TOOLS and n not in allowed)
         # 不再额外传 `tool_filter=lambda n: n in allowed`：allowed_tools + denied_tools
         # 已经完整限定真实工具集合；多套一层只认已注册名的 tool_filter 会把虚拟的
         # discover_tools 一起过滤掉，迫使队友把全部 MCP schema 一次性塞进首轮请求而爆窗。
@@ -139,7 +153,9 @@ class TeamRuntime:
                 summary_provider=host.summary_provider if base.provider is host.provider else None,
             ),
             team_context=TeamContext(team.name, member.name),
+            role_mode=definition.permission_mode if host.permission_engine is not None else base.permission_engine.mode,
         )
+        agent.apply_plan_requirement(member.plan_mode_required)
         agent._owns_provider = getattr(base, "_owns_provider", False)
         return agent
 
@@ -267,22 +283,24 @@ class TeamRuntime:
                     raise
                 except Exception:
                     _LOG.debug("团队成员 %s 后台任务执行异常", member.name, exc_info=True)
-                if bt.handle is not handle:
-                    return  # a new assignment already owns this member's state
-                if self.closing or self.manager.get(team.name) is not team or member.status == "stopped":
-                    return
-                member.status = "awaiting_approval" if member.plan_mode_required and bt.status is Status.COMPLETED else str(bt.status) if bt.status is not Status.COMPLETED else "idle"
-                member.last_message = bt.result or (str(bt.err) if bt.err else str(bt.status))
-                member.tool_count = bt.tool_count
-                member.tokens = bt.usage.input + bt.usage.output
-                member.last_activity = bt.last_activity
-                team.save()
-                team.mailbox("lead").send(member.name, member.last_message,
-                                          type="plan_approval_request" if member.status == "awaiting_approval" else "idle_notification",
-                                          summary=member.status)
-                # Mail delivered during the last model request may not have been read.
-                if not member.plan_mode_required and bt.status is Status.COMPLETED and team.mailbox(member.name).read():
-                    await self.wake(team, member, "text", {})
+                async with self._member_lock(member.agent_id):
+                    if (self.closing or bt.handle is not handle or member.task_id != bt.id
+                            or self.manager.get(team.name) is not team
+                            or team.members.get(member.name) is not member or member.status == "stopped"):
+                        return
+                    member.status = str(bt.status)
+                    if bt.status is Status.COMPLETED:
+                        member.status = "awaiting_approval" if member.plan_mode_required else "idle"
+                    member.last_message = bt.result or (str(bt.err) if bt.err else str(bt.status))
+                    member.tool_count = bt.tool_count
+                    member.tokens = bt.usage.input + bt.usage.output
+                    member.last_activity = bt.last_activity
+                    team.save()
+                    team.mailbox("lead").send(member.name, member.last_message,
+                                              type="plan_approval_request" if member.status == "awaiting_approval" else "idle_notification",
+                                              summary=member.status)
+                    if not member.plan_mode_required and bt.status is Status.COMPLETED and team.mailbox(member.name).read():
+                        await self._wake_locked(team, member, "text", {})
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -292,6 +310,8 @@ class TeamRuntime:
         watcher.add_done_callback(self.watchers.discard)
 
     def validate_wake(self, member, message_type):
+        if self.closing:
+            raise ValueError("团队执行环境正在退出")
         if member.backend_type != "in-process" or message_type == "shutdown_request":
             return
         if member.status == "stopped":
@@ -301,6 +321,10 @@ class TeamRuntime:
             raise ValueError("队员仍在生成计划")
         if bt and not bt.terminated:
             return
+        if bt and bt.status is Status.FAILED:
+            if message_type == "text":
+                return
+            raise ValueError("队员任务失败，请发送新指令后重新执行")
         if member.plan_mode_required and message_type != "plan_approval_response":
             return
         if bt is not None and bt.status is not Status.COMPLETED:
@@ -321,6 +345,8 @@ class TeamRuntime:
             await self._wake_locked(team, member, message_type, payload)
 
     async def _wake_locked(self, team, member, message_type, payload):
+        if self.closing:
+            raise ValueError("团队执行环境正在退出")
         if member.backend_type != "in-process":
             from .pane import spawn_pane, wake_pane
             if message_type == "plan_approval_response":
@@ -340,7 +366,15 @@ class TeamRuntime:
             raise ValueError("队员仍在生成计划")
         if bt and not bt.terminated:
             return  # next loop iteration reads the mailbox
-        if member.plan_mode_required and message_type != "plan_approval_response":
+        if bt is not None and bt.status is Status.FAILED and message_type == "text":
+            # A fresh assignment gets a fresh worker. Keep the failed task's
+            # record and recover the member's existing session and worktree.
+            if getattr(bt.sub_agent, "_owns_provider", False):
+                from ..runtime_services import close_provider
+                await close_provider(bt.sub_agent.provider)
+                bt.sub_agent._owns_provider = False
+            bt = None
+        elif member.plan_mode_required and message_type != "plan_approval_response":
             return
         if bt is not None and bt.status is not Status.COMPLETED:
             raise ValueError(f"队员任务状态为 {bt.status}，请重新启动队员")
@@ -351,12 +385,10 @@ class TeamRuntime:
             member.plan_mode_required = not bool(payload.get("approve", False))
         next_status = "planning" if member.plan_mode_required else "running"
         if bt is None or bt.sub_agent is None:
-            agent = self._make_agent(team, member)
-            conv = self._conversation(member)
-            if not member.plan_mode_required and message_type == "plan_approval_response":
-                host = self.agent_tool.host()
-                agent.permission_engine.set_mode(host.permission_engine.mode if host and host.permission_engine else "default")
+            agent = None
             try:
+                agent = self._make_agent(team, member)
+                conv = self._conversation(member)
                 member.task_id = await self.tasks.launch(agent, conv, self._task_name(team, member), "处理团队邮箱中的新指令。")
             except BaseException:
                 member.plan_mode_required = prev_plan_mode
@@ -371,11 +403,7 @@ class TeamRuntime:
         else:
             prev_mode = bt.sub_agent.permission_engine.mode
             if message_type == "plan_approval_response":
-                host = self.agent_tool.host()
-                target_mode = "plan" if member.plan_mode_required else (
-                    host.permission_engine.mode if host and host.permission_engine else "default"
-                )
-                bt.sub_agent.permission_engine.set_mode(target_mode)
+                bt.sub_agent.apply_plan_requirement(member.plan_mode_required)
             try:
                 await self.tasks.send_message(self._task_name(team, member), "处理团队邮箱中的新指令。")
             except BaseException:
@@ -389,8 +417,8 @@ class TeamRuntime:
 
     async def stop_member(self, team, member):
         async with self._member_lock(member.agent_id):
-            member.status = "stopped"
             if member.backend_type == "in-process":
+                member.status = "stopped"
                 await self.tasks.stop(member.task_id)
                 bt = self.tasks.get(member.task_id)
                 if bt and bt.handle:
@@ -401,6 +429,8 @@ class TeamRuntime:
             else:
                 from .pane import kill_pane
                 await kill_pane(member)
+                member.status = "stopped"
+                member.pane_id = ""
                 from dataclasses import asdict
                 atomic_json(team.directory / "progress" / f"{member.agent_id}.json", asdict(member))
             writer = self.writers.pop(member.agent_id, None)
@@ -432,6 +462,7 @@ class TeamRuntime:
                             await self.stop_member(team, member)
                         except Exception:
                             _LOG.debug("关闭团队时停止成员 %s 失败", member.name, exc_info=True)
+                            continue
                         member.status = "idle"
                         if member.backend_type != "in-process":
                             member.pane_id = ""

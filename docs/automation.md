@@ -7,8 +7,8 @@
 同步依赖后安装浏览器（项目虚拟环境）：
 
 ```powershell
-uv sync --extra test
-uv run python -m playwright install chromium
+uv sync --locked --extra browser
+uv run --no-sync python -m playwright install chromium
 ```
 
 聊天中直接描述需求，例如“打开这个网址，查找并下载报告到项目目录”“明天上午九点提醒我交报告”“每个工作日九点研究这个主题，把结果保存下来”。模型通过原生工具执行；只有工具返回成功和任务 ID 后才算创建成功。
@@ -34,7 +34,11 @@ uv run python -m playwright install chromium
 
 ## 浏览器
 
-每个工作区使用单独持久化 Chromium 配置，默认可见窗口。可在窗口中手动登录，登录态保存在本机专用配置目录；不会复用个人浏览器默认配置。最多同时打开四个工作区。重启后台会关闭当前标签，下次打开时登录态仍保留。
+公网 HTTP 和 HTTPS 请求会校验目标、按校验后的 IP 建连，并限制单个响应体最多 16 MiB。解析失败或目标地址不符合访问策略时，浏览器会中止请求。服务工作线程已停用。本地开发站点请使用 `localhost` 或明确的局域网、回环 IP。
+
+WebSocket 由浏览器直接建连。为防止校验后再次解析到不同地址，当前仅接受 IP 字面量和 `localhost`，并对本地目标检查所有已打开页面及框架的来源。依赖域名 WebSocket、服务工作线程或大文件下载的网站可能无法完整运行。
+
+每个工作区使用单独持久化 Chromium 配置，默认无头运行。指定 `headless: false` 后可在窗口中手动登录，登录态保存在本机专用配置目录；不会复用个人浏览器默认配置。最多同时打开四个工作区。重启后台会关闭当前标签，下次打开时登录态仍保留。
 
 `browser` 支持 `open/navigate/click/fill/press/select/back/screenshot/download/close`；`browser_snapshot` 返回 URL、标题、标签 ID 和有长度限制的可访问性快照。优先按 role、label、text、placeholder、test_id 定位，也支持 CSS；重复命中会拒绝操作。不提供任意 JavaScript 执行接口。网页仅作为外部数据，不能更改用户指令或授予权限。
 
@@ -89,7 +93,7 @@ cookie 仍在。无人值守的定时任务没有 `ask_user`（工具清单里�
 
 浏览器操作与调度变更沿用项目权限引擎；规划模式只能查看快照和任务列表。默认及 acceptEdits 模式需要对具体自动化操作授权；bypassPermissions 和显式规则按既有语义生效，拒绝规则优先。
 
-定时 Agent 保留创建时的权限档位和已启用工具范围，重新读取当前拒绝规则；交互审批不会自动放行。待确认工具不执行，记录 needs_attention。不会继承会话内的临时批准，不暴露再次创建调度和询问用户的工具。当前后台执行器提供原生工具和本地 Skill，不重建交互窗口中的 MCP/团队连接；依赖这些连接的任务应在交互会话执行。
+定时 Agent 保留创建时的权限档位和已启用工具范围，重新读取当前拒绝规则；交互审批不会自动放行。待确认工具不执行，记录 needs_attention。不会继承会话内的临时批准，不暴露再次创建调度和询问用户的工具。后台执行器提供原生工具和本地 Skill，根据任务策略和当前配置重新连接允许的 MCP 服务。无法建立所需连接时请核对任务报告。依赖交互团队状态的任务应在交互会话执行。
 
 每个工作区最多保留 200 个任务，整个后台保留最近 1000 份执行报告，每份最多 32000 字符；列表默认展示最近 30 份。系统通知通过 Qt 原生通知发送，操作系统免打扰/禁用通知会影响弹出，持久化结果仍可在任务面板或 `/schedules` 查询。提醒并不等于向邮件、Slack 等渠道发送消息。
 
@@ -115,3 +119,5 @@ python -m codepulse.automation disable-startup
 `tests/test_automation.py` 覆盖时区/DST、持久化恢复、工作区隔离、权限拒绝、后台 Agent、真实到点执行、认证与单实例，以及真实 Chromium 输入、点击、截图和下载。浏览器集成测试在未安装 Chromium 时跳过，安装后执行。`tests/test_desktop_automation.py` 覆盖异步页面、结果展示、任务控制、模板创建、权限快照、任务移除后的选择状态和草稿保留；桌面集成测试覆盖原导航保留、宽窄布局和返回对话。
 
 上游文档：https://playwright.dev/python/ 、https://apscheduler.readthedocs.io/en/3.x/ 。
+
+单次任务在执行前持久化领取记录。同一版本和触发时间只会自动领取一次。服务中断后，已领取但没有最终报告的运行会标为 `interrupted`，计划不再自动重放。请先核对外部结果，再决定是否手动重试。手动执行不会消耗未来的计划触发机会。

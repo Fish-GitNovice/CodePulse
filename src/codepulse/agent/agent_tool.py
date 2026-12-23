@@ -34,6 +34,7 @@ from ..permission.models import PermissionRequest
 from ..subagent import Catalog, Definition
 from ..task import Manager, Status
 from ..tool import Registry, Result, cwd_from_ctx
+from ..tool.base import limit_result
 from ..tool.filter import FilterParams, apply_agent_tool_filter, background_denied_tools
 from ..worktree import Manager as WorktreeManager, random_agent_name
 from . import MAX_ITERATIONS, Agent, AgentOptions, AgentRuntime, Event, MaxTurnsReached
@@ -94,6 +95,15 @@ def _as_bool(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"true", "1", "yes"}
     return bool(value)
+
+
+def _delegation_result(agent: Agent, text: str | None) -> Result:
+    from ..verification import task_status
+    report = getattr(agent, "completion_report", {}) or {}
+    evidence = None
+    if text and task_status(report) == "completed":
+        evidence = {"status": "passed", "scope": "delegated_turn"}
+    return Result(text or "子 Agent 没有返回文本", verification=evidence)
 
 
 class AgentTool:
@@ -158,7 +168,7 @@ class AgentTool:
             parsed = self._parse(args)
         except ValueError as exc:
             return Result(str(exc), True, "invalid_arguments")
-        return await self._run(parsed)
+        return await limit_result(await self._run(parsed))
 
     @staticmethod
     def _parse(args: str | dict[str, Any]) -> AgentArgs:
@@ -314,7 +324,7 @@ class AgentTool:
             if getattr(agent, "_owns_provider", False):
                 from ..runtime_services import close_provider
                 await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
-        return Result(text or "子 Agent 没有返回文本")
+        return _delegation_result(agent, text)
 
     # ── 内部 ──────────────────────────────────────────────────
 
@@ -375,6 +385,13 @@ class AgentTool:
     ) -> Agent:
         # Roles inherit the caller's ceiling, including explicit deny rules.
         parent = host.permission_engine
+        if cwd and Path(cwd).resolve() != Path(host.registry.cwd).resolve():
+            from ..tool import new_default_registry
+            registry = new_default_registry(cwd)
+            for name in getattr(host.registry, "_disabled", ()):
+                registry.disable(name)
+            registry.sandbox.root_only = True
+            host = replace(host, cwd=cwd, registry=registry)
         requested = (parent.mode if parent is not None and definition.permission_mode == "default"
                      else definition.permission_mode)
         engine = PermissionEngine(host.cwd or host.registry.cwd, mode=requested,
@@ -382,7 +399,7 @@ class AgentTool:
                                   sandbox=getattr(host.registry, "sandbox", None), parent=parent)
         if parent is None:
             engine.set_mode("plan" if requested == "plan" else "default")
-        if host.permission_engine is not None:
+        if host.permission_engine is not None and not engine.sandbox.root_only:
             engine.adopt_session_grants(host.permission_engine)
         upgrader = None if background else self._upgrader(host, label)
         caller = current_caller()
@@ -391,8 +408,8 @@ class AgentTool:
             history = None  # Isolated worktrees are reviewed/merged separately.
         base_prompt = host.system_prompt
         if not base_prompt:
-            from ..memory.instructions import load_instructions
-            base_prompt = build_system_prompt(instructions=load_instructions(cwd or host.cwd or host.registry.cwd))
+            from ..memory.context_trust import prompt_instructions
+            base_prompt = build_system_prompt(instructions=prompt_instructions(cwd or host.cwd or host.registry.cwd))
         child_provider = self._provider_for(host, definition, args)
         child_summary = host.summary_provider if child_provider is host.provider else None
         child = Agent(
@@ -487,7 +504,7 @@ class AgentTool:
                     await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
                     return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
                 await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "")
-                return Result(text or "子 Agent 没有返回文本")
+                return _delegation_result(agent, text)
             if not self.bg_enabled:
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
@@ -525,7 +542,7 @@ class AgentTool:
                 from ..runtime_services import close_provider
                 await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
         await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "")
-        return Result(text or "子 Agent 没有返回文本")
+        return _delegation_result(agent, text)
 
 
 __all__ = ["AUTO_BACKGROUND_SECONDS", "AgentArgs", "AgentTool", "FOREGROUND_EVENT_QUEUE", "SubAgentHost"]

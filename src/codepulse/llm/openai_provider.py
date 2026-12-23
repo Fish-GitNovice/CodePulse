@@ -55,10 +55,11 @@ from .errors import (
     UpstreamError,
     looks_like_prompt_too_long,
     parse_retry_after,
+    stream_failure_kind,
 )
 from .serialization import build_openai_input
 from .tools import build_tool_definitions, complete_tool_call
-from .validator import resolve_context_window
+from .validator import canonical_deepseek_slug, resolve_context_window
 from ..request_trace import record_transport
 
 if TYPE_CHECKING:
@@ -81,7 +82,7 @@ class OpenAIProvider:
         # 选了档位（或参数里有 effort）就是在推理，跟“显式打开思考”同等对待：
         # 之前只看 thinking=True，gpt-5.1 这类默认不思考的型号选了档位反而不请求
         # 推理摘要，界面上的“思考过程”永远是空的。
-        self._thinking = reasoning_active(cfg) and not cfg.model.lower().split('/')[-1].startswith('deepseek')
+        self._thinking = reasoning_active(cfg) and not canonical_deepseek_slug(cfg.model)
         # 思考与正文共用 max_output_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
         self._reasoning_active = reasoning_active(cfg)
         # 档位在构造期已经烘进 cfg（with_reasoning_level），这里只留个标签给环境块。
@@ -326,13 +327,13 @@ class OpenAIProvider:
         except _openai.APIError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"请求超过上下文窗口（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
-            text_lower = str(e).lower()
-            if "rate_limit" in text_lower or "rate limit" in text_lower or "429" in text_lower:
+            kind = stream_failure_kind(e)
+            if kind == "rate_limit":
                 raise RateLimitError(
                     f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
                     retry_after=parse_retry_after(e),
                 ) from e
-            if any(tok in text_lower for tok in ("overloaded", "server_error", "internal", "temporarily", "timeout", "502", "503", "504", "529")):
+            if kind == "upstream":
                 raise UpstreamError(
                     f"流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
                 ) from e

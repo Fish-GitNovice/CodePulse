@@ -18,6 +18,18 @@ if TYPE_CHECKING:  # pragma: no cover
 _Stamp = tuple[int, int, int, int]
 
 
+def _local_git_directory(base: Path, raw: str) -> Path | None:
+    # Resolving a UNC path can already contact the remote host on Windows.
+    value = raw.strip()
+    if not value or "\x00" in value or value.replace("\\", "/").startswith("//"):
+        return None
+    try:
+        path = (base / value).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return None if str(path).replace("\\", "/").startswith("//") else path
+
+
 def _stamp(path: Path) -> _Stamp | None:
     try:
         stat = path.stat()
@@ -32,7 +44,8 @@ class _Entry:
     paths: tuple[Path, ...] = ()
     watched: dict[Path, _Stamp | None] = field(default_factory=dict)
     expires: float = 0.
-    truncated: bool = False
+    loading: threading.Event | None = None
+    owner: int | None = None
 
 
 def _is_reparse_or_link(path: Path) -> bool:
@@ -72,7 +85,7 @@ class FileListCache:
                  max_directories: int = 2048, max_bytes: int = 4 * 1024 * 1024) -> None:
         self.ttl, self.capacity = ttl, capacity
         self.max_directories, self.max_bytes = max_directories, max_bytes
-        self.entries: OrderedDict[Path, _Entry] = OrderedDict()
+        self.entries: OrderedDict[tuple[Path, frozenset[str]], _Entry] = OrderedDict()
         self.lock = threading.Lock()
 
     def _watch(self, root: Path, ignored: Collection[str]) -> dict[Path, _Stamp | None] | None:
@@ -106,23 +119,33 @@ class FileListCache:
         for parent in (root, *root.parents):
             watched[parent / '.gitignore'] = _stamp(parent / '.gitignore')
             marker = parent / '.git'
+            if (marker.is_symlink() or marker.is_junction()):
+                return None
             watched[marker] = _stamp(marker)
             if marker.is_file():
                 with marker.open(encoding='utf-8') as stream:
                     value = stream.read(4096).strip()
                 if not value.startswith('gitdir:'):
                     return None
-                git = (parent / value[7:].strip()).resolve()
+                resolved = _local_git_directory(parent, value[7:])
+                if resolved is None:
+                    return None
+                git = resolved
             elif marker.is_dir():
                 git = marker
             else:
                 continue
             common = git
             common_file = git / 'commondir'
+            if common_file.is_symlink() or common_file.is_junction():
+                return None
             watched[common_file] = _stamp(common_file)
             if common_file.is_file():
                 with common_file.open(encoding='utf-8') as stream:
-                    common = (git / stream.read(4096).strip()).resolve()
+                    resolved = _local_git_directory(git, stream.read(4096))
+                    if resolved is None:
+                        return None
+                    common = resolved
             for path in (git / 'index', common / 'info/exclude', common / 'config'):
                 watched[path] = _stamp(path)
             break
@@ -132,10 +155,11 @@ class FileListCache:
             watched[path] = _stamp(path)
         return watched
 
-    def _acquire_entry(self, root: Path) -> _Entry:
+    def _acquire_entry(self, root: Path, ignored: Collection[str]) -> _Entry:
+        key = (root, frozenset(ignored))
         with self.lock:
-            entry = self.entries.pop(root, None) or _Entry()
-            self.entries[root] = entry
+            entry = self.entries.pop(key, None) or _Entry()
+            self.entries[key] = entry
             while len(self.entries) > self.capacity:
                 self.entries.popitem(last=False)
             return entry
@@ -159,28 +183,26 @@ class FileListCache:
         result = tuple(paths)
         # budget 被 deadline/上限打断（reasons 非空）说明清单只是部分结果：
         # 不能当完整清单缓存，否则后续搜索会拿残缺列表。
-        complete = budget is None or not budget.reasons
-        truncated = bool(limit and len(paths) >= limit) or not complete
+        complete = (budget is None or not (budget.reasons or budget.skipped)) and not (limit and len(paths) >= limit)
         if (complete and watched
                 and sum(len(os.fsencode(path)) for path in paths) <= self.max_bytes
                 and all(_stamp(path) == stamp for path, stamp in watched.items())):
             if store_locked:
                 entry.paths, entry.watched = result, watched
                 entry.expires = time.monotonic() + self.ttl
-                entry.truncated = truncated
             else:
                 with entry.lock:
                     entry.paths, entry.watched = result, watched
                     entry.expires = time.monotonic() + self.ttl
-                    entry.truncated = truncated
         return result
 
     def _ancestor_paths(self, root: Path, ignored: Collection[str]) -> tuple[Path, ...] | None:
+        scope = frozenset(ignored)
         with self.lock:
             candidates = [
-                (ancestor, self.entries[ancestor])
+                (ancestor, self.entries[ancestor, scope])
                 for ancestor in root.parents
-                if ancestor in self.entries
+                if (ancestor, scope) in self.entries
             ]
         if not candidates:
             return None
@@ -191,8 +213,6 @@ class FileListCache:
             if not _safe_subpath(ancestor, root, ignored):
                 continue
             with ancestor_entry.lock:
-                if ancestor_entry.truncated:
-                    continue
                 cached = self._fresh_paths(ancestor_entry)
             if cached is not None:
                 return tuple(
@@ -213,19 +233,51 @@ class FileListCache:
         completes cleanly without interruption or early break.
         """
         root = root.resolve()
-        entry = self._acquire_entry(root)
+        entry = self._acquire_entry(root, ignored)
         with entry.lock:
             cached = self._fresh_paths(entry)
+        if cached is None:
+            cached = self._ancestor_paths(root, ignored)
         if cached is not None:
-            for path in cached:
-                yield path, True
-            return
-        ancestor_cached = self._ancestor_paths(root, ignored)
-        if ancestor_cached is not None:
-            for path in ancestor_cached:
+            for path in cached[:limit]:
                 yield path, True
             return
 
+        # Only a complete stream can satisfy another caller. Never hold a
+        # mutex across a yield, or wait indefinitely on a paused consumer.
+        with entry.lock:
+            cached = self._fresh_paths(entry)
+            ready = entry.loading
+            leader = threading.Event() if cached is None and ready is None else None
+            if leader is not None:
+                entry.loading = leader
+                entry.owner = threading.get_ident()
+            owner = entry.owner
+        try:
+            if cached is None and ready is not None and owner != threading.get_ident():
+                wait = 2.0
+                if budget is not None:
+                    wait = min(wait, max(0., (budget.deadline - time.monotonic()) / 2))
+                if ready.wait(wait):
+                    with entry.lock:
+                        cached = self._fresh_paths(entry)
+            if budget is not None and not budget.available():
+                return
+            if cached is not None:
+                for path in cached[:limit]:
+                    yield path, True
+                return
+            yield from self._load(entry, root, loader, ignored, limit, budget, should_store)
+        finally:
+            if leader is not None:
+                with entry.lock:
+                    entry.loading = None
+                    entry.owner = None
+                    leader.set()
+
+    def _load(self, entry: _Entry, root: Path, loader: Callable[[Path], Iterable[Path]],
+              ignored: Collection[str], limit: int, budget: 'ScanBudget | None',
+              should_store: Callable[[], bool] | None) -> Iterator[tuple[Path, bool]]:
         watched = self._safe_watch(root, ignored)
         paths: list[Path] = []
         exhausted = False
@@ -253,15 +305,15 @@ class FileListCache:
               ignored: Collection[str], limit: int,
               budget: 'ScanBudget | None' = None) -> tuple[Path, ...]:
         root = root.resolve()
-        entry = self._acquire_entry(root)
+        entry = self._acquire_entry(root, ignored)
         # Separate roots do not serialize their Git processes behind one lock.
         with entry.lock:
             cached = self._fresh_paths(entry)
             if cached is not None:
-                return cached
+                return cached[:limit]
             ancestor_cached = self._ancestor_paths(root, ignored)
             if ancestor_cached is not None:
-                return ancestor_cached
+                return ancestor_cached[:limit]
             entry.expires = 0.
             watched = self._safe_watch(root, ignored)
             paths: list[Path] = []

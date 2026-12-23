@@ -40,9 +40,7 @@ class TaskListTool(_TaskTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         session_id = current_scope()[1]
-        tasks = self.manager.list()
-        if session_id:
-            tasks = [task for task in tasks if task.session_id == session_id]
+        tasks = [task for task in self.manager.list() if task.session_id == session_id]
         rows = [task_row(task) for task in tasks]
         return Result(_dump(rows))
 
@@ -61,7 +59,7 @@ class TaskGetTool(_TaskTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         session_id = current_scope()[1]
         task = self.manager.get(args["task_id"])
-        if task is None or (session_id and task.session_id and task.session_id != session_id):
+        if task is None or task.session_id != session_id:
             return Result(f"找不到任务：{args['task_id']}", True, "task_not_found")
         return Result(_dump(task_detail(task)))
 
@@ -81,7 +79,7 @@ class TaskStopTool(_TaskTool):
         session_id = current_scope()[1]
         task_id = args["task_id"]
         task = self.manager.get(task_id)
-        if task is None or (session_id and task.session_id and task.session_id != session_id):
+        if task is None or task.session_id != session_id:
             return Result(f"找不到任务：{task_id}", True, "task_not_found")
         if not await self.manager.stop(task_id):
             return Result(f"任务 {task_id} 当前是 {task.status}，无需取消", True, "task_not_running")
@@ -103,12 +101,6 @@ class SendMessageTool(_TaskTool):
     read_only = False
 
     async def _execute(self, args: dict[str, Any]) -> Result:
-        session_id = current_scope()[1]
-        if session_id:
-            target_id = self.manager._by_name.get(args["name"]) if hasattr(self.manager, "_by_name") else None
-            target = self.manager.get(target_id) if target_id else None
-            if target is not None and target.session_id and target.session_id != session_id:
-                return Result(f"找不到任务：{args['name']}", True, "task_not_found")
         try:
             task_id = await self.manager.send_message(args["name"], args["message"])
         except TaskNotFound as exc:

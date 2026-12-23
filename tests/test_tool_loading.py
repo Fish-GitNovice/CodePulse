@@ -37,9 +37,9 @@ def finish():
     return [TextDelta('已记录。'), StreamEnd()]
 
 
-def run(agent, mode=PlanMode.NORMAL):
+def run(agent, mode=PlanMode.NORMAL, *, goal='处理任务'):
     conv = Conversation()
-    conv.add_user('处理任务')
+    conv.add_user(goal)
     async def collect():
         return [event async for event in agent.run(conv, mode)]
     events = asyncio.run(collect())
@@ -54,6 +54,72 @@ def names(request):
 def agent_for(tmp_path, provider, **kwargs):
     return Agent(provider, new_default_registry(tmp_path), tool_loading='adaptive',
                  permission_engine=PermissionEngine(tmp_path, user_dir=tmp_path / 'user'), **kwargs)
+
+
+@pytest.mark.parametrize('scenario', ['normal', 'denied', 'filtered', 'large', 'write', 'budget', 'plan', 'negated'])
+def test_named_read_only_tool_disclosure(tmp_path, scenario):
+    class Lookup(BaseTool):
+        name = 'lookup_batch'
+        read_only = scenario != 'write'
+        description = '查批次' if scenario != 'large' else '查' * 200
+        parameters = {'type': 'object', 'properties': {}}
+
+    provider = Provider([finish(), finish()])
+    agent = agent_for(tmp_path, provider,
+                      denied_tools=['lookup_batch'] if scenario == 'denied' else [],
+                      tool_filter=(lambda name: name != 'lookup_batch') if scenario == 'filtered' else None)
+    agent.registry.register(Lookup(tmp_path))
+    if scenario == 'budget':
+        agent._would_exceed_tool_budget = lambda defs: True
+    goal = '不要使用 lookup_batch' if scenario == 'negated' else '先用 `lookup_batch` 查询，再核验'
+    run(agent, PlanMode.PLAN if scenario == 'plan' else PlanMode.NORMAL, goal=goal)
+    assert ('lookup_batch' in names(provider.requests[0])) == (scenario == 'normal')
+    assert 'verify_task' not in names(provider.requests[0])
+    run(agent)
+    assert 'lookup_batch' not in names(provider.requests[1])
+
+
+def test_explicit_tool_name_matching_is_exact_and_limited():
+    loading = ToolLoading()
+    tools = [{'name': 'lookup_batch'}]
+    assert loading.named_candidate('Use lookup_batch now', tools) == 'lookup_batch'
+    assert loading.named_candidate('先用 lookup_batch，再用 verify_task 核验', tools) is None
+    assert loading.named_candidate('读取 handoff.txt，随后用 lookup_batch 查询', tools) is None
+    assert loading.named_candidate('先用 lookup_batch 原样调用旧参数', tools) is None
+    assert loading.named_candidate('Call lookup_batch verbatim', tools) is None
+    for goal in ('lookup_batch', '调用 lookup_batch-old', 'call lookup_batch.extra', '用 lookup_batch' + 'x' * 520):
+        assert loading.named_candidate(goal, tools) is None
+
+
+def test_repeated_discovery_distinguishes_new_and_filtered_names():
+    loading = ToolLoading()
+    available = [{'name': name, 'description': name} for name in ('web_fetch', 'browser')]
+    def discover(*names):
+        return json.loads(loading.discover({'names': list(names)}, available).content)
+    assert '此前已加载' not in discover('web_fetch')['next']
+    repeated = discover('web_fetch')
+    assert '此前已加载' in repeated['next'] and repeated['loaded'] == ['web_fetch']
+    assert not repeated['full_fallback'] and 'browser' not in loading.loaded
+    mixed = discover('web_fetch', 'hidden')
+    assert '此前已加载' not in mixed['next'] and 'hidden' not in str(mixed)
+    assert '此前已加载' not in discover('web_fetch', 'browser')['next']
+    assert '此前已加载' not in json.loads(ToolLoading().discover({'names':['browser']}, available).content)['next']
+
+
+@pytest.mark.parametrize('args,hint', [
+    ({'checks': [{'kind': 'file'}], 'tool_id': 'w'}, '顶层仅传 checks'),
+    ({'checks': [{'kind': 'json_value', 'locator': {'value': 'port'}}]}, '点分字段路径'),
+    ({'checks': [{'kind': 'file_contains', 'contains': ''}]}, '非空 contains'),
+])
+def test_acceptance_parameter_hints_preserve_strict_validation(tmp_path, args, hint):
+    registry = new_default_registry(tmp_path)
+    original = deepcopy(args)
+    result = registry.validate_arguments('verify_task', args)
+    assert result.code == 'invalid_arguments' and hint in result.content
+    assert args == original
+    assert registry.validate_arguments('verify_task', {'checks': [
+        {'kind': 'json_value', 'path': 'config.json', 'key': 'service.enabled', 'expected': False},
+        {'kind': 'file_contains', 'path': 'a.txt', 'contains': 'ok', 'tool_id': 'w'}]}) is None
 
 
 def test_loading_expands_next_request_without_mutating_registry(tmp_path):
@@ -391,3 +457,40 @@ def test_multi_turn_conversation_retains_previously_used_tools(tmp_path):
     events2 = asyncio.run(run_conv(second_agent))
     assert not any(e.err for e in events2)
     assert 'web_fetch' in names(second_provider.requests[0])
+
+
+def test_multi_token_query_prefers_name_matches_and_caps_expansion():
+    loading = ToolLoading()
+    available = [
+        {'name': 'mcp__rea__capture_web_screenshot', 'description': 'Take screenshot'},
+        {'name': 'mcp__rea__capture_browser_scenario', 'description': 'Run browser'},
+        {'name': 'mcp__rea__compare_web_screenshots', 'description': 'Compare screenshot'},
+        {'name': 'mcp__rea__list_browser_targets', 'description': 'List browser targets'},
+        {'name': 'mcp__rea__observe_native_ui', 'description': 'Inspect ui and screenshot'},
+        {'name': 'mcp__rea__export_web_scripts', 'description': 'Export browser scripts'},
+        {'name': 'mcp__rea__inspect_web_network_capture', 'description': 'Network capture from browser'},
+        {'name': 'mcp__rea__trace_web_module_imports', 'description': 'Trace browser imports'},
+    ]
+    res = json.loads(
+        loading.discover({'query': 'verify_task screenshot browser review_ui read_image'}, available).content
+    )
+    assert res['full_fallback'] is False
+    assert len(res['loaded']) <= 4
+    assert 'mcp__rea__observe_native_ui' not in res['loaded']
+    assert 'mcp__rea__export_web_scripts' not in res['loaded']
+    assert 'mcp__rea__capture_web_screenshot' in res['loaded']
+    assert 'mcp__rea__capture_browser_scenario' in res['loaded']
+
+
+def test_ui_workflow_reminder_discourages_reading_ui_test_source(tmp_path):
+    provider = Provider([finish()])
+    agent = agent_for(tmp_path, provider)
+    conv = Conversation()
+    conv.add_user('创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画')
+    async def collect():
+        return [event async for event in agent.run(conv, PlanMode.NORMAL)]
+    events = asyncio.run(collect())
+    assert not any(event.err for event in events)
+    reminder = provider.requests[0].reminder
+    assert '不要读取 CodePulse 的 ui_test.py' in reminder
+    assert '不要用 discover_tools 反复搜索' in reminder

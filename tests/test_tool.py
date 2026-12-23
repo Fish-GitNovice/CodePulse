@@ -419,6 +419,31 @@ def test_windows_cmd_rejects_multiline_command_while_powershell_runs(tmp_path):
     assert 'line1' in stdout and 'line2' in stdout
 
 
+def test_load_skill_strips_zero_width_chars_and_lists_available_skills(tmp_path):
+    from codepulse.skills import ActiveSkills, Catalog, Skill, SkillMeta
+    from codepulse.tool.load_skill import LoadSkillTool
+
+    skill_dir = tmp_path / 'demo-skill'
+    skill_dir.mkdir()
+    (skill_dir / 'SKILL.md').write_text('---\nname: demo-skill\ndescription: demo\n---\nbody\n', encoding='utf-8')
+    skill = Skill(
+        meta=SkillMeta(name='demo-skill', description='demo'),
+        prompt_body='body',
+        source='user',
+        source_dir=skill_dir,
+    )
+    catalog = Catalog()
+    catalog.register(skill)
+    tool = LoadSkillTool(catalog, ActiveSkills(), new_default_registry(tmp_path))
+
+    ok = asyncio.run(tool.execute({'name': 'de\u200bmo-skill'}))
+    assert not ok.is_error
+
+    missing = asyncio.run(tool.execute({'name': 'nonexistent'}))
+    assert missing.is_error and missing.code == 'unknown_skill'
+    assert 'demo-skill' in missing.content
+
+
 def test_base_tool_validates_number_and_union_schema_types(tmp_path):
     from codepulse.tool.base import BaseTool, Result
 

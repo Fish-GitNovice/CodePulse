@@ -6,6 +6,8 @@ function calling schema，参数结构由 Skill 作者声明、由脚本自己�
 """
 from __future__ import annotations
 
+import asyncio
+
 import json
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ from ..child_env import filtered_environment
 from ..process_runtime import run_process
 from ..process_guard import ProcessProtectionError
 from ..secret_guard import redact_with_notice
+from ..shell_runtime import extension_argv
 
 SKILL_TIMEOUT = 30.0
 
@@ -34,15 +37,7 @@ class SkillTool:
         self.read_only = False
 
     def _argv(self) -> list[str]:
-        raw_first = self.spec.command[0]
-        first = Path(raw_first)
-        # Bare names such as `python` and `node` must resolve through PATH.
-        # Only an explicit relative/absolute path is rooted at the Skill dir.
-        if first.is_absolute():
-            return [str(first), *self.spec.command[1:]]
-        if len(first.parts) > 1 or raw_first.startswith((".", "\\", "/")):
-            return [str((Path(self.spec.base_dir) / first).resolve()), *self.spec.command[1:]]
-        return list(self.spec.command)
+        return extension_argv(self.spec.command[0], self.spec.command[1:], base_dir=Path(self.spec.base_dir))
 
     async def execute(self, args: str | dict[str, Any]) -> Result:
         try:
@@ -54,17 +49,27 @@ class SkillTool:
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             return Result(str(exc), True, "invalid_arguments")
         try:
+            if self.spec.plugin_approval is not None and not await asyncio.to_thread(self.spec.plugin_approval.current):
+                return Result("插件已停用或发生变化，已拒绝执行技能脚本", True, "plugin_untrusted")
+            approval = self.spec.project_approval
+            if approval is not None and not await asyncio.to_thread(approval.current, self.spec):
+                return Result("项目技能授权已撤销或内容发生变化，已拒绝执行脚本", True, "skill_untrusted")
+            # Match the base used for fingerprinting relative script arguments.
+            cwd = self.spec.base_dir if approval or self.spec.plugin_approval else cwd_from_ctx() or self.spec.base_dir
+            env = filtered_environment()
+            if self.spec.plugin_approval:
+                env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
             captured = await run_process(
-                argv=self._argv(), stdin=payload, cwd=str(cwd_from_ctx() or self.spec.base_dir),
+                argv=self._argv(), stdin=payload, cwd=str(cwd),
                 # Skill 是过了信任门的本机脚本（未确认的根本不会加载），所以按
                 # "用户自己的代码"给全继承、只剔凭据。用白名单会静默砍掉脚本依赖
                 # 的自定义变量（EDITOR / GIT_SSH_COMMAND / 自己的 *_CONFIG），
                 # 表现为"脚本行为不对"而没有任何错误提示。
-                timeout=SKILL_TIMEOUT, output_limit=8192, env=filtered_environment(),
+                timeout=SKILL_TIMEOUT, output_limit=8192, env=env,
             )
         except ProcessProtectionError as exc:
             return Result(str(exc), True, 'process_protected')
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return Result(f"无法执行专属工具脚本：{exc}", True, "skill_tool_error")
         if captured.timed_out:
             return Result("专属工具执行超过 30 秒，进程清理" + ("已完成" if captured.cleanup_complete else "尚待核对"), True, "timeout")

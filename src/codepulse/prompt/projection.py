@@ -1,14 +1,13 @@
 """Project built-in tool guidance onto the actual registry, keeping core rules.
 
-P1-8：工具边界说明随本轮工具集变化。把它留在 ``stable`` 里，切 plan 模式或进入
-收尾轮都会改动整段 ``tools → system → 历史`` 缓存前缀，让已缓存的历史全部作废。
+工具边界说明随本轮工具集变化。为避免切换工具集时打断历史缓存，
 这里把系统提示词拆成两半：
 
 * ``project_system_prompt`` 只产出与会话级恒定、与工具集无关的稳定前缀——四个随工具
   集增减的模块（``external_tools`` / ``tools`` / ``editing`` / ``research``）从中剔除；
-* ``render_tool_guidance`` 按本轮注册表投影这四个模块，交调用方放进缓存断点之后的
-  动态尾部（``request.system.environment``）。工具集变化只重付这几百 token 的全价，
-  稳定前缀与历史继续按 0.1x 命中。
+* ``render_tool_guidance`` 按本轮注册表投影这四个模块。默认放入动态尾部。
+  对经过实测的 guided 请求，Agent 可将内置说明和能力边界附在稳定前缀后。
+  外部工具描述、工作区环境和附件仍在动态尾部。
 """
 from dataclasses import replace
 from functools import lru_cache
@@ -83,5 +82,5 @@ def project_system_prompt(system: str) -> str:
 
 
 def render_tool_guidance(tool_names) -> str:
-    """按本轮注册表投影工具边界说明，供调用方放进缓存断点之后的动态尾部。"""
+    """仅按当前工具集选择本地内置说明，不插入外部工具描述。"""
     return _tool_guidance(frozenset(tool_names))

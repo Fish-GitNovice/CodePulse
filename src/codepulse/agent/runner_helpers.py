@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..compact.token import estimate_request, request_overhead
-from ..conversation import Conversation
+from ..conversation import Conversation, text_units
 from ..llm import Message, Request, System, ToolCallComplete, ToolResultBlock, ToolUseBlock
 from ..permission import FILE_TOOLS, PermissionEngine
 from ..prompt import render_capabilities
@@ -123,21 +123,49 @@ def record_turn_usage(
     *,
     model: str = "",
     provider: str = "",
+    window_tokens: int = 0,
+    tokenizer: Any = None,
 ) -> None:
     end = response.end
+    request = getattr(response, "usage_request", None) or request
     if end is not None and (
         end.usage_available or end.input_tokens or end.cache_read or end.cache_creation or end.cache_write
     ):
+        # The completion includes reasoning, but the next request can only
+        # replay reasoning that actually came back as thinking blocks or
+        # persisted reasoning items. Billing still uses the full end.
+        omitted = 0
+        has_replayable_reasoning = bool(
+            response.thinking
+            or any(
+                isinstance(item, dict) and item.get("type") == "reasoning"
+                for item in (end.response_items or ())
+            )
+        )
+        if request.replay_thinking is False or (
+            end.reasoning_tokens_available
+            and end.reasoning_tokens > 0
+            and not has_replayable_reasoning
+        ):
+            omitted = end.reasoning_tokens
+            if not omitted and not end.reasoning_tokens_available and response.thinking:
+                # Some relays expose the blocks but no completion breakdown.
+                # Never discount the visible part of the assistant response.
+                visible = text_units(response.text)
+                omitted = min(max(0, end.output_tokens - visible),
+                              sum(text_units(block.thinking) for block in response.thinking))
         conv.update_usage(
             end.input_tokens,
-            end.output_tokens,
+            max(0, end.output_tokens - omitted),
             end.cache_read,
             end.cache_creation or end.cache_write,
             input_includes_cache=end.input_includes_cache,
             messages=request.messages + [conv.history[-1]],
-            request_overhead_tokens=request_overhead(request),
+            request_overhead_tokens=request_overhead(request, tokenizer=tokenizer),
             model=model,
             provider=provider,
+            window_tokens=window_tokens,
+            replay_thinking=request.replay_thinking,
         )
 
 
@@ -185,7 +213,8 @@ def is_synthetic_text(text: str) -> bool:
 
 def extract_final_text(conv: Conversation) -> str:
     for message in reversed(conv.history):
-        if message.role == "assistant" and message.content and not is_synthetic_text(message.content):
+        if (message.role == "assistant" and message.turn_status != "repair_retry"
+                and message.content and not is_synthetic_text(message.content)):
             return message.content
     return ""
 

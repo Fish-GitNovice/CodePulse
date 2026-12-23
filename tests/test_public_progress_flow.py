@@ -82,3 +82,55 @@ def test_long_restored_final_preview_does_not_include_progress(window):
     assert restored._full_body_text == final
     assert restored.activity.sealed_text() == introduction
     assert introduction not in restored.body.toPlainText()
+
+
+def test_work_updates_and_continuation_reminders_favor_quiet_batching(tmp_path):
+    from codepulse.agent import Agent
+    from codepulse.conversation import Conversation
+    from codepulse.prompt import build_system_prompt
+    from codepulse.prompt.reminder import reply_reminder
+    from codepulse.tool import new_default_registry
+
+    system_prompt = build_system_prompt()
+    assert '执行前说明、过程进展与最终回复' in system_prompt
+    assert '工具续轮默认静默推进' in system_prompt
+    assert '准备修改文件前' not in system_prompt
+    assert '刚确认了什么 → 下一步准备做什么' not in system_prompt
+    assert '默认静默' in reply_reminder()
+
+    target = tmp_path / 'sample.txt'
+    target.write_text('hello', encoding='utf-8')
+    conv = Conversation()
+    conv.add_user('读取 sample.txt 并直接给出内容。')
+
+    class QuietProvider:
+        name, model, context_window = 'offline', 'test-model', 128_000
+
+        def __init__(self):
+            self.requests = []
+
+        async def stream(self, request):
+            index = len(self.requests)
+            self.requests.append(request)
+            if index == 0:
+                yield ToolCallStart('r1', 'read')
+                yield ToolCallComplete('r1', 'read', {'path': 'sample.txt'})
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('内容是 hello。')
+                yield StreamEnd()
+
+    provider = QuietProvider()
+    agent = Agent(provider, new_default_registry(tmp_path), system_prompt, cwd=str(tmp_path))
+
+    async def collect():
+        return [event async for event in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert events[-1].done and events[-1].outcome == 'answered'
+    assert len(provider.requests) == 2
+    assert '默认静默直接调用下一步工具' not in (provider.requests[0].reminder or '')
+    assert '默认静默直接调用下一步工具' in (provider.requests[1].reminder or '')
+    assert '默认静默直接调用下一步工具' not in (provider.requests[1].system.stable or '')
+    assert all('默认静默直接调用下一步工具' not in (msg.content or '') for msg in conv.history)
+    assert conv.history[-1].content == '内容是 hello。'

@@ -126,15 +126,15 @@ class FileMailbox:
         self.lock = self.path.with_suffix(".lock")
 
     def _read(self) -> list[dict]:
-        if not self.path.exists():
-            return []
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
+        except FileNotFoundError:
             return []
-        if not isinstance(data, list):
-            return []
-        return [item for item in data if isinstance(item, dict)]
+        except ValueError as exc:
+            raise ValueError(f"邮箱损坏，已保留原文件：{self.path.name}") from exc
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError(f"邮箱格式错误，已保留原文件：{self.path.name}")
+        return data
 
     def send(self, sender: str, text: str, *, summary: str = "", type: str = "text", payload: dict | None = None) -> MailMessage:
         message = MailMessage(sender, self.recipient, text, summary, type, payload or {})
@@ -150,7 +150,12 @@ class FileMailbox:
         if cached_stamp is not None and _mailbox_stat(self.path) == cached_stamp:
             return []
         with file_lock(self.lock):
-            unread = [MailMessage.from_dict(m) for m in self._read() if not m.get("read")]
+            try:
+                messages = self._read()
+            except (OSError, ValueError):
+                # 只读轮询暂时跳过，不缓存为空。收发操作仍须报告错误并保留原件。
+                return []
+            unread = [MailMessage.from_dict(m) for m in messages if not m.get("read")]
             if not unread:
                 stamp = _mailbox_stat(self.path)
                 if stamp is not None:
@@ -191,7 +196,16 @@ class FileMailbox:
                         changed = True
             if changed:
                 if len(messages) > 256:
-                    messages = messages[-128:]
+                    # 按原序保留所有未读和最近 128 条已读。
+                    remaining = 128
+                    kept = []
+                    for message in reversed(messages):
+                        if message.get("read"):
+                            if not remaining:
+                                continue
+                            remaining -= 1
+                        kept.append(message)
+                    messages = kept[::-1]
                 atomic_json(self.path, messages)
             if still_unread:
                 _EMPTY_MAILBOX_STAMPS.pop(self.path, None)

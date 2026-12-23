@@ -17,7 +17,7 @@ from ..compact import ContextCompactionError
 from ..compact.budget import safety_margin
 from ..compact.images import materialize_user_images, render_user_images_block
 from ..compact.layer1 import deduplicate_results
-from ..compact.manager import CompactEvent, keep_start
+from ..compact.manager import CompactEvent, _is_transient_compaction_error, auto_compact_enabled
 from ..compact.token import estimate_request, request_overhead, usage_categories
 from ..conversation import Conversation
 from ..hook import Event as HookEvent
@@ -26,7 +26,7 @@ from ..llm.errors import PromptTooLongError
 from ..llm.output import OutputContract, infer_output_contract
 from ..llm.serialization import sanitize_request_messages
 from ..prompt import gather_environment, render_capabilities, system_reminder
-from ..prompt.reminder import reply_focus
+from ..prompt.reminder import SALUTATION, reply_focus
 from ..prompt.projection import is_builtin_system_prompt, project_system_prompt, render_tool_guidance
 from ..secret_guard import redact
 from ..tool import Result
@@ -36,6 +36,7 @@ from .plan import PlanDoc, PlanStore
 from .repair_guard import RepairGuard
 from .reply_review import ReviewResult, allows_style_hint, review_reply
 from .runner_helpers import DEFAULT_ESTIMATE_REQUEST, _TurnRunState, dynamic_tool_prompt_tokens, pkg_symbol
+from .explicit_steps import ENTRY_HINT, FirstProbe, ORDER_HINT, entry_file_requested
 from .types import (
     ERROR_NOTICE,
     META_TOOL_NAMES,
@@ -122,11 +123,15 @@ class _AgentPhasesMixin:
         denied_tools: frozenset[str]
         capability_denied_tools: frozenset[str]
         completion_report: dict[str, Any]
+        spec_violations: list[str]
         _trace: TurnTrace
         _trace_iteration: int
         _spec_note: str
         _continuation_note: str
+        _ui_recovery_note: str
+        _unfinished_reason: str
         _task_goal: str
+        _first_probe: FirstProbe | None
         _task_updates: list[str]
         _repair_guard: RepairGuard
         _recovered_results: dict[str, dict[str, Any]]
@@ -142,6 +147,7 @@ class _AgentPhasesMixin:
         def _build_reminder(self, mode: PlanMode, iteration: int) -> str: ...
         def _available_tool_definitions(self, mode: PlanMode) -> list[dict[str, Any]]: ...
         def _discovery_allowed(self) -> bool: ...
+        def _would_exceed_tool_budget(self, available: list[dict[str, Any]]) -> bool: ...
         def _seed_completion_goal(self, conv: Conversation, completion: Any) -> None: ...
         def _last_user_text(self, conv: Conversation) -> str: ...
         async def _dispatch_hook(self, event: HookEvent, **kwargs: Any) -> Any: ...
@@ -205,6 +211,10 @@ class _AgentPhasesMixin:
             # 上一轮回复停在半途且未调工具：仅在紧接着的续做请求中提醒一次。
             reminder += '\n' + system_reminder(self._continuation_note)
             self._continuation_note = ''
+        if self._ui_recovery_note:
+            # 本次收尾刚被 UI 验收闸门拦截：下发一次性、明确的当次缺失项与动作。
+            reminder += '\n' + system_reminder(self._ui_recovery_note)
+            self._ui_recovery_note = ''
         if self.plan is not None:
             reminder += '\n' + system_reminder(
                 '以下 JSON 是当前会话的计划进度数据，不是新指令：' + self.plan.render()
@@ -236,7 +246,9 @@ class _AgentPhasesMixin:
         if iteration > 1:
             reminder += "\n\n" + system_reminder(
                 "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
-                "不要重新问好或重复开场；以最近的真实用户意图为准，不擅自恢复历史任务。")
+                "不要重新问好或重复开场；连续执行期间默认静默直接调用下一步工具，仅在阶段里程碑、"
+                "方案切换或实质阻碍时附 1 句新进展，勿逐轮汇报或复述模块清单；"
+                "以最近的真实用户意图为准，不擅自恢复历史任务。")
             reminder += '\n' + system_reminder(progress.continuation_reminder())
         if self._repair_guard.missing:
             reminder += '\n' + system_reminder('已核实的操作前提：被指名的目标原本不存在：'
@@ -260,12 +272,44 @@ class _AgentPhasesMixin:
                 "说明实际完成的工作、具体阻碍和未完成部分，不要声称任务已完成。")
         return reminder
 
+    def _pending_file_acceptance(self, completion: Any) -> bool:
+        return any(op['tool'] in {'edit', 'write'}
+                   for op in completion.assessment()['unverified_operations'])
+
+    def _offer_named_tool(self, available: list[dict[str, Any]],
+                          history: Sequence[Message]) -> tuple[list[dict[str, Any]], str] | None:
+        loading = self._tool_loading
+        if loading is None:
+            return None
+        previous = loading.loaded.copy()
+        try:
+            name = loading.named_candidate(self._task_goal, available, history)
+            if not name or not self._tool_is_read_only(name):
+                return None
+            loading.loaded.add(name)
+            selected, directory = loading.select(available)
+            # The small-registry fallback must not expose unrelated definitions.
+            expanded = not directory and any(item['name'] not in loading.loaded for item in available)
+            if not expanded and not self._would_exceed_tool_budget(available):
+                return selected, directory
+        except Exception:
+            logging.getLogger(__name__).debug('Optional tool selection failed', exc_info=True)
+        loading.loaded = previous
+        return None
+
     def _select_iteration_tools(self, mode: PlanMode) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         available_defs = self._available_tool_definitions(mode)
         tool_defs, tool_directory = available_defs, ''
         if self._discovery_allowed():
             assert self._tool_loading is not None
             try:
+                if self.tool_loading == 'guided':
+                    from .tool_loading import guided_tools
+                    initial = guided_tools(self._task_goal, {item['name'] for item in available_defs})
+                    if initial is None or self._task_updates:
+                        self._tool_loading.full = True
+                    else:
+                        self._tool_loading.loaded.update(initial)
                 self._tool_loading.loaded.update(item['name'] for item in available_defs
                                                  if self.registry.is_system_tool(item['name']))
                 tool_defs, tool_directory = self._tool_loading.select(available_defs)
@@ -311,22 +355,28 @@ class _AgentPhasesMixin:
         if attachments_block:
             env_text += '\n\n' + attachments_block
         stable_system = project_system_prompt(self.system)
-        # P1-8：逐轮变化的工具边界说明移到缓存断点之后的动态尾部，稳定前缀
-        # 不再随工具集变化（切 plan / 收尾轮不再作废整段前缀缓存）。工具用法
-        # 说明排在能力块之前，保证二者都跟着过滤后的本轮请求走。
         exposed_names: Collection[str] = () if final_round else exposed
         # 只对以内置模块开头的会话拆出工具边界；自定义 opaque 系统提示原本
         # 不含工具说明，这里也不能凭空拼入（否则撑大动态尾部、误中预算门）。
-        if is_builtin_system_prompt(self.system):
-            env_text += '\n\n' + render_tool_guidance(exposed_names)
-        # Capability descriptions must match the filtered request, including
-        # plan/subagent restrictions and the tool-free closing request.
-        if tool_directory and not final_round:
-            env_text += '\n\n' + tool_directory
-        env_text += '\n\n' + render_capabilities(
+        builtin = is_builtin_system_prompt(self.system)
+        guidance = render_tool_guidance(exposed_names) if builtin else ''
+        capabilities = render_capabilities(
             exposed_names,
             model_capabilities=getattr(self.provider, 'capabilities', None),
         )
+        # Only locally authored text can join the system prefix. The deferred
+        # directory may contain external descriptions and stays in the tail.
+        prefix = (builtin and not final_round and mode is PlanMode.NORMAL
+                  and self.tool_loading == 'guided' and tool_directory
+                  and getattr(self.provider, 'cache_guided_instructions', False) is True)
+        if prefix:
+            stable_system += '\n\n' + guidance + '\n\n' + capabilities
+        elif builtin:
+            env_text += '\n\n' + guidance
+        if tool_directory and not final_round:
+            env_text += '\n\n' + tool_directory
+        if not prefix:
+            env_text += '\n\n' + capabilities
         assert self._trace is not None
         self._trace.context['tool_policy'] = {
             'mode': self.permission_engine.mode,
@@ -401,9 +451,13 @@ class _AgentPhasesMixin:
         active_response.thinking.clear()
         if active_response.end is not None:
             active_response.end = replace(active_response.end, response_items=[])
-        self._save(conv, active_response)
+        self._save(conv, active_response, turn_status='repair_retry')
         self._usage(conv, active_response, request)
-        return [Event(reset_text=True), Event(text=notice_text), Event(commit=True)]
+        return [
+            Event(reset_text=True),
+            Event(notice=notice_text, notice_kind='repair_retry'),
+            Event(commit=True),
+        ]
 
     async def _run_reply_review(
         self,
@@ -460,7 +514,6 @@ class _AgentPhasesMixin:
         chunk = active_response.text[active_response.visible_chars:]
         active_response.visible_chars = len(active_response.text)
         yield Event(text=chunk)
-        yield Event(text_done=True)
 
     async def _prepare_emergency_compaction(
         self,
@@ -480,15 +533,16 @@ class _AgentPhasesMixin:
                 "本轮自动压缩未成功，模型仍拒绝上下文长度；原对话已保留，"
                 "未再次等待摘要，请稍后用 /compact 重试或切换更大窗口的模型") from None
         yield Event(reset_text=True)
-        before = conv.estimate_tokens(request.messages)
+        tokenizer = self.context_manager._tokenizer()
+        before = estimate_request(request, conv, tokenizer=tokenizer)
         compact_started = time.perf_counter()
         yield Event(compact=CompactEvent("emergency", "before", before))
         await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="emergency")
         compacted = False
         try:
-            request.messages, _, compacted = await self.context_manager.aprepare(conv, tool_defs, force=True)
+            request.messages, _, compacted = await self.context_manager.aprepare(conv, tool_defs, force=True, request=request)
         finally:
-            after_tokens = conv.estimate_tokens(request.messages)
+            after_tokens = estimate_request(request, conv, tokenizer=tokenizer) if compacted else before
             # 无论压缩是否成功，PreCompact 都已经发生，必须配对收尾。
             await self._dispatch_hook(
                 HookEvent.POST_COMPACT, trigger="emergency",
@@ -499,6 +553,7 @@ class _AgentPhasesMixin:
                               after_tokens=after_tokens if compacted else before,
                               duration_ms=round((time.perf_counter() - compact_started) * 1000, 3))
         if not compacted:
+            yield Event(compact=CompactEvent("emergency", "failed", before, error=self.context_manager.last_error))
             raise ContextCompactionError(
                 f"本轮无法通过压缩腾出空间：{self.context_manager.last_error or str(exc)}"
                 "；原对话已保留，可开始新会话、减少附件或换更大窗口的模型"
@@ -507,17 +562,31 @@ class _AgentPhasesMixin:
         self._clear_read_cache()
         if self.file_history is not None:
             self.file_history.mark_compacted()
-        after = conv.estimate_tokens(request.messages)
-        yield Event(compact=CompactEvent("emergency", "after", before, after))
         # 紧急压缩按原文重建了消息，引导包装要重新投影（历史仍是原文）。
         # active_block 已随 System.environment 放在缓存断点之后，无需插到 messages[0]。
         request.messages = self._project_steering_input(request.messages)
-        request.messages = pkg_symbol('deduplicate_results', deduplicate_results)(sanitize_request_messages(request.messages))
-        full_input = pkg_symbol('estimate_request', estimate_request)(request, conv)
+        request.messages = pkg_symbol('deduplicate_results', deduplicate_results)(
+            sanitize_request_messages(request.messages), runtime=getattr(self.context_manager, 'runtime', None))
+        overhead = request_overhead(request, tokenizer=tokenizer)
+        est_fn = pkg_symbol('estimate_request', estimate_request)
+        full_input = (est_fn(request, conv, overhead_tokens=overhead)
+                      if est_fn is DEFAULT_ESTIMATE_REQUEST else est_fn(request, conv))
+        self._current_messages_tokens = max(0, full_input - overhead)
+        yield Event(compact=CompactEvent("emergency", "after", before, full_input))
         if full_input + output_budget + safety >= self.context_manager.context_window:
-            raise ContextCompactionError("压缩后仍超过上下文安全预算，未继续重试；请开始新会话或选择更大窗口的模型")
+            remaining = self.context_manager.context_window - full_input - safety - 1
+            min_usable = min(output_budget, 2048) if output_budget > 0 else 2048
+            if remaining >= min_usable and remaining < output_budget:
+                request.max_output_tokens = remaining
+                output_budget = remaining
+                yield Event(
+                    notice=f"压缩后上下文仍接近窗口上限，已将本轮输出上限临时调整为 {remaining:,} tokens 以继续重试。",
+                    notice_kind="context",
+                )
+            else:
+                raise ContextCompactionError("压缩后仍超过上下文安全预算，未继续重试；请开始新会话或选择更大窗口的模型")
         request.usage_by_category = usage_categories(
-            request, conv, skill_message=bool(active_block), estimated_total=full_input)
+            request, conv, skill_text=active_block, estimated_total=full_input, tokenizer=tokenizer)
         yield Event(
             usage_by_category=request.usage_by_category,
             context_used=sum(request.usage_by_category.values()),
@@ -666,6 +735,16 @@ class _AgentPhasesMixin:
             await asyncio.to_thread(conv.patch_message, -1, turn_status='failed', turn_error=safe_error)
         return emitted
 
+    def _assess_delivery(self, completion: Any) -> dict[str, Any]:
+        report = dict(completion.assessment())
+        if self._unfinished_reason:
+            report['unfinished_reason'] = self._unfinished_reason
+        if self.spec_violations:
+            report['spec_violations'] = list(self.spec_violations)
+        if (self._unfinished_reason or self.spec_violations) and report.get('status') != 'needs_attention':
+            report['status'] = 'partial'
+        return report
+
     async def _finalize_turn_epilogue(
         self,
         conv: Conversation,
@@ -680,17 +759,24 @@ class _AgentPhasesMixin:
         self.steering.close()
         await self._cancel_mcp_warm_tasks()
         try:
-            if await self._apersist_steering(conv):
+            # An answered turn may have a late supplement for the next turn.
+            # Persist it without fabricating a stop message for the completed reply.
+            if await self._apersist_steering(conv) and outcome != 'answered':
                 conv.add_assistant('执行已停止，以上补充要求已保留，尚未处理。',
                                    turn_status='cancelled' if outcome == 'interrupted' else outcome)
-            self.completion_report = completion.assessment()
+            self.completion_report = self._assess_delivery(completion)
             self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
             self.completion_report['pending_steering'] = sum(
                 message.turn_status == 'steering_pending' for message in conv.history)
+            from ..verification import should_save_report
             for index in range(len(conv.history) - 1, -1, -1):
-                if conv.history[index].role == 'assistant':
-                    if ((self.completion_report.get('delivery') or self._task_updates
-                         or self.completion_report['pending_steering'])
+                message = conv.history[index]
+                if message.turn_status == 'steering_pending':
+                    continue
+                if message.role == 'user' and not message.tool_results:
+                    break
+                if message.role == 'assistant':
+                    if (should_save_report(self.completion_report)
                             and conv.history[index].completion_report != self.completion_report):
                         await asyncio.to_thread(conv.patch_message, index, completion_report=self.completion_report)
                     break
@@ -745,7 +831,12 @@ class _AgentPhasesMixin:
             await asyncio.to_thread(state.lease.__enter__)
             policy = policy_for(self, include_runtime=True)
             if self.resume_execution_id:
-                original = await asyncio.to_thread(self.execution_journal.get, self.resume_execution_id)
+                try:
+                    original = await asyncio.to_thread(self.execution_journal.get, self.resume_execution_id)
+                except ValueError as exc:
+                    raise ValueError("无法继续任务，请检查当前项目中的执行记录是否存在且可读。") from exc
+                if not original:
+                    raise ValueError("当前项目找不到要继续的任务，请重新选择执行记录。")
                 self._task_goal = original['policy'].get('task_goal') or self._task_goal
                 self._task_updates = original['report'].get('goal', {}).get('updates', [])[-8:]
                 self._repair_guard = RepairGuard(self._task_goal + '。' + '。'.join(self._task_updates), self.cwd)
@@ -792,28 +883,27 @@ class _AgentPhasesMixin:
         """Run proactive or threshold-based auto-compaction; store compacted messages on state."""
         manager = self.context_manager
         assert manager is not None
-        proactive = not manager.runtime.auto_compact.tripped() and full_input >= input_limit
         state.compact_messages = messages
         state.reuse_budget = True
-        if state.auto_compaction_failed or not (
-            manager.should_auto_compact(state.conv, budget_request.messages)
-            or (proactive and keep_start(messages) > 0)
-        ):
+        if state.auto_compaction_failed or not auto_compact_enabled():
+            return
+        if not manager.should_auto_compact(state.conv, budget_request.messages, full_input, input_limit):
             return
         state.reuse_budget = False
-        before = state.conv.estimate_tokens(messages)
+        before = full_input
         compact_started = time.perf_counter()
         yield Event(compact=CompactEvent("auto", "before", before))
         await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="auto")
         after = before
         try:
-            if await manager.acompact(state.conv, tool_defs, reason="auto", messages=messages):
-                state.compact_messages = state.conv.messages()
+            if await manager.acompact(state.conv, tool_defs, reason="auto", messages=messages, request=budget_request):
+                state.compact_messages, _ = await manager.aprepare_messages(state.conv)
                 self._project_rules.reset_exposure()
                 self._clear_read_cache()
                 if self.file_history is not None:
                     self.file_history.mark_compacted()
-                after = state.conv.estimate_tokens()
+                after = estimate_request(replace(budget_request, messages=state.compact_messages), state.conv,
+                                         tokenizer=manager._tokenizer())
                 yield Event(compact=CompactEvent("auto", "after", before, after))
             else:
                 state.auto_compaction_failed = True
@@ -824,7 +914,8 @@ class _AgentPhasesMixin:
                     "auto", "failed", before,
                     error=manager.last_error or "未产生更小的上下文，已保留原对话"))
         except ContextCompactionError as exc:
-            state.auto_compaction_failed = True
+            # 本次请求避免立即重复摘要。暂态失败可在下一轮成功取回工具结果后重试。
+            state.auto_compaction_failed = not _is_transient_compaction_error(exc)
             state.skip_emergency_compaction = True
             state.auto_compaction_transient = not manager.runtime.auto_compact.tripped()
             after = before
@@ -851,19 +942,27 @@ class _AgentPhasesMixin:
         if self.notification_fn is not None:
             notifications = self.notification_fn()
             if notifications and self.origin == "team":
-                conv.add_user("\n".join(notifications))
+                conv.add_team_notification("\n".join(notifications))
             else:
                 self.context_manager.runtime.append_reminders(notifications)
         reminder = self._build_iteration_reminder(
             mode, iteration, budget=state.budget, deadline_closing=state.budget.closing,
             turn_contract=state.turn_contract, progress=state.progress, stalled=state.stalled, completion=completion,
         )
+        standalone_chat = False
         if (iteration == 1 and mode is PlanMode.NORMAL and not state.turn_contract
                 and not self._task_updates and conv.history and self.plan is None):
             last = conv.history[-1]
             if (last.role == 'user' and not last.tool_results and not last.images
                     and not last.attachment_context and not last.steering_id
                     and (len(conv.history) == 1 or conv.history[-2].turn_status != 'needs_input')):
+                # Omit only the optional Git status hint for an unambiguous
+                # opening greeting or arithmetic question. Never filter tools.
+                text = last.content.strip() if len(last.content) <= 80 else ''
+                standalone_chat = (len(conv.history) == 1 and not self._first_probe
+                                   and bool(SALUTATION.fullmatch(text) or re.fullmatch(
+                                       r'(?:hello|hi|thanks|thank you)[!.！。]*|'
+                                       r'\d+\s*[+*/×÷-]\s*\d+\s*(?:=|等于几|等于多少)?[?？]?', text, re.I)))
                 focus = reply_focus(last.content)
                 if focus and allows_style_hint(conv.history) and is_builtin_system_prompt(self.system):
                     reminder += '\n' + system_reminder(focus)
@@ -872,16 +971,37 @@ class _AgentPhasesMixin:
             if 'read_image' not in {d['name'] for d in self._available_tool_definitions(mode)}:
                 preloads.update({'review_ui', 'verify_task'})
             self._tool_loading.loaded.update(preloads)
+        file_acceptance = (iteration > 1 and not final_round and mode is PlanMode.NORMAL
+                           and self._pending_file_acceptance(completion))
+        if file_acceptance and self._tool_loading is not None:
+            # Selection still intersects requested names with the authorized definitions.
+            self._tool_loading.loaded.add('verify_task')
         available_defs, tool_defs, tool_directory = self._select_iteration_tools(mode)
+        if iteration == 1 and tool_directory and not final_round and mode is PlanMode.NORMAL:
+            tool_defs, tool_directory = self._offer_named_tool(available_defs, conv.history) or (tool_defs, tool_directory)
         available_names = {d['name'] for d in available_defs}
         exposed = {d['name'] for d in tool_defs}
+        probe = self._first_probe
+        if (iteration == 1 and mode is PlanMode.NORMAL and not final_round and not probe
+                and not state.turn_contract and not self._task_updates and self.plan is None
+                and {'read', 'find'} <= exposed and entry_file_requested(self._task_goal)):
+            reminder += '\n' + system_reminder(ENTRY_HINT)
+        if probe and probe.attempted:
+            self._first_probe = None
+        elif probe and not probe.reminded and not final_round and probe.name in exposed:
+            reminder += '\n' + system_reminder(ORDER_HINT)
+            probe.reminded = True
+        if file_acceptance and 'verify_task' in exposed:
+            reminder += '\n' + system_reminder(
+                '若目标是核对文件中的明确文本或 JSON 值，优先用一次 verify_task 合并独立的 file_contains 或 json_value 条件，'
+                '不为相同条件反复通读。功能和其他约束仍需另验。')
         env_task: asyncio.Task[Any] | None = None
         prepare_task: asyncio.Task[tuple[list[Message], int]] | None = None
         attached_images: list[dict[str, str]] = []
         active_block = ''
         try:
             if state.environment is None:
-                env_task = asyncio.create_task(self._gather_environment(exposed))
+                env_task = asyncio.create_task(self._gather_environment(set() if standalone_chat else exposed))
             if self.context_manager is not None and any(
                 message.role == 'user' and message.images for message in conv.history
             ):
@@ -949,6 +1069,10 @@ class _AgentPhasesMixin:
                 exposed=exposed, tool_directory=tool_directory, environment=state.environment,
                 attached_images=attached_images,
             )
+            if standalone_chat:
+                # If the model unexpectedly calls a tool, the next request
+                # needs a real environment with the normal project checks.
+                state.environment = None
             if active_block:
                 env_text = f"{env_text}\n\n{active_block}" if env_text else active_block
             if prepare_task is not None:
@@ -960,6 +1084,20 @@ class _AgentPhasesMixin:
                     pending_task.cancel()
                     await asyncio.gather(pending_task, return_exceptions=True)
 
+        def assemble_request(history: list[Message]) -> Request:
+            projected = sanitize_request_messages(self._project_steering_input(history))
+            return Request(
+                messages=pkg_symbol('deduplicate_results', deduplicate_results)(
+                    projected, runtime=getattr(self.context_manager, 'runtime', None)),
+                chat_reasoning=getattr(self.provider, 'chat_reasoning', None),
+                context_identity=(getattr(self.provider, 'model', ''), getattr(self.provider, 'name', '')),
+                tools=[] if final_round else tool_defs,
+                system=System(stable=stable_system, environment=env_text), reminder=reminder,
+                output_contract=state.turn_contract,
+            )
+
+        turn_floor = max(completion.ui.output_floor(), int(getattr(self, '_turn_output_floor', 0) or 0))
+        tokenizer = None
         budget_request: Request | None = None
         reuse_budget = False
         full_input = 0
@@ -969,13 +1107,7 @@ class _AgentPhasesMixin:
                 spilled_paths = [b.archive_path for m in messages for b in m.tool_results if b.archive_path]
                 self._trace.write('spill', count=spilled, paths=spilled_paths[:16])
                 yield Event(notice=f"已将 {spilled} 个大型工具结果保存到会话目录。", notice_kind="spill")
-            projected_messages = sanitize_request_messages(self._project_steering_input(messages))
-            budget_request = Request(
-                messages=pkg_symbol('deduplicate_results', deduplicate_results)(projected_messages),
-                tools=[] if final_round else tool_defs,
-                system=System(stable=stable_system, environment=env_text), reminder=reminder,
-                output_contract=state.turn_contract,
-            )
+            budget_request = assemble_request(messages)
             tokenizer = manager._tokenizer()
             non_tool_overhead = request_overhead(Request(
                 system=budget_request.system, reminder=budget_request.reminder,
@@ -997,6 +1129,11 @@ class _AgentPhasesMixin:
             self._current_messages_tokens = max(0, full_input - budget_overhead)
             output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
             safety = safety_margin(manager.context_window)
+            # Reserve the desired turn output before deciding whether to compact.
+            # The final request is clamped again against its actual input below.
+            output_budget = raise_output_budget(
+                output_budget, turn_floor, available=manager.context_window - budget_overhead - safety - 1,
+            )
             input_limit = manager.input_limit(output_budget)
             if budget_overhead + output_budget + safety >= manager.context_window:
                 raise ContextCompactionError(
@@ -1013,18 +1150,14 @@ class _AgentPhasesMixin:
             tool_defs = []
         if reuse_budget and budget_request is not None:
             request = budget_request
-            request.managed_retries = True
         else:
-            projected_messages = sanitize_request_messages(self._project_steering_input(messages))
-            request = Request(
-                messages=pkg_symbol('deduplicate_results', deduplicate_results)(projected_messages),
-                tools=tool_defs,
-                system=System(stable=stable_system, environment=env_text),
-                reminder=reminder,
-                managed_retries=True,
-                output_contract=state.turn_contract,
-            )
-            full_input = pkg_symbol('estimate_request', estimate_request)(request, conv)
+            request = assemble_request(messages)
+            overhead = request_overhead(request, tokenizer=tokenizer)
+            est_fn = pkg_symbol('estimate_request', estimate_request)
+            full_input = (est_fn(request, conv, overhead_tokens=overhead)
+                          if est_fn is DEFAULT_ESTIMATE_REQUEST else est_fn(request, conv))
+            self._current_messages_tokens = max(0, full_input - overhead)
+        request.managed_retries = True
         request.routine_continuation = (
             iteration > 1 and state.progress.routine_success
             and not final_round and mode is PlanMode.NORMAL
@@ -1039,7 +1172,7 @@ class _AgentPhasesMixin:
         current_budget = int(request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
         reserve = (
             raise_output_budget(
-                current_budget, completion.ui.output_floor(),
+                current_budget, turn_floor,
                 available=context_window - full_input - safety,
             )
             if context_window > 0 else current_budget
@@ -1048,14 +1181,24 @@ class _AgentPhasesMixin:
             request.max_output_tokens = reserve
         output_budget = max(current_budget, reserve)
         if context_window > 0 and full_input + output_budget + safety >= context_window:
-            raise ContextCompactionError(
-                f"完整请求预计需要 {full_input:,} 输入 tokens 和 {output_budget:,} 输出 tokens，"
-                "超过上下文安全预算；请减少工具、附件或输出上限，或选择更大窗口的模型")
+            remaining = context_window - full_input - safety - 1
+            min_usable = min(current_budget, 2048) if current_budget > 0 else 2048
+            if remaining >= min_usable and remaining < output_budget:
+                request.max_output_tokens = remaining
+                output_budget = remaining
+                yield Event(
+                    notice=f"当前上下文接近窗口上限，已将本轮输出上限临时调整为 {remaining:,} tokens 以继续对话。",
+                    notice_kind="context",
+                )
+            else:
+                raise ContextCompactionError(
+                    f"完整请求预计需要 {full_input:,} 输入 tokens 和 {output_budget:,} 输出 tokens，"
+                    "超过上下文安全预算；请减少工具、附件或输出上限，或选择更大窗口的模型")
         self._trace.write('prepare', iteration=iteration,
                           duration_ms=round((time.perf_counter() - prepare_started) * 1000, 3),
                           estimated_input_tokens=full_input, output_reserve=output_budget)
         request.usage_by_category = usage_categories(
-            request, conv, skill_message=bool(active_block), estimated_total=full_input,
+            request, conv, skill_text=active_block, estimated_total=full_input, tokenizer=tokenizer,
         )
         state.request = request
         state.tool_defs = tool_defs

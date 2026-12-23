@@ -49,7 +49,7 @@ class GitTool(BaseTool):
                 if 'exit_code' in payload and payload['exit_code'] != 0 else 'ok')
         # `git diff` / `git show` 直接把文件原文给模型，和 `read`、`run`、`search`
         # 是同一条出口。少了这一步，用 diff 看一眼明文配置就绕开了其他三条。
-        for key in ('stdout', 'stderr', 'patch'):
+        for key in ('stdout', 'stderr', 'patch', 'remotes'):
             if isinstance(payload.get(key), str):
                 payload[key] = redact_with_notice(payload[key])
         if isinstance(payload.get('remotes'), list):

@@ -55,7 +55,9 @@ def runtime(root, provider=None, worktree=None):
 
 
 @pytest.mark.parametrize('explicit_base', [True, False])
-def test_teammate_keeps_common_project_and_role_rules(tmp_path, explicit_base):
+def test_teammate_keeps_common_project_and_role_rules(tmp_path, explicit_base, monkeypatch):
+    from codepulse.memory import MemoryManager, context_trust
+    monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "home"))
     manager, rt, _ = runtime(tmp_path)
     from codepulse.prompt import build_system_prompt
     host = rt.agent_tool.host()
@@ -66,6 +68,10 @@ def test_teammate_keeps_common_project_and_role_rules(tmp_path, explicit_base):
     group = manager.create('policy-test')
     member = Member('alice', agent_type='general-purpose')
     group.members[member.name] = member
+    if not explicit_base:
+        assert 'TEAM_PROJECT_POLICY_SENTINEL' not in rt._make_agent(group, member).system
+        memory = MemoryManager(tmp_path)
+        context_trust.accept(memory, context_trust.review(memory))
     agent = rt._make_agent(group, member)
     assert agent.system.startswith(host.system_prompt or build_system_prompt())
     assert agent.system.count('【身份与能力】') == 1
@@ -483,9 +489,19 @@ def test_independent_member_cli_uses_selected_provider_and_reports_progress(tmp_
     def new_provider(cfg):
         seen.append((cfg.name, cfg.model))
         return provider
+    from unittest.mock import AsyncMock
+    from codepulse.hook import Engine, Event
+    hooks = Engine()
+    dispatch = AsyncMock(wraps=hooks.dispatch)
+    drain = AsyncMock(wraps=hooks.wait_for_pending)
+    monkeypatch.setattr(hooks, "dispatch", dispatch)
+    monkeypatch.setattr(hooks, "wait_for_pending", drain)
+    monkeypatch.setattr("codepulse.team.member_cli.load_hooks_with_pending", lambda root: (hooks, []))
     monkeypatch.setattr(member_cli, "new_provider", new_provider)
     asyncio.run(member_cli.run(SimpleNamespace(project=str(tmp_path), team="demo", member="alice")))
     assert seen == [("second", "second-model"), ("second", "custom")]
+    assert Event.STOP in [call.args[0] for call in dispatch.await_args_list]
+    drain.assert_awaited_once()
     assert "read README" in str(provider.requests[0].messages)
     progress = json.loads((team.directory / "progress" / f"{member.agent_id}.json").read_text(encoding="utf-8"))
     assert progress["status"] == "stopped" and progress["tokens"] == 15

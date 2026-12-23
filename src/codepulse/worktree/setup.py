@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 from .. import git_exclude
+from ..safe_paths import plain_child
 from .git import run_git, run_git_config
 
 LOCAL_CONFIG_FILES = (
@@ -65,6 +66,30 @@ async def perform_post_creation_setup(
     return failures
 
 
+def _copy_paths(root: Path, worktree: Path, name: str) -> tuple[Path, Path] | None:
+    try:
+        src = plain_child(root, Path(name))
+        dst = plain_child(worktree, Path(name))
+        if not src.exists() or dst.exists():
+            return None
+        return src, dst
+    except (OSError, ValueError) as exc:
+        warn(f"copy {name}: {exc}")
+        return None
+
+
+def _copy_exclusive(root: Path, worktree: Path, name: str) -> None:
+    paths = _copy_paths(root, worktree, name)
+    if paths is None:
+        return
+    source, destination = paths
+    if not source.is_file() or source.stat().st_nlink != 1:
+        return
+    with source.open("rb") as src, destination.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+    shutil.copymode(source, destination)
+
+
 async def _copy_local_configs(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...]) -> None:
     """A：复制不入库的本地配置。
 
@@ -73,17 +98,15 @@ async def _copy_local_configs(repo_root: Path, wt_path: Path, _dirs: tuple[str, 
     `git status` 里，用户很容易在提交时顺手带上。目标已被跟踪时不复制。
     """
     for relative in LOCAL_CONFIG_FILES:
-        source = repo_root / relative
-        if not source.is_file():
+        paths = _copy_paths(repo_root, wt_path, relative)
+        if paths is None or not paths[0].is_file():
             continue
-        destination = wt_path / relative
-        if destination.exists():
-            continue
+        source, destination = paths
         destination.parent.mkdir(parents=True, exist_ok=True)
         if not await asyncio.to_thread(git_exclude.ensure_ignored, destination):
             warn(f"copy {relative}: 目标文件会被 Git 跟踪，已跳过明文配置")
             continue
-        await asyncio.to_thread(shutil.copy2, source, destination)
+        await asyncio.to_thread(_copy_exclusive, repo_root, wt_path, relative)
 
 
 async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...]) -> None:
@@ -116,10 +139,10 @@ async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...
 async def _symlink_large_dirs(repo_root: Path, wt_path: Path, dirs: tuple[str, ...]) -> None:
     """C：软链依赖目录，让所有 Worktree 共享同一份。"""
     for name in dirs:
-        source = repo_root / name
-        destination = wt_path / name
-        if not source.exists() or destination.exists():
+        paths = _copy_paths(repo_root, wt_path, name)
+        if paths is None:
             continue
+        source, destination = paths
         try:
             os.symlink(source, destination, target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
@@ -132,7 +155,6 @@ async def _copy_included_ignored(repo_root: Path, wt_path: Path, _dirs: tuple[st
     patterns = read_include_patterns(repo_root)
     if not patterns:
         return
-    repo_resolved = repo_root.resolve()
     matched = 0
     for relative in await list_ignored_files(repo_root, limit=None):
         if relative.endswith("/") or not _matches(relative, patterns):
@@ -140,12 +162,10 @@ async def _copy_included_ignored(repo_root: Path, wt_path: Path, _dirs: tuple[st
         matched += 1
         if matched > MAX_INCLUDE_FILES:
             break
-        source = repo_root / relative
-        try:
-            if not source.resolve().is_relative_to(repo_resolved):
-                continue
-        except OSError:
+        paths = _copy_paths(repo_root, wt_path, relative)
+        if paths is None:
             continue
+        source, destination = paths
         if not source.is_file():
             continue
         try:
@@ -154,16 +174,16 @@ async def _copy_included_ignored(repo_root: Path, wt_path: Path, _dirs: tuple[st
                 continue
         except OSError:
             continue
-        destination = wt_path / relative
-        if destination.exists():
-            continue
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
+        await asyncio.to_thread(_copy_exclusive, repo_root, wt_path, relative)
 
 
 def read_include_patterns(repo_root: str | Path) -> list[str]:
     """读 `.worktreeinclude`（gitignore 风格，每行一个模式）。"""
-    path = Path(repo_root) / INCLUDE_FILE
+    try:
+        path = plain_child(Path(repo_root), Path(INCLUDE_FILE))
+    except (OSError, ValueError):
+        return []
     if not path.is_file():
         return []
     patterns: list[str] = []

@@ -15,6 +15,8 @@ from collections import Counter, deque
 from collections.abc import Generator, Iterator, Iterable
 from typing import Any
 from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import islice
 from time import monotonic
 from pathlib import Path
 
@@ -23,7 +25,7 @@ from ..permission.rule import secret_file_name
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
 from .search_cache import file_lists
 from ..permission.sandbox import PathSandbox
-from ..git_safety import inspection_environment
+from ..git_safety import git_executable, inspection_environment
 
 IGNORED_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".codepulse",
                 ".pytest_cache", ".ruff_cache", ".mypy_cache", ".tox", ".next",
@@ -60,6 +62,35 @@ class ScanBudget:
         return result
 
 
+@lru_cache(maxsize=128)
+def _brace_choices(pattern: str) -> tuple[str, ...]:
+    """One bounded group per segment, without recursive expansion."""
+    if pattern.count('{') != 1 or pattern.count('}') != 1 or '[' in pattern:
+        return ()
+    prefix, _, rest = pattern.partition('{')
+    group, _, suffix = rest.partition('}')
+    choices = group.split(',')
+    if '}' in prefix or not 2 <= len(choices) <= 16 or not all(choices):
+        return ()
+    return tuple(prefix + choice + suffix for choice in choices)
+
+
+def _match_segment(name: str, pattern: str) -> bool:
+    if fnmatch.fnmatch(name, pattern):
+        return True
+    return ('{' in pattern and len(pattern) <= 512
+            and any(fnmatch.fnmatch(name, choice) for choice in _brace_choices(pattern)))
+
+
+def _recursive_basename(pattern: object) -> str | None:
+    """Identify **/name patterns that need no relative path traversal."""
+    if isinstance(pattern, str) and pattern.startswith("**/"):
+        tail = pattern[3:]
+        if tail and "/" not in tail and "\\" not in tail:
+            return tail
+    return None
+
+
 def matches(path: str, pattern: str) -> bool:
     """按路径段匹配，* 不跨目录，** 可匹配零个或多个目录。
 
@@ -85,7 +116,7 @@ def matches(path: str, pattern: str) -> bool:
         elif patterns[j] == "**":
             matched = match(i, j + 1) or (i < len(parts) and match(i + 1, j))
         else:
-            matched = i < len(parts) and fnmatch.fnmatch(parts[i], patterns[j]) and match(i + 1, j + 1)
+            matched = i < len(parts) and _match_segment(parts[i], patterns[j]) and match(i + 1, j + 1)
         memo[state] = matched
         return matched
     return match(0, 0)
@@ -135,25 +166,16 @@ def _clean_relative_str(root_str: str, root_prefix: str, candidate_str: str, *, 
     parts = rel_os.split(os.sep)
     if any(part in ("", ".", "..") for part in parts):
         return None
-    now = monotonic()
+    # The file list can be reused, but a previous directory check cannot.
     dir_path = root_str
-    dir_key = root_prefix[:-1] if root_prefix.endswith(os.sep) else root_prefix
     for part in parts[:-1]:
-        dir_path = dir_path + os.sep + part
-        dir_key = dir_key + os.sep + os.path.normcase(part)
-        clean = _DIR_CLEAN.get(dir_key)
-        if clean is None or now - clean[1] > DIR_CLEAN_TTL:
-            try:
-                dir_st = os.lstat(dir_path)
-                attrs = getattr(dir_st, "st_file_attributes", None)
-                verdict = (not (attrs & _REPARSE_ATTRIBUTE)) if attrs is not None else (not stat.S_ISLNK(dir_st.st_mode))
-            except OSError:
-                verdict = False
-            if len(_DIR_CLEAN) > 4096:
-                _DIR_CLEAN.clear()
-            clean = (verdict, now)
-            _DIR_CLEAN[dir_key] = clean
-        if not clean[0]:
+        dir_path = os.path.join(dir_path, part)
+        try:
+            dir_st = os.lstat(dir_path)
+        except OSError:
+            return None
+        if (not stat.S_ISDIR(dir_st.st_mode)
+                or getattr(dir_st, "st_file_attributes", 0) & _REPARSE_ATTRIBUTE):
             return None
     try:
         # 末段若是链接（symlink/junction），也交给慢路 resolve 判边界。
@@ -246,24 +268,35 @@ def _clean_relative(root: Path, candidate: Path) -> bool:
     return _clean_relative_impl(root, candidate, require_file=False)
 
 
-# 目录"无链接成分"的缓存：(normcase 路径) -> (是否干净, 时刻)。TTL 与清单缓存
-# 对齐：TTL 内清单本身都不会变，这里的目录结论跟着过期即可。
-_DIR_CLEAN: dict[str, tuple[bool, float]] = {}
-DIR_CLEAN_TTL = 2.0
+def _may_be_git_worktree(root: Path) -> bool:
+    """Avoid launching Git for ordinary folders, including on a cold search."""
+    if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
+        return True
+    try:
+        resolved = root.resolve()
+        for parent in (resolved, *resolved.parents):
+            try:
+                (parent / ".git").stat()  # directory or linked worktree marker
+            except FileNotFoundError:
+                continue
+            return True
+    except (OSError, RuntimeError):
+        return True  # Leave ambiguous paths to Git.
+    return False
 
 
 def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
     sandbox = PathSandbox(root)
     if budget is not None and not budget.available():
         return
+    if not _may_be_git_worktree(root):
+        yield from _walk_files(root, sandbox, budget)
+        return
     # Git applies nested ignore files, negations and .git/info/exclude itself.
     # Spooling bounds Python memory and keeps directory traversal out of the UI.
     try:
         with tempfile.TemporaryFile() as output:
-            from ..shell_runtime import which_without_cwd
-            git_exe = which_without_cwd("git")
-            if not git_exe:
-                raise FileNotFoundError("git")
+            git_exe = git_executable()
             options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
             result = subprocess.run([git_exe, "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
                                     stdout=output, stderr=subprocess.DEVNULL, timeout=min(5, max(.01, budget.deadline - monotonic())) if budget else 5,
@@ -296,6 +329,10 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
                 return
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass  # Plain directories and machines without Git retain bounded walking.
+    yield from _walk_files(root, sandbox, budget)
+
+
+def _walk_files(root: Path, sandbox: PathSandbox, budget: ScanBudget | None) -> Iterator[Path]:
     if budget is not None:
         # Breadth first: inspect neighboring project folders before descending
         # through one huge subtree. No full cache/watch pass before first match.
@@ -380,17 +417,20 @@ class Glob(BaseTool):
         directory = root.is_dir()
         if not directory and not root.is_file():
             return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。')
-        matched_files: list[tuple[Path, str]] = []
         match_all = pattern in ("", "**/*")
-        for count, file in enumerate(iter_files(root, budget=budget), 1):
-            relative = file.relative_to(root).as_posix() if directory else file.name
-            if match_all or matches(relative, pattern):
-                matched_files.append((file, display_path(file, self.cwd)))
-            if count >= MAX_SCAN_FILES:
-                budget.reasons.add('文件数量上限')
-                break
-        res = build_repo_map(matched_files, focus=focus, max_chars=max_chars)
-        return budget.annotate(res)
+
+        def matched_files() -> Iterator[tuple[Path, str]]:
+            for count, file in enumerate(iter_files(root, budget=budget), 1):
+                if not budget.available():
+                    break
+                relative = file.relative_to(root).as_posix() if directory else file.name
+                if match_all or matches(relative, pattern):
+                    yield file, display_path(file, self.cwd)
+                if count >= MAX_SCAN_FILES:
+                    budget.reasons.add('文件数量上限')
+                    break
+
+        return build_repo_map(matched_files(), focus=focus, max_chars=max_chars, budget=budget)
 
     def _search(self, root: Path, pattern: str) -> Result:
         results: list[str] = []
@@ -418,10 +458,22 @@ class Glob(BaseTool):
         return budget.annotate(res)
 
 
+_RG_CACHE: tuple[tuple[str, str], str | None] | None = None
+
+
 def _rg_executable() -> str | None:
-    """Return the native ripgrep executable path when available."""
+    """Return the native ripgrep executable path when available (cached by PATH)."""
+    global _RG_CACHE
+    key = (os.environ.get("PATH", ""), os.environ.get("PATHEXT", ""))
+    cached = _RG_CACHE
+    if cached is not None and cached[0] == key:
+        exe = cached[1]
+        if exe is None or os.path.isfile(exe):
+            return exe
     from ..shell_runtime import which_without_cwd
-    return which_without_cwd("rg")
+    exe = which_without_cwd("rg")
+    _RG_CACHE = (key, exe)
+    return exe
 
 
 def _top_dir_bucket(path_str: str, anchor: Path | None) -> str:
@@ -708,11 +760,15 @@ class Grep(BaseTool):
         glob_pattern = args.get("glob")
         match_all = glob_pattern in (None, "", "**/*")
         root_is_dir = root.is_dir()
+        basename = None if match_all else _recursive_basename(glob_pattern)
 
         def collect() -> list[str]:
             paths = []
             for path in iter_files(root, budget=budget):
-                if not match_all:
+                if basename is not None and "\\" not in path.name:
+                    if not _match_segment(path.name, basename):
+                        continue
+                elif not match_all:
                     rel = path.relative_to(root).as_posix() if root_is_dir else path.name
                     if not matches(rel, str(glob_pattern)):
                         continue
@@ -736,9 +792,10 @@ class Grep(BaseTool):
                     cancel.set()
                     raise
                 if rg_result is not None:
-                    rg_result = budget.annotate(rg_result)
-                    rg_result.content = redact_with_notice(rg_result.content)
-                    return rg_result
+                    # Native search already redacts matches in this process.
+                    if rg_result.is_error:
+                        rg_result.content = redact_with_notice(rg_result.content)
+                    return budget.annotate(rg_result)
             await warm_task
             payload = {**args, "path": str(self.path(str(root))), "base": str(self.cwd)}
             result = budget.annotate(await pool.execute(payload, files))
@@ -761,10 +818,24 @@ class Grep(BaseTool):
         return result
 
 
+def _required_prefix(pattern: str) -> str:
+    """Conservative literal common to every hit, never a regex on whole files."""
+    if "|" in pattern:
+        return ""
+    pattern = pattern.removeprefix("^")
+    for i, char in enumerate(pattern):
+        if char in r".^$*+?{}[]\|()":
+            # In a?b, a*b and a{0,2}b the last literal is optional.
+            return pattern[:max(0, i - 1)] if char in "*?{" else pattern[:i]
+    return pattern
+
+
 def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Result:
     """仅由有超时保护的独立进程调用。"""
     try:
         raw_pattern = str(args["pattern"])
+        if len(raw_pattern) > 1000:
+            return Result("正则表达式超过 1000 字符上限", True, "size_limit")
         references_mode = bool(args.get("references"))
         if references_mode and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", raw_pattern):
             compiled_pattern = rf"\b{re.escape(raw_pattern)}\b"
@@ -774,8 +845,6 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             expression = re.compile(compiled_pattern)
         except re.error as exc:
             return Result(f"正则表达式错误：{exc}", True, "invalid_regex")
-        if len(raw_pattern) > 1000:
-            return Result("正则表达式超过 1000 字符上限", True, "size_limit")
         root = Path(args["path"])
         # 结果路径的展示基准（当前工作目录）；直接调用 grep_sync 的测试与
         # 旧调用方不带该键，回退绝对路径。
@@ -788,6 +857,8 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
         root_is_dir = root.is_dir()
         glob_pattern = args.get("glob")
         match_all = glob_pattern in (None, "", "**/*")
+        basename = None if match_all else _recursive_basename(glob_pattern)
+        required = _required_prefix(compiled_pattern)
         same_base = base is not None and root_is_dir and base == root
         if files is None:
             candidates_str: Iterator[tuple[str, str | None]] = ((str(p), None) for p in iter_files(root))
@@ -830,9 +901,13 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             from .symbols import symbol_definition_lines
         if references_mode:
             from .repo_map import classify_reference_line
-        for count, (file_str, rel_posix) in enumerate(candidates_str, 1):
+        for count, (file_str, rel_posix) in enumerate(islice(candidates_str, MAX_SCAN_FILES), 1):
+            if count >= MAX_SCAN_FILES:
+                clipped = True
             if match_all:
                 matched_glob = True
+            elif basename is not None and rel_posix is not None and "\\" not in rel_posix:
+                matched_glob = _match_segment(rel_posix.rsplit("/", 1)[-1], basename)
             else:
                 if rel_posix is None:
                     file_path = Path(file_str)
@@ -840,7 +915,7 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                 matched_glob = matches(rel_posix, str(glob_pattern))
             if matched_glob:
                 try:
-                    with Path(file_str).open("rb") as handle:
+                    with open(file_str, "rb") as handle:
                         data = handle.read(MAX_CONTENT + 1)
                     if b"\x00" not in data:
                         content_clipped = len(data) > MAX_CONTENT
@@ -855,19 +930,22 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                                 shown = rel_posix if (same_base and rel_posix is not None) else display_path(Path(file_str), base)
                                 bad_encoding_files.append(shown)
                             continue
+                        # Mixed-size batches run in the reusable process. A C
+                        # substring check avoids splitting and regex-scanning
+                        # every line of negative files. Keep decoding and prefix
+                        # limits above it so bad encodings and clips stay visible.
+                        if required and required not in text:
+                            continue
                         shown_path: str | None = rel_posix if (same_base and rel_posix is not None) else None
                         def_lines: set[int] | None = None
-                        if symbols_only or references_mode:
-                            if not expression.search(text):
-                                continue
-                            def_lines = symbol_definition_lines(Path(file_str), text)
-                            if symbols_only and not def_lines:
-                                continue
                         for line_number, line in enumerate(text.splitlines(), 1):
-                            if symbols_only and def_lines is not None and line_number not in def_lines:
-                                continue
                             match = expression.search(line)
                             if match:
+                                # A whole-file prefilter misses line anchors on interior lines.
+                                if (symbols_only or references_mode) and def_lines is None:
+                                    def_lines = symbol_definition_lines(Path(file_str), text)
+                                if symbols_only and def_lines is not None and line_number not in def_lines:
+                                    continue
                                 clipped = clipped or len(line) > 2000
                                 excerpt = _match_excerpt(line, match.start())
                                 if len(results) == MAX_RESULTS and not references_mode:
@@ -885,16 +963,14 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                                     ref_buckets[tag].append(f"{shown_path}:{line_number}: [{tag}] {excerpt}")
                                 else:
                                     results.append(f"{shown_path}:{line_number}:{excerpt}")
-                        if len(results) == MAX_RESULTS and not references_mode:
+                        if ((not references_mode and len(results) >= MAX_RESULTS)
+                                or (references_mode and sum(map(len, ref_buckets.values())) >= MAX_RESULTS * 3)):
                             clipped = True
                             break
                 except OSError:
                     # A single removed/locked file is not a reason to abandon
                     # the remaining candidates. Keep partial evidence explicit.
                     skipped += 1
-            if count >= MAX_SCAN_FILES:
-                clipped = True
-                break
         if references_mode:
             combined = [*ref_buckets["def"], *ref_buckets["import"], *ref_buckets["ref"]]
             if len(combined) > MAX_RESULTS:

@@ -81,6 +81,20 @@ class Worktree:
     manual: bool = False
 
 
+async def _finish_operation(operation) -> None:
+    """Keep the manager lock until the Git mutation settles, even on repeated cancellation."""
+    task = asyncio.create_task(operation)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 class Manager:
     """一个仓库的 Worktree 管理器；同一时刻只服务一个 codepulse 进程。"""
 
@@ -133,6 +147,10 @@ class Manager:
         async with self.lock:
             if name in self.active:
                 raise ValueError(f"Worktree 已存在：{name}")
+            existing = {flat_slug(key) for key in self.active}
+            existing.update(child.name for child in self.worktree_dir.iterdir())
+            if any(other != flat and other.casefold() == flat.casefold() for other in existing):
+                raise ValueError(f"Worktree 名称与已有目录大小写冲突：{name}")
             recovered = resolve_head_sha_from_fs(wt_path)
             if recovered is not None:
                 worktree = self._recover_worktree(name, wt_path)
@@ -141,23 +159,35 @@ class Manager:
             existed_before = wt_path.exists()
             branch_exists = bool(await self._git_or_empty("show-ref", "--verify", f"refs/heads/{branch}"))
             if branch_exists:
-                unmerged = await self._git_or_empty("rev-list", "--count", f"{base_ref}..{branch}")
-                if unmerged.isdigit() and int(unmerged) > 0:
+                unmerged = await run_git(self.repo_root, "rev-list", "--count", f"{base_ref}..{branch}")
+                if not re.fullmatch("[0-9]+", unmerged):
+                    raise ValueError(f"无法确认分支 {branch} 的未合并提交数，已取消重置")
+                if int(unmerged) > 0:
                     raise ValueError(f"分支 {branch} 已存在且包含 {unmerged} 个未合并提交，已取消重置以防丢失提交")
-            try:
+            added = False
+
+            async def add_worktree() -> None:
+                nonlocal added
                 # 仅在孤儿分支无未合并提交时用 -B 复用，避免强行重置丢失提交。
                 flag = "-B" if branch_exists else "-b"
                 await run_git(self.repo_root, "worktree", "add", flag, branch, "--", str(wt_path), base_ref)
+                added = True
+
+            try:
+                # Wait for Git's result before deciding which paths we own on cancellation.
+                await _finish_operation(add_worktree())
                 await perform_post_creation_setup(self.repo_root, wt_path, self.symlink_dirs)
                 head = await run_git(wt_path, "rev-parse", "HEAD")
                 worktree = Worktree(name=name, path=str(wt_path), branch=branch, based_on=base_ref, head_commit=head, manual=manual)
                 self._save_metadata(worktree)
             except BaseException:
-                if not existed_before:
-                    with contextlib.suppress(Exception):
-                        await self._remove_path(wt_path, "" if branch_exists else branch)
-                    if wt_path.exists():
-                        shutil.rmtree(wt_path, ignore_errors=True)
+                # A failed add may mean a different owner already has this branch.
+                # Never delete a branch or directory we have not acquired.
+                if added and not existed_before:
+                    try:
+                        await _finish_operation(self._remove_path(wt_path, "" if branch_exists else branch))
+                    except Exception as cleanup_error:
+                        warn(f"Worktree 回滚失败，已保留待核对的路径 {wt_path}：{cleanup_error}")
                 raise
             self.active[name] = worktree
             return worktree
@@ -204,8 +234,7 @@ class Manager:
             save_session(self.session_file, None)
             removed = False
             if action is ExitAction.REMOVE:
-                await self._remove_path(Path(worktree.path), worktree.branch)
-                self.active.pop(name, None)
+                await _finish_operation(self._remove_active(worktree))
                 removed = True
             return ExitReport(removed=removed, path=worktree.path, branch=worktree.branch)
 
@@ -225,8 +254,11 @@ class Manager:
                     os.chdir(self._session.original_cwd)
                 self._session = None
                 save_session(self.session_file, None)
-            await self._remove_path(Path(worktree.path), worktree.branch)
-            self.active.pop(name, None)
+            await _finish_operation(self._remove_active(worktree))
+
+    async def _remove_active(self, worktree: Worktree, *, prune: bool = True) -> None:
+        await self._remove_path(Path(worktree.path), worktree.branch, prune=prune)
+        self.active.pop(worktree.name, None)
 
     async def auto_cleanup(self, name: str) -> AutoCleanupReport:
         """子 Agent 跑完后的自动清理：干净就删，有东西就留着让主 Agent review。"""
@@ -277,11 +309,10 @@ class Manager:
                 if has_changes or has_unpushed:
                     continue
                 try:
-                    await self._remove_path(child, f"{BRANCH_PREFIX}{child.name}", prune=False)
+                    await _finish_operation(self._remove_active(worktree, prune=False))
                 except RuntimeError as exc:
                     warn(f"sweep {child.name}: {exc}")
                     continue
-                self.active.pop(unflat_slug(child.name), None)
                 removed.append(child.name)
             if removed:
                 with contextlib.suppress(RuntimeError):

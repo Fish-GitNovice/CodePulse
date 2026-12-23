@@ -124,7 +124,8 @@ def test_runner_respects_notification_preference(tmp_path, monkeypatch, notifica
     def cannot_start(*args, **kwargs):
         raise OSError('test process failure')
 
-    monkeypatch.setattr('codepulse.automation.runner.subprocess.Popen', cannot_start)
+    # Only the scheduled worker fails. Windows ACL setup still needs its own subprocess.
+    monkeypatch.setattr('codepulse.automation.runner.ServiceWorkers.start', cannot_start)
     store = Store(tmp_path / 'home')
     store.put('a' * 32, str(tmp_path), definition(notifications=notifications, kind=kind))
     run_task(str(store.home), 'a' * 32)
@@ -289,6 +290,14 @@ def test_agent_uses_saved_reasoning_choice_without_changing_model_config(tmp_pat
     from codepulse.llm import StreamEnd, TextDelta
     from test_agent import FakeProvider
     config = ProviderConfig('chosen', 'openai', 'unused', 'gpt-6.1-sol')
+    from unittest.mock import AsyncMock
+    from codepulse.hook import Engine, Event
+    hooks = Engine()
+    dispatch = AsyncMock(wraps=hooks.dispatch)
+    drain = AsyncMock(wraps=hooks.wait_for_pending)
+    monkeypatch.setattr(hooks, "dispatch", dispatch)
+    monkeypatch.setattr(hooks, "wait_for_pending", drain)
+    monkeypatch.setattr("codepulse.hook.load_with_pending", lambda root: (hooks, []))
     provider = FakeProvider([[TextDelta('报告已完成'), StreamEnd()]])
     provider.context_window = 100_000
     selected = []
@@ -307,6 +316,8 @@ def test_agent_uses_saved_reasoning_choice_without_changing_model_config(tmp_pat
     asyncio.run(execute_agent(store.home, 'a' * 32, run_id))
     assert store.runs(str(tmp_path))[0]['status'] == 'completed'
     assert selected[0].params['reasoning']['effort'] == 'high'
+    assert Event.STOP in [call.args[0] for call in dispatch.await_args_list]
+    drain.assert_awaited_once()
     assert not config.params
 
 
@@ -855,3 +866,86 @@ def test_automation_passes_leveled_config_to_summary_and_binds_frozen_tool_confi
     assert reg.get('review_ui').config_path == str(user_cfg.resolve())
     assert reg.get('generate_image').user_config == str(user_cfg.resolve())
     assert reg.get('generate_video').user_config == str(user_cfg.resolve())
+
+
+def test_legacy_callback_cannot_claim_edited_task(tmp_path):
+    from codepulse.automation.runner import run_task
+
+    store = Store(tmp_path)
+    task_id = "b" * 32
+    spec = definition(trigger="date", run_at="2026-10-01T00:00:00Z", notifications="none")
+    store.put(task_id, "project", spec)
+    stale = store.get(task_id)
+    store.put(task_id, "project", dict(spec, run_at="2026-11-01T00:00:00Z"))
+    assert store.begin(stale, scheduled=True) is None
+    store.put(task_id, "project", dict(spec, revision="new"))
+    run_task(str(tmp_path), task_id, revision=None)
+    assert not store.runs("project")
+
+
+@pytest.mark.parametrize("phase", ["claimed", "finished", "completed", "paused", "paused_after_finish"])
+def test_restart_never_replays_claimed_date_task(tmp_path, phase):
+    store = Store(tmp_path)
+    task_id = "d" * 32
+    spec = definition(trigger="date", revision="v1", run_at="2026-10-01T00:00:00Z")
+    store.put(task_id, "project", spec)
+    task = store.get(task_id)
+    manual = store.begin(task)
+    store.finish(manual, "completed", "manual")
+    store.recover_interrupted()
+    assert store.get(task_id)["state"] == "active"
+    run = store.begin(task, scheduled=True)
+    assert run and not store.begin(task, scheduled=True)
+    if phase == "paused":
+        store.state(task_id, "paused")
+    elif phase != "claimed":
+        store.finish(run, "completed", "ok")
+    if phase == "completed":
+        store.complete_once(task)
+    if phase == "paused_after_finish":
+        store.state(task_id, "paused")
+        store.complete_once(task)
+        assert store.get(task_id)["state"] == "completed"
+    store = Store(tmp_path)
+    store.recover_interrupted()
+    assert store.get(task_id)["state"] == "completed"
+    assert not store.begin(task, scheduled=True)
+    runs = {row["id"]: row["status"] for row in store.runs("project")}
+    assert runs[run] == ("interrupted" if phase in {"claimed", "paused"} else "completed")
+    store.put(task_id, "project", dict(spec, revision="v2", run_at="2026-10-02T00:00:00Z"))
+    store.recover_interrupted()
+    assert store.begin(store.get(task_id), scheduled=True)
+
+
+def test_service_reconciles_date_jobs_at_each_crash_boundary(tmp_path, monkeypatch):
+    """Exercise real scheduler recovery while still inside the five-minute grace period."""
+    monkeypatch.setenv("CODEPULSE_DISABLE_NOTIFICATIONS", "1")
+    project = str(tmp_path)
+    home = tmp_path / "recovery"
+    store = Store(home)
+    due = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+    expected = {}
+    for phase, letter in enumerate("abcd"):
+        task_id = letter * 32
+        store.put(task_id, project, definition(trigger="date", revision="v1", run_at=due))
+        task = store.get(task_id)
+        expected[task_id] = "interrupted" if phase == 1 else "completed"
+        if phase > 0:
+            run_id = store.begin(task, scheduled=True)
+        if phase > 1:
+            store.finish(run_id, "completed", "done")
+        if phase > 2:
+            store.complete_once(task)
+    for _ in range(2):
+        service = AutomationService(home)
+        service.start()
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and store.get("a" * 32)["state"] == "active":
+                time.sleep(0.05)
+            for task_id, status in expected.items():
+                assert store.get(task_id)["state"] == "completed"
+                assert service.scheduler.get_job(task_id) is None
+                assert [run["status"] for run in store.runs(project, task_id)] == [status]
+        finally:
+            service.close()

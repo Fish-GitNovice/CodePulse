@@ -275,6 +275,20 @@ def test_first_mutation_waits_for_next_request_to_expose_directory_rules(tmp_pat
     assert (directory / 'new.txt').read_text() == 'after'
 
 
+def test_broken_directory_include_allows_reads_but_never_authorizes_a_write(tmp_path):
+    directory = tmp_path / "src"
+    directory.mkdir()
+    (directory / "AGENTS.md").write_text("@include missing.md", encoding="utf-8")
+    (directory / "input.txt").write_text("readable", encoding="utf-8")
+    agent = make_agent(tmp_path, ScriptProvider([]))
+    read = ToolCallComplete("r", "read", {"path": "src/input.txt"})
+    result = asyncio.run(agent._execute_guarded(read, PlanMode.NORMAL))
+    assert not result.is_error and "readable" in result.content
+    write = ToolCallComplete("w", "write", {"path": "src/new.txt", "content": "after"})
+    result = asyncio.run(agent._execute_guarded(write, PlanMode.NORMAL))
+    assert result.code == "project_instructions_unavailable" and not (directory / "new.txt").exists()
+
+
 def test_unreadable_directory_policy_blocks_mutation(tmp_path):
     directory = tmp_path / 'src'
     directory.mkdir()
@@ -286,10 +300,15 @@ def test_unreadable_directory_policy_blocks_mutation(tmp_path):
     assert not (directory / 'new.txt').exists()
 
 
-def test_default_agent_loads_root_agents_file(tmp_path):
+def test_default_agent_requires_approval_for_root_agents_file(tmp_path, monkeypatch):
+    from codepulse.memory import context_trust, MemoryManager
+    monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path / "home"))
     (tmp_path / 'AGENTS.md').write_text('ROOT_POLICY_SENTINEL')
     agent = Agent(ScriptProvider([]), new_default_registry(tmp_path))
-    assert 'ROOT_POLICY_SENTINEL' in agent.system
+    assert 'ROOT_POLICY_SENTINEL' not in agent.system
+    manager = MemoryManager(tmp_path)
+    context_trust.accept(manager, context_trust.review(manager))
+    assert 'ROOT_POLICY_SENTINEL' in Agent(ScriptProvider([]), new_default_registry(tmp_path)).system
 
 
 def test_explicit_skill_invocation_keeps_source_boundary_and_budget(tmp_path):

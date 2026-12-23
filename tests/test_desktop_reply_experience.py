@@ -107,16 +107,18 @@ def test_inbox_opens_the_right_archive_and_acknowledges_current_session(window, 
     assert 'first' in page._dismiss_store() and window.transcript is original
 
 
-@pytest.mark.parametrize('outcome,reason,kind,label', [
-    ('needs_input', 'needs_input', 'waiting', '补充'),
-    ('blocked', 'max_iterations', 'error', '未完成'),
+@pytest.mark.parametrize('outcome,reason,kind,label,status', [
+    ('needs_input', 'needs_input', 'waiting', '补充', ''),
+    ('blocked', 'max_iterations', 'error', '未完成', ''),
+    ('answered', 'stop', 'error', '部分完成', 'partial'),
+    ('answered', 'stop', 'error', '未完成', 'blocked'),
 ])
-def test_incomplete_background_turn_is_not_announced_as_completed(tmp_path, monkeypatch, outcome, reason, kind, label):
+def test_incomplete_background_turn_is_not_announced_as_completed(tmp_path, monkeypatch, outcome, reason, kind, label, status):
     monkeypatch.setattr(desktop_inbox, 'unseen_automation_runs', lambda *a, **kw: [])
     w = SimpleNamespace(_set_status=Mock(), project_registry=Mock(), _refresh_sessions=Mock())
     w.session_runs = DesktopRuns(w)
     run, scope = make_run(w.session_runs, tmp_path)
-    event = Event(done=True, outcome=outcome, stop_reason=reason)
+    event = Event(done=True, outcome=outcome, stop_reason=reason, task_status=status)
     w.session_runs.route(events.ModelEvent(event, scope=scope))
     w.session_runs.route(events.Finished(scope=scope))
     item, = desktop_inbox.collect_inbox_items(w)
@@ -124,22 +126,45 @@ def test_incomplete_background_turn_is_not_announced_as_completed(tmp_path, monk
     assert label in item.subtitle and label in w._set_status.call_args.args[0]
 
 
-def test_blocked_turn_keeps_queue_and_history_state(window, monkeypatch):
+@pytest.mark.parametrize("outcome,status,report", [
+    ("blocked", "", {}),
+    ("answered", "blocked", {"status": "needs_attention"}),
+])
+def test_blocked_turn_keeps_queue_and_history_state(window, monkeypatch, outcome, status, report):
     monkeypatch.setattr(window, '_run_turn', lambda: None)
     window._begin_turn('检查项目')
     sent = Mock()
     monkeypatch.setattr(window, '_send_pending_message', sent)
     window._pending_prompt_queue.append(PendingMessage('接着发布'))
     text = '当前轮次已达上限。'
-    window.conversation.add_assistant(text, turn_status='blocked')
+    window.conversation.add_assistant(text, turn_status=outcome, completion_report=report)
     view = window.conversation_view
-    view._handle_model_event(Event(text=text, outcome='blocked', stop_reason='max_iterations', done=True))
+    view._handle_model_event(Event(text=text, outcome=outcome, task_status=status, done=True))
     view._handle_finished_item(window.session_runs)
     assert window.transcript.current.activity._outcome == '未完成'
     sent.assert_not_called()
     assert len(window._pending_prompt_queue) == 1
     window._render_conversation()
     assert window.transcript.current.activity._outcome == '未完成'
+
+
+def test_partial_turn_keeps_incomplete_badge_and_auto_dispatches_queue(window, monkeypatch):
+    monkeypatch.setattr(window, '_run_turn', lambda: None)
+    window._begin_turn('检查项目')
+    queued = PendingMessage('接着发布')
+    sent = Mock()
+    monkeypatch.setattr(window, '_send_pending_message', sent)
+    window._pending_prompt_queue.append(queued)
+    text = '已修改文件，尚未执行测试。'
+    report = {'status': 'partial'}
+    window.conversation.add_assistant(text, turn_status='answered', completion_report=report)
+    view = window.conversation_view
+    view._handle_model_event(Event(text=text, outcome='answered', task_status='partial', done=True))
+    view._handle_finished_item(window.session_runs)
+    assert window.transcript.current.activity._outcome == '部分完成'
+    sent.assert_called_once_with(queued)
+    window._render_conversation()
+    assert window.transcript.current.activity._outcome == '部分完成'
 
 
 @pytest.mark.parametrize('cancelled', [False, True])

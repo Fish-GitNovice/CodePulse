@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 from ..hook.executor import _spawn_protected
-from ..git_safety import config_environment, inspection_environment
+from ..git_safety import config_environment, git_executable, inspection_environment
 from ..process_runtime import kill_process_tree
 
 GIT_TIMEOUT = 60.0
@@ -31,7 +31,15 @@ def _git_env() -> dict[str, str]:
 
 async def run_git(work_dir: str | Path, *args: str) -> str:
     """在指定目录跑一条 git 命令，返回 stdout（去尾换行）；失败抛 RuntimeError。"""
-    return await _run_git(work_dir, args, _git_env())
+    try:
+        git = await asyncio.to_thread(git_executable)
+        if args and args[0] in {"status", "diff", "show", "log", "worktree"}:
+            env = await asyncio.to_thread(inspection_environment, work_dir=work_dir, git=git)
+        else:
+            env = _git_env()
+    except OSError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return await _run_git(work_dir, args, env, git)
 
 
 async def run_git_config(work_dir: str | Path, *args: str) -> str:
@@ -51,11 +59,12 @@ async def _kill_git_process(process: asyncio.subprocess.Process) -> None:
     await kill_process_tree(process)
 
 
-async def _run_git(work_dir: str | Path, args, env) -> str:
+async def _run_git(work_dir: str | Path, args, env, git: str | None = None) -> str:
     # _spawn_protected：取消/超时落在进程创建窗口内时也回收进程树，避免孤儿 git。
     try:
+        executable = git or await asyncio.to_thread(git_executable)
         process = await _spawn_protected(asyncio.create_subprocess_exec(
-            "git", *args,
+            executable, *args,
             cwd=str(work_dir),
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
@@ -83,7 +92,7 @@ def git_toplevel(path: str | Path) -> str | None:
     """同步取仓库根目录（仅构造 Manager 时用一次）；不是 git 仓库返回 None。"""
     try:
         result = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            [git_executable(), "-C", str(path), "rev-parse", "--show-toplevel"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             env=_git_env(),
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
@@ -107,10 +116,17 @@ async def has_worktree_changes(wt_path: str | Path, base_commit: str) -> bool:
         # 归档）与 `.codepulse/metrics/turns/` 的轮次遥测，不是子 Agent 留下的工作。
         # 不排除它们的话，哪怕子 Agent 一个字没改，
         # 跑完的 worktree 也永远"有未跟踪文件"，auto_cleanup 就从不清理了。
+        # A failing probe must still wait for the other subprocess to drain,
+        # even if its filter discovery / process creation has not yet finished.
         status, ahead = await asyncio.gather(
             run_git(wt_path, "status", "--porcelain", "--untracked-files=all", "-z", "--", "."),
             run_git(wt_path, "rev-list", "--count", f"{base_commit}..HEAD"),
+            return_exceptions=True,
         )
+        if isinstance(status, BaseException):
+            raise status
+        if isinstance(ahead, BaseException):
+            raise ahead
     except RuntimeError:
         return True
     # Ignore only untracked generated logs and runtime execution state. Tracked files

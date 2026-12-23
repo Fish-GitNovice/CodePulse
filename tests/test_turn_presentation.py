@@ -51,7 +51,7 @@ def test_context_metadata_does_not_add_widgets_to_reply(app, show_usage):
 def test_approval_updates_canonical_and_native_states(app):
     adapter = StreamAdapter()
     state = initialState
-    for approval, expected in [('awaiting_approval', 'pending'), ('approved', 'in_progress'), ('denied', 'failed')]:
+    for approval, expected in [('awaiting_approval', 'pending'), ('approved', 'in_progress'), ('denied', 'pending')]:
         event = ToolEvent('w', 'write', {'path': 'report.txt'}, ToolPhase.REQUESTED, approval_status=approval)
         updates = adapter.tool(event)
         assert updates[-1]['status'] == expected
@@ -60,6 +60,32 @@ def test_approval_updates_canonical_and_native_states(app):
         record = ToolRecord(event)
         assert record.state == {'awaiting_approval': 'waiting', 'approved': 'start', 'denied': 'notice'}[approval]
         record.close(); record.deleteLater()
+
+
+def test_denied_approval_does_not_hide_final_permission_receipt(app):
+    row = ChatMessage('assistant', '')
+    row.set_generating(True)
+    row.add_activity(time.monotonic())
+    args = {'path': 'report.txt'}
+    try:
+        for approval in ('awaiting_approval', 'denied'):
+            row.stream.tool(ToolEvent('w', 'write', args, ToolPhase.REQUESTED,
+                                      approval_status=approval), immediate=True)
+        record = row.activity.records['w']
+        assert record.state == 'notice'
+        assert not row.stream.state.blocks[-1].done
+        assert '已拒绝' in row.stream.state.blocks[-1].title
+        result = Result('用户拒绝了权限请求', True, 'permission_denied')
+        row.stream.tool(ToolEvent('w', 'write', args, ToolPhase.END, result, 'failed'), immediate=True)
+        block = row.stream.state.blocks[-1]
+        assert block.done and block.status == 'failed' and block.buf == result.content
+        assert record.state == 'failed'
+        assert record.result is result
+        assert result.content in record.content.toPlainText()
+    finally:
+        row.set_generating(False)
+        row.close()
+        row.deleteLater()
 
 
 def test_approval_survives_the_complete_native_render_pipeline(app):

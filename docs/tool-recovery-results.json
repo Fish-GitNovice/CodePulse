@@ -1,0 +1,1564 @@
+{
+  "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+  "mode": "balanced",
+  "reasoning": "max",
+  "rows": [
+    {
+      "run": 1,
+      "case": "route",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 55495,
+      "output": 864,
+      "tool_calls": 6,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 1,
+      "case": "audit",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 8,
+      "scripted_rounds": 0,
+      "input": 74995,
+      "output": 1240,
+      "tool_calls": 9,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "read+read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 1,
+      "case": "legacy",
+      "arm": "original",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 61236,
+      "output": 3438,
+      "tool_calls": 5,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 3,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(K73)",
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 2,
+      "case": "legacy",
+      "arm": "retry",
+      "passed": false,
+      "error": "",
+      "status": "partial",
+      "model_rounds": 7,
+      "scripted_rounds": 0,
+      "input": 67604,
+      "output": 3494,
+      "tool_calls": 6,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 2
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "verify_task!invalid_arguments",
+        "reply"
+      ]
+    },
+    {
+      "run": 2,
+      "case": "route",
+      "arm": "retry",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 8,
+      "scripted_rounds": 0,
+      "input": 78179,
+      "output": 1789,
+      "tool_calls": 10,
+      "discoveries": 2,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 4,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "find+discover_tools",
+        "read+search",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 2,
+      "case": "audit",
+      "arm": "retry",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 8,
+      "scripted_rounds": 0,
+      "input": 76459,
+      "output": 1488,
+      "tool_calls": 9,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "read+read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 3,
+      "case": "audit",
+      "arm": "receipt",
+      "passed": false,
+      "error": "",
+      "status": "partial",
+      "model_rounds": 13,
+      "scripted_rounds": 0,
+      "input": 131061,
+      "output": 3684,
+      "tool_calls": 21,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 2,
+        "verification_failed": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "sequence": [
+        "read+read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "lookup_batch(B91)+verify_task!verification_failed",
+        "lookup_batch(null)!invalid_arguments+verify_task",
+        "lookup_batch(K73)+read",
+        "read+read",
+        "lookup_batch(M26)+lookup_batch(B91)",
+        "lookup_batch(K73)+lookup_batch(M26)",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "run": 3,
+      "case": "legacy",
+      "arm": "receipt",
+      "passed": false,
+      "error": "RateLimitError",
+      "status": "answered",
+      "model_rounds": 2,
+      "scripted_rounds": 0,
+      "input": 7847,
+      "output": 122,
+      "tool_calls": 1,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        2
+      ],
+      "sequence": [
+        "discover_tools",
+        "interrupted"
+      ]
+    },
+    {
+      "run": 3,
+      "case": "route",
+      "arm": "receipt",
+      "passed": false,
+      "error": "RateLimitError",
+      "status": "answered",
+      "model_rounds": 1,
+      "scripted_rounds": 0,
+      "input": 0,
+      "output": 0,
+      "tool_calls": 0,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [],
+      "sequence": [
+        "interrupted"
+      ]
+    },
+    {
+      "run": 4,
+      "case": "legacy",
+      "arm": "small",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 0,
+      "input": 42997,
+      "output": 1083,
+      "tool_calls": 4,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 1,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "sequence": [
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 4,
+      "case": "audit",
+      "arm": "small",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 8,
+      "scripted_rounds": 0,
+      "input": 71659,
+      "output": 1385,
+      "tool_calls": 9,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "read+read",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit+discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 4,
+      "case": "route",
+      "arm": "small",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 50783,
+      "output": 569,
+      "tool_calls": 5,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 5,
+      "case": "legacy",
+      "arm": "original",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 0,
+      "input": 42801,
+      "output": 1106,
+      "tool_calls": 4,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 5,
+      "case": "legacy",
+      "arm": "small",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 0,
+      "input": 43125,
+      "output": 722,
+      "tool_calls": 4,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 1,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "sequence": [
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 5,
+      "case": "legacy",
+      "arm": "retry",
+      "passed": false,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 56073,
+      "output": 1868,
+      "tool_calls": 5,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 5,
+      "case": "legacy",
+      "arm": "receipt",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 51913,
+      "output": 865,
+      "tool_calls": 5,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 6,
+      "case": "audit",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 9,
+      "scripted_rounds": 0,
+      "input": 87039,
+      "output": 1979,
+      "tool_calls": 10,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 2
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "sequence": [
+        "read+read",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)+discover_tools",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit",
+        "verify_task!invalid_arguments",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 6,
+      "case": "route",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 50238,
+      "output": 508,
+      "tool_calls": 5,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 6,
+      "case": "legacy",
+      "arm": "release",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 4,
+      "scripted_rounds": 0,
+      "input": 34456,
+      "output": 1005,
+      "tool_calls": 4,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "lookup_batch(K73)",
+        "lookup_batch(flat)!invalid_arguments+lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 7,
+      "case": "route",
+      "arm": "receipt",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 53646,
+      "output": 1268,
+      "tool_calls": 6,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 8,
+      "case": "audit",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 8,
+      "scripted_rounds": 0,
+      "input": 75102,
+      "output": 1406,
+      "tool_calls": 9,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "read+read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 8,
+      "case": "audit",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 9,
+      "scripted_rounds": 0,
+      "input": 88127,
+      "output": 2719,
+      "tool_calls": 10,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 2
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "sequence": [
+        "read+read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit",
+        "verify_task!invalid_arguments",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 9,
+      "case": "legacy",
+      "arm": "original",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 59025,
+      "output": 2503,
+      "tool_calls": 5,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 3,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(K73)",
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 9,
+      "case": "legacy",
+      "arm": "release",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 4,
+      "scripted_rounds": 0,
+      "input": 33740,
+      "output": 876,
+      "tool_calls": 3,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 9,
+      "case": "route",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 51059,
+      "output": 681,
+      "tool_calls": 5,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 9,
+      "case": "route",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 51507,
+      "output": 710,
+      "tool_calls": 6,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 10,
+      "case": "audit",
+      "arm": "inside",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 8,
+      "scripted_rounds": 0,
+      "input": 75774,
+      "output": 2223,
+      "tool_calls": 9,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "discover_tools+read+read",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 11,
+      "case": "legacy",
+      "arm": "order",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 4,
+      "scripted_rounds": 0,
+      "input": 33014,
+      "output": 466,
+      "tool_calls": 3,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 12,
+      "case": "legacy",
+      "arm": "release",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 4,
+      "scripted_rounds": 0,
+      "input": 33289,
+      "output": 597,
+      "tool_calls": 3,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "sequence": [
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 12,
+      "case": "audit",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "completed",
+      "model_rounds": 8,
+      "scripted_rounds": 0,
+      "input": 76012,
+      "output": 1714,
+      "tool_calls": 9,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "discover_tools+read+read",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "run": 12,
+      "case": "route",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 7,
+      "scripted_rounds": 0,
+      "input": 60041,
+      "output": 770,
+      "tool_calls": 6,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 3,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sequence": [
+        "read",
+        "find",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 13,
+      "case": "loaded",
+      "arm": "repeat_plain",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 2,
+      "input": 54690,
+      "output": 1141,
+      "tool_calls": 5,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 4,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "sequence": [
+        "discover_tools+read",
+        "discover_tools",
+        "find",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 13,
+      "case": "loaded",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 2,
+      "input": 43979,
+      "output": 627,
+      "tool_calls": 4,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 3,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sequence": [
+        "discover_tools+read",
+        "discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 13,
+      "case": "loaded",
+      "arm": "repeat_short",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 2,
+      "input": 43568,
+      "output": 564,
+      "tool_calls": 4,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 3,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sequence": [
+        "discover_tools+read",
+        "discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 14,
+      "case": "chain",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 50184,
+      "output": 416,
+      "tool_calls": 5,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 14,
+      "case": "chain",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 0,
+      "input": 41544,
+      "output": 436,
+      "tool_calls": 4,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 1,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "sequence": [
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 15,
+      "case": "repair",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 4,
+      "scripted_rounds": 2,
+      "input": 33919,
+      "output": 390,
+      "tool_calls": 3,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 15,
+      "case": "repair",
+      "arm": "nested_hint",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 4,
+      "scripted_rounds": 2,
+      "input": 33969,
+      "output": 345,
+      "tool_calls": 3,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(flat)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 16,
+      "case": "legacy",
+      "arm": "release",
+      "passed": false,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 0,
+      "input": 45517,
+      "output": 1411,
+      "tool_calls": 4,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {},
+      "failure_round": null,
+      "recovery_rounds": null,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 17,
+      "case": "route",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 7,
+      "scripted_rounds": 0,
+      "input": 59439,
+      "output": 649,
+      "tool_calls": 6,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 3,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sequence": [
+        "read",
+        "find",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 17,
+      "case": "route",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 53777,
+      "output": 602,
+      "tool_calls": 6,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 17,
+      "case": "chain",
+      "arm": "original",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 52944,
+      "output": 505,
+      "tool_calls": 5,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 17,
+      "case": "chain",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 5,
+      "scripted_rounds": 0,
+      "input": 41498,
+      "output": 372,
+      "tool_calls": 4,
+      "discoveries": 0,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 1,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "sequence": [
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    },
+    {
+      "run": 18,
+      "case": "route",
+      "arm": "release",
+      "passed": true,
+      "error": "",
+      "status": "answered",
+      "model_rounds": 6,
+      "scripted_rounds": 0,
+      "input": 54938,
+      "output": 1447,
+      "tool_calls": 6,
+      "discoveries": 1,
+      "repeated_discoveries": 0,
+      "errors": {
+        "invalid_arguments": 1
+      },
+      "failure_round": 2,
+      "recovery_rounds": 1,
+      "lookup_exposed": [
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "sequence": [
+        "read+discover_tools",
+        "lookup_batch(ARCHIVE)!invalid_arguments",
+        "lookup_batch(K73)",
+        "lookup_batch(M26)",
+        "lookup_batch(B91)",
+        "reply"
+      ]
+    }
+  ]
+}

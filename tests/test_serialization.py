@@ -38,11 +38,11 @@ def test_anthropic_no_merge_across_assistant():
     assert [m["role"] for m in out] == ["user", "assistant", "user"]
 
 
-def test_anthropic_no_merge_into_tool_result_user():
+def test_anthropic_merge_user_text_after_tool_results():
     tool_msg = Message("user", "", tool_results=[ToolResultBlock("t1", "结果")])
     out = build_anthropic_messages([tool_msg, Message("user", "追问")])
     assert out[0]["content"][0]["type"] == "tool_result"
-    assert out[1] == {"role": "user", "content": "追问"}  # 没被合并进 tool_result 消息
+    assert len(out) == 1 and out[0]["content"][1] == {"type": "text", "text": "追问"}
 
 
 def test_anthropic_assistant_block_order_and_signature():
@@ -206,7 +206,7 @@ def test_whitespace_only_and_consecutive_assistants_are_normalized():
 
     anthropic_out = build_anthropic_messages(sanitized)
     assert [m["role"] for m in anthropic_out] == ["user", "assistant"]
-    assert [b["type"] for b in anthropic_out[1]["content"]] == ["thinking", "thinking", "text", "text"]
+    assert [b["type"] for b in anthropic_out[1]["content"]] == ["thinking", "text", "thinking", "text"]
 
     chat_out = build_chat_completion_messages(history, include_reasoning=True)
     assert [m["content"] for m in chat_out] == ["hi", "第一段", "第二段"]

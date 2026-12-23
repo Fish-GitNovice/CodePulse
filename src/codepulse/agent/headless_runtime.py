@@ -104,6 +104,8 @@ def event_to_dict(event: Event) -> dict[str, Any]:
             "limit": event.retry.limit,
             "retry_at": event.retry.retry_at,
         }
+    if event.task_status:
+        payload["task_status"] = event.task_status
     if event.outcome:
         payload["outcome"] = event.outcome
     if event.stop_reason:
@@ -253,16 +255,18 @@ class HeadlessProtocolServer:
     async def _run_turn_task(self, req_id: Any, mode: PlanMode) -> None:
         self._active_req_id = req_id
         turn_cancelled = False
+        terminal = {}
         try:
             async for item in self.service.stream_json_events(mode):
                 self._write({"type": "event", "id": req_id, "event": item})
                 if isinstance(item, dict) and item.get("done"):
+                    terminal = {key: item[key] for key in ("outcome", "task_status") if item.get(key)}
                     if item.get("stop_reason") == "cancelled" or item.get("outcome") == "interrupted":
                         turn_cancelled = True
             if turn_cancelled:
-                self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
+                self._emit_response(req_id, ok=False, op="run_turn", error="cancelled", **terminal)
             else:
-                self._emit_response(req_id, ok=True, op="run_turn")
+                self._emit_response(req_id, ok=True, op="run_turn", **terminal)
         except asyncio.CancelledError:
             self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
         except Exception as exc:
@@ -578,13 +582,18 @@ class HeadlessSubprocessClient:
                         on_event(payload)
                     continue
                 if kind == "permission":
-                    decision = str(on_permission(payload) if on_permission is not None else "deny")
-                    self._send_frame(
-                        "permission_reply",
-                        track_ignored=True,
-                        permission_id=payload.get("permission_id", ""),
-                        decision=decision,
-                    )
+                    decision = "deny"
+                    try:
+                        if on_permission is not None:
+                            decision = str(on_permission(payload))
+                    finally:
+                        # Even when the UI callback raises, release the daemon's waiting turn.
+                        self._send_frame(
+                            "permission_reply",
+                            track_ignored=True,
+                            permission_id=payload.get("permission_id", ""),
+                            decision=decision,
+                        )
                     continue
                 if kind == "error":
                     raise payload
@@ -655,7 +664,7 @@ def _build_daemon_service(
     from ..config import load_effective
     from ..hook import load_with_pending as load_hooks_with_pending
     from ..llm import new_provider, summary_provider_for
-    from ..memory.instructions import load_instructions
+    from ..memory.context_trust import prompt_instructions
     from ..memory.manager import MemoryManager
     from ..permission import PermissionEngine
     from ..permission.models import PermissionMode
@@ -698,7 +707,7 @@ def _build_daemon_service(
     )
     engine = PermissionEngine(cwd, mode=normalized_mode, sandbox=registry.sandbox)
     system = build_system_prompt(
-        instructions=load_instructions(cwd),
+        instructions=prompt_instructions(cwd),
         memory=MemoryManager(cwd).build_system_reminder(),
         skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
     )
@@ -722,6 +731,7 @@ def _build_daemon_service(
         cwd=str(cwd),
         max_iterations=max_turns if max_turns is not None and max_turns > 0 else MAX_ITERATIONS,
         allowed_tools=allowed_tools,
+        denied_tools=["ask_user"],
     )
     agent_runtime = AgentRuntime(
         permission_engine=engine,

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterable
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -88,16 +90,35 @@ class Registry:
         self.cwd = Path(cwd or Path.cwd()).resolve()
         self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
         self._tools: dict[str, Tool] = {}
+        self._skill_lock = threading.RLock()
         self._disabled: set[str] = set()
         self._validators: dict[str, tuple[str, Any, dict[str, Any]]] = {}
 
     def register(self, tool: Tool) -> None:
-        if tool.name in self._tools:
-            raise ValueError(f"工具已经注册：{tool.name}")
-        self._tools[tool.name] = tool
+        with self._skill_lock:
+            if tool.name in self._tools:
+                raise ValueError(f"工具已经注册：{tool.name}")
+            self._tools[tool.name] = tool
 
     def register_skill_tool(self, tool: Tool) -> None:
         """Only the same Skill may replace its own specialized implementation."""
+        self.register_skill_bundle([tool], lambda: None)
+
+    def register_skill_bundle(self, tools: Iterable[Tool], activate: Callable[[], None]) -> None:
+        """Validate every tool and activate the skill before publishing any changes."""
+        with self._skill_lock:
+            pending: dict[str, Tool] = {}
+            for tool in tools:
+                if tool.name in pending:
+                    raise ValueError(f"Skill 内重复的工具名称：{tool.name}")
+                self._validate_skill_tool(tool)
+                pending[tool.name] = tool
+            activate()
+            self._tools.update(pending)
+            for name in pending:
+                self._validators.pop(name, None)
+
+    def _validate_skill_tool(self, tool: Tool) -> None:
         existing = self._tools.get(tool.name)
         if existing is not None:
             same_skill = (
@@ -110,7 +131,6 @@ class Registry:
                 isinstance(tool, LoadSkillTool) or tool.name == "install_skill")
             if not same_skill and not same_system:
                 raise ValueError(f"工具名称已被其他工具占用：{tool.name}")
-        self._tools[tool.name] = tool
 
     def get(self, name: str) -> Tool | None:
         return None if name in self._disabled else self._tools.get(name)
@@ -123,12 +143,13 @@ class Registry:
         whose instructions just left the prompt would otherwise stay callable
         and fail at execution time.
         """
-        tool = self._tools.get(name)
-        if not isinstance(tool, SkillTool):
-            return False
-        del self._tools[name]
-        self._disabled.discard(name)
-        return True
+        with self._skill_lock:
+            tool = self._tools.get(name)
+            if not isinstance(tool, SkillTool):
+                return False
+            del self._tools[name]
+            self._disabled.discard(name)
+            return True
 
     def has_registered(self, name: str) -> bool:
         """Include disabled registrations when checking name ownership."""
@@ -136,12 +157,18 @@ class Registry:
 
     def count(self) -> int:
         """Number of available tools, including connected MCP tools."""
+        if self.sandbox.root_only:
+            return len(self.names())
         return len(self._tools) - len(self._disabled)
 
     def is_read_only(self, name: str) -> bool:
-        """Return whether a registered and enabled tool is safe to batch."""
+        """Return whether this tool is allowed in read-only mode."""
         tool = self.get(name)
         return bool(tool is not None and getattr(tool, "read_only", False))
+
+    def can_run_in_parallel(self, name: str) -> bool:
+        tool = self.get(name)
+        return self.is_read_only(name) and not getattr(tool, "serial", False)
 
     def external_permission_tools(self) -> dict[str, bool]:
         """Return metadata for tools whose permission policy is external."""
@@ -161,19 +188,26 @@ class Registry:
             raise KeyError(name)
         self._disabled.add(name)
 
+    def _worktree_error(self, tool: Tool) -> str:
+        return self.sandbox.worktree_execution_error(
+            tool.name, extension=isinstance(tool, SkillTool) or tool.name.startswith("mcp__"))
+
+    def _visible(self, tool: Tool) -> bool:
+        return tool.name not in self._disabled and (not self.sandbox.root_only or not self._worktree_error(tool))
+
     def definitions(self, *, read_only_only: bool = False) -> list[dict[str, Any]]:
         # 返回的 schema 是独立深拷贝：调用方（compact 估算、strict 清理、测试）允许
         # 原地修改而不回写——这是有测试守护的既有契约，不能换成共享快照。
         return [
             {"name": tool.name, "description": tool.description, "input_schema": _clone_json(tool.parameters)}
             for tool in self._tools.values()
-            if tool.name not in self._disabled
+            if self._visible(tool)
             and (not read_only_only or getattr(tool, "read_only", False))
         ]
 
     def names(self) -> list[str]:
         """Enabled names in registration order, without copying any schema."""
-        return [name for name in self._tools if name not in self._disabled]
+        return [tool.name for tool in self._tools.values() if self._visible(tool)]
 
     def definitions_filtered(self, allowed: list[str], *, read_only_only: bool = False) -> list[dict[str, Any]]:
         """按 allowedTools 白名单过滤；系统工具（如 load_skill）永远可见，
@@ -182,7 +216,7 @@ class Registry:
         return [
             {"name": tool.name, "description": tool.description, "input_schema": _clone_json(tool.parameters)}
             for tool in self._tools.values()
-            if tool.name not in self._disabled
+            if self._visible(tool)
             and (not read_only_only or getattr(tool, "read_only", False))
             and (tool.name in allow or getattr(tool, "is_system", False))
         ]
@@ -223,6 +257,8 @@ class Registry:
                             hints.append("必填字段：" + ", ".join(str(k) for k in req))
                         hints.append("允许字段：" + ", ".join(str(k) for k in props))
                         detail += f"（{'；'.join(hints)}）"
+                if isinstance(tool, VerifyTask):
+                    detail += tool.argument_hint(args, list(error.absolute_path))
                 return Result(detail, True, 'invalid_arguments')
         except SchemaError:
             return Result('工具声明的参数 schema 无效。', True, 'invalid_tool_schema')
@@ -236,6 +272,9 @@ class Registry:
         tool = self.get(name)
         if tool is None:
             return Result(f"工具未注册或已禁用：{name}", True, "unknown_tool")
+        boundary = self._worktree_error(tool)
+        if boundary:
+            return Result(boundary, True, "worktree_boundary")
         try:
             parsed = json.loads(args or '{}') if isinstance(args, str) else args
         except (ValueError, TypeError):

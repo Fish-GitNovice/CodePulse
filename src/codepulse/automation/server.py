@@ -15,6 +15,7 @@ import time
 import uuid
 
 from apscheduler.events import EVENT_JOB_MISSED
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
 from filelock import FileLock, Timeout
@@ -23,7 +24,7 @@ from sqlalchemy import URL
 from .browser import BrowserWorker
 from .errors import AutomationError
 from .paths import ensure_home, restrict_to_current_user
-from .runner import run_task
+from .runner import ServiceWorkers, run_task
 from .specs import validate
 from .store import Store
 from .triggers import build_trigger, normalize_spec
@@ -37,7 +38,9 @@ class AutomationService:
         self.store = Store(self.home)
         self.browser = BrowserWorker(self.home)
         self.lock = threading.RLock()
+        self.workers: ServiceWorkers | None = None
         self.scheduler = BackgroundScheduler(
+            executors={'default': ThreadPoolExecutor(10), 'reminders': ThreadPoolExecutor(2)},
             jobstores={'default': SQLAlchemyJobStore(url=URL.create('sqlite', database=str(self.home / 'jobs.sqlite3')))},
             job_defaults={'coalesce': True, 'max_instances': 1, 'misfire_grace_time': 300},
             timezone=timezone.utc,
@@ -52,6 +55,7 @@ class AutomationService:
     def start(self):
         self.store.recover_interrupted()
         self.scheduler.start(paused=True)
+        self.workers = ServiceWorkers(self.home)
         # Reconcile a crash between definition commit and job-store commit.
         tasks = {task['id']: task for task in self.store.all_tasks()}
         for task in tasks.values():
@@ -63,6 +67,10 @@ class AutomationService:
             task = tasks.get(job.id.split(':')[0])
             if task is None or (':' not in job.id and task['state'] not in {'active', 'paused'}):
                 self.scheduler.remove_job(job.id)
+            else:
+                executor = 'default' if job.kwargs.get('resume_from') else self._executor(task['spec'])
+                if job.executor != executor:
+                    job.modify(executor=executor)
         for task_id, task in tasks.items():
             if task['state'] not in {'active', 'paused'}:
                 continue
@@ -99,10 +107,14 @@ class AutomationService:
         if once:
             self.store.complete_once(task, missed=True)
 
+    @staticmethod
+    def _executor(spec):
+        return 'reminders' if spec.get('kind') == 'reminder' else 'default'
+
     def _add(self, task_id, spec, *, paused=False):
         kwargs = {'next_run_time': None} if paused else {}
         return self.scheduler.add_job(run_task, build_trigger(spec), args=[str(self.home), task_id], kwargs={'revision': spec.get('revision')},
-                                      id=task_id, name=spec['name'], replace_existing=True, **kwargs)
+                                      id=task_id, name=spec['name'], executor=self._executor(spec), replace_existing=True, **kwargs)
 
     @staticmethod
     def _parse_utc(value: object) -> datetime | None:
@@ -198,6 +210,7 @@ class AutomationService:
                     return {'status': 'ok', 'task_id': task_id, 'deleted': True, 'running_may_continue': True}
                 elif action == 'run_now':
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
+                                           executor=self._executor(task['spec']),
                                            id=f'{task_id}:manual:run:{uuid.uuid4().hex[:8]}',
                                            run_date=datetime.now(timezone.utc))
                 elif action == 'continue_run':
@@ -265,8 +278,15 @@ class AutomationService:
         return policy
 
     def close(self):
-        self.scheduler.shutdown(wait=False)
-        self.browser.close()
+        try:
+            if self.workers is not None:
+                self.workers.close()
+            if self.scheduler.running:
+                self.scheduler.shutdown(wait=True)
+        finally:
+            if self.workers is not None:
+                self.workers.unregister()
+            self.browser.close()
 
 
 def serve(home):
@@ -291,8 +311,10 @@ def _serve_locked(home):
             pass  # Never log tokens, browser form values or task text.
 
         def do_POST(self):
+            auth = self.headers.get('Authorization', '')
             if (self.path != '/rpc' or self.headers.get('Origin')
-                    or not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + token)):
+                    or not auth.isascii()
+                    or not hmac.compare_digest(auth, 'Bearer ' + token)):
                 self.send_error(403)
                 return
             data = {}
@@ -325,28 +347,31 @@ def _serve_locked(home):
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.daemon_threads = True
-    service.start()
     endpoint = home / 'endpoint.json'
     temporary = home / 'endpoint.tmp'
-    # 先建空文件并立刻收紧 ACL，再写内容：反过来（先写后收紧）会在继承 ACL
-    # 下暴露 token 一个毫秒级窗口（2026-11-18 审计 L-4）。清掉残留再重建，
-    # 上次崩溃留下的旧文件可能带着旧内容或旧 ACL。
-    temporary.unlink(missing_ok=True)
-    temporary.touch()
-    _restrict_to_current_user(temporary)
-    temporary.write_text(json.dumps({'port': server.server_port, 'token': token, 'pid': os.getpid()}), encoding='utf-8')
-    # os.replace 在同卷上是 rename，ACL 跟着文件走；Windows 上允许短暂重试以避开杀毒或读取句柄竞争。
-    for attempt in range(5):
-        try:
-            temporary.replace(endpoint)
-            break
-        except PermissionError:
-            if attempt == 4:
-                raise
-            time.sleep(0.05)
     try:
+        service.start()
+        # 先建空文件并立刻收紧 ACL，再写内容：反过来（先写后收紧）会在继承 ACL
+        # 下暴露 token 一个毫秒级窗口（2026-11-18 审计 L-4）。清掉残留再重建，
+        # 上次崩溃留下的旧文件可能带着旧内容或旧 ACL。
+        temporary.unlink(missing_ok=True)
+        temporary.touch(exist_ok=False)
+        _restrict_to_current_user(temporary)
+        temporary.write_text(json.dumps({'port': server.server_port, 'token': token, 'pid': os.getpid()}), encoding='utf-8')
+        # os.replace 在同卷上是 rename，ACL 跟着文件走；Windows 上允许短暂重试以避开杀毒或读取句柄竞争。
+        for attempt in range(5):
+            try:
+                temporary.replace(endpoint)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
         server.serve_forever(poll_interval=.3)
     finally:
-        endpoint.unlink(missing_ok=True)
-        server.server_close()
-        service.close()
+        try:
+            temporary.unlink(missing_ok=True)
+            endpoint.unlink(missing_ok=True)
+        finally:
+            server.server_close()
+            service.close()

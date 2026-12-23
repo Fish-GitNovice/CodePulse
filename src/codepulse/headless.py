@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import base64
 from contextlib import aclosing
 import json
@@ -20,7 +21,7 @@ from .config import ConfigError, ProviderConfig, load_effective
 from .conversation import Conversation
 from .hook import Event as HookEvent, load_with_pending as load_hooks_with_pending
 from .llm import ImageBlock, new_provider, summary_provider_for
-from .memory.instructions import load_instructions
+from .memory.context_trust import prompt_instructions
 from .memory.manager import MemoryManager
 from .permission import PermissionEngine
 from .permission.settings import PERMISSION_MODES
@@ -63,10 +64,16 @@ class HeadlessResult:
     answer: str
     error: str = ""
     blocked_tools: list[str] = field(default_factory=list)
+    spec_violations: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    completion_report: dict[str, Any] = field(default_factory=dict)
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     input_tokens: int = 0
     output_tokens: int = 0
     duration_ms: float = 0.0
+    cache_read: int = 0
+    cache_write: int = 0
+    review_usage: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -79,10 +86,16 @@ class HeadlessResult:
             "answer": self.answer,
             "error": self.error,
             "blocked_tools": self.blocked_tools,
+            "spec_violations": self.spec_violations,
+            "warnings": self.warnings,
+            "completion_report": self.completion_report,
             "tool_calls": self.tool_calls,
             "usage": {
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
+                "cache_read": self.cache_read,
+                "cache_write": self.cache_write,
+                "reply_review": self.review_usage,
             },
             "duration_ms": round(self.duration_ms, 2),
         }
@@ -167,7 +180,7 @@ def parse_args(argv: Sequence[str]) -> HeadlessOptions:
     args = build_parser().parse_args(list(argv))
     if args.max_turns < 1:
         raise ValueError("--max-turns 必须为正整数")
-    if args.timeout is not None and args.timeout <= 0:
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
         raise ValueError("--timeout 必须大于 0")
     if args.resume.strip() and args.no_session:
         raise ValueError("--resume 不能与 --no-session 同时使用")
@@ -272,7 +285,23 @@ async def run_headless_async(
 
         if not options.no_mcp:
             policy = {"mcp_servers": snapshot_mcp(cwd)}
-            mcp_manager, _mcp_problems = await connect_background_mcp(cwd, policy, registry)
+            remaining = None if options.timeout is None else max(0.0, options.timeout - (time.monotonic() - started))
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    mcp_manager, _mcp_problems = await connect_background_mcp(cwd, policy, registry)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                res = HeadlessResult(
+                    status="timeout", outcome="timeout", exit_code=124, session_id="",
+                    model=provider_cfg.model, cwd=str(cwd), answer="",
+                    error=f"连接 MCP 时执行超时（超过 {options.timeout:g} 秒）",
+                    duration_ms=(time.monotonic() - started) * 1000.0,
+                )
+                if options.output_format == "jsonl":
+                    _emit_jsonl({"type": "done", **res.to_dict()})
+                return res
 
         perm_mode = cast(Literal["default", "acceptEdits", "plan", "bypassPermissions"], options.permission_mode)
         engine = PermissionEngine(cwd, mode=perm_mode, sandbox=registry.sandbox)
@@ -287,7 +316,7 @@ async def run_headless_async(
             return "deny"
 
         system = build_system_prompt(
-            instructions=load_instructions(cwd),
+            instructions=prompt_instructions(cwd),
             memory=MemoryManager(cwd).build_system_reminder(),
             skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
         )
@@ -405,6 +434,8 @@ async def run_headless_async(
         output_tokens = 0
         cache_read = 0
         cache_write = 0
+        review_usage: dict[str, int] = {}
+        warnings: list[str] = []
         stream_jsonl = options.output_format == "jsonl"
         timed_out = False
 
@@ -424,6 +455,15 @@ async def run_headless_async(
                         output_tokens += event.output_tokens
                         cache_read += event.cache_read
                         cache_write += event.cache_write
+                        if event.usage_purpose == "reply_review":
+                            for key in ("input_tokens", "output_tokens", "cache_read", "cache_write"):
+                                review_usage[key] = review_usage.get(key, 0) + getattr(event, key)
+                    if event.notice and event.notice_kind == "checkpoint":
+                        warnings.append(event.notice)
+                        if stream_jsonl:
+                            _emit_jsonl({"type": "warning", "message": event.notice})
+                        elif options.output_format == "text":
+                            print(event.notice, file=sys.stderr)
                     if event.text and stream_jsonl:
                         _emit_jsonl({"type": "text", "text": event.text})
                     if event.tool is not None:
@@ -463,7 +503,8 @@ async def run_headless_async(
                 timed_out = True
                 task.cancel()
 
-            timer = asyncio.get_running_loop().call_later(options.timeout, _on_timeout)
+            remaining = max(0.0, options.timeout - (time.monotonic() - started))
+            timer = asyncio.get_running_loop().call_later(remaining, _on_timeout)
         try:
             await task
         except asyncio.CancelledError:
@@ -483,7 +524,8 @@ async def run_headless_async(
 
         answers = [
             m.content for m in conversation.history[turn_start_index:]
-            if m.role == "assistant" and m.content and not is_synthetic_text(m.content)
+            if m.role == "assistant" and m.turn_status != "repair_retry"
+            and m.content and not is_synthetic_text(m.content)
         ]
         answer = answers[-1] if answers else ""
         if blocked_tools and answer.strip() == "模型没有返回可显示的文本。":
@@ -510,7 +552,9 @@ async def run_headless_async(
         elif outcome in {"blocked", "needs_input"} or (blocked_tools and not answer):
             status, exit_code = "blocked", 1
         else:
-            status, exit_code = "completed", 0
+            from .verification import task_status
+            status = task_status(agent.completion_report, blocked=bool(blocked_tools))
+            exit_code = 0 if status == "completed" else 1
 
         res = HeadlessResult(
             status=status,
@@ -522,9 +566,15 @@ async def run_headless_async(
             answer=answer,
             error=error,
             blocked_tools=list(dict.fromkeys(blocked_tools)),
+            spec_violations=list(agent.spec_violations),
+            warnings=warnings,
+            completion_report=agent.completion_report,
             tool_calls=tool_calls,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cache_read=cache_read,
+            cache_write=cache_write,
+            review_usage=review_usage,
             duration_ms=(time.monotonic() - started) * 1000.0,
         )
         if stream_jsonl:
@@ -604,6 +654,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .terminal_text import strip_terminal_escapes
         if result.answer:
             print(strip_terminal_escapes(result.answer))
+        if result.status in {'partial', 'blocked'}:
+            from .verification import completion_notice
+            detail = completion_notice(result.completion_report)
+            print(f"[codepulse run] {result.status} {strip_terminal_escapes(detail)}".rstrip(), file=sys.stderr)
         if result.error:
             print(f"[codepulse run] {strip_terminal_escapes(result.error)}", file=sys.stderr)
     return result.exit_code

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import ipaddress
 import logging
 import threading
 from pathlib import Path
@@ -17,6 +18,83 @@ def _host_classification(hostname: str, *, resolve: bool = True) -> str:
     from ..public_http import classify_browser_host
 
     return classify_browser_host(hostname, resolve=resolve, empty_kind="metadata")
+
+
+def _fixed_browser_host(host: str) -> bool:
+    """Native browser connections must not perform a second DNS lookup."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return "%" not in host
+    except ValueError:
+        return False
+
+
+def _local_source(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        return parsed.scheme in {"http", "https"} and _fixed_browser_host(host) and _host_classification(host) == "local"
+    except ValueError:
+        return False
+
+
+def _allow_websocket(url: str, pages) -> bool:
+    # Playwright's native WS route connects to the original URL. Unlike the HTTP
+    # handler it cannot select a validated address independently of the hostname.
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.scheme not in {"ws", "wss"} or parts.username is not None or not _fixed_browser_host(host):
+            return False
+        kind = _host_classification(host)
+        if kind == "public":
+            return True
+        if kind != "local":
+            return False
+        # The route doesn't identify the initiating frame, so check every frame.
+        sources = [getattr(frame, "url", "") for page in pages
+                   for frame in (getattr(page, "frames", None) or [page])]
+        return bool(sources) and all(_local_source(src) for src in sources)
+    except ValueError:
+        return False
+
+
+def _serve_public_route(route, req) -> None:
+    """Fetch through the pinned transport, without buffering an unbounded browser response."""
+    from urllib.parse import urljoin
+    from ..public_http import open_public_stream
+
+    limit = 16 * 1024 * 1024
+    headers = {k: v for k, v in req.all_headers().items() if k.lower() not in {
+        "host", "connection", "proxy-authorization", "transfer-encoding", "content-length", "accept-encoding",
+    }}
+    headers["accept-encoding"] = "identity"
+    with open_public_stream(req.url, method=req.method, headers=headers, timeout=20,
+                            content=req.post_data_buffer, allow_custom_ports=True) as response:
+        if 300 <= response.status_code < 400 and response.headers.get("location"):
+            try:
+                dest = urlsplit(http_url(urljoin(req.url, response.headers["location"])))
+            except ValueError:
+                route.abort("accessdenied")
+                return
+            if _host_classification(dest.hostname or "") != "public":
+                route.abort("accessdenied")
+                return
+        if int(response.headers.get("content-length") or 0) > limit:
+            route.abort("failed")
+            return
+        body = bytearray()
+        for chunk in response.iter_raw(65536):
+            if len(body) + len(chunk) > limit:
+                route.abort("failed")
+                return
+            body.extend(chunk)
+        out = {k: v for k, v in response.headers.items() if k.lower() not in {
+            "transfer-encoding", "connection", "content-length", "keep-alive",
+        }}
+        route.fulfill(status=response.status_code, headers=out, body=bytes(body))
 
 
 def http_url(value: str) -> str:
@@ -164,7 +242,7 @@ class BrowserWorker:
         key = hashlib.sha256(project.encode('utf-8')).hexdigest()[:24]
         profile = self.home / 'browser-profiles' / key
         context = self.playwright.chromium.launch_persistent_context(
-            str(profile), headless=effective_headless, accept_downloads=True,
+            str(profile), headless=effective_headless, accept_downloads=True, service_workers='block',
             viewport={'width': 1280, 'height': 800}, timeout=30000,
         )
         context.set_default_timeout(12000)
@@ -188,6 +266,9 @@ class BrowserWorker:
                 route.abort('accessdenied')
                 return
             if target_kind == 'local':
+                if not _fixed_browser_host(parsed.hostname or ""):
+                    route.abort("accessdenied")
+                    return
                 frame = getattr(req, 'frame', None)
                 sources: list[str] = []
                 seen_frames: set[int] = set()
@@ -208,70 +289,29 @@ class BrowserWorker:
                     if isinstance(val, str) and val:
                         sources.append(val)
                 for src_url in sources:
-                    frame_parsed = urlsplit(src_url) if src_url else None
-                    if not frame_parsed:
-                        continue
-                    src_scheme = frame_parsed.scheme.lower()
-                    if src_scheme in {'http', 'https'} and _host_classification(frame_parsed.hostname or '') == 'public':
+                    if src_url != "about:blank" and not _local_source(src_url):
                         route.abort('accessdenied')
                         return
-                    if src_scheme == 'blob':
-                        inner = urlsplit(src_url[5:])
-                        if inner.scheme.lower() in {'http', 'https'} and _host_classification(inner.hostname or '') == 'public':
-                            route.abort('accessdenied')
-                            return
-                    if src_scheme == 'data':
-                        route.abort('accessdenied')
-                        return
-            # 对所有公网请求校验 3xx 服务端重定向目标，防止通过 img/script/document 等资源的
-            # `302 Location: http://169.254.169.254/...` 或 `http://127.0.0.1/...` 绕过 route 守卫。
-            if (target_kind == 'public'
-                    and callable(getattr(route, 'fetch', None))
-                    and callable(getattr(route, 'fulfill', None))):
+            if target_kind == "public":
                 try:
-                    resp = route.fetch(max_redirects=0)
+                    _serve_public_route(route, req)
                 except Exception:
-                    route.abort('failed')
-                    return
-                if 300 <= getattr(resp, 'status', 0) < 400:
-                    resp_headers = getattr(resp, 'headers', None) or {}
-                    loc = resp_headers.get('location') or resp_headers.get('Location') or ''
-                    if loc:
-                        from urllib.parse import urljoin
-                        dest = urlsplit(urljoin(req.url, loc))
-                        dest_scheme = dest.scheme.lower()
-                        if dest_scheme not in {'http', 'https'}:
-                            route.abort('accessdenied')
-                            return
-                        if _host_classification(dest.hostname or '') in {'metadata', 'local'}:
-                            route.abort('accessdenied')
-                            return
-                route.fulfill(response=resp)
+                    route.abort("failed")
                 return
             route.continue_()
 
-        if callable(getattr(context, 'route', None)):
-            context.route('**/*', _guard_route)
-        if callable(getattr(context, 'route_web_socket', None)):
-            def _guard_ws(ws_route):
-                ws_url = getattr(ws_route, 'url', '') or ''
-                parsed_ws = urlsplit(ws_url)
-                kind = _host_classification(parsed_ws.hostname or '')
-                if kind == 'metadata':
-                    ws_route.close(code=1008, reason='blocked')
-                    return
-                if kind == 'local':
-                    # Only allow loopback/LAN websockets when no public page is driving them.
-                    page_urls = [getattr(p, 'url', '') for p in getattr(context, 'pages', [])]
-                    if any(
-                        urlsplit(u).scheme.lower() in {'http', 'https'}
-                        and _host_classification(urlsplit(u).hostname or '') == 'public'
-                        for u in page_urls if isinstance(u, str) and u
-                    ):
-                        ws_route.close(code=1008, reason='blocked')
-                        return
-                ws_route.connect_to_server()
-            context.route_web_socket('**/*', _guard_ws)
+        def _guard_ws(ws_route):
+            if not _allow_websocket(ws_route.url, context.pages):
+                ws_route.close(code=1008, reason="blocked")
+                return
+            ws_route.connect_to_server()
+
+        try:
+            context.route("**/*", _guard_route)
+            context.route_web_socket("**/*", _guard_ws)
+        except Exception as exc:
+            context.close()
+            raise AutomationPreconditionError("无法启用浏览器网络访问检查，已关闭当前浏览器") from exc
         self.contexts[project] = context
         self.pages[project] = {}
         self.headless[project] = effective_headless

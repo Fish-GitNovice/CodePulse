@@ -6,6 +6,8 @@ import shutil
 import shlex
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +18,53 @@ from codepulse.compact.const import SINGLE_RESULT_CHARS
 
 def execute(tmp_path, arguments):
     return asyncio.run(new_default_registry(tmp_path).execute('run', arguments))
+
+
+@pytest.mark.parametrize("case", ["complete", "clipped", "unwritable"])
+def test_large_command_masked_archive_and_truthful_completeness(tmp_path, monkeypatch, case):
+    from codepulse.agent.context import active_agent
+    from codepulse.compact import new_session_runtime
+    from codepulse.conversation import Conversation
+    from codepulse.tool import base, bash
+
+    runtime = new_session_runtime(tmp_path)
+    actor = SimpleNamespace(context_manager=SimpleNamespace(runtime=runtime), cwd=tmp_path, is_subagent=False)
+    script = tmp_path / "long output.py"
+    script.write_text(
+        'import sys\n'
+        'print("token=demo_private_value_123456789")\n'
+        'print("证" * 60000 + "tail-stdout")\n'
+        'print("e" * 45000 + "tail-stderr", file=sys.stderr)\n'
+        'sys.exit(7)\n', encoding="utf-8")
+    if case == "clipped":
+        monkeypatch.setattr(bash, "ARCHIVE_STREAM_BYTES", 130001)
+    if case == "unwritable":
+        def denied(*args, **kwargs):
+            raise PermissionError("read-only")
+        monkeypatch.setattr(base, "atomic_write", denied)
+    argv = [sys.executable, str(script)]
+    command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+    with active_agent(actor, Conversation()):
+        result = execute(tmp_path, {"command": command, "shell": "cmd" if os.name == "nt" else "bash"})
+    assert result.is_error and result.code == "nonzero_exit"
+    assert result.truncated and "demo_private_value" not in result.content
+    data = json.loads(result.content)
+    assert data["exit_code"] == 7 and data["output_truncated"] and "tail-stdout" not in data["stdout"]
+    assert data["archive_complete"] == (case == "complete")
+    if case == "unwritable":
+        assert not result.archive_path and "archive_path" not in data and "partial_archive_path" not in data
+        return
+    if case == "clipped":
+        assert not result.archive_path and "archive_path" not in data
+        path = Path(data["partial_archive_path"])
+    else:
+        assert result.archive_path == data["archive_path"]
+        path = Path(result.archive_path)
+    assert path.parent == runtime.tool_results_dir
+    archived = json.loads(path.read_bytes())
+    assert "demo_private_value" not in archived["stdout"] and "证" * 40000 in archived["stdout"]
+    assert "tail-stderr" in archived["stderr"] and archived["exit_code"] == 7
+    assert archived["output_complete"] == ("tail-stdout" in archived["stdout"]) == (case == "complete")
 
 
 @pytest.mark.parametrize('character', ['证', '😀'])

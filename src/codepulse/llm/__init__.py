@@ -244,6 +244,15 @@ class Request:
     routine_continuation: bool = False
     # Local context estimates, excluded from provider payloads and billing usage.
     usage_by_category: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
+    # None means a non-chat protocol. Read tools dynamically for tool-free retries.
+    chat_reasoning: bool | None = field(default=None, repr=False, compare=False)
+    context_identity: tuple[str, str] = field(default=("", ""), repr=False, compare=False)
+
+    @property
+    def replay_thinking(self) -> bool | None:
+        if self.chat_reasoning is None:
+            return None
+        return bool(self.tools) and self.chat_reasoning
 
 
 def request_context(request: Request) -> str:
@@ -385,11 +394,12 @@ def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = Non
     # override there could silently replace the image-bearing request even
     # though the adapter and its integrity check see the correct history.
     owned = {'model', 'messages', 'input', 'system', 'instructions', 'tools',
-             'stream', 'max_tokens', 'max_output_tokens'}
+             'stream', 'max_tokens', 'max_output_tokens', 'extra_headers', 'extra_query', 'timeout'}
     for field_name in owned:
         options.pop(field_name, None)
     extra = options.get('extra_body')
     if isinstance(extra, dict):
+        extra = options['extra_body'] = extra.copy()
         for field_name in owned:
             extra.pop(field_name, None)
         if not extra:
@@ -448,6 +458,8 @@ def new_provider(cfg: ProviderConfig) -> Provider:
     适配器在分支内懒 import：没装对应 SDK 时不影响其他线启动；
     也避免 llm 包加载时就拉起全部依赖。
     """
+    if getattr(cfg, "untrusted", False) or cfg.protocol == "unconfigured":
+        raise ValueError("项目模型连接尚未确认，请在设置 → 模型中检查并保存连接后再使用。")
     if cfg.protocol == "anthropic":
         from .anthropic_provider import AnthropicProvider
 

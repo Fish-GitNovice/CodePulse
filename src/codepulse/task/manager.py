@@ -205,6 +205,7 @@ class BackgroundTask:
     context_used: int = 0
     session_id: str = ""
     is_inline: bool = False
+    cancel_requested: bool = False
     _inline_aggregator: asyncio.Task | None = field(default=None, repr=False)
 
     @property
@@ -224,7 +225,6 @@ class Manager:
         self._lock = asyncio.Lock()
         self._tasks: dict[str, BackgroundTask] = {}
         self._inline_tasks: dict[str, BackgroundTask] = {}
-        self._by_name: dict[str, str] = {}
         self._snapshot_lock = threading.RLock()
         self._snapshots: dict[str, SubagentSnapshot] = {}
         self._change_listeners: list[Callable[[], None]] = []
@@ -263,7 +263,7 @@ class Manager:
         """跨线程安全读取全部或指定会话的子智能体只读快照。"""
         with self._snapshot_lock:
             items = list(self._snapshots.values())
-        if session_id:
+        if session_id is not None:
             items = [
                 item for item in items
                 if item.session_id == session_id or (include_unscoped and not item.session_id)
@@ -303,8 +303,11 @@ class Manager:
         return self._tasks.get(task_id)
 
     def by_name(self, name: str) -> BackgroundTask | None:
-        task_id = self._by_name.get(name)
-        return self._tasks.get(task_id) if task_id else None
+        # The retained queue is bounded. Looking up the newest matching task
+        # here also restores the previous binding on a failed registration.
+        session_id = current_scope()[1]
+        return next((task for task in reversed(self._tasks.values())
+                     if name and task.name == name and task.session_id == session_id), None)
 
     def list(self) -> list[BackgroundTask]:
         return sorted(self._tasks.values(), key=lambda item: item.start_time)
@@ -516,13 +519,13 @@ class Manager:
         if not message.strip():
             raise ValueError("message 不能为空")
         async with self._lock:
-            bt = self.by_name(name)
-            handle = bt.handle if (bt is not None and bt.terminated and not bt.finalized) else None
+            target = self.by_name(name)
+            handle = target.handle if (target is not None and target.terminated and not target.finalized) else None
         if handle is not None and not handle.done():
             await asyncio.gather(asyncio.shield(handle), return_exceptions=True)
         async with self._lock:
             bt = self.by_name(name)
-            if bt is None:
+            if bt is None or bt is not target:
                 raise TaskNotFound(f"没有名为 {name} 的后台任务")
             if bt.status is not Status.COMPLETED or not bt.finalized:
                 raise TaskBusy(f"任务 {bt.id} 当前是 {bt.status}，无法接收新消息")
@@ -533,7 +536,10 @@ class Manager:
             prev_messages = bt.conv.messages()
             prev_end_time = bt.end_time
             prev_events = bt.events
+            prev_work = bt.work
             bt.conv.add_user(message)
+            bt.work = None
+            bt.cancel_requested = False
             bt.status = Status.QUEUED
             bt.finalized = False
             bt.end_time = 0.0
@@ -547,6 +553,8 @@ class Manager:
                 bt.finalized = True
                 bt.end_time = prev_end_time
                 bt.events = prev_events
+                bt.work = prev_work
+                bt.cancel_requested = False
             raise
         bt.work = asyncio.create_task(self._run(bt, ""))
         self._sync_snapshot(bt)
@@ -557,9 +565,19 @@ class Manager:
 
     async def stop(self, task_id: str) -> bool:
         bt = self._tasks.get(task_id) or self._inline_tasks.get(task_id)
-        if bt is None or bt.terminated or bt.work is None:
+        return self._request_cancel(bt)
+
+    @staticmethod
+    def _request_cancel(bt: BackgroundTask | None) -> bool:
+        if bt is None or bt.terminated:
             return False
-        bt.work.cancel()
+        if bt.work is not None:
+            return bt.work.cancel()
+        if bt.status is not Status.QUEUED or bt.is_inline:
+            return False
+        # Registration/resume is awaiting persistence before attaching its
+        # worker. Remember the stop so _run never starts the agent.
+        bt.cancel_requested = True
         return True
 
     async def wait_all(self) -> None:
@@ -573,8 +591,7 @@ class Manager:
     def cancel_all(self) -> None:
         """退出时取消所有还在跑的任务。"""
         for bt in list(self._tasks.values()) + list(self._inline_tasks.values()):
-            if not bt.terminated and bt.work is not None:
-                bt.work.cancel()
+            self._request_cancel(bt)
 
     # ── 内部 ──────────────────────────────────────────────────
 
@@ -586,20 +603,17 @@ class Manager:
             if sum(not task.terminated for task in self._tasks.values()) >= self.max_pending:
                 raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
             self._tasks[bt.id] = bt
-            if bt.name:
-                # 同名后启动的覆盖前面的弱引用。
-                self._by_name[bt.name] = bt.id
             self._prune()
         try:
             await self._persist(bt)
         except BaseException:
             async with self._lock:
                 self._tasks.pop(bt.id, None)
-                if self._by_name.get(bt.name) == bt.id:
-                    self._by_name.pop(bt.name, None)
             raise
 
     async def _run(self, bt, task):
+        if bt.cancel_requested:
+            raise asyncio.CancelledError
         async with self._slots:
             bt.status = Status.RUNNING
             self._sync_snapshot(bt)
@@ -629,8 +643,6 @@ class Manager:
         while len(self._tasks) > self.max_retained and old:
             task = old.pop(0)
             self._tasks.pop(task.id, None)
-            if self._by_name.get(task.name) == task.id:
-                self._by_name.pop(task.name, None)
             if getattr(task.sub_agent, "_owns_provider", False):
                 from ..runtime_services import close_provider
                 try:
@@ -693,8 +705,6 @@ class Manager:
                 if value.get("error"):
                     bt.err = RuntimeError(value["error"])
                 self._tasks[bt.id] = bt
-                if bt.name:
-                    self._by_name[bt.name] = bt.id
                 self._sync_snapshot(bt, notify=False)
             except (OSError, ValueError, KeyError, TypeError, StopIteration):
                 continue
@@ -721,31 +731,36 @@ class Manager:
                 bt.status = Status.FAILED
                 bt.err = exc
         finally:
-            if bt.handle is not current_handle:
-                aggregator.cancel()
-                await asyncio.gather(aggregator, return_exceptions=True)
-                return
-            bt.end_time = time.monotonic()
-            if bt.events is not None:
-                try:
-                    await bt.events.put(None)  # Drain accounting before publishing.
-                except asyncio.CancelledError:
-                    aggregator.cancel()
+            await self._finalize_observed(bt, current_handle, aggregator)
+
+    async def _finalize_observed(
+        self, bt: BackgroundTask, current_handle: asyncio.Task | None, aggregator: asyncio.Task,
+    ) -> None:
+        if bt.handle is not current_handle:
+            aggregator.cancel()
             await asyncio.gather(aggregator, return_exceptions=True)
-            if bt.handle is not current_handle:
-                return
-            if bt.status in (Status.FAILED, Status.CANCELLED) and getattr(bt.sub_agent, "_owns_provider", False):
-                from ..runtime_services import close_provider
-                await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
-            async with self._lock:
-                try:
-                    await self._persist(bt)
-                except OSError as exc:
-                    print(f"[task] 无法保存后台任务状态：{exc}", file=sys.stderr)
-                bt.finalized = True
-                self._prune()
-            self._sync_snapshot(bt)
-            self._publish(bt.id)
+            return
+        bt.end_time = time.monotonic()
+        if bt.events is not None:
+            try:
+                await bt.events.put(None)  # Drain accounting before publishing.
+            except asyncio.CancelledError:
+                aggregator.cancel()
+        await asyncio.gather(aggregator, return_exceptions=True)
+        if bt.handle is not current_handle:
+            return
+        if bt.status in (Status.FAILED, Status.CANCELLED) and getattr(bt.sub_agent, "_owns_provider", False):
+            from ..runtime_services import close_provider
+            await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
+        async with self._lock:
+            try:
+                await self._persist(bt)
+            except OSError as exc:
+                print(f"[task] 无法保存后台任务状态：{exc}", file=sys.stderr)
+            bt.finalized = True
+            self._prune()
+        self._sync_snapshot(bt)
+        self._publish(bt.id)
 
     async def _aggregate(self, bt: BackgroundTask) -> None:
         if bt.events is None:

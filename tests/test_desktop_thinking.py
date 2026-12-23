@@ -334,33 +334,7 @@ def test_restored_history_does_not_invent_durations(qapp):
     panel.deleteLater()
 
 
-@pytest.mark.parametrize('elapsed', [-1e12, 1e12])
-def test_spinner_bounds_native_angles_even_when_the_clock_changes(qapp, monkeypatch, elapsed):
-    from codepulse.desktop.chat import desktop_stream_widgets as stream_widgets
-    from PySide6.QtGui import QPainter
-
-    angles = []
-
-    class RecordingPainter(QPainter):
-        def rotate(self, angle):
-            angles.append(angle)
-            return super().rotate(angle % 360.0)
-
-    monkeypatch.setattr(stream_widgets, 'QPainter', RecordingPainter)
-    label = stream_widgets.PhaseBar()
-    label.resize(300, 30)
-    label.start('思考中…')
-    label._started = time.monotonic() - elapsed
-    try:
-        label.show()
-        label.grab()
-        assert angles and all(0.0 <= angle <= 360.0 for angle in angles)
-    finally:
-        label.close()
-        label.deleteLater()
-
-
-def test_phase_bar_uses_conic_comet_spinner_matching_sidebar(qapp, monkeypatch):
+def test_phase_bar_omits_spinner_ring_and_starts_text_at_left(qapp, monkeypatch):
     from PySide6.QtGui import QColor, QImage, QPainter
     from codepulse.desktop.chat import desktop_stream_widgets as stream_widgets
 
@@ -373,14 +347,16 @@ def test_phase_bar_uses_conic_comet_spinner_matching_sidebar(qapp, monkeypatch):
         image.fill(QColor(0, 0, 0, 255))
         with QPainter(image) as p:
             label._paint_contents(p, muted=QColor(160, 160, 160), ink=QColor(255, 255, 255))
-        # Center of the 14px spinner ring (x=1..15, y=7..21) must remain dark background (no static disk).
-        cy = label.height() // 2
-        assert image.pixelColor(8, cy).red() < 20
-        # Top head at 12 o'clock (around x=8, y=cy-6..cy-5) and left tail are bright while clockwise 1-2 o'clock opening stays near 0.
-        head_brightness = max(image.pixelColor(x, y).red() for x in (7, 8, 9) for y in (cy - 7, cy - 6, cy - 5))
-        opening_brightness = max(image.pixelColor(x, cy - 4).red() for x in (13, 14))
-        assert head_brightness > 150
-        assert opening_brightness < 40
+        # No 14px spinner ring left of text: the first glyphs now start right at x=0..16.
+        painted_left = [
+            (x, y)
+            for x in range(16)
+            for y in range(label.height())
+            if image.pixelColor(x, y).red() > 20
+        ]
+        assert painted_left
+        # Verify it's text starting near x=0 rather than a centered ring around x=8.
+        assert min(x for x, _ in painted_left) < 4
     finally:
         label.close()
         label.deleteLater()

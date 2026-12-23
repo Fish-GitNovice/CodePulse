@@ -10,15 +10,16 @@ from ..automation.specs import TOOL_SCHEMAS, validate
 from typing import Any
 
 from ..permission.sandbox import SandboxViolation
-from .base import BaseTool, Result, truncate
+from ..secret_guard import redact, redact_json_value
+from .base import BaseTool, Result
 
 
 class AutomationTool(BaseTool):
     timeout = 75
 
-    async def execute(self, args: str | dict[str, Any]) -> Result:
+    async def _execute(self, args: dict[str, Any]) -> Result:
         try:
-            args = json.loads(args) if isinstance(args, str) else dict(args)
+            args = dict(args)
             validate(self.name, args)
             if self.name == 'browser' and args.get('path'):
                 args['path'] = str(self.path(args['path']))
@@ -30,9 +31,9 @@ class AutomationTool(BaseTool):
                     from ..execution import policy_for
                     args['_execution'] = policy_for(agent)
         except SandboxViolation as exc:
-            return Result(str(exc), True, 'path_outside_project')
+            return Result(redact(str(exc))[0], True, 'path_outside_project')
         except (ValueError, TypeError) as exc:
-            return Result(str(exc), True, 'invalid_arguments')
+            return Result(redact(str(exc))[0], True, 'invalid_arguments')
         # Past this boundary a mutation may already have committed remotely.
         # RPC errors must not be mislabeled as pre-execution argument failures.
         try:
@@ -44,13 +45,14 @@ class AutomationTool(BaseTool):
             verification = ({'status': 'passed', 'scope': 'browser_closed'}
                             if self.name == 'browser' and args.get('action') == 'close'
                             and not args.get('page_id') and result.get('closed') is True else None)
-            return Result(truncate(json.dumps(result, ensure_ascii=False)), verification=verification)
+            return Result(json.dumps(redact_json_value(result), ensure_ascii=False, allow_nan=False),
+                          verification=verification)
         except AutomationError as exc:
-            return Result(str(exc), True, exc.code)
+            return Result(redact(str(exc))[0], True, exc.code)
         except (ValueError, TypeError) as exc:
-            return Result(str(exc), True, 'automation_error')
+            return Result(redact(str(exc))[0], True, 'automation_error')
         except AutomationUnavailable as exc:
-            return Result(str(exc), True, 'automation_unavailable')
+            return Result(redact(str(exc))[0], True, 'automation_unavailable')
 
 
 class Browser(AutomationTool):

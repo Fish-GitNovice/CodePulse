@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from dataclasses import replace
 import time
 
+import pytest
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -622,3 +623,82 @@ def test_desktop_rewind_resets_auto_compact_fuse_via_context_runtime(window):
     window._recall_truncate(0)
     assert window.context_runtime.auto_compact.consecutive_failures == 0
     assert window.context_runtime.auto_compact.tripped() is False
+
+
+@pytest.mark.parametrize('mode', ['dark', 'light'])
+def test_pending_message_row_matches_composer_surface_and_outline(qapp, mode):
+    """排队消息条的底色与描边应与输入卡保持一致，深色档不再残留旧 wash(#202022) 中性灰。"""
+    from codepulse.desktop.chat.desktop_pending_messages import PendingMessage, PendingMessageRow
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.glass.controls import COMPOSER_OUTLINE_LIGHT
+
+    previous = theme.current()
+    try:
+        theme.set_theme(mode)
+        row = PendingMessageRow(PendingMessage('可以升级玩法'), lambda _: None, lambda _: None, lambda _: None, None)
+        row.resize(520, 44)
+        QApplication.processEvents()
+        image = row.grab().toImage()
+        dpr = image.devicePixelRatio()
+
+        # 取右侧留白区域（避开文字与按钮）检查填充底色。
+        fill_pixel = image.pixelColor(int(row.width() * 0.65 * dpr), int(row.height() * 0.5 * dpr))
+        expected_fill = theme.token_color('sidebar' if mode == 'dark' else 'sheet')
+        assert abs(fill_pixel.red() - expected_fill.red()) <= 1
+        assert abs(fill_pixel.green() - expected_fill.green()) <= 1
+        assert abs(fill_pixel.blue() - expected_fill.blue()) <= 1
+
+        # 检查顶边描边色与 composer_outline 一致。
+        border_pixel = image.pixelColor(int(row.width() * 0.5 * dpr), 0)
+        expected_border = theme.token_color('sidebar_border') if mode == 'dark' else COMPOSER_OUTLINE_LIGHT
+        assert abs(border_pixel.red() - expected_border.red()) <= 2
+        assert abs(border_pixel.green() - expected_border.green()) <= 2
+        assert abs(border_pixel.blue() - expected_border.blue()) <= 2
+
+        # 左侧排队角标也对齐冷黑曜石 border_strong 描边。
+        from codepulse.desktop.chat.desktop_pending_messages import _QueueBadge
+        badge = row.findChild(_QueueBadge)
+        assert badge is not None
+        badge_image = badge.grab().toImage()
+        badge_dpr = badge_image.devicePixelRatio()
+        badge_border = badge_image.pixelColor(int(badge.width() * 0.5 * badge_dpr), 0)
+        expected_badge_border = theme.token_color('border_strong')
+        assert abs(badge_border.red() - expected_badge_border.red()) <= 2
+        assert abs(badge_border.green() - expected_badge_border.green()) <= 2
+        assert abs(badge_border.blue() - expected_badge_border.blue()) <= 2
+    finally:
+        theme.set_theme(previous)
+
+
+def test_multiple_queued_messages_enter_one_by_one_in_order(window, monkeypatch):
+    window.preferences = replace(window.preferences, queue_send_mode='queue')
+    window.busy = True
+    for text in ('第一条', '第二条', '第三条'):
+        window.input.setPlainText(text)
+        window.send()
+    assert [m.text for m in window._pending_prompt_queue] == ['第一条', '第二条', '第三条']
+
+    sent = []
+
+    def fake_submit(text, **kwargs):
+        sent.append(text)
+        window.busy = True
+        return True
+
+    monkeypatch.setattr(window, '_submit', fake_submit)
+
+    for expected_sent, expected_remaining, status in (
+        (['第一条'], ['第二条', '第三条'], 'partial'),
+        (['第一条', '第二条'], ['第三条'], 'completed'),
+        (['第一条', '第二条', '第三条'], [], 'partial'),
+    ):
+        window.conversation_view._handle_model_event(
+            Event(text='完成', outcome='answered', task_status=status, done=True)
+        )
+        window.messages.put(events.Finished())
+        window._drain()
+        assert sent == expected_sent
+        assert [m.text for m in window._pending_prompt_queue] == expected_remaining
+        assert [row.message.text for row, _kind in window._pending_guidance_rows] == expected_remaining
+        assert (not window.pending_messages.isHidden()) is bool(expected_remaining)
+    window.busy = False

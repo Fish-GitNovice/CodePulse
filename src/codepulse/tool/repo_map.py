@@ -13,6 +13,7 @@ from typing import Iterable
 from ..permission.rule import secret_file_name
 from ..secret_guard import redact_with_notice
 from .base import MAX_CONTENT, Result
+from .search import ScanBudget
 from .symbols import CodeSymbol, extract_symbols
 
 SOURCE_SUFFIXES: frozenset[str] = frozenset({
@@ -125,15 +126,20 @@ def build_repo_map(
     focus: str = "",
     max_chars: int = DEFAULT_REPO_MAP_CHARS,
     max_files: int = MAX_MAP_SOURCE_FILES,
+    budget: ScanBudget | None = None,
 ) -> Result:
     """Build a cross-file ranked repository symbol map within *max_chars*."""
     budget_chars = max(MIN_REPO_MAP_CHARS, min(MAX_REPO_MAP_CHARS, int(max_chars)))
     terms = _focus_terms(focus)
     indexed: list[tuple[str, _IndexedFile]] = []
+    budget = budget or ScanBudget()
+    ident_file_counts: dict[str, int] = {}
     scanned = 0
     clipped = False
 
     for path, rel_display in files:
+        if not budget.available():
+            break
         if path.suffix.lower() not in SOURCE_SUFFIXES:
             continue
         if secret_file_name(str(path)) is not None:
@@ -146,18 +152,21 @@ def build_repo_map(
         if entry is None:
             continue
         indexed.append((rel_display, entry))
-
-    if not indexed:
-        return Result("未找到可提取符号的源码文件（可调整 pattern/path 或改用 search）。")
-
-    # Map each meaningful symbol base name to the set of files where it is defined vs referenced.
-    ident_file_counts: dict[str, int] = {}
-    for _, entry in indexed:
         for tok in entry.identifiers:
             ident_file_counts[tok] = ident_file_counts.get(tok, 0) + 1
 
+    if not indexed:
+        return budget.annotate(Result("未找到可提取符号的源码文件（可调整 pattern/path 或改用 search）。"))
+
     ranked: list[tuple[tuple[int, int, int, str], str, int, list[tuple[int, CodeSymbol]]]] = []
     for rel, entry in indexed:
+        if not budget.available():
+            if not ranked:
+                # Preserve a small, explicitly unranked outline on timeout.
+                sample = [rel, *(_format_symbol_line(s) for s in entry.symbols[:_MAX_FILE_SYMBOLS])]
+                text = redact_with_notice("\n".join(["# Repo Map（未完成排名）", *sample])[:budget_chars])
+                return budget.annotate(Result(text, truncated=True))
+            break
         rel_low = rel.casefold()
         path_hits = sum(1 for t in terms if t in rel_low) if terms else 0
         file_ref_total = 0
@@ -231,7 +240,7 @@ def build_repo_map(
             "可用 pattern（如 'src/**/*.py'）、path 或 focus 聚焦后重查，并用 read(..., outline=true) 看单文件完整大纲。]"
         )
     text = redact_with_notice("\n\n".join(parts))
-    return Result(text, truncated=bool(clipped or shown_files < len(ranked)))
+    return budget.annotate(Result(text, truncated=bool(clipped or shown_files < len(ranked))))
 
 
 def classify_reference_line(line: str, *, is_def: bool) -> str:

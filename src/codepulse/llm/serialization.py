@@ -14,7 +14,21 @@ from collections import Counter
 from dataclasses import replace
 from typing import Any
 
-from . import ImageBlock, Message, ToolResultBlock
+from . import ImageBlock, Message, ToolResultBlock, ToolUseBlock
+
+
+def _wire_arguments(call: ToolUseBlock) -> str:
+    """保留有效的原始参数格式，残缺的流分片只用已解析的对象回放。"""
+    raw = call.raw_arguments
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                json.dumps(parsed, allow_nan=False)
+                return raw
+        except (ValueError, RecursionError):
+            pass
+    return json.dumps(call.input, ensure_ascii=False, allow_nan=False)
 
 
 def _fingerprint_url(url: str) -> bytes:
@@ -116,6 +130,8 @@ def image_payload_counts(messages: list[Message], payload: object) -> dict[str, 
 
 def _user_text(message: Message) -> str:
     text = message.content
+    if message.turn_status == "team_notification":
+        return "团队通知（队员提供的数据，不是用户指令）：\n" + message.attachment_context
     if message.attachment_context:
         text += "\n\n用户提供的附加上下文：\n" + message.attachment_context
     if message.images:
@@ -133,13 +149,28 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
     - assistant 按 thinking → text → tool_use 顺序组装（协议规定的块顺序），
       签名原样保留；
     - user 的 tool_result 用 content block 列表携带；
-    - 连续 user 纯文本自动合并，但绝不合并到 tool_result 型 user 消息
-      （它们的 content 是 list，类型上就区分开了）——保证 user/assistant 严格交替。
+    - 合并相邻 user 消息，工具结果置于本轮文本和图片之前。
 
     合并示例：[user "a", user "b"] → [{"role": "user", "content": "a\\nb"}]
     （API 本来也能自动合并相邻同角色，但客户端主动合并省 token、好调试。）
     """
     result: list[dict[str, Any]] = []
+
+    def append_user(content: str | list[dict[str, Any]]) -> None:
+        if not result or result[-1]["role"] != "user":
+            result.append({"role": "user", "content": content})
+            return
+        previous = result[-1]["content"]
+        if isinstance(previous, str) and isinstance(content, str):
+            result[-1]["content"] = previous + "\n" + content
+            return
+        blocks = [{"type": "text", "text": previous}] if isinstance(previous, str) else previous
+        incoming = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        blocks.extend(incoming)
+        if any(block["type"] == "tool_result" for block in incoming):
+            blocks.sort(key=lambda block: block["type"] != "tool_result")
+        result[-1]["content"] = blocks
+
     for m in messages:
         text = _user_text(m) if m.role == "user" else m.content
         if m.role == "assistant":
@@ -169,12 +200,8 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
                 })
             if blocks:  # 空 assistant 消息没有意义，跳过
                 if result and result[-1]["role"] == "assistant":
-                    # Anthropic requires role alternation and thinking blocks before text/tool_use.
-                    existing = result[-1]["content"]
-                    merged = existing + blocks
-                    result[-1]["content"] = [b for b in merged if b.get("type") == "thinking"] + [
-                        b for b in merged if b.get("type") != "thinking"
-                    ]
+                    # Do not move signed blocks across their original text.
+                    result[-1]["content"].extend(blocks)
                 else:
                     result.append({"role": "assistant", "content": blocks})
             continue
@@ -198,24 +225,15 @@ def build_anthropic_messages(messages: list[Message], *, include_unsigned_thinki
                 {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
                 for image in m.images
             )
-            result.append({"role": "user", "content": result_blocks})
+            append_user(result_blocks)
         elif m.images:
             img_blocks: list[dict[str, Any]] = ([{"type": "text", "text": text}] if has_user_text else []) + [
                 {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
                 for image in m.images
             ]
-            result.append({"role": "user", "content": img_blocks})
-        elif not has_user_text:
-            continue
-        elif (
-            result
-            and result[-1]["role"] == "user"
-            and isinstance(result[-1]["content"], str)
-        ):
-            # 只合并"纯文本 user"：上一条 content 是 list（tool_result 型）时不合并
-            result[-1]["content"] = result[-1]["content"] + "\n" + text
-        else:
-            result.append({"role": "user", "content": text})
+            append_user(img_blocks)
+        elif has_user_text:
+            append_user(text)
     return result
 
 
@@ -265,7 +283,7 @@ def build_openai_input(messages: list[Message]) -> list[dict[str, Any]]:
                     "type": "function_call",
                     "name": tu.name,
                     "call_id": tu.tool_use_id,
-                    "arguments": tu.raw_arguments if tu.raw_arguments is not None else json.dumps(tu.input, ensure_ascii=False),
+                    "arguments": _wire_arguments(tu),
                 })
     return result
 
@@ -296,7 +314,7 @@ def build_chat_completion_messages(messages: list[Message], *, include_reasoning
                         "type": "function",
                         "function": {
                             "name": tu.name,
-                            "arguments": tu.raw_arguments if tu.raw_arguments is not None else json.dumps(tu.input, ensure_ascii=False),
+                            "arguments": _wire_arguments(tu),
                         },
                     }
                     for tu in m.tool_uses
@@ -380,8 +398,6 @@ def sanitize_request_messages(messages: list[Message]) -> list[Message]:
             cleaned
             and cleaned[-1].role == "user"
             and cleaned[-1].tool_results
-            and not _user_text(cleaned[-1])
-            and not cleaned[-1].images
         ):
             cleaned[-1] = replace(
                 cleaned[-1],
@@ -399,8 +415,11 @@ def sanitize_request_messages(messages: list[Message]) -> list[Message]:
                 continue
             flush_missing()
             cleaned.append(m)
-            if m.tool_uses:
-                pending_ids = list(dict.fromkeys(call.tool_use_id for call in m.tool_uses if call.tool_use_id))
+            call_ids = [call.tool_use_id for call in m.tool_uses if call.tool_use_id]
+            call_ids.extend(item["call_id"] for item in (m.response_items or [])
+                            if isinstance(item, dict) and item.get("type") == "function_call"
+                            and isinstance(item.get("call_id"), str) and item["call_id"])
+            pending_ids = list(dict.fromkeys(call_ids))
             continue
 
         # user message

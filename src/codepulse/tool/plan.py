@@ -1,4 +1,5 @@
 """Update the active session's plan without modifying task files."""
+import asyncio
 import json
 from typing import Any
 
@@ -24,12 +25,13 @@ class UpdatePlan:
     }
     # Read-only with respect to user work; internal plan metadata is the sole write.
     read_only = True
+    serial = True
     requires_permission = False
     is_system = True
 
     async def execute(self, args: str | dict[str, Any]) -> Result:
         from ..agent.context import current_caller
-        from ..agent.plan import PlanDoc
+        from ..agent.plan import PlanExplanationRequired
         caller = current_caller()
         if caller is None:
             return Result('计划工具必须从 Agent 回合调用。', True, 'missing_context')
@@ -42,12 +44,11 @@ class UpdatePlan:
                 args = json.loads(args)
             if not isinstance(args, dict):
                 raise ValueError('计划参数必须为对象。')
-            previous = store.load()
-            doc = PlanDoc.parse({**args, 'revision': previous.revision + 1 if previous else 1})
-            if previous and tuple(s.title for s in previous.steps) != tuple(s.title for s in doc.steps) and not doc.explanation:
-                return Result('改变计划步骤或顺序时，须用 explanation 说明改动原因。', True, 'plan_explanation_required')
-            store.save(doc)
+            doc = await asyncio.to_thread(store.update, args)
+            if doc.revision >= getattr(getattr(agent, 'plan', None), 'revision', 0):
+                agent.plan = doc
+        except PlanExplanationRequired as exc:
+            return Result(str(exc), True, 'plan_explanation_required')
         except (ValueError, TypeError, OSError, UnicodeError) as exc:
             return Result(f'计划未更新：{exc}', True, 'plan_save_error')
-        agent.plan = doc
         return Result(json.dumps(doc.payload(), ensure_ascii=False))

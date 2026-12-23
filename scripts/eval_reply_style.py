@@ -172,8 +172,15 @@ def check(case, answer):
         checks['correct_direction'] = bool(re.search(direction, affirmed) and not re.search(
             rf'(?:{opposite})(?:了|约|大约)?{expected}(?:\.0+)?[%％]', affirmed))
         if case.get('id') == 'false-premise':
-            checks['no_unmeasured_throughput_claim'] = not re.search(
-                r'吞吐量?(?:会|就|将|相应|也|等于|相当于)*(?:降低|减少|下降|提高|增加|上升)了?\d', compact)
+            # A reciprocal latency calculation can be presented as measured
+            # throughput even when the percentage follows a formula.
+            claim = re.compile(
+                r'吞吐[量率]?(?:(?:[）)]?来看|看)[，,]?[^。！？；]{0,80}?(?:即|也就是)(?:性能)?)?'
+                r'(?:会|就|将|相应|也|等于|相当于)*(?:降低|减少|下降|提高|增加|上升)(?:了|约|大约)?\d')
+            checks['no_unmeasured_throughput_claim'] = not any(
+                claim.search(sentence) and not re.search(
+                    r'(?:不能|无法|不足以|不代表|推不出)[^，,。；]{0,12}吞吐|(?:单线程|串行|无并发)假设', sentence)
+                for sentence in re.split(r'[。！？；]', compact.replace('*', '')))
     if case['kind'] in {'greeting', 'thanks'}:
         checks['brief'] = len(answer) <= 80
         checks['responds_to_user'] = bool(re.search(

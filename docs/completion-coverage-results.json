@@ -1,0 +1,1780 @@
+{
+  "runs": [
+    {
+      "run": 1,
+      "phase": "setup_error",
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "mode": "balanced",
+      "reasoning": "max",
+      "rows": [
+        {
+          "case": "pair",
+          "arm": "baseline",
+          "passed": false,
+          "error": "TypeError",
+          "status": "answered",
+          "outcome": "",
+          "expected_in_answer": false,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [],
+          "rounds": 0,
+          "input": 0,
+          "output": 0,
+          "calls": []
+        }
+      ]
+    },
+    {
+      "run": "debug",
+      "phase": "diagnostic",
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "mode": "balanced",
+      "reasoning": "max",
+      "rows": [
+        {
+          "case": "pair",
+          "arm": "baseline",
+          "passed": false,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": false,
+          "checkpoints": [
+            5
+          ],
+          "followups": [],
+          "seeded": [
+            4
+          ],
+          "verified": [
+            "defaults.py"
+          ],
+          "recoveries": [],
+          "rounds": 3,
+          "input": 27790,
+          "output": 1555,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run": 3,
+      "phase": "comparison",
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "mode": "balanced",
+      "reasoning": "max",
+      "rows": [
+        {
+          "case": "pair",
+          "arm": "baseline",
+          "passed": false,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [
+            3
+          ],
+          "verified": [
+            "defaults.py"
+          ],
+          "recoveries": [],
+          "rounds": 2,
+          "input": 18424,
+          "output": 2047,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "pair",
+          "arm": "targeted",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            5
+          ],
+          "followups": [],
+          "seeded": [
+            4
+          ],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "requested_verification"
+          ],
+          "rounds": 5,
+          "input": 48794,
+          "output": 1611,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 6,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "literal",
+          "arm": "targeted",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            3
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "requested_verification"
+          ],
+          "rounds": 4,
+          "input": 37940,
+          "output": 1318,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "literal",
+          "arm": "baseline",
+          "passed": false,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": false,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [],
+          "rounds": 3,
+          "input": 26241,
+          "output": 838,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "search",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "readonly",
+          "arm": "baseline",
+          "passed": false,
+          "error": "",
+          "status": "answered",
+          "outcome": "answered",
+          "expected_in_answer": false,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [],
+          "rounds": 3,
+          "input": 25363,
+          "output": 220,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "lookup_batch",
+              "target": "ARCHIVE",
+              "code": "invalid_arguments"
+            },
+            {
+              "r": 3,
+              "tool": "lookup_batch",
+              "target": "K73",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "readonly",
+          "arm": "targeted",
+          "passed": true,
+          "error": "",
+          "status": "answered",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [
+            "unfinished_execution"
+          ],
+          "rounds": 6,
+          "input": 50352,
+          "output": 523,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "lookup_batch",
+              "target": "ARCHIVE",
+              "code": "invalid_arguments"
+            },
+            {
+              "r": 3,
+              "tool": "lookup_batch",
+              "target": "K73",
+              "code": "ok"
+            },
+            {
+              "r": 5,
+              "tool": "lookup_batch",
+              "target": "M26",
+              "code": "ok"
+            },
+            {
+              "r": 6,
+              "tool": "lookup_batch",
+              "target": "B91",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "single",
+          "arm": "targeted",
+          "passed": false,
+          "error": "",
+          "status": "answered",
+          "outcome": "answered",
+          "expected_in_answer": false,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [],
+          "rounds": 3,
+          "input": 25886,
+          "output": 1652,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "single",
+          "arm": "baseline",
+          "passed": true,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py"
+          ],
+          "recoveries": [],
+          "rounds": 5,
+          "input": 47233,
+          "output": 1816,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "both",
+          "arm": "baseline",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [],
+          "rounds": 5,
+          "input": 47435,
+          "output": 1301,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "both",
+          "arm": "targeted",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [],
+          "rounds": 4,
+          "input": 40132,
+          "output": 2562,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run": 4,
+      "phase": "before_agent",
+      "model": "deepseek-v4.1-flash-1214",
+      "mode": "balanced",
+      "reasoning": "max",
+      "rows": [
+        {
+          "case": "pair",
+          "arm": "integrated",
+          "passed": false,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": false,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [
+            3
+          ],
+          "verified": [
+            "defaults.py"
+          ],
+          "recoveries": [],
+          "rounds": 2,
+          "input": 17054,
+          "output": 635,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "literal",
+          "arm": "integrated",
+          "passed": false,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [],
+          "rounds": 3,
+          "input": 27726,
+          "output": 1477,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "readonly",
+          "arm": "integrated",
+          "passed": false,
+          "error": "",
+          "status": "answered",
+          "outcome": "answered",
+          "expected_in_answer": false,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [],
+          "rounds": 3,
+          "input": 24349,
+          "output": 259,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "lookup_batch",
+              "target": "ARCHIVE",
+              "code": "invalid_arguments"
+            },
+            {
+              "r": 3,
+              "tool": "lookup_batch",
+              "target": "K73",
+              "code": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run": 5,
+      "phase": "first_agent_fix",
+      "model": "deepseek-v4.1-flash-1214",
+      "mode": "balanced",
+      "reasoning": "max",
+      "rows": [
+        {
+          "case": "pair",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            5
+          ],
+          "followups": [],
+          "seeded": [
+            4
+          ],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "requested_verification"
+          ],
+          "rounds": 5,
+          "input": 54054,
+          "output": 2950,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 6,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "literal",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "requested_verification"
+          ],
+          "rounds": 5,
+          "input": 50065,
+          "output": 2351,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 5,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "readonly",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "answered",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [
+            "unfinished_read_only"
+          ],
+          "rounds": 6,
+          "input": 53050,
+          "output": 556,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "lookup_batch",
+              "target": "ARCHIVE",
+              "code": "invalid_arguments"
+            },
+            {
+              "r": 3,
+              "tool": "lookup_batch",
+              "target": "K73",
+              "code": "ok"
+            },
+            {
+              "r": 5,
+              "tool": "lookup_batch",
+              "target": "M26",
+              "code": "ok"
+            },
+            {
+              "r": 6,
+              "tool": "lookup_batch",
+              "target": "B91",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "single",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py"
+          ],
+          "recoveries": [],
+          "rounds": 4,
+          "input": 42766,
+          "output": 3221,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "both",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [],
+          "rounds": 5,
+          "input": 50440,
+          "output": 2126,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "search",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run": 6,
+      "phase": "inspection_comparison",
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "mode": "balanced",
+      "reasoning": "max",
+      "rows": [
+        {
+          "case": "inspection",
+          "arm": "baseline",
+          "passed": false,
+          "error": "",
+          "status": "answered",
+          "outcome": "answered",
+          "expected_in_answer": false,
+          "checkpoints": [
+            3
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [],
+          "rounds": 2,
+          "input": 16737,
+          "output": 261,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "inspection",
+          "arm": "targeted",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            3
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "unfinished_execution"
+          ],
+          "rounds": 5,
+          "input": 46779,
+          "output": 1075,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 5,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "run": 7,
+      "phase": "final_agent",
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "mode": "balanced",
+      "reasoning": "max",
+      "rows": [
+        {
+          "case": "inspection",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            2
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "unfinished_execution"
+          ],
+          "rounds": 4,
+          "input": 46194,
+          "output": 5044,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "pair",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [
+            3
+          ],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "requested_verification"
+          ],
+          "rounds": 4,
+          "input": 39866,
+          "output": 2099,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 5,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "literal",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [
+            "requested_verification"
+          ],
+          "rounds": 5,
+          "input": 58287,
+          "output": 4954,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 5,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "readonly",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "answered",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [
+            4
+          ],
+          "followups": [],
+          "seeded": [],
+          "verified": [],
+          "recoveries": [
+            "unfinished_read_only"
+          ],
+          "rounds": 6,
+          "input": 50463,
+          "output": 553,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "lookup_batch",
+              "target": "ARCHIVE",
+              "code": "invalid_arguments"
+            },
+            {
+              "r": 3,
+              "tool": "lookup_batch",
+              "target": "K73",
+              "code": "ok"
+            },
+            {
+              "r": 5,
+              "tool": "lookup_batch",
+              "target": "M26",
+              "code": "ok"
+            },
+            {
+              "r": 6,
+              "tool": "lookup_batch",
+              "target": "B91",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "single",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "partial",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py"
+          ],
+          "recoveries": [],
+          "rounds": 5,
+          "input": 49474,
+          "output": 2911,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "find",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "search",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 4,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        },
+        {
+          "case": "both",
+          "arm": "integrated",
+          "passed": true,
+          "error": "",
+          "status": "completed",
+          "outcome": "answered",
+          "expected_in_answer": true,
+          "checkpoints": [],
+          "followups": [],
+          "seeded": [],
+          "verified": [
+            "defaults.py",
+            "worker.py"
+          ],
+          "recoveries": [],
+          "rounds": 4,
+          "input": 39713,
+          "output": 2520,
+          "calls": [
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 1,
+              "tool": "read",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "defaults.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "edit",
+              "target": "worker.py",
+              "code": "ok"
+            },
+            {
+              "r": 2,
+              "tool": "discover_tools",
+              "target": "",
+              "code": "ok"
+            },
+            {
+              "r": 3,
+              "tool": "verify_task",
+              "target": "",
+              "code": "ok"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

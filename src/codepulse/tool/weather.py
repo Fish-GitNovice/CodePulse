@@ -100,6 +100,32 @@ _WEATHER_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[bool
 _WORKING_TRUST_ENV: bool | None = None
 
 
+MAX_WEATHER_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class WeatherBody:
+    """Use the same limit for synchronous geocoding and async forecasts."""
+
+    def __init__(self, headers: Mapping[str, str]) -> None:
+        if headers.get('Content-Encoding', 'identity').strip().lower() != 'identity':
+            raise ValueError('天气响应编码不受支持')
+        size = headers.get('Content-Length')
+        if size is not None and not 0 <= int(size) <= MAX_WEATHER_RESPONSE_BYTES:
+            raise ValueError('天气响应超出大小上限')
+        self.body = bytearray()
+
+    def append(self, chunk: bytes) -> None:
+        if len(self.body) + len(chunk) > MAX_WEATHER_RESPONSE_BYTES:
+            raise ValueError('天气响应超出大小上限')
+        self.body.extend(chunk)
+
+    def parse(self) -> dict[str, Any]:
+        data = json.loads(self.body)
+        if not isinstance(data, dict):
+            raise ValueError('天气响应不是对象')
+        return data
+
+
 def _is_real_httpx_client(cls: Any) -> bool:
     return isinstance(cls, type) and getattr(cls, '__module__', '').startswith('httpx')
 
@@ -150,11 +176,12 @@ async def _get_json(url: str, params: dict[str, Any]) -> dict[str, Any]:
                 entered = True
             else:
                 client = raw_client
-            response = await client.get(url, params=params)
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError('天气响应不是对象')
+            async with client.stream('GET', url, params=params, headers={'Accept-Encoding': 'identity'}) as response:
+                response.raise_for_status()
+                body = WeatherBody(response.headers)
+                async for chunk in response.aiter_bytes(64 * 1024):
+                    body.append(chunk)
+                data = body.parse()
             if real_client:
                 _WORKING_TRUST_ENV = trust_env
             ttl = 60.0

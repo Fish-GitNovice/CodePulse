@@ -6,7 +6,7 @@ import json
 import logging
 import re
 
-from .extractor import MemoryExtractor
+from .extractor import MemoryExtractor, is_memory_source
 
 SIGNALS = ('记住', '记忆', '别忘', '以后', '偏好', 'remember', 'memo', 'prefer', '不要再', '下次',
            '纠正', '更正', '说错', 'correction')
@@ -35,8 +35,7 @@ def _bounded_content(text, *, user):
 def snapshot(conversation):
     recent = []
     for m in reversed(conversation.messages()):
-        if (m.content and m.role in {'user', 'assistant'}
-                and not m.tool_results and not m.tool_uses and m.turn_status != 'steering_pending'):
+        if is_memory_source(m):
             recent.append(m)
             if len(recent) >= 12:
                 break
@@ -64,7 +63,7 @@ class AutomaticMemory:
         if self.closed:
             return None
         self.turns += 1
-        user = next((m.content for m in reversed(conversation.messages()) if m.role == 'user' and m.content), '')
+        user = next((m.content for m in reversed(conversation.messages()) if m.role == 'user' and is_memory_source(m)), '')
         if self.turns % 5 and not any(word in user.lower() for word in SIGNALS):
             return None
         # Capture immutable text and the project-specific manager now. Switching

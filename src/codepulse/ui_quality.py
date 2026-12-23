@@ -251,7 +251,9 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             + '已有开发服务先探活复用，连续失败先读日志定位原因。'
             + open_preview_line
             + '验收命令：python -m codepulse.ui_test <URL或本地HTML路径> [--plan plan.json | --plan-json JSON] --output 截图目录'
-            '（静态 HTML 省略 plan 时也会自动执行双视口布局/画质/报错冒烟测试并截首屏与整页）。'
+            '（将其作为黑盒 CLI 直接调用，必要时仅看 --help，不要读取 CodePulse 的 ui_test.py / ui_metrics.py 等自身源码；'
+            '若当前工具列表没有 read_image / review_ui / verify_task，不要用 discover_tools 反复搜索，直接按下方命令验收并说明未看图缺项）。'
+            '（静态 HTML 省略 plan 时也会自动执行双视口布局/画质/报错冒烟测试并截首屏与整页；请勿在 verify_task 与交付收尾前删除截图目录，可输出到 .codepulse/ 下或待收尾后再清理）。'
             '计划格式：{"ready_expression":"window.__ready===true","offline":false,"steps":[{"action":"click","selector":"#start"},{"action":"wait","ms":300},'
             '{"action":"wait_for","expression":"window.__sceneReady","timeout_ms":8000},'
             '{"action":"eval","expression":"window.__enterCombat && window.__enterCombat()"},'
@@ -262,7 +264,7 @@ def workflow_reminder(game=False, graphics=False, *, has_start_preview=True, has
             'expect(text / attribute+value / 只读 expression)；注意每条 expect 前必须先有 click/fill/press/eval（仅 wait/screenshot 不会置位交互；验动画请先 eval 记初值、wait 后再 expect 角度/坐标实质增量而非只判 !==）。'
             'screenshot_selectors 仅在长页或细节未看清时选 1~2 个局部（勿重复列全屏画布/标题/小按钮），每视口保留 1~2 张关键 state 图，总截图控制在 6~10 张内。'
             '画布占屏 ≥40%（含窄屏铺满宽度的横屏画布）自动附带 kind=visual 指标断言（"visual": true/false 开关）。'
-            '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(kind=ui, tool_id=该 run ID) 并读取截图。'
+            '也可用 run 执行同等浏览器测试并输出唯一一行 CODEPULSE_UI_TEST=JSON 回执，随后 verify_task(checks=[{"kind":"ui","tool_id":"该 run ID"}]) 并读取截图。'
             '源码再修改后须重测；不能运行浏览器或看图时如实标明未验收项。'
             '验收通过后，若有可打开的主入口文件（如 index.html），务必调用 deliver 登记该主入口文件（不要登记零散 JS/CSS 源码或测试截图），以便回复底部直接出现可一键打开的产物卡片。'
             + ('（角色/插画可直接跑 1 次 `ui_test` 看整屏与窄屏图确认，无需自写额外裁图脚本，无硬伤即 1 轮交付。）' if figure else ''))
@@ -326,6 +328,13 @@ class UIQuality:
         self.previous_round_screenshots = []
         # 保留本轮 ui_metrics 返回的 SVG 结构告警（避免只在回执日志里被主模型忽略）。
         self.metric_warnings = []
+        # 测试通过且无看图通道时，模型可能在收尾前顺手清理临时截图目录；
+        # 与“源码被改”或“截图被覆写”区分开，避免误触发无意义的重新测试。
+        self.screenshots_cleaned = False
+        # 有界 UI 文件快照：用于判断非只读 run 命令（如 taskkill / 清理临时文件 / python build.py）
+        # 是否真的新增/删除/修改了 UI 源文件；超出上限时退回 command_kind 保守判定。
+        self._ui_snapshot = None
+        self._ui_snapshot_truncated = False
 
     def set_reference_images(self, records):
         self.reference_images = list(records or ())
@@ -401,6 +410,7 @@ class UIQuality:
             # 3D 游戏两套口径都要：玩法节奏与画面质感是两件事。
             self.graphics = self.graphics or graphics
             self.recreate = self.recreate or recreate
+            self._ensure_ui_snapshot()
         # 角色/插画类措辞：走造型判据。只认"要画一个东西"的意图，
         # 不因为页面里出现"角色"两个字就把普通版面也拽进来。
         # "画/绘制"不在 _ACTION 词表里（避免误伤改配置之类的任务），但它们
@@ -408,6 +418,7 @@ class UIQuality:
         if _FIGURE.search(text) and (_ACTION.search(text) or re.search(r'画|绘', text)):
             self.active = True
             self.figure = True
+            self._ensure_ui_snapshot()
 
     def note_vector_figure(self, content: str) -> bool:
         """产物驱动：一个 SVG 场景（viewBox + 十余个图元）就是插画，不必等用户说"角色"。
@@ -564,6 +575,43 @@ class UIQuality:
         self.visual_advisories.clear()
         self.metric_warnings.clear()
         self.metrics_ready = False
+        self.screenshots_cleaned = False
+
+    _UI_SCAN_SKIP_DIRS = frozenset({
+        '.git', 'node_modules', '.venv', 'venv', '__pycache__', '.codepulse',
+        '.pytest_cache', '.mypy_cache', '.ruff_cache', 'target',
+    })
+
+    def _snapshot_ui_files(self, *, max_entries: int = 4000, max_files: int = 1500) -> tuple[dict[str, tuple[int, int]] | None, bool]:
+        """Bounded snapshot of UI source files (path -> (mtime_ns, size))."""
+        import os
+
+        tracked_suffixes = _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | _STYLE_SHADER_SUFFIXES
+        snapshot: dict[str, tuple[int, int]] = {}
+        visited = 0
+        try:
+            for root, dirs, files in os.walk(self.project):
+                dirs[:] = [d for d in dirs if d not in self._UI_SCAN_SKIP_DIRS]
+                visited += len(dirs) + len(files)
+                if visited > max_entries:
+                    return None, True
+                root_path = Path(root)
+                for fname in files:
+                    if Path(fname).suffix.lower() not in tracked_suffixes:
+                        continue
+                    fpath = root_path / fname
+                    stamp = self._stamp(str(fpath))
+                    if stamp is not None:
+                        snapshot[str(fpath.resolve())] = stamp
+                        if len(snapshot) > max_files:
+                            return None, True
+        except OSError:
+            return None, True
+        return snapshot, False
+
+    def _ensure_ui_snapshot(self) -> None:
+        if self._ui_snapshot is None and not self._ui_snapshot_truncated:
+            self._ui_snapshot, self._ui_snapshot_truncated = self._snapshot_ui_files()
 
     def _refresh_sources(self):
         for path, previous in list(self.sources.items()):
@@ -629,7 +677,14 @@ class UIQuality:
                 self.note_vector_figure(content)
             if self.active and suffix in _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | _STYLE_SHADER_SUFFIXES:
                 self._reset_test_evidence()
-                self.sources[self._path(path)] = self._stamp(self._path(path))
+                resolved = self._path(path)
+                stamp = self._stamp(resolved)
+                self.sources[resolved] = stamp
+                if self._ui_snapshot is not None:
+                    if stamp is None:
+                        self._ui_snapshot.pop(resolved, None)
+                    else:
+                        self._ui_snapshot[resolved] = stamp
         if name == 'run' and self.active:
             recorded = False
             if isinstance(result.content, str) and RECEIPT_PREFIX in result.content:
@@ -642,7 +697,29 @@ class UIQuality:
                     self._record_ui_evidence(evidence, self.position)
                     recorded = True
             if not recorded:
-                self.changed = True
+                current_snap, truncated = self._snapshot_ui_files()
+                if current_snap is not None and not truncated and self._ui_snapshot is not None:
+                    if current_snap != self._ui_snapshot:
+                        self._reset_test_evidence()
+                        for changed_path, changed_stamp in current_snap.items():
+                            if self._ui_snapshot.get(changed_path) != changed_stamp:
+                                self.sources[changed_path] = changed_stamp
+                        self._ui_snapshot = current_snap
+                else:
+                    from .permission.commands import command_kind
+                    from .permission.sandbox import PathSandbox
+
+                    cmd_text = str(args.get('command') or '').strip()
+                    if not cmd_text or command_kind(cmd_text, PathSandbox(self.project)) != 'read_only':
+                        self.changed = True
+                    if current_snap is not None and not truncated:
+                        self._ui_snapshot = current_snap
+                        self._ui_snapshot_truncated = False
+            else:
+                snap, trunc = self._snapshot_ui_files()
+                if snap is not None and not trunc:
+                    self._ui_snapshot = snap
+                    self._ui_snapshot_truncated = False
         if name == 'read_image' and result.image is not None and path:
             resolved_img = self._path(path)
             self._mark_viewed(resolved_img)
@@ -697,17 +774,33 @@ class UIQuality:
                         warnings.append(msg)
         self.metric_warnings = warnings[:3]
         self.screenshots = captures
+        self.screenshots_cleaned = False
         self._test_position = source
 
     def assessment(self):
         self._refresh_sources()
         missing = []
+        self.screenshots_cleaned = False
         if self.active and self.changed:
+            modified = []
+            vanished = []
+            if self.tested_revision == self.revision:
+                for path in self.screenshots:
+                    current = self._stamp(path)
+                    if current is None:
+                        vanished.append(path)
+                    elif current != self.screenshot_stamps.get(path):
+                        modified.append(path)
             if self.tested_revision != self.revision:
                 missing.append('桌面与窄屏的真实交互和布局测试')
-            elif any(self._stamp(path) is None or self._stamp(path) != self.screenshot_stamps.get(path)
-                     for path in self.screenshots):
-                missing.append('本次测试截图已改变或缺失，需要重新运行测试并查看最新截图')
+            elif modified:
+                missing.append('本次测试截图已改变，需要重新运行测试并查看最新截图')
+            elif vanished:
+                if (self.metrics_ready and self.visual_tools == set()
+                        and not any(self.visual_issues.get(path) for path in self.screenshots)):
+                    self.screenshots_cleaned = True
+                else:
+                    missing.append('本次测试截图已缺失，需要重新运行测试并查看最新截图')
             elif self.graphics and not self.metrics_ready:
                 missing.append('画面指标未测：重跑 ui_test 并保留 kind=visual 断言'
                                '（饱和度、亮度分布、canvas 后备缓冲），没有数字不算验收')
@@ -718,12 +811,15 @@ class UIQuality:
                                + ('（本轮未提供 read_image 或 review_ui）' if self.visual_tools == set() else ''))
             elif any(self.visual_issues.get(path) for path in self.screenshots):
                 missing.append('修复视觉审查指出的遮挡、裁切或无法阅读等严重问题并重新验收')
-        return {'status': 'partial' if missing else 'checked' if self.active and self.changed else 'not_required',
-                'active': self.active, 'game': self.game, 'graphics': self.graphics,
-                'missing': missing,
-                'visual_review': self.visual_status(),
-                'scope': '记录运行断言、画面指标和截图输入；指标只判渲染是否成立，'
-                         '不自动判定美观、手感或所有业务需求'}
+        result = {'status': 'partial' if missing else 'checked' if self.active and self.changed else 'not_required',
+                  'active': self.active, 'game': self.game, 'graphics': self.graphics,
+                  'missing': missing,
+                  'visual_review': self.visual_status(),
+                  'scope': '记录运行断言、画面指标和截图输入；指标只判渲染是否成立，'
+                           '不自动判定美观、手感或所有业务需求'}
+        if self.screenshots_cleaned:
+            result['screenshots_cleaned'] = True
+        return result
 
     def reminder(self):
         if not self.active:
@@ -774,6 +870,9 @@ class UIQuality:
         if advisories:
             details.append('当前截图的较明显视觉瑕疵（建议一并修复后重测）：'
                            + json.dumps(advisories, ensure_ascii=False))
+        if self.screenshots_cleaned:
+            details.append('本次测试截图已在指标通过后被清理；本轮无读图通道，无需仅因清理重跑，'
+                           '请保留截图目录约束并在后续需要看图时重跑。')
         if self.metric_warnings:
             details.append('本次 DOM/SVG 结构预警（请消除剪纸拼贴描边与粗线肢体）：'
                            + json.dumps(self.metric_warnings, ensure_ascii=False))

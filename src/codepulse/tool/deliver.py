@@ -39,6 +39,7 @@ class Deliver(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..agent.context import current_caller
         from ..artifacts import capture_artifact_snapshot, record_workspace_deliverable
+        from ..permission.rule import secret_file_name
         caller = current_caller()
         session_id = ""
         session_dir: Path | None = None
@@ -55,15 +56,18 @@ class Deliver(BaseTool):
                     session_dir = Path(fh.directory).parent
 
         def declare(cancelled: Event) -> Result:
-            # 不走沙箱：成品常在项目外（如桌面上的作业），登记也不受目录限制。
+            # 普通会话可只登记外部路径，隔离任务只允许当前工作树。
             raw = resolve_path(args["path"])
             if raw.startswith(("\\\\", "//")):
                 return Result(f"不支持交付网络共享路径：{raw}", True, "invalid_arguments")
             candidate = Path(raw).expanduser()
             path = (candidate if candidate.is_absolute() else self.cwd / candidate).resolve()
+            if self.sandbox.root_only and not self.sandbox.contains(path):
+                return Result("隔离任务只允许交付当前 Worktree 内的文件", True, "worktree_boundary")
             # Declaring an outside artifact still grants no read access.
-            in_sandbox = self.sandbox.contains(str(path))
-            can_validate = in_sandbox
+            if str(path).startswith(("\\\\", "//")):
+                return Result("不支持交付网络共享路径", True, "invalid_arguments")
+            can_validate = self.sandbox.contains(str(path)) and not secret_file_name(str(path))
             if caller is not None:
                 # The engine is authoritative for approved outside paths too:
                 # full access, exact file rules and session grants must not be
@@ -74,34 +78,29 @@ class Deliver(BaseTool):
                                 and agent._tool_allowed('validate_file')
                                 and (agent.tool_filter is None or agent.tool_filter('validate_file'))
                                 and agent.permission_engine.check('validate_file', {'path': str(path)}).effect == 'allow')
-            can_snapshot = False
-            if caller is not None and not in_sandbox and not can_validate:
-                report = {'status': 'unverified', 'path': str(path),
-                          'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
-            else:
+            if can_validate or caller is None:
                 if not path.exists():
                     return Result(f"文件不存在，无法交付：{path}", True, "file_not_found")
                 if not path.is_file():
                     return Result(f"交付的必须是文件，不是目录：{path}", True, "not_a_file")
-                can_snapshot = True
-                if not can_validate:
-                    report = {'status': 'unverified', 'path': str(path),
-                              'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
-                else:
-                    from ..documents.document_validation import validate_file
-                    from ..verification import file_verification
-                    raw_report = validate_file(path, cancelled)
-                    report = file_verification(raw_report)
+            if not can_validate:
+                report = {'status': 'unverified', 'path': str(path),
+                          'not_checked': ['当前工具或读取授权不允许校验内容，仅登记路径；需授权后另行校验']}
+            else:
+                from ..documents.document_validation import validate_file
+                from ..verification import file_verification
+                raw_report = validate_file(path, cancelled)
+                report = file_verification(raw_report)
             payload: dict[str, Any] = {'path': str(path), 'verification': report}
             raw_summary = args.get('summary')
             if isinstance(raw_summary, str):
                 summary = ' '.join(raw_summary.split()).strip()[:160]
                 if summary:
                     payload['summary'] = summary
-            snapshot = capture_artifact_snapshot(path, session_dir) if (can_snapshot and session_dir is not None) else None
+            snapshot = capture_artifact_snapshot(path, session_dir) if (can_validate and session_dir is not None) else None
             if snapshot is not None:
                 payload['snapshot'] = snapshot.to_dict()
-            if can_snapshot and session_id:
+            if can_validate and session_id:
                 record_workspace_deliverable(
                     self.cwd,
                     path,

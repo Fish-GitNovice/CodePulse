@@ -42,6 +42,8 @@ from .continuation_guard import (
     continuation_nudge_reminder,
     detect_premature_stop,
     is_continuation_request,
+    is_status_check_request,
+    pending_file_verification,
 )
 from ..toolnames import canonical_tool_name
 from ..permission import PermissionEngine, PermissionPrompt
@@ -69,6 +71,7 @@ from .runner_stream import _AgentStreamMixin
 from .runner_tools import _AgentToolsMixin
 from .budget import TurnBudget, TurnLimits
 from .tool_loading import DISCOVERY_NAME, ToolLoading
+from .explicit_steps import FirstProbe
 from .repair_guard import RepairGuard
 from .plan import PlanDoc, PlanStore
 from .spec_check import audit as audit_spec, checklist_reminder, extract_turn_constraints, snapshot_workspace_files
@@ -79,6 +82,7 @@ from ..request_trace import TurnTrace
 from .types import (
     CANCELLED_NOTICE,
     CLARIFICATION_REJECTIONS,
+    EMPTY_REPLY_NOTICE,
     MAX_ITERATIONS,
     MAX_PARALLEL_TOOLS,
     MAX_UNKNOWN_TOOL_ROUNDS,
@@ -135,9 +139,9 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             reply_review_provider = runtime.reply_review_provider or reply_review_provider
         self.provider = provider
         self.tool_loading = tool_loading if tool_loading is not None else os.getenv('CODEPULSE_TOOL_LOADING', 'adaptive')
-        if self.tool_loading not in {'full', 'adaptive'}:
-            raise ValueError('tool_loading must be full or adaptive')
-        self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
+        if self.tool_loading not in {'full', 'adaptive', 'guided'}:
+            raise ValueError('tool_loading must be full, adaptive or guided')
+        self._tool_loading = ToolLoading() if self.tool_loading != 'full' else None
         self._mcp_warm_tasks: set[asyncio.Task[None]] = set()
         self._base_request_overhead = 0
         self._current_messages_tokens = 0
@@ -156,8 +160,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         if system_prompt or system:
             self.system = system_prompt or system or ''
         else:
-            from ..memory.instructions import load_instructions
-            self.system = build_system_prompt(instructions=load_instructions(cwd or registry.cwd))
+            from ..memory.context_trust import prompt_instructions
+            self.system = build_system_prompt(instructions=prompt_instructions(cwd or registry.cwd))
         self.version = version
         self.cwd = cwd or str(registry.cwd)
         self._project_rules = ScopedInstructions(self.cwd)
@@ -203,13 +207,17 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self.resume_execution_id = ''
         self.completion_report: dict[str, object] = {}
         self._task_goal = ''
+        self._first_probe: FirstProbe | None = None
         self._task_updates: list[str] = []
         # 交付前规格回查：上一轮核对出的未满足项，和本轮是否已用过那次修补机会。
         self.spec_violations: list[str] = []
         self._spec_note = ''
         self._spec_repair_used = False
+        self._ui_recovery_note = ''
         # 半途停顿自动续跑：避免模型做完一部分就发纯文本询问“要不要继续”或预告“下一步我先……”。
         self._continuation_recoveries = 0
+        self._continuation_at = -1
+        self._unfinished_reason = ''
         self._continuation_note = ''
         self._initial_continuation_note = ''
         self._user_continued = False
@@ -237,7 +245,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         # 激活的 Skill（duck 类型：实现 activate/clear/snapshot 即可，见 skills.active）。
         self.active_skills = active_skills
         # allowedTools 非空时工具清单按白名单收窄（fork 模式的渐进式披露）；
-        # 系统工具豁免过滤，Skill 嵌套调用因此始终可用。
+        # 常规角色默认保留系统工具。独立 Skill 另用 tool_filter 限制在显式声明范围内。
         # 旧工具名（bash / read_file…）先归一化：老的角色定义与 Skill 仍然可用。
         self.allowed_tools = None if allowed_tools is None else [canonical_tool_name(name) for name in allowed_tools if name]
         # 显式剔除名单：系统工具会绕过白名单，后台子 Agent 靠它拿掉任务元工具。
@@ -258,6 +266,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self.capability_denied_tools = frozenset(denied_by_cap)
         # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
         # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
+        if isinstance(hook_engine, HookEngine) and getattr(getattr(registry, "sandbox", None), "root_only", False):
+            hook_engine = hook_engine.for_worktree()
         self.hook_engine = hook_engine
         if hook_engine is not None and not self.is_subagent and hasattr(hook_engine, "set_subagent_runner"):
             hook_engine.set_subagent_runner(self._run_hook_subagent)
@@ -352,6 +362,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             events.append(Event(user_message=text, user_history_index=index, steering_id=message.steering_id))
             self._task_updates.append(text)
             self._task_updates = self._task_updates[-8:]
+            if self._first_probe and not (is_continuation_request(text) or is_status_check_request(text)):
+                self._first_probe = None
             self._repair_guard.authorize(text)
         if events and self.execution_journal is not None and self.execution_id:
             await asyncio.to_thread(self.execution_journal.checkpoint, self.execution_id, conv.messages())
@@ -401,6 +413,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             "mode": self.permission_engine.mode if self.permission_engine is not None else "default",
         }
         payload.update(extra)
+        if self.is_subagent:
+            payload["is_subagent"] = True
         return payload
 
     async def _run_hook_subagent(
@@ -422,7 +436,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             system_prompt=self.system,
             permission_engine=self.permission_engine,
             summary_provider=self.context_manager.summary_provider,
-            is_subagent=self.is_subagent,
+            is_subagent=self.is_subagent or payload.get("is_subagent") is True,
         )
 
     async def _dispatch_hook(self, event: HookEvent, **extra: Any) -> DispatchResult:
@@ -482,9 +496,11 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
 
     def _spec_audit(self, answer: str, artifacts: list[str]) -> list[str]:
         constraints = self._spec_constraints()
-        if not constraints:
-            return []
-        return audit_spec(constraints, answer, project=self.cwd, artifacts=artifacts, baseline=self._spec_baseline)
+        violations = (audit_spec(constraints, answer, project=self.cwd, artifacts=artifacts,
+                                 baseline=self._spec_baseline) if constraints else [])
+        if self._first_probe and not self._first_probe.attempted:
+            violations.append('用户指定的首个原样只读试调尚未取得结果')
+        return violations
 
     def _scope_notice(self) -> str:
         """回合结束时如实汇报范围外的操作。
@@ -510,12 +526,19 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
 
     def _usage(self, conv: Conversation, response: _Response, request: Request) -> None:
         provider = getattr(self, "provider", None)
+        ctx_win = (
+            getattr(self.context_manager, "context_window", 0)
+            if self.context_manager is not None
+            else getattr(provider, "context_window", 0)
+        )
         record_turn_usage(
             conv,
             response,
             request,
             model=str(getattr(provider, "model", "") or ""),
             provider=str(getattr(provider, "name", "") or ""),
+            window_tokens=int(ctx_win or 0),
+            tokenizer=self.context_manager._tokenizer() if self.context_manager is not None else None,
         )
 
     @staticmethod
@@ -591,7 +614,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
 
     def _reset_turn_state(self, conv: Conversation) -> None:
         self.steering.open()
-        self._tool_loading = ToolLoading() if self.tool_loading == 'adaptive' else None
+        self._tool_loading = ToolLoading() if self.tool_loading != 'full' else None
         if self._tool_loading is not None:
             # 同一会话内保留先前轮次已使用过的非核心工具，避免多轮对话反复
             # 退回 discover_tools 多等一轮推理，并保住工具定义前缀缓存。
@@ -602,14 +625,17 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 if call.name and call.name != DISCOVERY_NAME
                 and self.registry.get(call.name) is not None
                 and self._tool_allowed(call.name)
+                and (self.tool_filter is None or self.tool_filter(call.name))
             }
             if prior_tools:
                 self._tool_loading.loaded.update(prior_tools)
         self._task_goal = self._last_user_text(conv)
+        self._first_probe = None
         self._user_continued = is_continuation_request(self._task_goal)
         if not self._user_continued:
             self._repair_guard = RepairGuard(self._task_goal, self.cwd)
         self._task_updates = []
+        self._turn_output_floor = 0
         self._input_failures = {}
         self._untrusted_directive_seen = False
         self._injected_steering = set()
@@ -681,25 +707,48 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         completion = state.completion
         state.continue_loop = False
         state.finished = False
+        report = completion.assessment()
+        # A status check or "continue" doesn't replace the active assignment.
+        goal = next((update for update in reversed(self._task_updates)
+                     if not is_continuation_request(update) and not is_status_check_request(update)), self._task_goal)
+        edit_available = any(tool['name'] == 'edit' for tool in request.tools)
         premature = (
             None
-            if (final_round or state.turn_contract is not None or state.mode is not PlanMode.NORMAL
-                or iteration >= self.max_iterations
-                or self._continuation_recoveries >= MAX_PREMATURE_STOP_RECOVERIES
+            if (state.turn_contract is not None or state.mode is not PlanMode.NORMAL
                 or (not self.is_subagent and pending_choice(active_response.text) is not None))
             else detect_premature_stop(
                 active_response.text,
                 had_tools=state.progress.completed > 0,
-                user_continued=self._user_continued,
+                user_continued=is_continuation_request(goal),
+                goal=goal,
                 has_unfinished_plan=bool(
                     self.plan is not None and any(step.status != 'completed' for step in self.plan.steps)
                 ),
-                is_blocked=completion.assessment()['status'] == 'needs_attention',
+                is_blocked=report['status'] == 'needs_attention',
                 has_missing_target=bool(self._repair_guard.missing),
+                inspected_only=(
+                    not self._workspace_mutated and not report['failed_operations'] and not report['delivery']
+                    and edit_available and state.progress.read_succeeded
+                ),
+                single_edit=self._workspace_mutated and len(report['delivery'].get('artifacts', ())) == 1,
+                allow_implicit_review=(
+                    edit_available and not report['failed_operations'] and not report['checks']
+                    and not self._input_failures and not self.steering.pending
+                ),
+                pending_file_check=(
+                    any(tool['name'] == 'verify_task' for tool in request.tools)
+                    and pending_file_verification(goal, report)
+                ),
             )
         )
-        if premature is not None:
+        self._unfinished_reason = ''
+        if (premature is not None and not final_round and iteration < self.max_iterations
+                and self._continuation_recoveries < MAX_PREMATURE_STOP_RECOVERIES
+                and (premature.reason not in {'inspect_gap', 'partial_edit'} or not self._continuation_recoveries)
+                and (premature.reason not in {'unfinished_execution', 'unfinished_read_only', 'requested_verification'}
+                     or self._continuation_at != state.progress.completed)):
             self._continuation_recoveries += 1
+            self._continuation_at = state.progress.completed
             self._continuation_note = continuation_nudge_reminder(premature)
             self._trace.write('premature_stop_recovered', iteration=iteration,
                               reason=premature.reason, attempt=self._continuation_recoveries)
@@ -713,6 +762,20 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 and state.turn_contract is None
                 and state.mode is PlanMode.NORMAL and iteration < self.max_iterations):
             completion.ui.mark_recovery_triggered()
+            self._ui_recovery_note = (
+                f'【本次收尾被验收闸门拦截（第 {completion.ui.recovery_attempts} 次，不是陈旧提醒）】\n'
+                '刚刚实时核查的缺失项：' + '；'.join(missing_ui) + '\n'
+                '请先补齐对应检查（重跑 ui_test / 查看截图 / 调用 verify_task）；'
+                '若确因环境限制无法补齐，请明确说明真实阻塞项，不要忽略本次拦截直接宣布全部完成。'
+            )
+            if self._trace is not None:
+                self._trace.write(
+                    'ui_recovery_triggered',
+                    iteration=iteration,
+                    attempt=completion.ui.recovery_attempts,
+                    missing=missing_ui,
+                    position=completion.ui.position,
+                )
             state.response_saved = True
             for ev in self._reset_for_repair_retry(
                 conv, active_response, request, '正在补充交互成品验收：' + '；'.join(missing_ui) + '。',
@@ -720,7 +783,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 yield ev
             state.continue_loop = True
             return
-        artifacts = list((completion.assessment().get('delivery') or {}).get('artifacts') or [])
+        artifacts = list((report.get('delivery') or {}).get('artifacts') or [])
         violations = [] if state.turn_contract is not None else await asyncio.to_thread(
             self._spec_audit, active_response.text, artifacts)
         self.spec_violations = violations
@@ -736,41 +799,47 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 yield ev
             state.continue_loop = True
             return
-        if self._reply_review_active() and state.turn_contract is None:
+        reviewed = self._reply_review_active() and state.turn_contract is None
+        if reviewed:
             async for ev in self._run_reply_review(request, active_response, iteration):
                 yield ev
-        if missing_ui and state.turn_contract is None:
-            suffix = '\n\n尚未完成验收：' + '；'.join(missing_ui) + '。'
-            active_response.text += suffix
-            if active_response.end is not None:
-                active_response.end = replace(active_response.end, response_items=[])
-            yield Event(text=suffix)
+        if (missing_ui and state.turn_contract is None
+                and completion.ui.recovery_attempts > 0
+                and completion.ui.position <= completion.ui._last_recovery_position
+                and self._trace is not None):
+            self._trace.write(
+                'ui_recovery_ignored',
+                iteration=iteration,
+                attempts=completion.ui.recovery_attempts,
+                missing=missing_ui,
+            )
         if violations:
             remaining = await asyncio.to_thread(self._spec_audit, active_response.text, artifacts)
             self.spec_violations = remaining
             if remaining:
-                suffix = '\n\n规格核对：' + '；'.join(remaining) + '。'
-                active_response.text += suffix
-                if active_response.end is not None:
-                    active_response.end = replace(active_response.end, response_items=[])
-                yield Event(text=suffix)
-                yield Event(notice='本次交付有 ' + str(len(remaining)) + ' 条规格未满足，已在回答中标明。',
+                yield Event(notice='规格核对：' + '；'.join(remaining) + '。',
                             notice_kind='verification')
         if not active_response.text:
-            active_response.text = "模型没有返回可显示的文本。"
+            active_response.text = EMPTY_REPLY_NOTICE
             yield Event(text=active_response.text)
-        if not final_round and not self.steering.finish_if_empty():
+        if reviewed:
+            active_response.visible_chars = len(active_response.text)
+            yield Event(text_done=True)
+        if not final_round and not await asyncio.to_thread(self.steering.finish_if_empty):
             self._save(conv, active_response)
             self._usage(conv, active_response, request)
             state.response_saved = True
             yield Event(commit=True)
             state.continue_loop = True
             return
-        self.completion_report = completion.assessment()
+        if premature is not None:
+            self._unfinished_reason = premature.reason
+        self.completion_report = self._assess_delivery(completion)
         self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
         self.completion_report['pending_steering'] = 0
         waited = None if self.is_subagent else pending_choice(active_response.text)
-        saved_report = self.completion_report if self.completion_report.get('delivery') or self._task_updates else None
+        from ..verification import completion_notice, should_save_report, task_status
+        saved_report = self.completion_report if should_save_report(self.completion_report) else None
         self._save(conv, active_response, turn_status='needs_input' if waited else 'answered',
                    completion_report=saved_report)
         self._usage(conv, active_response, request)
@@ -789,14 +858,13 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             return
         await self._dispatch_hook(HookEvent.STOP, iter=iteration)
         state.outcome = 'answered'
-        from ..verification import completion_notice
         delivery = completion_notice(self.completion_report)
         if delivery:
             yield Event(notice=delivery, notice_kind='verification')
         scoped = self._scope_notice()
         if scoped:
             yield Event(notice=scoped, notice_kind='task_scope')
-        yield Event(done=True, outcome=state.outcome,
+        yield Event(done=True, outcome=state.outcome, task_status=task_status(self.completion_report),
                     stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
         state.finished = True
 
@@ -863,13 +931,21 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._turn_tool_ids = {call.tool_use_id for message in conv.history for call in message.tool_uses if call.tool_use_id}
         if self.permission_engine.mode == "plan":
             mode = PlanMode.PLAN
+        if mode is PlanMode.NORMAL and not self.resume_execution_id:
+            probe = FirstProbe.parse(self._task_goal)
+            if (probe and self.registry.is_read_only(probe.name) and self._tool_allowed(probe.name)
+                    and (self.tool_filter is None or self.tool_filter(probe.name))):
+                self._first_probe = probe
         self._trace_iteration = 0
         self.pending_clarification = None
         turn_contract = self.output_contract or infer_output_contract(self._last_user_text(conv))
         self.spec_violations = []
         self._spec_note = ''
         self._spec_repair_used = False
+        self._ui_recovery_note = ''
         self._continuation_recoveries = 0
+        self._continuation_at = -1
+        self._unfinished_reason = ''
         self._continuation_note = self._initial_continuation_note
         self._initial_continuation_note = ''
         self._spec_baseline = (await asyncio.to_thread(snapshot_workspace_files, self.cwd)
@@ -1188,6 +1264,7 @@ def make_hook_subagent_runner(
     system_getter: Callable[[], str] | None = None,
     permission_engine_getter: Callable[[], PermissionEngine | None] | None = None,
     summary_provider_getter: Callable[[], Any] | None = None,
+    is_subagent: bool = False,
 ) -> Callable[[SubagentAction, dict[str, Any], float, bool], Awaitable[ExecutionResult]]:
     """Build a lazily-resolved subagent runner so Turn-1 hooks work before ``Agent(...)``."""
 
@@ -1217,6 +1294,7 @@ def make_hook_subagent_runner(
             system_prompt=resolved_system,
             permission_engine=resolved_perm,
             summary_provider=resolved_summary,
+            is_subagent=is_subagent or payload.get("is_subagent") is True,
         )
 
     return _runner

@@ -7,9 +7,11 @@ import shutil
 import subprocess
 import sys
 import time
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from codepulse import process_runtime
 from codepulse.agent.progress import ToolProgress
 from codepulse.execution import ExecutionJournal, mutation_uncertain
 from codepulse.llm import ToolCallComplete, ToolResultBlock, StreamEnd, TextDelta
@@ -18,6 +20,83 @@ from codepulse.permission.blacklist import dangerous_command_reason
 from codepulse.process_runtime import run_process
 from codepulse.tool import new_default_registry
 from codepulse.tool.bash import Bash, _shell_output
+
+
+def test_terminated_job_waits_for_exit_without_killing_pid_again(monkeypatch):
+    async def exercise():
+        job, transport = Mock(assigned=True), Mock()
+        job.terminate.return_value = True
+        transport.get_returncode.return_value = None
+        loop = asyncio.get_running_loop()
+        protocol = Mock(exited=loop.create_future())
+        spawn = loop.create_future()
+        spawn.set_result((transport, protocol))
+        killer = AsyncMock()
+        monkeypatch.setattr(process_runtime, "_terminate_windows_tree", killer)
+        loop.call_soon(protocol.exited.set_result, 1)
+        assert await process_runtime._stop_spawn(spawn, job)
+        job.terminate.assert_called_once_with(1)
+        killer.assert_not_called()
+        transport.kill.assert_not_called()
+        transport.close.assert_called_once()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process tree cleanup")
+def test_taskkill_second_timeout_still_stops_parent_and_closes_pipes(monkeypatch):
+    async def exercise():
+        killer = Mock(wait=AsyncMock(side_effect=TimeoutError))
+        spawn = AsyncMock(return_value=killer)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        monkeypatch.setattr(process_runtime, "runtime_environment", lambda: {"PATH": "filtered"})
+        transport = Mock()
+        transport.get_pid.return_value = 12345
+        transport.get_returncode.return_value = None
+        protocol = Mock(exited=asyncio.get_running_loop().create_future())
+        transport.kill.side_effect = lambda: protocol.exited.set_result(1)
+
+        assert not await process_runtime._stop(transport, protocol)
+        assert killer.wait.await_count == 2
+        killer.kill.assert_called_once()
+        transport.kill.assert_called_once()
+        transport.close.assert_called_once()
+        assert os.path.isabs(spawn.call_args.args[0])
+        assert spawn.call_args.kwargs["env"] == {"PATH": "filtered"}
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process tree cleanup")
+@pytest.mark.parametrize("failure", ["timeout", "nonzero", "unavailable"])
+def test_parent_reaped_does_not_imply_windows_tree_stopped(monkeypatch, failure):
+    process = Mock(pid=12345)
+    process.poll.return_value = None
+    result = Mock(returncode=1)
+    error = {"timeout": subprocess.TimeoutExpired("taskkill", 1), "unavailable": OSError()}.get(failure)
+    run = Mock(return_value=result, side_effect=error)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert not process_runtime.kill_process_tree_sync(process, timeout=1)
+    assert os.path.isabs(run.call_args.args[0][0])
+    process.kill.assert_called_once()
+    process.wait.assert_called_once_with(timeout=1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process tree cleanup")
+def test_async_tree_cleanup_preserves_uncertainty_if_parent_exits(monkeypatch):
+    process = Mock(pid=12345, returncode=None, wait=AsyncMock(return_value=0))
+
+    async def finish_parent():
+        process.returncode = 0
+        return 1
+
+    killer = Mock(wait=finish_parent)
+    spawn = AsyncMock(return_value=killer)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert not asyncio.run(process_runtime.kill_process_tree(process, killer_env={}))
+    assert spawn.call_args.kwargs["env"] == {}
+    process.kill.assert_not_called()
+    process.wait.assert_awaited_once()
 
 
 def python_command(source):
@@ -143,7 +222,7 @@ def test_command_that_finished_at_the_deadline_is_not_reported_as_timeout(tmp_pa
     """
     async def exercise():
         loop = asyncio.get_running_loop()
-        original = loop.subprocess_exec
+        original = process_runtime._spawn_command
         original_timeout = asyncio.timeout
         deadline = None
 
@@ -152,8 +231,8 @@ def test_command_that_finished_at_the_deadline_is_not_reported_as_timeout(tmp_pa
             deadline = original_timeout(delay)
             return deadline
 
-        async def late_return(factory, executable, *args, **kwargs):
-            transport, protocol = await original(factory, executable, *args, **kwargs)
+        async def late_return(**kwargs):
+            transport, protocol = await original(**kwargs)
             # 进程已经退出（退出码已交给 protocol），transport 还在交还的路上。
             await asyncio.wait_for(asyncio.shield(protocol.exited), 5)
             # Start the boundary race only after exit, independently of OS
@@ -162,7 +241,7 @@ def test_command_that_finished_at_the_deadline_is_not_reported_as_timeout(tmp_pa
             await asyncio.sleep(1)
             return transport, protocol
 
-        monkeypatch.setattr(loop, 'subprocess_exec', late_return)
+        monkeypatch.setattr(process_runtime, '_spawn_command', late_return)
         monkeypatch.setattr(asyncio, 'timeout', capture_timeout)
         argv = ['cmd.exe', '/c', 'echo ok'] if os.name == 'nt' else ['sh', '-c', 'echo ok']
         result = await run_process(argv=argv, cwd=str(tmp_path), timeout=10, output_limit=1024)
@@ -245,14 +324,13 @@ def test_powershell_clixml_errors_are_readable_without_losing_real_diagnostics()
 
 def test_cancel_during_process_creation_still_reaps_the_spawned_process(tmp_path, monkeypatch):
     async def exercise():
-        loop = asyncio.get_running_loop()
-        original = loop.subprocess_exec
-        async def delayed(factory, executable, *args, **kwargs):
-            result = await original(factory, executable, *args, **kwargs)
-            if executable == sys.executable:
+        original = process_runtime._spawn_command
+        async def delayed(**kwargs):
+            result = await original(**kwargs)
+            if kwargs['argv'][0] == sys.executable:
                 await asyncio.sleep(0.25)
             return result
-        monkeypatch.setattr(loop, 'subprocess_exec', delayed)
+        monkeypatch.setattr(process_runtime, '_spawn_command', delayed)
         command = 'import time,pathlib; time.sleep(1.4); pathlib.Path("leaked.txt").write_text("bad")'
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(run_process(argv=[sys.executable, '-c', command], cwd=str(tmp_path),
@@ -324,14 +402,13 @@ def test_hook_explicit_exit_two_still_blocks_with_background_output_open(tmp_pat
 
 def test_repeated_cancellation_does_not_cancel_process_cleanup(tmp_path, monkeypatch):
     async def exercise():
-        loop = asyncio.get_running_loop()
-        original = loop.subprocess_exec
-        async def delayed(factory, executable, *args, **kwargs):
-            result = await original(factory, executable, *args, **kwargs)
-            if executable == sys.executable:
+        original = process_runtime._spawn_command
+        async def delayed(**kwargs):
+            result = await original(**kwargs)
+            if kwargs['argv'][0] == sys.executable:
                 await asyncio.sleep(.4)
             return result
-        monkeypatch.setattr(loop, 'subprocess_exec', delayed)
+        monkeypatch.setattr(process_runtime, '_spawn_command', delayed)
         task = asyncio.create_task(run_process(
             argv=[sys.executable, '-c', 'import time,pathlib; time.sleep(2); pathlib.Path("leak").touch()'],
             cwd=str(tmp_path), timeout=10, output_limit=1024))

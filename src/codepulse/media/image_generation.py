@@ -99,9 +99,10 @@ def validate_size(size):
 
 
 def read_mapping(path):
+    from .. import bounded_yaml
+    target = Path(path)
     try:
-        loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
-        data = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=loader) if Path(path).exists() else {}
+        data = bounded_yaml.load(target) if target.exists() else {}
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfigError("无法读取图片生成配置，请检查配置文件格式和权限。") from exc
     if data is None:
@@ -238,7 +239,10 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
         raise ConfigError("image_generation 需要为键值映射。")
     raw = dict(raw)
     rows = data.get("providers", [])
-    models = [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
+    def active_models(items):
+        return [item for item in items if isinstance(item, dict) and (item.get("protocol") or item.get("use"))] if isinstance(items, list) else []
+
+    models = active_models(rows)
     for other in fallbacks:
         if _same_file(other, path):
             continue
@@ -248,7 +252,7 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
             continue
         other_rows = other_data.get("providers", [])
         if isinstance(other_rows, list) and other_rows:
-            models = _merge_provider_rows(other_rows, models)
+            models = _merge_provider_rows(active_models(other_rows), models)
         other_raw = other_data.get("image_generation")
         if isinstance(other_raw, dict):
             # Inherit missing image_generation fields from lower-priority layers
@@ -359,8 +363,7 @@ async def _bounded_image(response, maximum=MAX_IMAGE_BYTES):
 async def download_image(url):
     # Generated URLs are untrusted. Pin each public destination and never forward
     # the service's Authorization header to image storage or a redirect target.
-    from codepulse.public_http import proxy_url_for
-    from codepulse.tool.web import WebError, _PinnedTransport, _public_target
+    from codepulse.tool.web import _PinnedTransport, _public_target
 
     async def _stream_once(client, target_url):
         async with client.stream("GET", target_url) as response:
@@ -371,37 +374,10 @@ async def download_image(url):
             return ("ok", await _bounded_image(response))
 
     for _ in range(5):
-        proxy_fallback = None
-        try:
-            host, address = await _public_target(url)
-        except OSError:
-            proxy_fallback = proxy_url_for(url)
-            if not proxy_fallback:
-                raise
-            host = address = ""
-        except WebError as exc:
-            if "未能解析出任何地址" in str(exc):
-                proxy_fallback = proxy_url_for(url)
-            if not proxy_fallback:
-                raise
-            host = address = ""
-
-        if proxy_fallback:
-            async with httpx.AsyncClient(proxy=proxy_fallback, trust_env=False,
-                                         timeout=30, follow_redirects=False) as client:
-                status, payload = await _stream_once(client, url)
-        else:
-            try:
-                async with httpx.AsyncClient(transport=_PinnedTransport(host, address), trust_env=False,
-                                             timeout=30, follow_redirects=False) as client:
-                    status, payload = await _stream_once(client, url)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                fallback = proxy_url_for(url)
-                if not fallback:
-                    raise
-                async with httpx.AsyncClient(proxy=fallback, trust_env=False,
-                                             timeout=30, follow_redirects=False) as proxy_client:
-                    status, payload = await _stream_once(proxy_client, url)
+        host, address = await _public_target(url)
+        async with httpx.AsyncClient(transport=_PinnedTransport(host, address), trust_env=False,
+                                     timeout=30, follow_redirects=False) as client:
+            status, payload = await _stream_once(client, url)
         if status == "redirect":
             url = payload
             continue

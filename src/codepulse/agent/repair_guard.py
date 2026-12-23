@@ -30,9 +30,9 @@ _NAME = r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*'
 # 被 missing_repair_target 挡下，最后只能把答案贴在聊天里）。
 _COPY_DEST = re.compile(r'复制[成到为至]|另存为')
 _CREATION = re.compile(
-    r'新增|新建|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|移到|移至|移动到|迁移到'
+    r'新增|新建|创建|添加|补充|补上|加一个|加一项|补一个|补一项|实现|开发|搭建|制作|编写|移到|移至|移动到|迁移到'
     r'|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|复制[成到为至]|另存为|生成|落盘'
-    r'|\b(?:add|create|implement|write|save|output|generate)\b', re.I)
+    r'|\b(?:add|create|implement|build|develop|write|save|output|generate)\b', re.I)
 _MODIFY = re.compile(r'修复|修好|挂了|失败|优化|修改|改成|改为|只改|加一行|更新|替换|删除|\b(?:fix|repair|failing|fails|optimize|change|update|replace|delete)\b', re.I)
 _NEGATED_MODIFY = re.compile(
     r"(?:不要|不许|禁止|无需|无须|不需要|不允许|不能|不可|切勿|勿|不必|不用|不是|并非|绝对不要|绝不|别|"
@@ -43,11 +43,55 @@ _NEGATED_MODIFY = re.compile(
     re.I,
 )
 _RUN = re.compile(r'运行|执行|\b(?:run|execute)\b', re.I)
-_READ_ONLY_CLAUSE = re.compile(r'读取|查看|阅读|检查|分析|解析|统计|\b(?:read|inspect|check|analyze|parse)\b', re.I)
+_READ_ONLY_CLAUSE = re.compile(
+    r'读取|查看|阅读|检查|分析|解析|统计|参考|参照|借鉴|对照|仿照|模仿|引入|加载|导入|引用|依赖|忽略|跳过|排除|不用管'
+    r'|\b(?:read|inspect|check|analyze|parse|import|load|require|referenc(?:e|ing)|ignore|skip|cdn|unpkg|jsdelivr|cdnjs)\b',
+    re.I,
+)
+_BUNDLE_LIB_SUFFIX = re.compile(r'\.(?:min|module|wasm|umd|esm|bundle|browser)\.(?:js|mjs|cjs)$', re.I)
+_QUOTED_STRINGS = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+
+
+def _strip_quoted_strings(command: str) -> str:
+    """Replace single/double quoted literals with empty placeholders for shell-op checks."""
+    return _QUOTED_STRINGS.sub('""', command)
 # 会落盘/改盘的 shell 形态：这类命令在缺失目标未澄清时仍一律拦住。
-_SHELL_WRITE = re.compile(r'(?<![0-9&])>{1,2}(?!&)\s*\S|\b(?:tee|cp|mv|rm|mkdir|touch|dd|truncate)\b|\bsed\s+-i', re.I)
+# 使用排除 `-` / `.` 的词边界，避免把 CSS 的 `touch-action` 或 JS 的 `.touch` 误认成命令。
+_SHELL_WRITE = re.compile(
+    r'(?<![0-9&])>{1,2}(?!&)\s*\S|(?<![.\w-])(?:tee|cp|mv|rm|mkdir|touch|dd|truncate)(?![.\w-])|\bsed\s+-i',
+    re.I,
+)
+_BARE_LIBRARY_NAMES = frozenset({
+    'three.js', 'node.js', 'next.js', 'nuxt.js', 'vue.js', 'react.js',
+    'express.js', 'chart.js', 'd3.js', 'pixi.js', 'babylon.js', 'anime.js',
+    'gsap.js', 'tone.js', 'howler.js', 'cannon.js', 'rapier.js', 'matter.js',
+    'p5.js', 'plotly.js', 'leaflet.js', 'alpine.js', 'solid.js', 'svelte.js',
+    'remix.js', 'astro.js', 'electron.js', 'phaser.js', 'aframe.js',
+    'cesium.js', 'echarts.js', 'fabric.js', 'konva.js', 'paper.js',
+    'ammo.js', 'planck.js', 'backbone.js', 'ember.js', 'jquery.js',
+    'lodash.js', 'moment.js', 'dayjs.js', 'axios.js', 'vite.js',
+    'rollup.js', 'esbuild.js', 'webpack.js', 'tailwind.js', 'bootstrap.js',
+})
+_URL_PREFIX_RE = re.compile(r'https?://\S*$', re.I)
+
+
+def _is_non_file_token(goal: str, match: re.Match[str], root: Path) -> bool:
+    """Skip URL fragments and bare JS library names that do not exist on disk."""
+    token = match.group()
+    prefix = goal[max(0, match.start() - 120):match.start()]
+    if _URL_PREFIX_RE.search(prefix) or prefix.endswith('://'):
+        return True
+    if '/' not in token and '\\' not in token:
+        lowered = token.lower()
+        if lowered in _BARE_LIBRARY_NAMES or _BUNDLE_LIB_SUFFIX.search(lowered):
+            try:
+                return not (root / token).exists()
+            except OSError:
+                return False
+    return False
 _INLINE_WRITE = re.compile(
     r'\b(?:Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Remove-Item|Rename-Item)\b'
+    r'|\[(?:System\.)?IO\.File\]::Write(?:AllText|AllBytes|AllLines)\b'
     r'|\.(?:write_text|write_bytes|unlink|rmdir)\s*\('
     r'|shutil\.'
     r'|os\.(?:remove|unlink|rename|replace)\s*\('
@@ -59,7 +103,7 @@ _FORBID_MOD_START = re.compile(
     r'不改(?!成|为|变)动?|'
     r'(?:绝对)?(?:不要|不许|禁止|严禁|绝不|不得|切勿|勿|不可|不允许|不能|不准|without|never|'
     r'(?:do|must|should)\s+not|don[\'’]t)\s*(?:再|去|对)?\s*'
-    r'(?:修改|改动|更改|编辑|重写|覆盖|删除|移除|删改|'
+    r'(?:修改|改动|更改|改(?!成|为|变|善|进)|编辑|重写|覆盖|删除|移除|删改|动(?!态|作|画|机|物|力|手)|'
     r'modify(?:ing)?|edit(?:ing)?|chang(?:e|ing)|alter(?:ing)?|overwrite|touch(?:ing)?|delet(?:e|ing)|remov(?:e|ing)|rewrite)',
     re.I,
 )
@@ -184,6 +228,8 @@ class RepairGuard:
 
         paths = []
         for match in _PATH.finditer(goal):
+            if _is_non_file_token(goal, match, root):
+                continue
             path = resolve_target(match.group(), match.start())
             if path.is_relative_to(root):
                 paths.append(path)
@@ -204,28 +250,48 @@ class RepairGuard:
         key_names = set(re.findall(r'(?<![A-Za-z0-9_.])(' + _NAME + r')\s*(?:这个|那个)?\s*(?:配置项|字段|键)', clean))
         key_names.update(re.findall(r'\b(?:key|setting)\s+[`\'"]?(' + _NAME + ')', clean, re.I))
         if modifying and any(path.suffix.lower() in _CONFIG for path in paths):
-            key_names.update(re.findall(r'(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[A-Za-z][A-Za-z0-9_]*_[A-Za-z0-9_]+)(?![A-Za-z0-9_])', clean))
+            # Exclude only an explicit tool invocation from inferred keys. A
+            # separate mention of the same name as a config key still counts.
+            key_context = re.sub(
+                r'(?:使用|调用|用)\s*`?verify_task`?\s*(?=(?:同时|来|进行)?(?:核验|验证|检查|验收|核对))',
+                ' ', clean)
+            key_names.update(re.findall(r'(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[A-Za-z][A-Za-z0-9_]*_[A-Za-z0-9_]+)(?![A-Za-z0-9_])', key_context))
         split_parts = _split_clauses(goal)
         for path in paths:
             suffix = path.suffix.lower()
             names, kind = (symbols, 'symbol') if suffix in _SOURCE else (key_names, 'key')
             context = ''
+            clause_context = ''
             if len(set(paths)) > 1:
-                # Bind explicit objects to their own clause, rather than
-                # claiming foo is missing in b.py when the user named a.py.
+                # Bind explicit symbols/keys only when the clause names a single
+                # file (never claim foo is missing in b.py when the user named a.py).
+                # Keep clause_context even for multi-path clauses (e.g.
+                # "从 CDN 引入 OrbitControls.js 和 GLTFLoader.js") so read-only /
+                # external-import intent still protects both tokens.
                 local = []
+                shared = []
                 offset = 0
                 for part in split_parts:
                     part_pos = goal.find(part, offset)
                     if part_pos >= 0:
                         offset = part_pos + len(part)
                     references = list(_PATH.finditer(part))
-                    if len(references) == 1 and resolve_target(
-                            references[0].group(), (part_pos if part_pos >= 0 else 0) + references[0].start()) == path:
-                        local.append(_PATH.sub('', part))
+                    resolved_refs = [
+                        resolve_target(ref.group(), (part_pos if part_pos >= 0 else 0) + ref.start())
+                        for ref in references
+                    ]
+                    if path in resolved_refs:
+                        stripped = _PATH.sub('', part)
+                        shared.append(stripped)
+                        if len(references) == 1:
+                            local.append(stripped)
                 context = ' '.join(local)
+                clause_context = ' '.join(shared)
                 names = {name for name in names if re.search(r'(?<![A-Za-z0-9_.])' + re.escape(name) + r'(?![A-Za-z0-9_.])', context)}
-            positive_context = _NEGATED_MODIFY.sub('', context)
+            if path in self._forbidden_paths:
+                # 已被明确禁止修改的路径由 _check_forbidden 严格守护，不再误标为待修复/缺失目标。
+                continue
+            positive_context = _NEGATED_MODIFY.sub('', clause_context or context)
             if positive_context and _READ_ONLY_CLAUSE.search(positive_context) and not (
                     _MODIFY.search(positive_context) or _RUN.search(positive_context)):
                 continue
@@ -420,7 +486,10 @@ class RepairGuard:
         elif tool_name.startswith('git_') and isinstance(arguments.get('paths'), list):
             candidates.extend(str(item) for item in arguments['paths'] if item)
         for raw in candidates:
-            target = (self._root / raw).resolve()
+            try:
+                target = (self._root / raw).resolve()
+            except (OSError, RuntimeError, ValueError):
+                return Result('目标路径无效，未执行修改。', True, 'invalid_path')
             if self._is_forbidden_path(target):
                 try:
                     label = target.relative_to(self._root).as_posix()
@@ -433,12 +502,17 @@ class RepairGuard:
                 )
         if tool_name == 'run':
             command = str(arguments.get('command') or '')
-            if not (_SHELL_WRITE.search(command) or _INLINE_WRITE.search(command)):
+            unquoted = _strip_quoted_strings(command)
+            if not (_SHELL_WRITE.search(unquoted) or _INLINE_WRITE.search(command)):
                 return None
             for segment in re.split(r'[;&|\n]+', command):
+                seg_unquoted = _strip_quoted_strings(segment)
                 seg_inline = bool(_INLINE_WRITE.search(segment))
-                seg_cmd_write = bool(re.search(r'\b(?:rm|mv|cp|tee|touch|truncate|dd)\b|\bsed\s+-i', segment, re.I))
-                redirect_targets = [m.group(1).strip('\'"') for m in _SHELL_REDIRECT.finditer(segment)]
+                seg_cmd_write = bool(re.search(
+                    r'(?<![.\w-])(?:rm|mv|cp|tee|touch|truncate|dd)(?![.\w-])|\bsed\s+-i',
+                    seg_unquoted, re.I,
+                ))
+                redirect_targets = [m.group(1).strip('\'"') for m in _SHELL_REDIRECT.finditer(seg_unquoted)]
                 for redir in redirect_targets:
                     if self._is_forbidden_path(self._root / redir):
                         return Result(
@@ -614,8 +688,8 @@ class RepairGuard:
         arguments = arguments or {}
         if tool_name == 'run':
             command = str(arguments.get('command') or '')
-            # 可能补造文件的命令保持原口径：一律不放行。
-            if _SHELL_WRITE.search(command):
+            # 可能补造文件的命令保持原口径：检查引号外的 shell 写操作及内联写盘调用。
+            if _SHELL_WRITE.search(_strip_quoted_strings(command)) or _INLINE_WRITE.search(command):
                 return True
             if self._mentions(command, target.name):
                 return True
@@ -666,12 +740,12 @@ class RepairGuard:
                       and not (tool_name == 'run' and not self._involves(target, tool_name, arguments))]
         if not unresolved:
             return None
-        # A batch of explicitly existing files can still update verified
-        # members, while absent members stay protected and are reported.
+        # A batch of explicitly existing or user-authorized files can still
+        # update those members, while absent unauthorized members stay blocked.
         if tool_name in {'write', 'edit'} and arguments and all(t.kind == 'file' for t in self._state):
             path = arguments.get('path')
             if isinstance(path, str):
-                roots = {target.path for target, status in self._state.items() if status == 'present'}
+                roots = {target.path for target, status in self._state.items() if status in {'present', 'authorized'}}
                 try:
                     if (self._root / path).resolve() in roots:
                         return None

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from .budget import SCOPED_INSTRUCTION_BYTES, bounded_data_text, data_json
+from ..safe_paths import plain_child
 
 _INCLUDE_DIRECTIVE_RE = re.compile(r"^\s*@(?:include\s|\.?[./\\])", re.M)
 
@@ -16,23 +17,27 @@ class ScopedInstructions:
         self.root = Path(root).resolve()
         self.entries = OrderedDict()
         self.exposed: dict[str, str] = {}
-        self._load_cache: dict[str, tuple[tuple[tuple[int, int] | None, ...], tuple[str, str, str]]] = {}
+        self._load_cache: dict[str, tuple[tuple, tuple[str, str, str]]] = {}
 
-    def _chain_fingerprint(self, directory: Path) -> tuple[tuple[int, int] | None, ...]:
+    def _chain_fingerprint(self, directory: Path) -> tuple:
         """对目录链上所有候选规范文件做轻量 stat 指纹，新增或修改立即失效。"""
-        stamps: list[tuple[int, int] | None] = []
+        stamps = []
         cur = directory
         while cur != self.root and cur.is_relative_to(self.root):
             for name in ('CODEPULSE.md', 'AGENTS.md'):
                 try:
-                    st = (cur / name).stat()
-                    stamps.append((st.st_mtime_ns, st.st_size))
-                except OSError:
+                    path = plain_child(cur, Path(name))
+                    st = path.stat()
+                    with path.open("rb") as handle:
+                        head = handle.read(SCOPED_INSTRUCTION_BYTES)
+                    stamps.append((st.st_ino, st.st_mtime_ns, st.st_size, sha256(head).digest(),
+                                   bool(_INCLUDE_DIRECTIVE_RE.search(head.decode("utf-8-sig", "ignore")))))
+                except (OSError, ValueError):
                     stamps.append(None)
             cur = cur.parent
         return tuple(stamps)
 
-    def load(self, raw_path: str):
+    def load(self, raw_path: str, *, strict: bool = True):
         from ..memory.instructions import load_instructions
         path = Path(raw_path)
         path = (path if path.is_absolute() else self.root / path).resolve()
@@ -40,18 +45,24 @@ class ScopedInstructions:
             return None
         scope_dir = path.parent
         scope = str(scope_dir)
+        # A resolved file directly under the project has no directory layers.
+        # Still return the empty entry so observe() can retire earlier scopes.
+        # A directory target may itself contain instructions.
+        if not strict and scope_dir == self.root and not path.is_dir():
+            return scope, '', sha256(b'').hexdigest()
         fingerprint = self._chain_fingerprint(scope_dir)
         cached = self._load_cache.get(scope)
         if cached is not None and cached[0] == fingerprint:
             return cached[1]
         text = load_instructions(self.root, target_path=path, scoped_only=True,
-                                 budget_bytes=SCOPED_INSTRUCTION_BYTES, strict=True)
+                                 budget_bytes=SCOPED_INSTRUCTION_BYTES, strict=strict)
         if text:
             overhead = len(data_json({'directory': scope, 'instructions': ''}).encode('utf-8')) + 4
             text = bounded_data_text(text, SCOPED_INSTRUCTION_BYTES - overhead, '目录规范')
         entry = (scope, text, sha256(text.encode('utf-8')).hexdigest())
         # 仅在无目录规范或不含显式 @include / @./ 引用语法时缓存（邮箱与代码装饰器不绕过缓存）。
-        if not text or not _INCLUDE_DIRECTIVE_RE.search(text):
+        # Never authorize a later write from a partially readable policy.
+        if strict and not any(stamp and stamp[-1] for stamp in fingerprint):
             if len(self._load_cache) >= 128:
                 self._load_cache.pop(next(iter(self._load_cache)))
             self._load_cache[scope] = (fingerprint, entry)
@@ -66,6 +77,8 @@ class ScopedInstructions:
         for previous in list(self.entries):
             if Path(scope).is_relative_to(previous) or Path(previous).is_relative_to(scope):
                 self.entries.pop(previous)
+                if previous != scope:
+                    self.exposed.pop(previous, None)
         if not text:
             self.exposed.pop(scope, None)
             return False
@@ -73,7 +86,8 @@ class ScopedInstructions:
         while len(self.entries) > 3 or len(data_json(self._records()).encode('utf-8')) > SCOPED_INSTRUCTION_BYTES:
             if len(self.entries) == 1:
                 break
-            self.entries.popitem(last=False)
+            removed, _ = self.entries.popitem(last=False)
+            self.exposed.pop(removed, None)
         return self.exposed.get(scope) != digest
 
     def reset_exposure(self) -> None:

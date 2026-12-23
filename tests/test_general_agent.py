@@ -57,7 +57,7 @@ def test_direct_writing_keeps_general_policy_and_does_not_require_a_repository(t
     request = provider.requests[0]
     assert '通用助手' in request.system.stable
     assert 'AI Agent' not in request.system.stable
-    assert '不罗列内部工具名' in request.system.stable
+    assert any(rule in request.system.stable for rule in ('不列内部工具名', '不罗列内部工具名'))
     assert 'AI 编程助手' not in request.system.stable
     assert '【通用任务工作方式】' in request.system.stable
     assert '不要求用户先提供代码仓库' in request.system.stable

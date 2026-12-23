@@ -262,6 +262,30 @@ def test_loaded_text_and_pending_documents_share_file_limit(window, tmp_path, mo
         released.set()
 
 
+def test_pending_document_rechecks_window_budget_when_read_finishes(window, tmp_path, monkeypatch):
+    from codepulse.desktop.chat import desktop_session_cache as cache
+
+    released = Event()
+
+    def slow(path, cancelled):
+        released.wait(10)
+        return DocumentText("pending content")
+
+    monkeypatch.setattr(imports, "read_document", slow)
+    path = tmp_path / "pending.pdf"
+    path.write_bytes(b"file")
+    try:
+        window._add_files([path])
+        assert window._document_imports.pending_paths()
+        monkeypatch.setattr(cache, "DRAFT_ATTACHMENT_BUDGET", 1)
+        released.set()
+        wait_until(lambda: not window._document_imports.pending_paths())
+        assert not window._attached_files
+        assert "草稿附件" in window.status.text()
+    finally:
+        released.set()
+
+
 def test_concurrent_documents_share_total_context_budget(window, tmp_path, monkeypatch):
     monkeypatch.setattr(imports, 'read_document', lambda path, cancelled: DocumentText('x' * TEXT_LIMIT))
     paths = [tmp_path / f'document-{index}.pdf' for index in range(3)]

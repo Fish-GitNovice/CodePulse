@@ -11,6 +11,17 @@ from codepulse.tool import new_default_registry
 from evals.selftest import ScriptedProvider, _call, _say
 
 
+@pytest.mark.parametrize('key', ['service.port', 'verify_task', 'missing_key'])
+def test_verification_tool_reference_is_not_an_inferred_config_key(tmp_path, key):
+    path = tmp_path / 'config.json'
+    path.write_text('{"service":{"port":8000,"enabled":true}}', encoding='utf8')
+    goal = f'把 config.json 的 {key} 改为 8123。用 verify_task 同时核验端口和 service.enabled。'
+    guard = RepairGuard(goal, str(tmp_path))
+    assert guard.targets == {key, 'service.enabled'}
+    guard.observe((str(path), path.read_text(encoding='utf8')))
+    assert guard.missing == (set() if key == 'service.port' else {key})
+
+
 @pytest.mark.parametrize('tail,target', [
     ('', None), (' 修复 app.py 里的 missing 函数', 'missing'),
     (' 修改 config.yaml 里的 retry.max_delay_s 键', 'retry.max_delay_s'),
@@ -417,5 +428,96 @@ def test_agent_runtime_blocks_forbidden_edit_and_verifies_crlf_writeback(tmp_pat
 
 async def _drain(agent, conv):
     return [event async for event in agent.run(conv)]
+
+
+def test_bare_js_library_and_cdn_url_do_not_deadlock_deliverable_write(tmp_path):
+    """Saltline regression: mentioning Three.js/CDN alongside 替换/update must not block index.html."""
+    goal = (
+        '我要开发一个单文件 HTML（`index.html`）的雨夜港口 3D 游戏。'
+        '仅通过 `<script type="importmap">` 从 https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js '
+        '引入固定版本号的 Three.js ES Module（后续按模块替换，保留 update(dt, time)）。'
+        '请直接输出完整可运行的 `index.html`。'
+    )
+    guard = RepairGuard(goal, str(tmp_path))
+    assert not guard.missing
+    assert guard.block('write', {'path': 'index.html'}) is None
+    assert guard.block('run', {'command': "Write-Output 'touch-action: none; ev.touch'"}) is None
+
+
+def test_existing_library_filename_or_explicit_path_remains_guarded(tmp_path):
+    explicit = RepairGuard('修改 src/Three.js 中的场景初始化函数', str(tmp_path))
+    assert explicit.block('write', {'path': 'src/Three.js'}).code == 'missing_repair_target'
+
+    (tmp_path / 'Three.js').write_text('export function init() {}\n', encoding='utf-8')
+    present = RepairGuard('修复 Three.js 里的 missingFn 函数', str(tmp_path))
+    assert present.block().code == 'repair_target_unverified'
+    present.observe((str(tmp_path / 'Three.js'), 'export function init() {}\n'))
+    assert present.block().code == 'missing_repair_target'
+
+
+def test_authorized_deliverable_can_be_written_while_unrelated_missing_file_stays_blocked(tmp_path):
+    guard = RepairGuard('修复 missing.py，并生成 report.md。', str(tmp_path))
+    assert guard.block('write', {'path': 'report.md'}) is None
+    assert guard.block('write', {'path': 'missing.py'}).code == 'missing_repair_target'
+    assert guard.block('run', {'command': 'touch missing.py'}).code == 'missing_repair_target'
+    assert guard.block('run', {'command': 'echo x > missing.py'}).code == 'missing_repair_target'
+    assert guard.block('run', {'command': '[IO.File]::WriteAllText("missing.py", "x")'}).code == 'missing_repair_target'
+    # 引号内纯文本（比较符、箭头函数、HTML 尖括号、检索关键词）不应误报为 shell 写盘
+    assert guard.block('run', {'command': 'python -c "print(1 > 0)"'}) is None
+    assert guard.block('run', {'command': 'node -e "console.log([1,2].map(x => x * 2))"'}) is None
+    assert guard.block('run', {'command': 'Write-Output "<html><body>ok</body></html>"'}) is None
+    assert guard.block('run', {'command': 'Select-String -Pattern "cp|mv|rm" script.sh'}) is None
+
+
+def test_unlisted_cdn_imports_and_reference_files_do_not_become_missing_targets(tmp_path):
+    """通用根因回归：未列白名单的 CDN 模块/插件和「参考」文件不能变成 missing_repair_target。"""
+    g1 = RepairGuard(
+        '我要开发单文件 index.html，从 CDN 引入 OrbitControls.js 和 GLTFLoader.js，后续按模块替换，请直接输出 index.html。',
+        str(tmp_path),
+    )
+    assert g1.missing == set()
+    assert g1.block('write', {'path': 'index.html'}) is None
+
+    g2 = RepairGuard(
+        '用 HTML + JS 开发一个雨夜港口游戏（index.html），替换现有占位，使用 `three.module.js` 和 `stats.js`。',
+        str(tmp_path),
+    )
+    assert g2.block('write', {'path': 'index.html'}) is None
+
+    g3 = RepairGuard(
+        '我要修改 config.yaml 中的 timeout，同时参考了 README.md，不要动 README.md。',
+        str(tmp_path),
+    )
+    assert g3.targets == {'config.yaml'} or 'README.md' not in g3.targets
+    assert g3.block('edit', {'path': 'README.md'}).code == 'forbidden_modification'
+
+    g4 = RepairGuard(
+        '我要开发一个单文件 index.html，引入 three.min.js 和 tween.js，后续更新样式，请输出 index.html。',
+        str(tmp_path),
+    )
+    assert g4.block('write', {'path': 'index.html'}) is None
+    assert not g4.missing
+
+    g5 = RepairGuard(
+        '写一个 index.html，仿照 demo.html 的布局，忽略 legacy.js，优化动画曲线。',
+        str(tmp_path),
+    )
+    assert g5.missing == set()
+    assert g5.block('write', {'path': 'index.html'}) is None
+
+    g6 = RepairGuard(
+        '修复 main.py 的 bug，对照 reference.py 的写法，不要改 reference.py。',
+        str(tmp_path),
+    )
+    assert 'reference.py' not in g6.targets
+    assert g6.block('edit', {'path': 'reference.py'}).code == 'forbidden_modification'
+
+    g7 = RepairGuard(
+        'Fix app.py bug while referencing config.yaml (do not modify config.yaml).',
+        str(tmp_path),
+    )
+    assert 'config.yaml' not in g7.targets
+    assert g7.block('edit', {'path': 'config.yaml'}).code == 'forbidden_modification'
+
 
 

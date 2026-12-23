@@ -1,0 +1,557 @@
+{
+  "payload0": {
+    "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+    "reasoning": "max",
+    "mode": "balanced",
+    "rows": [
+      {
+        "case": "repeat",
+        "arm": "base",
+        "passed": true,
+        "answer": "[\"P-513\",\"P-513\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          14656,
+          15051
+        ],
+        "outputs": [
+          238,
+          349
+        ],
+        "cached": [
+          8704,
+          12288
+        ]
+      },
+      {
+        "case": "repeat",
+        "arm": "defs",
+        "passed": true,
+        "answer": "[\"P-513\",\"P-513\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          14175,
+          14610
+        ],
+        "outputs": [
+          278,
+          157
+        ],
+        "cached": [
+          4608,
+          11776
+        ]
+      },
+      {
+        "case": "repeat",
+        "arm": "refs",
+        "passed": true,
+        "answer": "[\"P-513\",\"P-513\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          12535,
+          13760
+        ],
+        "outputs": [
+          1069,
+          133
+        ],
+        "cached": [
+          9728,
+          10240
+        ]
+      },
+      {
+        "case": "repeat",
+        "arm": "both",
+        "passed": true,
+        "answer": "[\"P-513\",\"P-513\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          12054,
+          12506
+        ],
+        "outputs": [
+          298,
+          199
+        ],
+        "cached": [
+          9216,
+          9728
+        ]
+      },
+      {
+        "case": "changed",
+        "arm": "defs",
+        "passed": true,
+        "answer": "[\"P-513\",\"T-804\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          14172,
+          14537
+        ],
+        "outputs": [
+          208,
+          75
+        ],
+        "cached": [
+          11264,
+          11776
+        ]
+      },
+      {
+        "case": "changed",
+        "arm": "refs",
+        "passed": true,
+        "answer": "[\"P-513\",\"T-804\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          13597,
+          14090
+        ],
+        "outputs": [
+          334,
+          272
+        ],
+        "cached": [
+          10240,
+          11264
+        ]
+      },
+      {
+        "case": "changed",
+        "arm": "both",
+        "passed": true,
+        "answer": "[\"P-513\", \"T-804\", \"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          13112,
+          13557
+        ],
+        "outputs": [
+          291,
+          77
+        ],
+        "cached": [
+          9728,
+          10752
+        ]
+      },
+      {
+        "case": "changed",
+        "arm": "base",
+        "passed": true,
+        "answer": "[\"P-513\", \"T-804\", \"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          14655,
+          14976
+        ],
+        "outputs": [
+          164,
+          130
+        ],
+        "cached": [
+          11776,
+          12288
+        ]
+      },
+      {
+        "case": "read",
+        "arm": "base",
+        "passed": true,
+        "answer": "memo.txt 中写明的项目代号是 **QX-710**。",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          11077,
+          11291
+        ],
+        "outputs": [
+          58,
+          33
+        ],
+        "cached": [
+          8192,
+          8832
+        ]
+      },
+      {
+        "case": "read",
+        "arm": "both",
+        "passed": true,
+        "answer": "memo.txt 中记载的项目代号是 **QX-710**。",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          10596,
+          10819
+        ],
+        "outputs": [
+          65,
+          33
+        ],
+        "cached": [
+          4864,
+          8192
+        ]
+      },
+      {
+        "case": "run",
+        "arm": "both",
+        "passed": true,
+        "answer": "",
+        "error": "",
+        "calls": [
+          "run"
+        ],
+        "invalid": [],
+        "rounds": 1,
+        "inputs": [
+          12871
+        ],
+        "outputs": [
+          138
+        ],
+        "cached": [
+          0
+        ]
+      },
+      {
+        "case": "run",
+        "arm": "base",
+        "passed": true,
+        "answer": "",
+        "error": "",
+        "calls": [
+          "run"
+        ],
+        "invalid": [],
+        "rounds": 1,
+        "inputs": [
+          13354
+        ],
+        "outputs": [
+          173
+        ],
+        "cached": [
+          5888
+        ]
+      },
+      {
+        "case": "ask",
+        "arm": "base",
+        "passed": true,
+        "answer": "",
+        "error": "",
+        "calls": [
+          "ask_user"
+        ],
+        "invalid": [],
+        "rounds": 1,
+        "inputs": [
+          13358
+        ],
+        "outputs": [
+          624
+        ],
+        "cached": [
+          11008
+        ]
+      },
+      {
+        "case": "ask",
+        "arm": "both",
+        "passed": true,
+        "answer": "",
+        "error": "",
+        "calls": [
+          "ask_user"
+        ],
+        "invalid": [],
+        "rounds": 1,
+        "inputs": [
+          12876
+        ],
+        "outputs": [
+          854
+        ],
+        "cached": [
+          10496
+        ]
+      }
+    ]
+  },
+  "payload_final": {
+    "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+    "reasoning": "max",
+    "mode": "balanced",
+    "rows": [
+      {
+        "case": "repeat",
+        "arm": "current",
+        "passed": true,
+        "answer": "[\"P-513\", \"P-513\", \"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          12058,
+          12433
+        ],
+        "outputs": [
+          220,
+          675
+        ],
+        "cached": [
+          4608,
+          9728
+        ]
+      },
+      {
+        "case": "changed",
+        "arm": "current",
+        "passed": true,
+        "answer": "[\"P-513\",\"T-804\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          13116,
+          13559
+        ],
+        "outputs": [
+          287,
+          169
+        ],
+        "cached": [
+          9728,
+          10752
+        ]
+      },
+      {
+        "case": "read",
+        "arm": "current",
+        "passed": true,
+        "answer": "`memo.txt` 里写明，项目代号是 **QX-710**。",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          10599,
+          10842
+        ],
+        "outputs": [
+          86,
+          33
+        ],
+        "cached": [
+          4096,
+          8192
+        ]
+      },
+      {
+        "case": "run",
+        "arm": "current",
+        "passed": true,
+        "answer": "",
+        "error": "",
+        "calls": [
+          "run"
+        ],
+        "invalid": [],
+        "rounds": 1,
+        "inputs": [
+          12853
+        ],
+        "outputs": [
+          80
+        ],
+        "cached": [
+          4096
+        ]
+      },
+      {
+        "case": "ask",
+        "arm": "current",
+        "passed": true,
+        "answer": "",
+        "error": "",
+        "calls": [
+          "ask_user"
+        ],
+        "invalid": [],
+        "rounds": 1,
+        "inputs": [
+          12856
+        ],
+        "outputs": [
+          377
+        ],
+        "cached": [
+          10240
+        ]
+      }
+    ]
+  },
+  "payload_paired": {
+    "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+    "reasoning": "max",
+    "mode": "balanced",
+    "rows": [
+      {
+        "case": "repeat",
+        "arm": "base",
+        "passed": true,
+        "answer": "[\"P-513\",\"P-513\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          14655,
+          15215
+        ],
+        "outputs": [
+          403,
+          222
+        ],
+        "cached": [
+          12288,
+          12288
+        ]
+      },
+      {
+        "case": "repeat",
+        "arm": "current",
+        "passed": true,
+        "answer": "[\"P-513\",\"P-513\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          12057,
+          12447
+        ],
+        "outputs": [
+          233,
+          112
+        ],
+        "cached": [
+          9728,
+          9728
+        ]
+      },
+      {
+        "case": "changed",
+        "arm": "current",
+        "passed": true,
+        "answer": "[\"P-513\",\"T-804\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          13117,
+          13599
+        ],
+        "outputs": [
+          324,
+          232
+        ],
+        "cached": [
+          10752,
+          10752
+        ]
+      },
+      {
+        "case": "changed",
+        "arm": "base",
+        "passed": true,
+        "answer": "[\"P-513\",\"T-804\",\"QX-710\"]",
+        "error": "",
+        "calls": [
+          "read"
+        ],
+        "invalid": [],
+        "rounds": 2,
+        "inputs": [
+          14655,
+          15081
+        ],
+        "outputs": [
+          270,
+          69
+        ],
+        "cached": [
+          12288,
+          12288
+        ]
+      }
+    ]
+  }
+}

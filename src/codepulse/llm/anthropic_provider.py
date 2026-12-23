@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import json
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -59,10 +60,11 @@ from .errors import (
     UpstreamError,
     looks_like_prompt_too_long,
     parse_retry_after,
+    stream_failure_kind,
 )
 from .serialization import build_anthropic_messages
 from .tools import build_tool_definitions, complete_tool_call
-from .validator import resolve_context_window
+from .validator import canonical_deepseek_slug, resolve_context_window
 from ..reasoning import output_budget, reasoning_active, reasoning_floor, reasoning_label, reasoning_reserve
 from ..request_trace import record_transport
 
@@ -154,6 +156,16 @@ def _mark_last_tool_for_cache(tools: list[dict[str, Any]]) -> list[dict[str, Any
     return marked
 
 
+@dataclass
+class _StreamBlock:
+    kind: str
+    tool_id: str = ""
+    name: str = ""
+    initial: dict[str, Any] = field(default_factory=dict)
+    parts: list[str] = field(default_factory=list)
+    signatures: list[str] = field(default_factory=list)
+
+
 class AnthropicProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
         self._client = disable_redirects(AsyncAnthropic(
@@ -163,7 +175,7 @@ class AnthropicProvider:
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
         self._connection_id = str(getattr(cfg, "connection_id", "") or cfg.name or "")
-        self._thinking = reasoning_active(cfg) and not cfg.model.lower().split('/')[-1].startswith('deepseek')
+        self._thinking = reasoning_active(cfg) and not canonical_deepseek_slug(cfg.model)
         self._max_output_tokens = output_budget(cfg)
         self._explicit_output_budget = cfg.max_output_tokens is not None
         # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
@@ -208,7 +220,7 @@ class AnthropicProvider:
         client = stream_client(self._client, req, self._configured_retries)
         # 1. 内部消息 → Anthropic 块结构（合并连续 user、保签名）
         messages = build_anthropic_messages(req.messages, include_unsigned_thinking=
-                                            self._model.lower().split("/")[-1].startswith("deepseek"))
+                                            bool(canonical_deepseek_slug(self._model)))
         # 2. 先在"最后一条 user 尾部"打缓存断点（下一轮前缀不变，可命中缓存）
         _mark_last_user_tail_for_cache(messages)
         # Runtime context rides after the cache breakpoint, inside the last
@@ -258,19 +270,12 @@ class AnthropicProvider:
             kwargs["tools"] = _mark_last_tool_for_cache(build_tool_definitions(req.tools, "anthropic"))
         record_transport(req, kwargs, 'anthropic')
 
-        # ── 流式状态机：跨事件需要记住的"当前 block 在干嘛" ──
+        # Deltas may interleave. Never share an argument or signature buffer between indices.
+        blocks: dict[int, _StreamBlock] = {}
         usage_in = usage_out = cache_read = cache_creation = 0
         usage_available = cache_read_available = False
         stop_reason = "end_turn"
-        in_thinking = False                # 当前 block 是否为 thinking
-        in_text = False                    # 当前 block 是否为 text
-        thinking_acc: list[str] = []       # 思考全文累积（边 yield 边攒）
-        signature_acc: list[str] = []      # 签名累积（只攒不 yield）
-        tool_id: str | None = None
-        tool_name: str | None = None
         has_tool_calls = False
-        json_accum: list[str] = []         # 工具参数 JSON 分片累积
-        initial_input: dict[str, Any] = {}
         stopped = False
 
         try:
@@ -280,73 +285,67 @@ class AnthropicProvider:
                 record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
                 async for event in stream:
                     etype = event.type
-                    if etype == "message_start":
-                        # 整条消息的计量起点；中转端点可能把任一字段发成 null，
-                        # None 穿到 update_usage 的锚点算术会炸掉整轮，全部兜 0
-                        usage = event.message.usage
-                        usage_available = usage is not None
-                        cache_read_available = getattr(usage, "cache_read_input_tokens", None) is not None
-                        usage_in = getattr(usage, "input_tokens", None) or 0
-                        cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
-                        cache_creation = getattr(usage, "cache_creation_input_tokens", 0) or 0
+                    index = getattr(event, "index", 0)
+                    if etype in {"message_start", "message_delta"}:
+                        source = getattr(event, "message", None) if etype == "message_start" else event
+                        usage = getattr(source, "usage", None)
+                        if usage is not None:
+                            usage_available = True
+                            cached = getattr(usage, "cache_read_input_tokens", None)
+                            cache_read_available |= cached is not None
+                            usage_in = max(usage_in, getattr(usage, "input_tokens", None) or 0)
+                            usage_out = max(usage_out, getattr(usage, "output_tokens", None) or 0)
+                            cache_read = max(cache_read, cached or 0)
+                            cache_creation = max(cache_creation, getattr(usage, "cache_creation_input_tokens", None) or 0)
+                        if etype == "message_delta":
+                            stop_reason = getattr(getattr(event, "delta", None), "stop_reason", None) or stop_reason
                     elif etype == "content_block_start":
+                        if index in blocks:
+                            raise UpstreamError("Anthropic 响应重复开启了未结束的内容块")
                         block = event.content_block
-                        # Reset any unclosed prior block state cleanly on block boundaries.
-                        in_thinking = block.type == "thinking"
-                        in_text = block.type == "text"
-                        thinking_acc, signature_acc = [], []
-                        tool_id, tool_name = None, None
-                        initial_input = {}
-                        json_accum = []
+                        state = blocks[index] = _StreamBlock(block.type)
                         if block.type == "tool_use":
-                            # 工具调用开始：名字先到，参数随后分片到达
-                            tool_id, tool_name = block.id, block.name
-                            initial_input = getattr(block, "input", {}) or {}
-                            yield ToolCallStart(tool_id=tool_id, tool_name=tool_name)
+                            state.tool_id, state.name = block.id, block.name
+                            state.initial = getattr(block, "input", None) or {}
+                            yield ToolCallStart(tool_id=state.tool_id, tool_name=state.name)
+                        elif block.type == "text" and getattr(block, "text", ""):
+                            yield TextDelta(text=block.text)
+                        elif block.type == "thinking":
+                            if getattr(block, "thinking", ""):
+                                state.parts.append(block.thinking)
+                                yield ThinkingDelta(text=block.thinking)
+                            if getattr(block, "signature", ""):
+                                state.signatures.append(block.signature)
                     elif etype == "content_block_delta":
                         delta = event.delta
                         if delta is None:
                             continue
-                        if delta.type == "text_delta":
-                            if delta.text:
-                                yield TextDelta(text=delta.text)
-                        elif delta.type == "thinking_delta":
-                            if delta.thinking:
-                                # 双通道：实时 yield 给上层 + 本地累积完整块
-                                thinking_acc.append(delta.thinking)
-                                yield ThinkingDelta(text=delta.thinking)
-                        elif delta.type == "signature_delta":
-                            if delta.signature:
-                                signature_acc.append(delta.signature)  # 只攒不发
-                        elif delta.type == "input_json_delta":
-                            if delta.partial_json:
-                                json_accum.append(delta.partial_json)
-                                yield ToolCallDelta(text=delta.partial_json, tool_id=tool_id or "")
+                        current = blocks.get(index)
+                        if current is None:
+                            raise UpstreamError("Anthropic 响应包含未知内容块的增量")
+                        if current.kind == "text" and delta.type == "text_delta" and delta.text:
+                            yield TextDelta(text=delta.text)
+                        elif current.kind == "thinking" and delta.type == "thinking_delta" and delta.thinking:
+                            current.parts.append(delta.thinking)
+                            yield ThinkingDelta(text=delta.thinking)
+                        elif current.kind == "thinking" and delta.type == "signature_delta" and delta.signature:
+                            current.signatures.append(delta.signature)
+                        elif current.kind == "tool_use" and delta.type == "input_json_delta" and delta.partial_json:
+                            current.parts.append(delta.partial_json)
+                            yield ToolCallDelta(text=delta.partial_json, tool_id=current.tool_id)
                     elif etype == "content_block_stop":
-                        if in_thinking:
-                            # 思考块收尾：交出完整全文 + 签名（下一轮回传的凭据）
-                            yield ThinkingComplete(
-                                thinking="".join(thinking_acc),
-                                signature="".join(signature_acc),
-                            )
-                            thinking_acc, signature_acc = [], []
-                            in_thinking = False
-                        elif tool_id is not None:
-                            # 工具参数收尾：JSON 解析失败给空 dict，绝不崩
-                            raw = "".join(json_accum) or json.dumps(initial_input)
+                        finished = blocks.pop(index, None)
+                        if finished is None:
+                            continue
+                        if finished.kind == "thinking":
+                            yield ThinkingComplete(thinking="".join(finished.parts),
+                                                   signature="".join(finished.signatures))
+                        elif finished.kind == "tool_use":
+                            raw = "".join(finished.parts) or json.dumps(finished.initial)
                             has_tool_calls = True
-                            yield complete_tool_call(tool_id, tool_name or "", raw)
-                            tool_id, tool_name = None, None
-                        elif in_text:
+                            yield complete_tool_call(finished.tool_id, finished.name, raw)
+                        elif finished.kind == "text":
                             yield TextComplete()
-                            in_text = False
-                    elif etype == "message_delta":
-                        # 消息级增量：停止原因 + 累计输出 token（output_tokens 同样可能为 null）
-                        delta = getattr(event, "delta", None)
-                        stop_reason = (getattr(delta, "stop_reason", None) or stop_reason) if delta is not None else stop_reason
-                        out_tokens = getattr(getattr(event, "usage", None), "output_tokens", None)
-                        if out_tokens is not None:
-                            usage_out = out_tokens
                     elif etype == "message_stop":
                         stopped = True
             if not stopped:
@@ -355,6 +354,8 @@ class AnthropicProvider:
                 raise PromptTooLongError("Anthropic 请求超过上下文窗口")
             if stop_reason == "max_tokens":
                 raise ResponseIncompleteError(f"Anthropic 响应不完整：{stop_reason}")
+            if blocks:
+                raise UpstreamError("Anthropic 响应有未结束的内容块")
             if has_tool_calls and stop_reason == "end_turn":
                 stop_reason = "tool_use"
             # 流自然结束：交出带计量的收尾事件
@@ -392,10 +393,10 @@ class AnthropicProvider:
         except _anthropic.APIError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{safe_error_text(e)}") from e
-            text_lower = str(e).lower()
-            if "rate_limit" in text_lower or "rate limit" in text_lower or "429" in text_lower:
+            kind = stream_failure_kind(e)
+            if kind == "rate_limit":
                 raise RateLimitError(f"Anthropic 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
-            if any(tok in text_lower for tok in ("overloaded", "api_error", "server_error", "internal", "temporarily", "timeout", "502", "503", "504", "529")):
+            if kind == "upstream":
                 raise UpstreamError(f"Anthropic 流式上游错误：{safe_error_text(e)}") from e
             raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}") from e
         except httpx.HTTPError as e:

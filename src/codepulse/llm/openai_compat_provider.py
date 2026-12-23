@@ -49,10 +49,11 @@ from .errors import (
     UpstreamError,
     looks_like_prompt_too_long,
     parse_retry_after,
+    stream_failure_kind,
 )
 from .serialization import build_chat_completion_messages
 from .tools import build_tool_definitions, complete_tool_call
-from .validator import resolve_context_window
+from .validator import canonical_deepseek_slug, resolve_context_window
 from ..request_trace import record_transport
 
 if TYPE_CHECKING:
@@ -99,6 +100,16 @@ class OpenAICompatProvider:
         return self._model
 
     @property
+    def chat_reasoning(self) -> bool:
+        return bool(canonical_deepseek_slug(self._model))
+
+    @property
+    def cache_guided_instructions(self) -> bool:
+        """Only use the measured implicit-cache layout on the evaluated model."""
+        return (self._prompt_cache == "auto"
+                and self._model.casefold() == "raccoon/sn-deepseek-v4-1-flash-1214")
+
+    @property
     def context_window(self) -> int:
         return self._context_window
 
@@ -121,8 +132,7 @@ class OpenAICompatProvider:
         # 1. 内部消息 → Chat Completions 结构，system 插队为首条消息
         #    （该协议没有独立 system 参数，和 Responses 不同）
         messages = build_chat_completion_messages(
-            req.messages, include_reasoning=bool(req.tools) and
-            self._model.lower().split("/")[-1].startswith("deepseek"))
+            req.messages, include_reasoning=bool(req.tools) and self.chat_reasoning)
         if req.system.stable:
             content: Any = req.system.stable
             if self._prompt_cache == 'ephemeral':
@@ -183,26 +193,26 @@ class OpenAICompatProvider:
                 record_transport(req, kwargs, 'openai-compat')
                 stream = await client.chat.completions.create(**kwargs)
             async with stream:
-                from ..quota_feature import record_stream_headers_if_enabled
+                from ..quota_feature import note_scnet_call, record_stream_headers_if_enabled
                 record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
                 async for chunk in stream:
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
                         usage_available = True
-                        usage_in = getattr(usage, "prompt_tokens", 0) or 0
-                        usage_out = getattr(usage, "completion_tokens", 0) or 0
+                        usage_in = max(usage_in, getattr(usage, "prompt_tokens", 0) or 0)
+                        usage_out = max(usage_out, getattr(usage, "completion_tokens", 0) or 0)
                         output_details = getattr(usage, 'completion_tokens_details', None)
                         reasoning = getattr(output_details, 'reasoning_tokens', None)
-                        reasoning_tokens_available = reasoning is not None
-                        reasoning_tokens = reasoning or 0
+                        reasoning_tokens_available |= reasoning is not None
+                        reasoning_tokens = max(reasoning_tokens, reasoning or 0)
                         details = getattr(usage, "prompt_tokens_details", None)
                         cached = getattr(details, "cached_tokens", None)
                         if cached is None:
                             cached = getattr(usage, "prompt_cache_hit_tokens", None)
-                        cache_read_available = cached is not None
-                        cache_read = cached or 0
-                        cache_write = (getattr(details, 'cache_creation_input_tokens', None)
-                                       or getattr(details, "cache_write_tokens", 0) or 0)
+                        cache_read_available |= cached is not None
+                        cache_read = max(cache_read, cached or 0)
+                        cache_write = max(cache_write, getattr(details, 'cache_creation_input_tokens', None)
+                                          or getattr(details, "cache_write_tokens", 0) or 0)
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]
@@ -270,6 +280,10 @@ class OpenAICompatProvider:
                                     yield ToolCallDelta(fragment, state["emitted_id"])
             if stop_reason is None:
                 raise UpstreamError("Chat Completions 异常断流，未收到 finish_reason")
+            if self._endpoint_host.lower() == "api.scnet.cn":
+                # Even a length-limited response can be billed. Notify before the
+                # terminal event, since callers need not resume the generator.
+                note_scnet_call(self._connection_id)
             if stop_reason == "length":
                 raise ResponseIncompleteError(f"Chat Completions 响应不完整：{stop_reason}")
             if stop_reason == "content_filter":
@@ -338,13 +352,13 @@ class OpenAICompatProvider:
         except _openai.APIError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{safe_error_text(e)}") from e
-            text_lower = str(e).lower()
-            if "rate_limit" in text_lower or "rate limit" in text_lower or "429" in text_lower:
+            kind = stream_failure_kind(e)
+            if kind == "rate_limit":
                 raise RateLimitError(
                     f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
                     retry_after=parse_retry_after(e),
                 ) from e
-            if any(tok in text_lower for tok in ("overloaded", "server_error", "internal", "temporarily", "timeout", "502", "503", "504", "529")):
+            if kind == "upstream":
                 raise UpstreamError(
                     f"兼容接口流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
                 ) from e

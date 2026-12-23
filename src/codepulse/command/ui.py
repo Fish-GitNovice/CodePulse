@@ -130,7 +130,7 @@ class UI(Protocol):
     # 信任门：项目级 shell / http hooks 在确认前不进引擎（见 hook/trust.py）。
     def pending_hook_rules(self) -> list: ...
     def allow_hook(self, name: str) -> "str | None":
-        """确认一条待信任的项目 hook；成功返回回显文案，名称无效返回 None。"""
+        """成功返回回显文案，异步排队返回空字符串，确认失败返回 None。"""
 
     # ── SubAgent 系统 ──────────────────────────────────
     def list_agents(self) -> list[AgentSummary]: ...

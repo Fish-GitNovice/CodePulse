@@ -1,0 +1,1295 @@
+[
+  {
+    "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+    "mode": "balanced",
+    "reasoning": "max",
+    "rows": [
+      {
+        "case": "compare",
+        "arm": "base",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "north.json",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "west.json",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "east.json",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 2,
+        "inputs": [
+          7539,
+          7940
+        ],
+        "outputs": [
+          131,
+          30
+        ],
+        "cached": [
+          4096,
+          6144
+        ]
+      },
+      {
+        "case": "compare",
+        "arm": "hint",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "north.json",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "east.json",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "west.json",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 2,
+        "inputs": [
+          7580,
+          8108
+        ],
+        "outputs": [
+          256,
+          40
+        ],
+        "cached": [
+          4608,
+          6144
+        ]
+      },
+      {
+        "case": "sync",
+        "arm": "hint",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "worker.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7738,
+          8752,
+          9403,
+          10057,
+          10401
+        ],
+        "outputs": [
+          998,
+          535,
+          283,
+          205,
+          202
+        ],
+        "cached": [
+          4096,
+          6144,
+          4096,
+          7808,
+          7296
+        ]
+      },
+      {
+        "case": "sync",
+        "arm": "base",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "worker.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7696,
+          10251,
+          10475,
+          11221,
+          11517
+        ],
+        "outputs": [
+          2539,
+          104,
+          385,
+          161,
+          147
+        ],
+        "cached": [
+          4096,
+          4096,
+          6144,
+          8704,
+          8960
+        ]
+      },
+      {
+        "case": "locate",
+        "arm": "base",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "search",
+            "path": "",
+            "failed": true,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "search",
+            "path": ".",
+            "failed": true,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "read",
+            "path": "src/view.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 4,
+            "tool": "edit",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 5,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 6,
+        "inputs": [
+          7697,
+          8788,
+          9036,
+          9084,
+          9536,
+          9630
+        ],
+        "outputs": [
+          932,
+          142,
+          109,
+          143,
+          141,
+          115
+        ],
+        "cached": [
+          4096,
+          6144,
+          6144,
+          7424,
+          6144,
+          7808
+        ]
+      },
+      {
+        "case": "locate",
+        "arm": "hint",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "search",
+            "path": "",
+            "failed": true,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "src/view.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "src/view.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7741,
+          9086,
+          9177,
+          9863,
+          10288
+        ],
+        "outputs": [
+          1147,
+          125,
+          465,
+          249,
+          493
+        ],
+        "cached": [
+          4864,
+          6144,
+          6272,
+          6144,
+          8192
+        ]
+      },
+      {
+        "case": "dependent",
+        "arm": "hint",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "active.txt",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "blue.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7765,
+          9788,
+          9992,
+          10415,
+          10656
+        ],
+        "outputs": [
+          2003,
+          137,
+          162,
+          126,
+          275
+        ],
+        "cached": [
+          6144,
+          6144,
+          8192,
+          8192,
+          8704
+        ]
+      },
+      {
+        "case": "dependent",
+        "arm": "base",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "active.txt",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "blue.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7721,
+          9228,
+          9708,
+          10131,
+          10347
+        ],
+        "outputs": [
+          1530,
+          415,
+          164,
+          71,
+          165
+        ],
+        "cached": [
+          6144,
+          6144,
+          7680,
+          8192,
+          8192
+        ]
+      }
+    ]
+  },
+  {
+    "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+    "mode": "balanced",
+    "reasoning": "max",
+    "rows": [
+      {
+        "case": "sync",
+        "arm": "direct",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "worker.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7719,
+          8879,
+          9079,
+          9825,
+          10102
+        ],
+        "outputs": [
+          1144,
+          79,
+          357,
+          146,
+          192
+        ],
+        "cached": [
+          5504,
+          6144,
+          7424,
+          6272,
+          6144
+        ]
+      },
+      {
+        "case": "sync",
+        "arm": "exact",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "worker.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7696,
+          11467,
+          11697,
+          12421,
+          12701
+        ],
+        "outputs": [
+          3722,
+          109,
+          335,
+          146,
+          142
+        ],
+        "cached": [
+          6144,
+          6144,
+          8192,
+          8192,
+          10240
+        ]
+      },
+      {
+        "case": "dependent",
+        "arm": "exact",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "active.txt",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "blue.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7723,
+          8334,
+          8656,
+          9888,
+          10122
+        ],
+        "outputs": [
+          634,
+          254,
+          958,
+          87,
+          87
+        ],
+        "cached": [
+          6144,
+          6144,
+          6656,
+          7168,
+          8192
+        ]
+      },
+      {
+        "case": "dependent",
+        "arm": "direct",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "active.txt",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "blue.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7745,
+          8006,
+          8175,
+          8714,
+          8951
+        ],
+        "outputs": [
+          285,
+          103,
+          269,
+          91,
+          91
+        ],
+        "cached": [
+          5120,
+          6144,
+          6144,
+          6656,
+          6656
+        ]
+      },
+      {
+        "case": "locate",
+        "arm": "direct",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "search",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7723,
+          9630,
+          9838,
+          10395,
+          10633
+        ],
+        "outputs": [
+          1857,
+          146,
+          281,
+          128,
+          216
+        ],
+        "cached": [
+          4096,
+          6272,
+          8192,
+          8192,
+          8192
+        ]
+      },
+      {
+        "case": "locate",
+        "arm": "exact",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "search",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "src/view.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7699,
+          8977,
+          9284,
+          9758,
+          9989
+        ],
+        "outputs": [
+          1230,
+          193,
+          228,
+          117,
+          228
+        ],
+        "cached": [
+          6144,
+          6144,
+          6144,
+          6144,
+          6144
+        ]
+      }
+    ]
+  },
+  {
+    "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+    "mode": "balanced",
+    "reasoning": "max",
+    "rows": [
+      {
+        "case": "sync",
+        "arm": "extra",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "find",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 1,
+            "tool": "search",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "worker.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "defaults.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "worker.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7695,
+          8739,
+          9319,
+          10062,
+          10480
+        ],
+        "outputs": [
+          976,
+          460,
+          272,
+          282,
+          568
+        ],
+        "cached": [
+          6144,
+          6144,
+          6144,
+          6144,
+          8192
+        ]
+      },
+      {
+        "case": "dependent",
+        "arm": "extra",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "active.txt",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "blue.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7722,
+          9579,
+          9776,
+          10255,
+          10558
+        ],
+        "outputs": [
+          1880,
+          129,
+          169,
+          157,
+          145
+        ],
+        "cached": [
+          6144,
+          6144,
+          7680,
+          8192,
+          8192
+        ]
+      },
+      {
+        "case": "locate",
+        "arm": "extra",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "search",
+            "path": "",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "src/limits.py",
+            "failed": false,
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7700,
+          8446,
+          8611,
+          9064,
+          9383
+        ],
+        "outputs": [
+          743,
+          104,
+          133,
+          177,
+          139
+        ],
+        "cached": [
+          6144,
+          6144,
+          6144,
+          6144,
+          7168
+        ]
+      }
+    ]
+  },
+  {
+    "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+    "mode": "balanced",
+    "reasoning": "max",
+    "rows": [
+      {
+        "case": "dependent",
+        "arm": "current",
+        "passed": true,
+        "error": "",
+        "outcome": "answered",
+        "correct": true,
+        "calls": [
+          {
+            "round": 1,
+            "tool": "read",
+            "path": "active.txt",
+            "failed": false,
+            "code": "ok",
+            "verified": false
+          },
+          {
+            "round": 2,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "code": "ok",
+            "verified": false
+          },
+          {
+            "round": 3,
+            "tool": "edit",
+            "path": "blue.py",
+            "failed": false,
+            "code": "ok",
+            "verified": true
+          },
+          {
+            "round": 4,
+            "tool": "read",
+            "path": "blue.py",
+            "failed": false,
+            "code": "ok",
+            "verified": false
+          }
+        ],
+        "rounds": 5,
+        "inputs": [
+          7722,
+          7799,
+          7951,
+          8471,
+          8756
+        ],
+        "outputs": [
+          100,
+          87,
+          242,
+          138,
+          122
+        ],
+        "cached": [
+          6144,
+          6144,
+          6144,
+          6144,
+          6656
+        ]
+      }
+    ]
+  }
+]

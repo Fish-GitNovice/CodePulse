@@ -374,8 +374,9 @@ def test_history_restores_tool_narration_in_collapsed_process(view, after_tool):
 
 def test_model_requesting_is_synthesized_only_without_increments(view):
     view.start_activity(time.monotonic())
-    QTest.qWait(650)
-    assert view.current.stream.state.agent_phase == 'model_requesting'
+    assert view.current.stream.requesting.interval() == 600
+    assert view.current.stream.requesting.isActive()
+    until(lambda: view.current.stream.state.agent_phase == 'model_requesting')
     assert view.activity().phase_label.isVisible()
     view.current.append('首字')
     until(lambda: not view.current.stream.pending())

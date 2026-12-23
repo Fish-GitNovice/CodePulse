@@ -156,6 +156,7 @@ class ToolProgress:
         self.failures: deque[set[bytes]] = deque(maxlen=8)
         self.failure_rounds = 0
         self.completed = 0
+        self.read_succeeded = False
         self.latest: deque[dict[str, str]] = deque(maxlen=4)
         self.routine_success = False
         self.preview_failures = 0
@@ -194,11 +195,8 @@ class ToolProgress:
                    if self.poll_rounds >= self.policy.poll_warning else '')
         return (f'同一请求已收到 {self.completed} 次工具回执；最近回执（仅状态，不代表业务验收）：'
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
-                + '\n直接依据工具结果继续执行下一步，直到本轮已授权目标与必要验证全部完成再交付结论；'
-                  '还有明确未完成项或已知缺陷时不要中途停下询问是否继续，也不要因担心上下文长度自行收尾（历史压缩由应用自动处理）。'
-                  '保留已有进度，不重新复述用户需求和完整计划。'
-                  '写入成功只代表文件已保存；检查与交互验收仍需根据用户目标继续，'
-                  '不能将工具成功当作成品质量通过。' + recovery + preview + polling)
+                + '\n按用户目标和回执继续，保留已完成步骤。进度汇报不结束任务。完成必要验证再交付，'
+                  '写入只证明落盘。遇到真实阻碍或用户要求暂停时停下。' + recovery + preview + polling)
 
     def observe(self, calls: list[ToolCallComplete], results: list[ToolResultBlock]) -> int:
         previous_failures = self.failure_rounds
@@ -271,6 +269,8 @@ class ToolProgress:
                         self._failure_edited.discard(failure)
             routine.append(_routine_success(call, result))
             self.completed += 1
+            if call.tool_name == 'read' and not result.is_error:
+                self.read_succeeded = True
             self.latest.append({'tool': call.tool_name, 'id': call.tool_id[:80],
                                 'status': 'error' if result.is_error else 'ok'})
         if round_edited:

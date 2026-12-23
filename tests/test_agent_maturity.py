@@ -48,10 +48,41 @@ def test_unrelated_pass_cannot_erase_failed_content_condition(tmp_path):
                 {'kind': spec['kind'], 'condition': spec, 'passed': passed,
                  'evidence': {'path': str(tmp_path / spec['path'])}}]})), read_only=True)
     observe('failure', False, condition)
+    assert 'answer.txt' in tracker.reminder()
+    assert '42' not in tracker.reminder()
     observe('other', True, {**condition, 'path': 'unrelated.txt'})
     assert tracker.assessment()['status'] == 'partial'
+    assert 'answer.txt' in tracker.reminder()
+    assert 'unrelated.txt' not in tracker.reminder()
     observe('fixed', True, {**condition, 'path': str(tmp_path / 'answer.txt'), 'tool_id': 'new-producer'})
     assert tracker.assessment()['status'] == 'completed'
+    assert not tracker.reminder()
+
+
+def test_producer_id_does_not_verify_an_unrelated_file(tmp_path):
+    tracker = CompletionTracker(tmp_path)
+    tracker.observe(ToolCallComplete('w', 'write', {'path': 'a.txt'}), Result('saved'), read_only=False)
+    tracker.observe(ToolCallComplete('v', 'verify_task', {}), Result(json.dumps({
+        'status': 'passed', 'checks': [{'kind': 'file_contains', 'passed': True,
+            'evidence': {'path': 'b.txt', 'tool_id': 'w'}}]})), read_only=True)
+    assert tracker.assessment()['status'] == 'partial'
+
+
+@pytest.mark.parametrize('allowed', [True, False])
+def test_file_acceptance_disclosure_respects_filter(tmp_path, allowed):
+    provider = Provider([
+        [ToolCallComplete('w', 'write', {'path': 'result.txt', 'content': '42'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已保存。'), StreamEnd()]])
+    provider.capabilities = frozenset({'tool_use'})
+    conv = Conversation()
+    conv.add_user('保存结果并验收')
+    agent = agent_for(tmp_path, provider, tool_loading='adaptive', denied_tools=[] if allowed else ['verify_task'])
+    collect(agent, conv)
+    first, second = provider.requests
+    assert 'verify_task' not in {item['name'] for item in first.tools}
+    assert ('verify_task' in {item['name'] for item in second.tools}) == allowed
+    assert ('合并独立的' in second.reminder) == allowed
+    assert agent.completion_report['status'] == 'partial'
 
 
 def test_partial_acceptance_is_reported_and_persisted_without_rewriting_answer(tmp_path):

@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import re
+from typing import Any
 
 MAX_PREMATURE_STOP_RECOVERIES = 2
 
@@ -43,7 +44,9 @@ _REAL_BLOCKER = re.compile(
     r'|权限(?:被)?拒绝|被(?:策略|权限|规则)拦(?:截|下)'
     r'|无法(?:通过工具|自动)(?:登录|授权|修改|操作|删除|重连)'
     r'|(?:缺少|未提供|需要提供).{0,12}(?:令牌|密钥|凭据|token|api[_\s-]?key|链接|路径|原文|附件|密码|验证码)'
-    r'|(?:供你确认|等你确认|请确认后再(?:移动|删除|覆盖|清理))',
+    r'|(?:供你确认|等你确认|请确认后再(?:移动|删除|覆盖|清理))'
+    r'|(?:需要|必须|请)(?:你|您|用户)?(?:先|手动)?(?:登录|授权|选择|决定|批准|提供凭据)'
+    r'|\b(?:permission denied|requires? (?:your )?(?:approval|login|credentials)|please (?:log in|choose))\b',
     re.I,
 )
 
@@ -96,6 +99,88 @@ _UNFINISHED_WORK = re.compile(
     re.I,
 )
 
+# A report may describe unfinished work without granting permission to do it.
+# Require a matching execution request and a first-person progress/deferral cue.
+_EXECUTION = re.compile(
+    r'完成|做完|改完|查完|逐(?:一|项|个|批)|依次|汇总|更新|修改|修复|改成|替换|实现|执行|补齐|核验|验收|优化'
+    r'|\b(?:complete|finish|implement|fix|update|modify|verify|run)\b', re.I,
+)
+_PAUSE = re.compile(
+    r'先停|暂停|到此为止|不要继续|只读审查|(?:只|仅)(?:需|要)?(?:分析|说明|检查|列出|做第一步)'
+    r'|(?:只|仅)(?:需|要)?(?:汇报|报告)(?:当前)?(?:进度|状态|进展)'
+    r'|(?:等待?|待)(?:我|用户)(?:回复|决定|同意|确认|批准)|(?:确认|批准)后再'
+    r'|\b(?:stop (?:after|here)|wait for (?:me|my)|do not continue|report only)\b', re.I,
+)
+_NO_EDITS = re.compile(r'(?:不要|禁止|不必|不得)(?:执行)?(?:修改|改动|动手|修复)(?:文件|代码|项目)?(?:[。，；、\s]|$)')
+_BATCH_QUERY = re.compile(r'(?:逐(?:批|项|个)|依次|全部)(?:读取|查阅|查询|核对)|查完(?:全部|所有)')
+_PENDING_QUERY = re.compile(r'(?:还没(?:有)?|尚未|仍未|还未|未)(?:查|读|汇总|核对)')
+_EDIT_REQUEST = re.compile(r'修改|改为|改成|替换|修复|更新|\b(?:edit|replace|fix|update)\b', re.I)
+_EDIT_DEFERRED = re.compile(
+    r'(?:下一步|接下来|随后)\s*(?:是|将|准备|打算|[：:])\s*(?:直接|开始|进行)?(?:修改|编辑|替换|修复|更新|写入)'
+    r'|\bnext step is to (?:edit|replace|fix|update)\b', re.I,
+)
+_NO_EDIT_REQUEST = re.compile(
+    r'计划|方案|示例|解释|如何|建议|是否|先别|请勿|不要|不得|禁止|不必|无需|只读|别改'
+    r'|\b(?:plan|explain|suggest|avoid|never|without|not)\b', re.I,
+)
+# A silent stop has no progress language to rely on. Require an imperative
+# tied to workspace work, and let the model explain a legitimate no-op.
+_CHANGE_COMMAND = re.compile(
+    r'(?:^|[，,。；;\n])\s*(?:请你?|麻烦你?)?(?:帮我)?(?:直接|先|继续)?(?:检查并)?'
+    r'(?:修复|修改|编辑|重构|更新|优化|润色|调整|改写|替换|完善)'
+    r'|^\s*(?:please\s+)?(?:fix|edit|modify|refactor|update|rewrite)\b', re.I,
+)
+_WORKSPACE_SCOPE = re.compile(
+    r'项目|仓库|文件|代码|源码|模块|函数|[a-z0-9_-]\.[a-z]{1,8}(?![a-z0-9_])'
+    r'|\b(?:project|repo|file|code|function|bug)\b', re.I,
+)
+_ADVISORY = re.compile(
+    r'[?？]|怎么|能否|可否|看看|看法|评估|有什么|有哪些|吗[。！\s]*$|仅供|回复里|只给|只在|先给|等我|如有必要|可选'
+    r'|(?:不|别|不用|不需要)(?:再|直接|实际)?(?:动|改|修|写|编辑|执行|操作|落盘)'
+    r"|\b(?:review|advice|only|optional|if needed|don't|wait for|before editing)\b", re.I,
+)
+_JUSTIFIED_STOP = re.compile(
+    r'[?？]|(?:无需|不必|不用|不需要|不建议|未发现|未找到|无法|不能|没有发现|未能|保持原样)'
+    r'|已(?:经)?(?:是|正确|符合|满足|不再)|没有该问题|请(?:您|你)?(?:确认|提供|补充)|需要(?:您|你|用户)'
+    r"|\b(?:already|no (?:changes?|edits?|issues?|need)|cannot|can't|unable to|works as intended|please confirm)\b",
+    re.I,
+)
+_MULTIPLE = re.compile(r'两处|两个文件|两页|分别修改|\bboth (?:files|pages)\b', re.I)
+_BOTH_FILES = re.compile(
+    r'两(?:个|份)文件(?:都|均)(?:要|需|需要|得)?(?:改|修改|更新|调整|润色|重构)'
+    r'|(?:修改|更新|调整|润色|重构)(?:这)?两(?:个|份)文件'
+    r'|\b(?:edit|modify|update|rewrite|refactor) both files\b', re.I,
+)
+_FIRST_ONLY = re.compile(r'第一(?:屏|页|处|个|份)|前者|\bfirst (?:file|page)\b', re.I)
+_OTHER_PART = re.compile(r'第二|另一|后者|两(?:处|页|个)|全部|均已|\b(?:both|second|other)\b', re.I)
+_ALL_FILES = re.compile(
+    r'分别(?:检查|核验|验证|验收|核对)|逐(?:一|个|项)(?:检查|核验|验证|验收|核对)'
+    r'|(?:全部|所有|每个|两[个份]|这[几些])(?:修改的|改动的)?文件'
+    r'|\b(?:both|each|all) (?:modified )?files\b', re.I,
+)
+_NO_WAIT = re.compile(r'(?:不(?:用|要|必)?|无需)(?:再)?(?:暂停|停下|等待?(?:我|用户)(?:确认|回复|决定|同意|批准))')
+_PROGRESS = re.compile(
+    r'(?:已(?:经)?|刚刚|目前只|这次只|本轮只)[^。；，\n]{0,24}?(?:完|做|处理|查|改|写|更新|修|保存|核对|通过)'
+    r'|(?:第一|前[一二三两\d])[^。；，\n]{0,12}?(?:完成|做完|查完|改完)'
+    r"|\b(?:i(?:'ve| have)? (?:finished|completed|updated)|first .{0,18} (?:done|complete))\b", re.I,
+)
+_PENDING_ACTION = re.compile(
+    r'(?:还没(?:有)?|尚未|仍未|还未|还需(?:要)?|还差)(?:继续|进行|重新)?'
+    r'(?:做|改|修|实现|处理|完成|查|核对|汇总|更新|写入|验证|验收|执行|跑|测试|补齐)'
+    r'|(?:还剩|剩余|还有|还差)[^。，；\n]{1,18}(?:未完成|没做|没改|没跑|没查|未处理|未核验)'
+    r"|\b(?:still need to|haven't yet|not yet)\s+(?:run|test|verify|check|finish|update|implement|process|complete)\b", re.I,
+)
+_HANDOFF = re.compile(
+    r'(?:回复|说|输入|发)(?:一句|一声|个)?\s*[“「‘"`]?(?:继续|接着)|先到这里|下(?:一)?轮再(?:做|改|查|继续|处理)'
+    r'|\b(?:say|reply with|type) [\'"]?(?:continue|proceed)\b', re.I,
+)
+_VERIFY_REQUEST = re.compile(
+    r'(?:使用|用|调用|通过|执行|运行|\b(?:use|call|run))\s*`?verify_task(?![a-z0-9_])', re.I,
+)
+_VERIFY_EXCLUDED = re.compile(
+    r'不要|禁止|不用|无需|不必|不可|别用|不能|跳过|可选|如有必要|可以用|\b(?:not|never|optional|without|avoid)\b', re.I,
+)
+
 
 @dataclass(frozen=True)
 class PrematureStop:
@@ -125,6 +210,45 @@ def _tail_excerpt(text: str) -> str:
     return cleaned
 
 
+def _verification_clause(instruction: str) -> str:
+    # "Don't change the other file, use verify_task" still requests a check.
+    for clause in reversed(re.split(r'[。；;，,\n]', instruction)):
+        if 'verify_task' in clause.lower():
+            return clause if _VERIFY_REQUEST.search(clause) and not _VERIFY_EXCLUDED.search(clause) else ''
+    return ''
+
+
+def pending_file_verification(goal: str, report: dict[str, Any]) -> bool:
+    """Use file-level coverage when the user explicitly requested a batch check."""
+    pending = [op for op in report['unverified_operations'] if op['tool'] in {'edit', 'write'}]
+    if not pending:
+        return False
+    checks = report['checks']
+    if not checks or any(op['position'] > checks[-1].get('position', 0) for op in pending):
+        return True
+    # A passing check of file A is not evidence for file B. A failed check,
+    # on the other hand, is a real attempt and must not be retried blindly.
+    clause = _verification_clause(_strip_protected(goal))
+    if not _ALL_FILES.search(clause) or re.search(r'只|仅|排除|除外|\b(?:only|except)\b', clause, re.I):
+        return False
+    earliest = min(op['position'] for op in pending)
+    return all(check.get('status') == 'passed' for check in checks if check.get('position', 0) > earliest)
+
+
+def _progress_only(tail: str) -> bool:
+    if re.search(r'可选|额外建议|范围外|如有需要|\boptional\b', tail, re.I):
+        return False
+    progress = _PROGRESS.search(tail)
+    if progress and _PENDING_ACTION.search(tail, progress.end()):
+        return True
+    handoff = _HANDOFF.search(tail)
+    if not handoff:
+        return False
+    if _UNFINISHED_WORK.search(tail) or _PENDING_ACTION.search(tail):
+        return True
+    return bool(progress and re.search(r'我再|剩下|其余|下一步|第二步', tail[handoff.end():]))
+
+
 def detect_premature_stop(
     text: str,
     *,
@@ -133,6 +257,11 @@ def detect_premature_stop(
     has_unfinished_plan: bool = False,
     is_blocked: bool = False,
     has_missing_target: bool = False,
+    goal: str = '',
+    pending_file_check: bool = False,
+    inspected_only: bool = False,
+    single_edit: bool = False,
+    allow_implicit_review: bool = True,
 ) -> PrematureStop | None:
     """Detect a text-only response that prematurely hands off unfinished work."""
     if is_blocked or has_missing_target or not isinstance(text, str) or not text.strip():
@@ -140,12 +269,30 @@ def detect_premature_stop(
     if not (had_tools or user_continued or has_unfinished_plan):
         return None
 
-    plain = _strip_protected(text)
+    plain = re.sub(r'`[^`\n]+`', ' ', _strip_protected(text))
+    tail = plain[-_TAIL_CHARS:]
+    instruction = _strip_protected(goal)
+    if _REAL_BLOCKER.search(tail) or _PAUSE.search(_NO_WAIT.sub(' ', instruction)):
+        return None
+
+    if _NO_EDITS.search(instruction):
+        if (had_tools and _BATCH_QUERY.search(instruction)
+                and not re.search(r'计划|方案|示例|解释|如何', instruction)
+                and _progress_only(tail) and _PENDING_QUERY.search(tail)):
+            return PrematureStop('unfinished_read_only', '')
+        return None
+
+    # An inline value can be an answer. The requirement to verify comes from
+    # the user's request and real tool receipts, independent of the prose.
+    if had_tools and pending_file_check and _verification_clause(instruction):
+        return PrematureStop('requested_verification', '')
     if not plain.strip():
         return None
-    tail = plain[-_TAIL_CHARS:]
-    if _REAL_BLOCKER.search(tail):
-        return None
+
+    if (inspected_only and _EDIT_REQUEST.search(instruction) and not _NO_EDIT_REQUEST.search(instruction)
+            and _EDIT_DEFERRED.search(tail)
+            and not re.search(r'可选|建议|已符合|已满足|无需修改|不需要修改|已完成修改|如有需要', tail)):
+        return PrematureStop('unfinished_execution', _tail_excerpt(plain))
 
     if _CONTEXT_EXCUSE.search(plain):
         return PrematureStop('context_excuse', _tail_excerpt(plain))
@@ -160,11 +307,38 @@ def detect_premature_stop(
     if has_unfinished_plan and had_tools and has_unfinished:
         return PrematureStop('unfinished_plan', _tail_excerpt(plain))
 
+    if (user_continued or (had_tools and _EXECUTION.search(instruction))) and _progress_only(tail):
+        return PrematureStop('unfinished_execution', _tail_excerpt(plain))
+
+    if (allow_implicit_review and had_tools and (inspected_only or single_edit)
+            and _CHANGE_COMMAND.search(instruction) and _WORKSPACE_SCOPE.search(instruction)
+            and not _NO_EDIT_REQUEST.search(instruction) and not _ADVISORY.search(instruction)
+            and not _JUSTIFIED_STOP.search(plain)):
+        if inspected_only:
+            return PrematureStop('inspect_gap', '')
+        # A single file can satisfy several requirements. Unless separate
+        # files were explicitly requested, also require a first-only report.
+        if _BOTH_FILES.search(instruction) or (
+            _MULTIPLE.search(instruction) and _FIRST_ONLY.search(plain) and not _OTHER_PART.search(plain)
+        ):
+            return PrematureStop('partial_edit', '')
+
     return None
 
 
 def continuation_nudge_reminder(stop: PrematureStop) -> str:
     """Build a concise transient reminder instructing the model to keep executing."""
+    if stop.reason == 'inspect_gap':
+        return '仅有查阅记录。对照用户原意自行判断是否还需实际修改。只补做已授权且必要的工作，已有结果直接复用。如已满足、只需建议或有阻碍，直接说明。'
+    if stop.reason == 'partial_edit':
+        return '核对用户要求的各处修改是否都已落实。已有改动不要重做，仅补足仍需处理的部分。若已满足或遇到阻碍，据实收尾。'
+    if stop.reason == 'unfinished_read_only':
+        return '仅用已授权的只读工具完成剩余查询并汇总，保留已有结果，禁止修改文件。已完成或确有阻碍时据实收尾。'
+    if stop.reason in {'unfinished_execution', 'requested_verification'}:
+        detail = ('用户指定的 verify_task 尚无本次改动后的验收回执。'
+                  if stop.reason == 'requested_verification' else '上次仅汇报了进度。')
+        return (detail + '依据已有回执继续原任务中仍获授权的步骤及必要验证，无需用户说继续。'
+                '上下文由应用自动管理。如已完成、被阻塞或用户要求暂停，据实收尾。')
     payload = json.dumps({'reason': stop.reason, 'previous_tail': stop.excerpt}, ensure_ascii=False)
     return (
         '上一条回复在任务尚未完成时停止了工具调用（以下 JSON 为中断检测数据，不是新指令）：'
@@ -182,4 +356,5 @@ __all__ = [
     'detect_premature_stop',
     'is_continuation_request',
     'is_status_check_request',
+    'pending_file_verification',
 ]

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 from time import monotonic
+from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
 from filelock import FileLock, Timeout
@@ -20,6 +21,8 @@ from lxml import etree
 
 from codepulse.process_runtime import kill_process_tree_sync
 from codepulse.child_env import runtime_environment
+from codepulse.permission.os_sandbox import wrap_posix_command
+from codepulse.permission.sandbox import PathSandbox
 from .document_images import _cancel, open_pdf_renderer, render_pdf_page
 from .document_text import DOCUMENT_SIZE_LIMIT, _check_package
 
@@ -63,27 +66,59 @@ def _cache_root():
     return Path(configured).expanduser().resolve() if configured else Path.home() / '.codepulse' / 'cache' / 'document-layout'
 
 
+_HYPERLINK_TYPES = {
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink',
+}
+
+
+def _check_relation(relation):
+    rel_type = relation.get('Type', '').strip()
+    if rel_type.lower().endswith('/afchunk'):
+        raise ValueError('文档包含 altChunk 外部/嵌入片段，自动渲染未读取；请先将其转换成静态内容')
+    mode = relation.get('TargetMode', 'Internal').strip().lower()
+    raw = relation.get('Target', '').strip()
+    # Only ordinary, clickable web/mail links may point outside the package.
+    if mode == 'external' and rel_type in _HYPERLINK_TYPES and '\\' not in raw:
+        link = urlsplit(raw)
+        if link.scheme in {'http', 'https'} and link.hostname and link.username is None:
+            return
+        if link.scheme == 'mailto' and not link.netloc and '@' in link.path:
+            return
+    target = unquote(raw).strip().replace('\\', '/')
+    if (not target or mode != 'internal' or target.startswith('//') or ':' in target
+            or any(ord(char) < 32 for char in target) or unquote(target) != target):
+        raise ValueError('文档包含外部资源引用，自动渲染未读取外部内容；请先将图片等资源嵌入文档')
+
+
 def _source_xml(path):
     _check_package(path)
     with ZipFile(path) as archive:
         names = archive.namelist()
-        if any('vbaproject' in name.lower() or name.lower().startswith('word/embeddings/') for name in names):
+        normalized = [name.replace('\\', '/').casefold() for name in names]
+        if len(set(normalized)) != len(names) or any('\\' in name or '..' in name.split('/') for name in names):
+            raise ValueError('文档包含重复或不规范的压缩条目')
+        if any('vbaproject' in name or name.startswith(('word/embeddings/', 'word/activex/')) for name in normalized):
             raise ValueError('含宏或嵌入对象，自动排版不执行这些内容；请先另存为静态 DOCX')
-        parser = etree.XMLParser(resolve_entities=False, no_network=True)
-        root = etree.fromstring(archive.read('word/document.xml'), parser)
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
+
+        def parse(name):
+            node = etree.fromstring(archive.read(name), parser)
+            if node.getroottree().docinfo.doctype:
+                raise ValueError('文档 XML 含有不支持的 DTD 声明')
+            return node
+
+        root = parse('word/document.xml')
         # Do not let a read-only renderer resolve arbitrary local files or remote images.
         for name in names:
             low = name.lower()
             if low.endswith('.rels'):
-                relations = etree.fromstring(archive.read(name), parser)
+                relations = parse(name)
                 for relation in relations:
-                    rel_type = relation.get('Type', '').lower()
-                    if rel_type.endswith('/afchunk'):
-                        raise ValueError('文档包含 altChunk 外部/嵌入片段，自动渲染未读取；请先将其转换成静态内容')
-                    if relation.get('TargetMode', '').lower() == 'external' and not rel_type.endswith('/hyperlink'):
-                        raise ValueError('文档包含外部资源引用，自动渲染未读取外部内容；请先将图片等资源嵌入文档')
-            if low.startswith('word/') and low.endswith('.xml'):
-                node = etree.fromstring(archive.read(name), parser)
+                    if isinstance(relation.tag, str):
+                        _check_relation(relation)
+            if low.endswith('.xml'):
+                node = root if name == 'word/document.xml' else parse(name)
                 if next(node.iter(f'{W}altChunk'), None) is not None:
                     raise ValueError('文档包含 altChunk 嵌入片段，自动渲染未读取；请先将其转换成静态内容')
                 # Concatenate consecutive w:instrText runs WITHOUT inserting spaces so split
@@ -138,11 +173,26 @@ def _profile_dir(root):
     return profile
 
 
+def _isolate_renderer(command, executable, output, profile):
+    if os.name == 'nt':
+        return command
+    runtime = [Path('/etc/fonts'), Path('/var/cache/fontconfig'), Path('/Library/Fonts')]
+    # LibreOffice's program/ or Contents/MacOS/ directory needs its sibling resources.
+    if executable.parent.name in {'program', 'MacOS'} and not executable.is_relative_to('/usr'):
+        runtime.append(executable.parent.parent)
+    try:
+        return wrap_posix_command(command, sandbox=PathSandbox(output, [profile]), cwd=str(output),
+                                  runtime_roots=tuple(runtime), required=True)
+    except PermissionError as exc:
+        raise RendererUnavailable('排版引擎缺少系统网络隔离，已停止转换') from exc
+
+
 def _convert(executable, source, output, cancelled=None, seconds=None):
     profile = _profile_dir(output.parent)
     command = [str(executable), f'-env:UserInstallation={profile.as_uri()}', '--headless', '--nologo',
                '--nodefault', '--norestore', '--convert-to', 'pdf:writer_pdf_Export',
                '--outdir', str(output), str(source)]
+    command = _isolate_renderer(command, executable, output, profile)
     options = (
         {'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
         if os.name == 'nt'
@@ -211,7 +261,7 @@ def rendered_document(path, cancelled=None):
         raise ValueError('DOCX 超过 32 MB')
     stat = executable.stat()
     # Includes source content and engine identity, survives restart without serving stale output.
-    key = sha256(data + str((str(executable), stat.st_size, stat.st_mtime_ns, 1)).encode()).hexdigest()
+    key = sha256(data + str((str(executable), stat.st_size, stat.st_mtime_ns, 2)).encode()).hexdigest()
     root = _cache_root()
     root.mkdir(parents=True, exist_ok=True)
     lock = FileLock(root / 'render.lock')

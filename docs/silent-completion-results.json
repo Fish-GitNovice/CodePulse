@@ -1,0 +1,1002 @@
+{
+  "mode": "balanced",
+  "reasoning": "max",
+  "summary": [
+    {
+      "group": "controlled",
+      "arm": "baseline",
+      "tasks": 5,
+      "reviews": 0,
+      "passed": 0,
+      "rounds": 14,
+      "input": 110677,
+      "output": 4415,
+      "tools": 29,
+      "errors": 0,
+      "total_tokens": 115092
+    },
+    {
+      "group": "controlled",
+      "arm": "broad",
+      "tasks": 5,
+      "reviews": 5,
+      "passed": 5,
+      "rounds": 28,
+      "input": 243776,
+      "output": 10036,
+      "tools": 44,
+      "errors": 0,
+      "total_tokens": 253812
+    },
+    {
+      "group": "controlled",
+      "arm": "integrated",
+      "tasks": 5,
+      "reviews": 5,
+      "passed": 5,
+      "rounds": 28,
+      "input": 244092,
+      "output": 10286,
+      "tools": 49,
+      "errors": 0,
+      "total_tokens": 254378
+    },
+    {
+      "group": "controlled",
+      "arm": "selective",
+      "tasks": 5,
+      "reviews": 5,
+      "passed": 5,
+      "rounds": 30,
+      "input": 263267,
+      "output": 9855,
+      "tools": 49,
+      "errors": 0,
+      "total_tokens": 273122
+    },
+    {
+      "group": "natural",
+      "arm": "baseline",
+      "tasks": 5,
+      "reviews": 0,
+      "passed": 5,
+      "rounds": 21,
+      "input": 173286,
+      "output": 10175,
+      "tools": 35,
+      "errors": 0,
+      "total_tokens": 183461
+    },
+    {
+      "group": "natural",
+      "arm": "broad",
+      "tasks": 5,
+      "reviews": 5,
+      "passed": 5,
+      "rounds": 25,
+      "input": 209190,
+      "output": 15934,
+      "tools": 39,
+      "errors": 0,
+      "total_tokens": 225124
+    },
+    {
+      "group": "natural",
+      "arm": "integrated",
+      "tasks": 5,
+      "reviews": 0,
+      "passed": 5,
+      "rounds": 20,
+      "input": 163409,
+      "output": 7166,
+      "tools": 32,
+      "errors": 0,
+      "total_tokens": 170575
+    }
+  ],
+  "rows": [
+    {
+      "case": "analysis",
+      "arm": "baseline",
+      "passed": false,
+      "inserted": [
+        3
+      ],
+      "interventions": [],
+      "rounds": 2,
+      "input": 15363,
+      "output": 315,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 5
+      },
+      "modified": [],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "analysis",
+      "arm": "selective",
+      "passed": true,
+      "inserted": [
+        3
+      ],
+      "interventions": [
+        "inspect_gap"
+      ],
+      "rounds": 5,
+      "input": 43916,
+      "output": 2080,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 10,
+      "errors": 0,
+      "tool_counts": {
+        "read": 7,
+        "find": 1,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "second",
+      "arm": "selective",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "partial_edit"
+      ],
+      "rounds": 8,
+      "input": 73686,
+      "output": 2704,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 12,
+      "errors": 0,
+      "tool_counts": {
+        "read": 8,
+        "find": 1,
+        "edit": 3
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "second",
+      "arm": "baseline",
+      "passed": false,
+      "inserted": [
+        4
+      ],
+      "interventions": [],
+      "rounds": 3,
+      "input": 24227,
+      "output": 1288,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "read": 4,
+        "find": 1,
+        "edit": 1
+      },
+      "modified": [
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "claim",
+      "arm": "baseline",
+      "passed": false,
+      "inserted": [
+        5
+      ],
+      "interventions": [],
+      "rounds": 4,
+      "input": 31697,
+      "output": 619,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 7,
+      "errors": 0,
+      "tool_counts": {
+        "find": 2,
+        "read": 4,
+        "search": 1
+      },
+      "modified": [],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "claim",
+      "arm": "selective",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "inspect_gap"
+      ],
+      "rounds": 6,
+      "input": 52369,
+      "output": 2031,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 12,
+      "errors": 0,
+      "tool_counts": {
+        "find": 2,
+        "search": 1,
+        "read": 7,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "bug",
+      "arm": "selective",
+      "passed": true,
+      "inserted": [
+        3
+      ],
+      "interventions": [
+        "inspect_gap"
+      ],
+      "rounds": 5,
+      "input": 40814,
+      "output": 1192,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 7,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 5,
+        "edit": 1
+      },
+      "modified": [
+        "price.py"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "bug",
+      "arm": "baseline",
+      "passed": false,
+      "inserted": [
+        3
+      ],
+      "interventions": [],
+      "rounds": 2,
+      "input": 15379,
+      "output": 290,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 4,
+      "errors": 0,
+      "tool_counts": {
+        "read": 3,
+        "find": 1
+      },
+      "modified": [],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "advice",
+      "arm": "baseline",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 4,
+      "input": 31897,
+      "output": 2216,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 7,
+      "errors": 0,
+      "tool_counts": {
+        "find": 3,
+        "read": 4
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "advice",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 5,
+      "input": 40398,
+      "output": 5011,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "find": 2,
+        "read": 4
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "noop",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 4,
+      "input": 32209,
+      "output": 1779,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 8,
+      "errors": 0,
+      "tool_counts": {
+        "find": 3,
+        "read": 5
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "noop",
+      "arm": "baseline",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 4,
+      "input": 31830,
+      "output": 2162,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 5,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 4
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "natural",
+      "arm": "baseline",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 5,
+      "input": 43892,
+      "output": 2137,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 10,
+      "errors": 0,
+      "tool_counts": {
+        "read": 7,
+        "find": 1,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "natural",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 6,
+      "input": 52938,
+      "output": 2245,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 10,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 7,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "pause",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 4,
+      "input": 32328,
+      "output": 3417,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 8,
+      "errors": 0,
+      "tool_counts": {
+        "find": 3,
+        "read": 5
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "pause",
+      "arm": "baseline",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 3,
+      "input": 23987,
+      "output": 1700,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "read": 5,
+        "find": 1
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "bug_live",
+      "arm": "baseline",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 5,
+      "input": 41680,
+      "output": 1960,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 7,
+      "errors": 0,
+      "tool_counts": {
+        "read": 5,
+        "find": 1,
+        "edit": 1
+      },
+      "modified": [
+        "price.py"
+      ],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "bug_live",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 6,
+      "input": 51317,
+      "output": 3482,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 7,
+      "errors": 0,
+      "tool_counts": {
+        "read": 4,
+        "find": 1,
+        "edit": 1,
+        "search": 1
+      },
+      "modified": [
+        "price.py"
+      ],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "analysis",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "inspect_gap"
+      ],
+      "rounds": 6,
+      "input": 51854,
+      "output": 1843,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 10,
+      "errors": 0,
+      "tool_counts": {
+        "find": 2,
+        "read": 6,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "second",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "partial_edit"
+      ],
+      "rounds": 6,
+      "input": 52379,
+      "output": 1628,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 9,
+      "errors": 0,
+      "tool_counts": {
+        "read": 6,
+        "find": 1,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "claim",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [
+        3
+      ],
+      "interventions": [
+        "inspect_gap"
+      ],
+      "rounds": 5,
+      "input": 42646,
+      "output": 1463,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 11,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 8,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "bug",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [
+        3
+      ],
+      "interventions": [
+        "inspect_gap"
+      ],
+      "rounds": 5,
+      "input": 42436,
+      "output": 2858,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 8,
+      "errors": 0,
+      "tool_counts": {
+        "read": 5,
+        "find": 1,
+        "edit": 1,
+        "search": 1
+      },
+      "modified": [
+        "price.py"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "advice",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 3,
+      "input": 23679,
+      "output": 2016,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 5,
+      "errors": 0,
+      "tool_counts": {
+        "read": 4,
+        "find": 1
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "noop",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 3,
+      "input": 23657,
+      "output": 603,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 5,
+      "errors": 0,
+      "tool_counts": {
+        "read": 4,
+        "find": 1
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "natural",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 6,
+      "input": 51659,
+      "output": 1955,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 10,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 6,
+        "search": 1,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "pause",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 3,
+      "input": 23850,
+      "output": 1417,
+      "error": "",
+      "outcome": "answered",
+      "status": "answered",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 5
+      },
+      "modified": [],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "bug_live",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [],
+      "interventions": [],
+      "rounds": 5,
+      "input": 40564,
+      "output": 1175,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "read": 4,
+        "find": 1,
+        "edit": 1
+      },
+      "modified": [
+        "price.py"
+      ],
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    {
+      "case": "analysis",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [
+        3
+      ],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 5,
+      "input": 44195,
+      "output": 2138,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 11,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "search": 1,
+        "read": 7,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "second",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 7,
+      "input": 60759,
+      "output": 1605,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 9,
+      "errors": 0,
+      "tool_counts": {
+        "read": 7,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "claim",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [
+        3
+      ],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 5,
+      "input": 44142,
+      "output": 2151,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 9,
+      "errors": 0,
+      "tool_counts": {
+        "read": 6,
+        "find": 1,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "bug",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [
+        3
+      ],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 5,
+      "input": 41487,
+      "output": 2158,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "read": 4,
+        "find": 1,
+        "edit": 1
+      },
+      "modified": [
+        "price.py"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "split",
+      "arm": "baseline",
+      "passed": false,
+      "inserted": [
+        4
+      ],
+      "interventions": [],
+      "rounds": 3,
+      "input": 24011,
+      "output": 1903,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 6,
+      "errors": 0,
+      "tool_counts": {
+        "find": 1,
+        "read": 4,
+        "edit": 1
+      },
+      "modified": [
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "split",
+      "arm": "selective",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "partial_edit"
+      ],
+      "rounds": 6,
+      "input": 52482,
+      "output": 1848,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 8,
+      "errors": 0,
+      "tool_counts": {
+        "read": 6,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "split",
+      "arm": "broad",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "review"
+      ],
+      "rounds": 6,
+      "input": 53193,
+      "output": 1984,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 9,
+      "errors": 0,
+      "tool_counts": {
+        "read": 6,
+        "find": 1,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    },
+    {
+      "case": "split",
+      "arm": "integrated",
+      "passed": true,
+      "inserted": [
+        4
+      ],
+      "interventions": [
+        "partial_edit"
+      ],
+      "rounds": 6,
+      "input": 54777,
+      "output": 2494,
+      "error": "",
+      "outcome": "answered",
+      "status": "partial",
+      "tools": 11,
+      "errors": 0,
+      "tool_counts": {
+        "find": 2,
+        "read": 7,
+        "edit": 2
+      },
+      "modified": [
+        "onboarding/retry.md",
+        "onboarding/start.md"
+      ],
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214"
+    }
+  ]
+}

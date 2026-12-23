@@ -1,0 +1,966 @@
+{
+  "screen": {
+    "summary": {
+      "measured": [
+        "budget",
+        "combine",
+        "file",
+        "logic",
+        "ratio"
+      ],
+      "complete": [
+        "budget",
+        "combine",
+        "file",
+        "logic",
+        "rate",
+        "ratio"
+      ],
+      "arms": {
+        "base": {
+          "passed": 5,
+          "attempted": 6,
+          "rounds": 8,
+          "median_visible": 5.6425,
+          "measured_requests": 7,
+          "inputs": 74766,
+          "hits": 58880,
+          "fresh": 15886,
+          "hit_rate": 78.75,
+          "outputs": 497
+        },
+        "caps": {
+          "passed": 6,
+          "attempted": 6,
+          "rounds": 8,
+          "median_visible": 6.0985,
+          "measured_requests": 7,
+          "inputs": 74722,
+          "hits": 62336,
+          "fresh": 12386,
+          "hit_rate": 83.42,
+          "outputs": 397
+        },
+        "guide": {
+          "passed": 4,
+          "attempted": 6,
+          "rounds": 8,
+          "median_visible": 4.2965,
+          "measured_requests": 7,
+          "inputs": 74676,
+          "hits": 53120,
+          "fresh": 21556,
+          "hit_rate": 71.13,
+          "outputs": 550
+        }
+      }
+    },
+    "raw": {
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "protocol": "openai-compat",
+      "reasoning": "max",
+      "mode": "balanced",
+      "rows": [
+        {
+          "case": "warm",
+          "arm": "base",
+          "answer": "51",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 5.085,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 5.056,
+              "inputs": 10603,
+              "outputs": 3,
+              "hit": 0,
+              "write": 0,
+              "measured": false
+            }
+          ]
+        },
+        {
+          "case": "warm",
+          "arm": "guide",
+          "answer": "51",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 2.712,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "text": 2.7,
+              "inputs": 10591,
+              "outputs": 44,
+              "hit": 4096,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "warm",
+          "arm": "caps",
+          "answer": "51",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 15.28,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 15.263,
+              "inputs": 10603,
+              "outputs": 37,
+              "hit": 4608,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "budget",
+          "arm": "guide",
+          "answer": "1020",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 4.282,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "text": 4.276,
+              "inputs": 10612,
+              "outputs": 77,
+              "hit": 9344,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "budget",
+          "arm": "caps",
+          "answer": "1020",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 4.873,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 4.867,
+              "inputs": 10624,
+              "outputs": 48,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "budget",
+          "arm": "base",
+          "answer": "1020",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 9.179,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 9.17,
+              "inputs": 10624,
+              "outputs": 104,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "rate",
+          "arm": "caps",
+          "answer": "20",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 2.832,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 2.819,
+              "inputs": 10615,
+              "outputs": 40,
+              "hit": 0,
+              "write": 0,
+              "measured": false
+            }
+          ]
+        },
+        {
+          "case": "rate",
+          "arm": "base",
+          "answer": "20",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 3.717,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 3.708,
+              "inputs": 10615,
+              "outputs": 57,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "rate",
+          "arm": "guide",
+          "answer": "20",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 17.543,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "text": 17.535,
+              "inputs": 10603,
+              "outputs": 33,
+              "hit": 9344,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "file",
+          "arm": "base",
+          "answer": "QX-710",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 6.638,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "inputs": 10598,
+              "outputs": 79,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 2.78,
+              "inputs": 10841,
+              "outputs": 38,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "file",
+          "arm": "guide",
+          "answer": "QX-710",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 4.311,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "inputs": 10586,
+              "outputs": 63,
+              "hit": 4096,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "text": 2.252,
+              "inputs": 10820,
+              "outputs": 55,
+              "hit": 9344,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "file",
+          "arm": "caps",
+          "answer": "QX-710",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 47.171,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "inputs": 10598,
+              "outputs": 62,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 2.038,
+              "inputs": 10825,
+              "outputs": 5,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "logic",
+          "arm": "guide",
+          "answer": "61",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 3.511,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "text": 3.503,
+              "inputs": 10604,
+              "outputs": 41,
+              "hit": 9344,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "logic",
+          "arm": "caps",
+          "answer": "61",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 7.324,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 7.317,
+              "inputs": 10616,
+              "outputs": 36,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "logic",
+          "arm": "base",
+          "answer": "61",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 4.52,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 4.511,
+              "inputs": 10616,
+              "outputs": 41,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "combine",
+          "arm": "caps",
+          "answer": "372",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 18.156,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "inputs": 10606,
+              "outputs": 66,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 8.861,
+              "inputs": 10838,
+              "outputs": 65,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "combine",
+          "arm": "base",
+          "answer": "372元",
+          "error": "",
+          "passed": false,
+          "calls": [
+            "read"
+          ],
+          "visible": 5.718,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "inputs": 10606,
+              "outputs": 95,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 2.255,
+              "inputs": 10866,
+              "outputs": 28,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "combine",
+          "arm": "guide",
+          "answer": "372元",
+          "error": "",
+          "passed": false,
+          "calls": [
+            "read"
+          ],
+          "visible": 7.587,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "inputs": 10594,
+              "outputs": 78,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "text": 4.756,
+              "inputs": 10845,
+              "outputs": 61,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "ratio",
+          "arm": "base",
+          "answer": "60",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 5.567,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 5.558,
+              "inputs": 10615,
+              "outputs": 112,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "ratio",
+          "arm": "guide",
+          "answer": "60%",
+          "error": "",
+          "passed": false,
+          "calls": [],
+          "visible": 2.261,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 9760,
+              "text": 2.25,
+              "inputs": 10615,
+              "outputs": 175,
+              "hit": 4608,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "ratio",
+          "arm": "caps",
+          "answer": "60",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 2.656,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 2.645,
+              "inputs": 10615,
+              "outputs": 115,
+              "hit": 5504,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "holdout": {
+    "summary": {
+      "measured": [
+        "fraction",
+        "logic2",
+        "refund",
+        "tag",
+        "units"
+      ],
+      "complete": [
+        "average",
+        "fraction",
+        "logic2",
+        "refund",
+        "tag",
+        "units"
+      ],
+      "arms": {
+        "base": {
+          "passed": 6,
+          "attempted": 6,
+          "rounds": 8,
+          "median_visible": 5.2755,
+          "measured_requests": 7,
+          "inputs": 74798,
+          "hits": 58368,
+          "fresh": 16430,
+          "hit_rate": 78.03,
+          "outputs": 387
+        },
+        "current": {
+          "passed": 6,
+          "attempted": 6,
+          "rounds": 8,
+          "median_visible": 4.879,
+          "measured_requests": 7,
+          "inputs": 74776,
+          "hits": 64000,
+          "fresh": 10776,
+          "hit_rate": 85.59,
+          "outputs": 354
+        }
+      }
+    },
+    "raw": {
+      "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+      "protocol": "openai-compat",
+      "reasoning": "max",
+      "mode": "balanced",
+      "holdout": true,
+      "rows": [
+        {
+          "case": "warm",
+          "arm": "current",
+          "answer": "39",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 10.101,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 10.062,
+              "inputs": 10604,
+              "outputs": 68,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "warm",
+          "arm": "base",
+          "answer": "39",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 6.468,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 6.456,
+              "inputs": 10604,
+              "outputs": 29,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "fraction",
+          "arm": "base",
+          "answer": "30",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 2.001,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 1.993,
+              "inputs": 10615,
+              "outputs": 23,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "fraction",
+          "arm": "current",
+          "answer": "30",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 1.473,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 1.465,
+              "inputs": 10615,
+              "outputs": 24,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "refund",
+          "arm": "current",
+          "answer": "372",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 5.994,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "inputs": 10607,
+              "outputs": 92,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 2.834,
+              "inputs": 10864,
+              "outputs": 53,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "refund",
+          "arm": "base",
+          "answer": "372",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 12.91,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "inputs": 10607,
+              "outputs": 95,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 9.256,
+              "inputs": 10869,
+              "outputs": 65,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "units",
+          "arm": "base",
+          "answer": "86",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 4.576,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 4.567,
+              "inputs": 10615,
+              "outputs": 25,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "units",
+          "arm": "current",
+          "answer": "86",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 12.162,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 12.152,
+              "inputs": 10615,
+              "outputs": 24,
+              "hit": 9472,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "tag",
+          "arm": "current",
+          "answer": "710",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 5.261,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "inputs": 10603,
+              "outputs": 86,
+              "hit": 9600,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 1.936,
+              "inputs": 10859,
+              "outputs": 54,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "tag",
+          "arm": "base",
+          "answer": "710",
+          "error": "",
+          "passed": true,
+          "calls": [
+            "read"
+          ],
+          "visible": 5.514,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "inputs": 10603,
+              "outputs": 102,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            },
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 1.887,
+              "inputs": 10876,
+              "outputs": 56,
+              "hit": 8192,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "average",
+          "arm": "base",
+          "answer": "16",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 10.3,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 10.291,
+              "inputs": 10619,
+              "outputs": 50,
+              "hit": 0,
+              "write": 0,
+              "measured": false
+            }
+          ]
+        },
+        {
+          "case": "average",
+          "arm": "current",
+          "answer": "16",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 4.497,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 4.486,
+              "inputs": 10619,
+              "outputs": 90,
+              "hit": 0,
+              "write": 0,
+              "measured": false
+            }
+          ]
+        },
+        {
+          "case": "logic2",
+          "arm": "current",
+          "answer": "6",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 1.334,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 10144,
+              "text": 1.324,
+              "inputs": 10613,
+              "outputs": 21,
+              "hit": 9600,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        },
+        {
+          "case": "logic2",
+          "arm": "base",
+          "answer": "6",
+          "error": "",
+          "passed": true,
+          "calls": [],
+          "visible": 5.037,
+          "requests": [
+            {
+              "tools": 12,
+              "prefix_chars": 7910,
+              "text": 5.026,
+              "inputs": 10613,
+              "outputs": 21,
+              "hit": 8448,
+              "write": 0,
+              "measured": true
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

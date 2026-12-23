@@ -32,7 +32,7 @@ def _tiny_mp4(seconds: int = 4) -> bytes:
 # ── tool/search.py coverage ──────────────────────────────────────────────────
 
 
-def test_clean_relative_str_edge_cases_and_scan_budget(tmp_path):
+def test_clean_relative_str_edge_cases_and_scan_budget(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     sub = root / "pkg"
     sub.mkdir(parents=True)
@@ -46,11 +46,18 @@ def test_clean_relative_str_edge_cases_and_scan_budget(tmp_path):
     assert search._clean_relative_str(root_str, root_prefix, str(sub), require_file=True) is None
     assert search._clean_relative_str(root_str, root_prefix, str(target), require_file=True) is not None
 
-    search._DIR_CLEAN.clear()
-    for idx in range(4100):
-        search._DIR_CLEAN[f"k{idx}"] = (True, 1.0)
+    # A repeated lookup must check every intermediate directory again.
     assert search._clean_relative(root, target) is True
-    assert len(search._DIR_CLEAN) < 4100
+    original = search.os.lstat
+
+    def changed(path, *args, **kwargs):
+        if str(path) == str(sub):
+            raise FileNotFoundError(path)
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(search.os, "lstat", changed)
+        assert search._clean_relative(root, target) is False
 
     expired = search.ScanBudget(deadline=0.0)
     assert expired.available() is False
@@ -263,7 +270,7 @@ def test_web_parsers_provider_requests_and_proxy_fallbacks(tmp_path, monkeypatch
         asyncio.run(web._provider_request_once("GET", "https://www.bing.com/search"))
 
 
-def test_web_fetch_image_decoding_dark_warning_and_proxy_fallback(tmp_path, monkeypatch):
+def test_web_fetch_image_decoding_dark_warning_and_no_dns_fallback(tmp_path, monkeypatch):
     from codepulse import public_http
 
     # Real image decode + >65% dark thumbnail warning + _PageText metadata/og:image
@@ -287,6 +294,9 @@ def test_web_fetch_image_decoding_dark_warning_and_proxy_fallback(tmp_path, monk
             return None
 
     monkeypatch.setattr(httpx, "AsyncClient", _ProxyImgClient)
+    assert asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://example.com/pic.png"})).is_error
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))])
     res_img = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://example.com/pic.png"}))
     assert not res_img.is_error and res_img.image is not None
     meta = json.loads(res_img.content)

@@ -1,5 +1,6 @@
 """Provider isolation, truthful synthesis and cancellation for the weather chain."""
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 import json
 
@@ -213,9 +214,11 @@ def test_fixed_endpoint_cache_expires_and_identifies_client(monkeypatch):
             assert options['headers']['User-Agent'].startswith('CodePulse/')
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def get(self, url, params):
+        @asynccontextmanager
+        async def stream(self, method, url, params, headers):
+            assert method == 'GET' and headers['Accept-Encoding'] == 'identity'
             calls.append((url, params))
-            return httpx.Response(200, json={'value': len(calls)}, request=httpx.Request('GET', url))
+            yield httpx.Response(200, json={'value': len(calls)}, request=httpx.Request('GET', url))
     monkeypatch.setattr(httpx, 'AsyncClient', Client)
     async def exercise():
         first = await weather._get_json(weather.MET_API, {'lat': 22, 'lon': 110})
@@ -233,11 +236,12 @@ def test_transport_failure_retries_proxy_without_caching_error(monkeypatch):
         def __init__(self, **options): self.proxy = options['trust_env']
         async def __aenter__(self): return self
         async def __aexit__(self, *args): pass
-        async def get(self, url, params):
+        @asynccontextmanager
+        async def stream(self, method, url, params, headers):
             calls.append(self.proxy)
             if not self.proxy:
                 raise httpx.ConnectError('fixture')
-            return httpx.Response(200, json={'ok': True}, request=httpx.Request('GET', url))
+            yield httpx.Response(200, json={'ok': True}, request=httpx.Request('GET', url))
     monkeypatch.setattr(httpx, 'AsyncClient', Client)
     assert asyncio.run(weather._get_json(weather.MET_API, {})) == {'ok': True}
     assert calls == [False, True]

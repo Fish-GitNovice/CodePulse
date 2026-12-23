@@ -13,6 +13,28 @@ from codepulse.tool.search_cache import FileListCache
 from codepulse.tool import search_worker
 
 
+def test_brace_segments_are_bounded_and_preserve_literal_names():
+    assert search.matches('src/a.py', '{src,test}/*.{py,ts}')
+    assert search.matches('{alpha,beta}.json', '**/{alpha,beta}.json')
+    assert not search.matches('a.py', '{a,}.py')
+    assert not search.matches('a.py', '{a,{b,c}}.py')
+    assert not search.matches('a.py', '{a,' + 'b,' * 15 + 'c}.py')
+    assert not search.matches('src/x/a.py', '{src,test}/*.{py,ts}')
+
+
+@pytest.mark.parametrize('mode', ['symbols', 'references'])
+def test_find_and_line_anchored_symbol_search_agree(tmp_path, mode):
+    (tmp_path / 'src').mkdir()
+    for path in ('src/alpha.py', 'beta.py', 'other.py'):
+        (tmp_path / path).write_text('# header\ndef locate():\n    pass\n', encoding='utf8')
+    pattern = '**/{alpha,beta}.py'
+    found = search.Glob(tmp_path)._search(tmp_path, pattern)
+    args = {'path': str(tmp_path), 'glob': pattern, 'pattern': '^def locate[(][)]:$', mode: True}
+    for result in (found, search.grep_sync(args)):
+        assert 'alpha.py' in result.content and 'beta.py' in result.content
+        assert 'other.py' not in result.content
+
+
 @pytest.fixture
 def cached_search(monkeypatch):
     monkeypatch.setattr(search, 'file_lists', FileListCache(ttl=30))
@@ -32,6 +54,30 @@ def pool(monkeypatch):
 
 def git(root, *args):
     return subprocess.run(['git', '-C', str(root), *args], capture_output=True, check=True)
+
+
+def test_plain_search_skips_git_but_nested_worktrees_still_use_it(tmp_path, monkeypatch):
+    monkeypatch.delenv('GIT_DIR', raising=False)
+    monkeypatch.delenv('GIT_WORK_TREE', raising=False)
+    nested = tmp_path / 'sub'
+    nested.mkdir()
+    path = nested / 'plain.txt'
+    path.write_text('text', encoding='utf-8')
+    run = Mock(wraps=subprocess.run)
+    monkeypatch.setattr(search.subprocess, 'run', run)
+    assert list(search._iter_files_uncached(nested, budget=search.ScanBudget())) == [path]
+    assert list(search._iter_files_uncached(nested)) == [path]
+    run.assert_not_called()
+
+    marker = tmp_path / '.git'
+    marker.write_text('gitdir: ../metadata\n', encoding='utf-8')
+    assert search._may_be_git_worktree(nested)
+    marker.unlink()
+    git(tmp_path, 'init')
+    (tmp_path / '.gitignore').write_text('plain.txt\n', encoding='utf-8')
+    run.reset_mock()
+    assert list(search._iter_files_uncached(nested, budget=search.ScanBudget())) == []
+    assert run.call_count == 1 and 'ls-files' in run.call_args.args[0]
 
 
 def test_find_streams_while_content_search_reuses_listing_and_reads_fresh_contents(tmp_path, cached_search):
@@ -330,6 +376,51 @@ def test_grep_overlaps_worker_warm_with_collection(tmp_path, monkeypatch, pool):
     result = asyncio.run(search.Grep(tmp_path).execute({'path': str(tmp_path), 'pattern': 'hit_token'}))
     assert not result.is_error and 'hit_token' in result.content
     assert overlapped
+
+
+@pytest.mark.parametrize(("pattern", "expected"), [
+    ("needle", "needle"), ("^needle.*", "needle"), ("nee.le", "nee"),
+    ("a?needle", ""), ("ab{0,2}needle", "a"), ("x|needle", ""),
+    ("(?i)NEEDLE", ""), (r"\bneedle", ""), ("needle*", "needl"),
+])
+def test_required_literal_does_not_exclude_optional_or_alternate_matches(pattern, expected):
+    assert search._required_prefix(pattern) == expected
+
+
+def test_mixed_search_prefilters_negative_files_but_keeps_order_and_warnings(tmp_path, monkeypatch, pool):
+    paths = []
+    for name, data in [
+        ("folder/a.py", b"needle\n"),
+        ("large.py", b"needle\n" + b"z" * search.MAX_CONTENT + b"\nneedle beyond limit"),
+        ("folder/b.py", b"not present"),
+        ("folder/bad.py", b"\xffmissing"),
+        ("ignored.txt", b"needle"),
+        ("other file.py", b"needle\n"),
+    ]:
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+        paths.append(path)
+    monkeypatch.setattr(search, "iter_files", lambda *a, **kw: iter(paths))
+    monkeypatch.setattr(search, "_RG_FILE_THRESHOLD", 2)
+    args = dict(path=str(tmp_path), pattern="needle", glob="**/*.py")
+    result = asyncio.run(search.Grep(tmp_path).execute(args))
+    assert result.truncated and "beyond limit" not in result.content
+    assert "ignored.txt" not in result.content
+    assert "decode_error" in result.content and "bad.py" in result.content
+    assert result.content.splitlines()[:3] == [
+        "folder/a.py:1:needle", "large.py:1:needle", "other file.py:1:needle",
+    ]
+
+
+def test_misses_still_observe_scan_limit(tmp_path, monkeypatch):
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    first.write_text("no match")
+    second.write_text("needle")
+    monkeypatch.setattr(search, "MAX_SCAN_FILES", 1)
+    result = search.grep_sync(dict(path=str(tmp_path), pattern="needle"), [str(first), str(second)])
+    assert result.truncated and "second.txt" not in result.content
 
 
 def test_inspection_environment_disables_optional_git_locks_and_preserves_cache(tmp_path, cached_search):

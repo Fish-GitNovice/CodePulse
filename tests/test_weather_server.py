@@ -2,6 +2,7 @@
 
 import json
 import asyncio
+from contextlib import contextmanager
 from datetime import date
 from codepulse.tool import weather
 
@@ -11,15 +12,16 @@ import pytest
 from mcp_servers import weather_server
 
 
-class _Response:
-    def __init__(self, payload):
-        self.payload = payload
+def _mock_stream(monkeypatch, get):
+    @contextmanager
+    def stream(method, url, *, headers, **options):
+        assert method == "GET" and headers == {"Accept-Encoding": "identity"}
+        result = get(url, **options)
+        if isinstance(result, dict):
+            result = httpx.Response(200, json=result, request=httpx.Request(method, url))
+        yield result
 
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self.payload
+    monkeypatch.setattr(weather_server.httpx, "stream", stream)
 
 
 def _payload(two_days=True):
@@ -87,7 +89,7 @@ def test_geocode_rejects_province_without_match(monkeypatch):
     results = {"results": [{
         "name": "玉林", "admin1": "广西壮族自治区", "latitude": 22.65, "longitude": 110.18,
     }]}
-    monkeypatch.setattr(weather_server.httpx, "get", lambda *args, **kwargs: _Response(results))
+    _mock_stream(monkeypatch, lambda *args, **kwargs: results)
 
     with pytest.raises(ValueError, match="没有找到「陕西玉林」"):
         weather_server._geocode("玉林", "陕西")
@@ -134,9 +136,9 @@ def test_transient_network_error_is_retried(monkeypatch, failure):
         calls.append(trust_env)
         if len(calls) == 1:
             raise failure("temporary TLS interruption")
-        return _Response({"results": [{"name": "玉林", "admin1": "广西", "latitude": 22.65, "longitude": 110.18}]})
+        return {"results": [{"name": "玉林", "admin1": "广西", "latitude": 22.65, "longitude": 110.18}]}
 
-    monkeypatch.setattr(weather_server.httpx, "get", get)
+    _mock_stream(monkeypatch, get)
     result = weather_server._geocode("玉林", "广西")
     assert len(calls) == 2  # 直连失败一次后同路径重试即成功
     assert calls[0] is False
@@ -151,7 +153,7 @@ def test_retries_cover_both_connection_plans(monkeypatch):
         calls.append(trust_env)
         raise httpx.ConnectError("EOF")
 
-    monkeypatch.setattr(weather_server.httpx, "get", get)
+    _mock_stream(monkeypatch, get)
     with pytest.raises(RuntimeError, match="均已重试"):
         weather_server._get_json(weather_server.FORECAST_API, {})
     # 直连与代理各重试一次，共 ATTEMPTS_PER_PLAN * len(CONNECTION_PLANS) 次
@@ -166,7 +168,21 @@ def test_http_status_error_is_not_retried(monkeypatch):
         request = httpx.Request("GET", url)
         return httpx.Response(400, request=request)
 
-    monkeypatch.setattr(weather_server.httpx, "get", get)
+    _mock_stream(monkeypatch, get)
     with pytest.raises(httpx.HTTPStatusError):
         weather_server._get_json(weather_server.FORECAST_API, {})
+    assert len(calls) == 1
+
+
+def test_geocode_aborts_oversized_reply_without_retry(monkeypatch):
+    calls = []
+
+    def get(url, **_):
+        calls.append(url)
+        return {"results": ["large" * 100]}
+
+    monkeypatch.setattr(weather, "MAX_WEATHER_RESPONSE_BYTES", 64)
+    _mock_stream(monkeypatch, get)
+    with pytest.raises(ValueError, match="上限"):
+        weather_server._geocode("玉林", "广西")
     assert len(calls) == 1

@@ -7,10 +7,11 @@ import platform as platform_module
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from ..git_safety import inspection_environment
+from ..git_safety import git_executable, inspection_environment
 from ..shell_runtime import SHELL_NAMES, native_shell
 
 
@@ -120,20 +121,30 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
     git_status = ""
     if working_dir and include_git and _has_git_worktree(working_dir):
         try:
+            # Filter discovery and status share one best-effort prompt budget.
+            # Never fall back to running status without the inspection overrides.
+            deadline = time.monotonic() + 2.0
+            git = git_executable()
+            env = inspection_environment(work_dir=working_dir, git=git)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired("git status", 2.0)
             result = subprocess.run(
-                ["git", "status", "--porcelain"],
-                env=inspection_environment(),
+                [git, "status", "--porcelain"],
+                env=env,
                 cwd=working_dir,
                 capture_output=True,
-                text=True,
-                timeout=2.0,
+                stdin=subprocess.DEVNULL,
+                timeout=remaining,
                 check=False,
                 # pythonw has no console to inherit; keep this per-turn probe hidden.
                 **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
             )
-            if result.returncode == 0:
-                changed = [line for line in result.stdout.splitlines() if line.strip()]
-                git_status = f"{len(changed)} 个文件有改动" if changed else "工作区干净"
+            if result.returncode == 0 and (not result.stdout or result.stdout.endswith(b"\n")):
+                # Porcelain quotes embedded newlines. Counting records as bytes
+                # avoids a locale-dependent decode and a second copy of every path.
+                changed = result.stdout.count(b"\n")
+                git_status = f"{changed} 个文件有改动" if changed else "工作区干净"
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -145,7 +156,7 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
             project_python = str(candidate)
             break
     if project_python:
-        command_python: Path | str = Path(project_python).absolute()
+        command_python: Path | None = Path(project_python).absolute()
     else:
         from ..python_runtime import command_python as select_command_python
         command_python = select_command_python(working_dir)
@@ -158,9 +169,9 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
         model=model,
         shell=native_shell(),
         available_shells=_available_shells(),
-        python_executable=sys.executable,
+        python_executable="" if getattr(sys, "frozen", False) else sys.executable,
         project_python=project_python,
-        command_python=str(command_python),
+        command_python=str(command_python) if command_python else "未检测到可用的 Python 解释器",
         reasoning=str(reasoning_label or "").strip(),
         context_window=_context_window_text(context_window),
     )

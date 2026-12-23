@@ -57,7 +57,9 @@ class ReadImage(BaseTool):
             # 由模型决定这张图还能不能用。DecompressionBomb 防护两条路径都生效。
             truncated = False
             try:
-                width, height, dark_ratio = self._decode(data)
+                # Pillow's permissive mode is process-global, including strict readers.
+                with _TRUNCATED_DECODE_LOCK:
+                    width, height, dark_ratio = self._decode(data)
             except Image.DecompressionBombError:
                 return Result("图片尺寸过大（最多 4000 万像素）", True, "size_limit")
             except (OSError, ValueError):

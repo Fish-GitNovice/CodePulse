@@ -18,7 +18,7 @@ import time
 import httpx
 from mcp.server.fastmcp import FastMCP
 from codepulse.entities import resolve_places
-from codepulse.tool.weather import FORECAST_API as FORECAST_API, GEOCODING_API, WMO_CODES
+from codepulse.tool.weather import FORECAST_API as FORECAST_API, GEOCODING_API, WeatherBody, WMO_CODES
 
 # MCPClient gives one tool call 30 seconds. Two connection plans with one
 # retry each stay below that budget even when both paths are slow.
@@ -48,9 +48,13 @@ def _get_json(url: str, params: dict) -> dict:
     for trust_env in CONNECTION_PLANS:
         for attempt in range(ATTEMPTS_PER_PLAN):
             try:
-                response = httpx.get(url, params=params, timeout=TIMEOUT, trust_env=trust_env)
-                response.raise_for_status()
-                return response.json()
+                with httpx.stream("GET", url, params=params, timeout=TIMEOUT, trust_env=trust_env,
+                                  headers={"Accept-Encoding": "identity"}) as response:
+                    response.raise_for_status()
+                    body = WeatherBody(response.headers)
+                    for chunk in response.iter_bytes(64 * 1024):
+                        body.append(chunk)
+                    return body.parse()
             except RETRYABLE_ERRORS as exc:
                 last_exc = exc
                 if attempt + 1 < ATTEMPTS_PER_PLAN:

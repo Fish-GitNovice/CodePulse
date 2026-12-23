@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 class LLMError(Exception):
     """LLM 调用错误的基类。"""
@@ -105,6 +106,38 @@ from email.utils import parsedate_to_datetime
 # 这些统一归入 NetworkError 家族，交给 Agent 的重试循环自动重试；
 # 归成基类 LLMError 会被当作终态失败直接抛给用户（中转站抖一下就失败）。
 TRANSIENT_STATUS: frozenset[int] = frozenset({408, 409, 500, 502, 503, 504, 529})
+
+
+def stream_failure_kind(error: object) -> str:
+    """Classify in-stream API errors with no HTTP exception from the SDK."""
+    body = getattr(error, "body", None)
+    if not isinstance(body, dict):
+        body = {}
+    if isinstance(body.get("error"), dict):
+        body = body["error"]
+    for status in (getattr(error, "status_code", None), body.get("status_code"), body.get("status")):
+        if re.fullmatch(r"[1-5]\d\d", str(status)):
+            code = int(str(status))
+            return "rate_limit" if code == 429 else "upstream" if code in TRANSIENT_STATUS else ""
+    for value in (getattr(error, "code", None), body.get("code"), body.get("type")):
+        code_text = str(value or "").casefold()
+        if code_text in {"429", "rate_limit_error", "rate_limit_exceeded", "rate_limited"}:
+            return "rate_limit"
+        if code_text in {"overloaded_error", "server_error", "internal_server_error", "timeout", "gateway_timeout",
+                         "api_error"} or (re.fullmatch(r"\d{3}", code_text) and int(code_text) in TRANSIENT_STATUS):
+            return "upstream"
+    text = str(body.get("message") or error).strip().casefold()
+    status_match = re.search(r"(?:^|\b(?:http(?:/\d(?:\.\d)?)?|status(?:[ _]code)?|error(?: code)?)\s*[:=]?\s*)"
+                             r"([45]\d\d)(?=\s|:|$)", text)
+    if status_match:
+        code = int(status_match.group(1))
+        return "rate_limit" if code == 429 else "upstream" if code in TRANSIENT_STATUS else ""
+    if re.search(r"\b(?:rate[ _-]limit(?:ed|ing)?(?:[ _-](?:error|exceeded))?|too many requests)\b", text):
+        return "rate_limit"
+    if re.search(r"\b(?:overloaded(?:_error)?|(?:internal[ _])?server[ _]error|temporarily unavailable"
+                 r"|(?:gateway|request|connection)[ _]timeout|timed out|api_error)\b", text) or text == "timeout":
+        return "upstream"
+    return ""
 
 
 def parse_retry_after(error: object) -> float | None:

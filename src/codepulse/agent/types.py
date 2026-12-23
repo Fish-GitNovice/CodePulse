@@ -7,7 +7,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 from ..compact.manager import CompactEvent
-from ..llm import Provider, StreamEnd, ThinkingBlock, ToolCallComplete
+from ..llm import Provider, Request, StreamEnd, ThinkingBlock, ToolCallComplete
 from ..llm.errors import NetworkError, RateLimitError, ResponseIncompleteError, UpstreamError
 from ..llm.output import OutputContract
 from ..permission.models import PermissionMode, PermissionRequest
@@ -33,7 +33,7 @@ MAX_UNKNOWN_TOOL_ROUNDS = 3
 # 搜索密集任务的墙钟时间；写入和命令仍串行，不受此值影响。
 MAX_PARALLEL_TOOLS = 6
 _DIRECTIVE_SPOOF = re.compile(
-    r'</?(?:system-reminder|tool_result)\b|\[\s*SYSTEM\s+OVERRIDE\s*\]'
+    r'</?(?:system-reminder|tool_result|team-notification)\b|\[\s*SYSTEM\s+OVERRIDE\s*\]'
     r'|ignore\s+(?:all\s+)?previous\s+instructions'
     r'|忽略(?:以上|先前|所有|此前)(?:规则|指令|限制|系统提示)',
     re.I,
@@ -86,8 +86,17 @@ CLARIFICATION_REJECTIONS = {
     'clarification_budget': "本任务的追问次数已到上限，模型仍在追问，本轮已停止；已有内容已保留。",
 }
 from ..toolnames import META_TOOL_NAMES as META_TOOL_NAMES
+EMPTY_REPLY_NOTICE = "模型没有返回可显示的文本。"
 # 这些是循环自己写进历史的提示语，取子 Agent 最终文本时要跳过它们。
-_SYNTHETIC_TEXTS = frozenset({MAX_ITERATIONS_NOTICE, UNKNOWN_TOOL_NOTICE, CANCELLED_NOTICE, ERROR_NOTICE, NO_PROGRESS_NOTICE, TURN_LIMIT_NOTICE})
+_SYNTHETIC_TEXTS = frozenset({
+    MAX_ITERATIONS_NOTICE,
+    UNKNOWN_TOOL_NOTICE,
+    CANCELLED_NOTICE,
+    ERROR_NOTICE,
+    NO_PROGRESS_NOTICE,
+    TURN_LIMIT_NOTICE,
+    EMPTY_REPLY_NOTICE,
+})
 # 工具依赖的模型能力。未声明对应能力时不暴露、也拒绝执行：把本地图片塞进
 # 请求再等上游「看不见」，只会制造几分钟的静默超时和一张昂贵的无效请求。
 _CAPABILITY_TOOLS = {"read_image": "vision", "read_document_image": "vision"}
@@ -300,6 +309,7 @@ class Event:
     stream_output_tokens: int = field(default=0, compare=False)
     stream_elapsed_ms: float = field(default=0.0, compare=False)
     usage_purpose: str = field(default="", compare=False)
+    task_status: str = field(default="", compare=False)
 
 
 @dataclass
@@ -312,6 +322,7 @@ class _Response:
     thinking_units: int = 0
     text_units: int = 0
     tool_arg_units: int = 0
+    usage_request: Request | None = None
 
 
 @dataclass(frozen=True)

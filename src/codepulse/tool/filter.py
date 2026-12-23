@@ -36,7 +36,7 @@ ASYNC_AGENT_ALLOWED_TOOLS: list[str] = [
     "find", "search",
     "web_search", "web_fetch", "get_weather",
     "run",
-    "load_skill", "install_skill",
+    "load_skill",
 ]
 
 # 任务管理类元工具：它们标了 is_system（默认豁免白名单），后台子 Agent 必须

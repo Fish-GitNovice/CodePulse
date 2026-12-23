@@ -17,10 +17,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 from threading import Lock
 
 from codepulse.child_env import filtered_environment
+from codepulse.worker_launch import worker_argv
 
 # 与公式核算保持同一量级：正常 PDF（几十页、带图）远用不到这个数，而畸形文件
 # 一旦越线就说明它不是在"慢"，是在构造出来的复杂度里打转。
@@ -46,14 +46,6 @@ def _probe_key(path, *, extract_text: bool = False, max_pages: int = 500, text_l
         int(max_pages) if extract_text else 0,
         int(text_limit) if extract_text else 0,
     )
-
-
-def _python_executable() -> Path:
-    """pythonw.exe 没有控制台，也不适合承载 worker 的 stdio。"""
-    executable = Path(sys.executable)
-    if executable.name.lower() == 'pythonw.exe' and executable.with_name('python.exe').is_file():
-        executable = executable.with_name('python.exe')
-    return executable
 
 
 def probe_pdf(
@@ -85,11 +77,11 @@ def probe_pdf(
         req.update(extract_text=True, max_pages=int(max_pages), text_limit=int(text_limit))
     try:
         result = subprocess.run(
-            [str(_python_executable()), '-m', 'codepulse.pdf_worker'],
+            worker_argv('codepulse.pdf_worker'),
             input=json.dumps(req),
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout,
             # 解析不可信文件进程没必要读宿主凭据；pypdf 也不依赖任何环境变量。
-            env=filtered_environment(), **options,
+            env=filtered_environment(internal_worker=True), **options,
         )
     except subprocess.TimeoutExpired:
         raise ValueError(
@@ -114,14 +106,14 @@ def probe_pdf(
         entry: dict = {'status': 'ok', 'pages': pages, 'encrypted': bool(payload.get('encrypted'))}
         if extract_text and isinstance(payload.get('extracted'), list):
             entry['extracted'] = payload['extracted']
-        # 子进程跑完再取指纹：探测的正是这一刻的内容，期间文件被替换也不落脏缓存。
+        # 只缓存探测期间指纹未变的文件，读写共用含提取预算的键。
         try:
-            key = _probe_key(path, extract_text=extract_text)
+            current = _probe_key(path, extract_text=extract_text, max_pages=max_pages, text_limit=text_limit)
         except OSError:
-            key = None
-        if key is not None:
+            current = None
+        if key is not None and key == current:
             with _PROBE_CACHE_LOCK:
-                _PROBE_CACHE[key] = dict(entry)
+                _PROBE_CACHE[key] = copy.deepcopy(entry)
                 _PROBE_CACHE.move_to_end(key)
                 while len(_PROBE_CACHE) > _PROBE_CACHE_LIMIT:
                     _PROBE_CACHE.popitem(last=False)

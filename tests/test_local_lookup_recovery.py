@@ -82,15 +82,20 @@ def test_locked_file_does_not_discard_other_text_matches(tmp_path, monkeypatch):
     blocked, good = tmp_path / 'a.txt', tmp_path / 'b.txt'
     blocked.write_text('locked')
     good.write_text('needle')
-    original = Path.open
+    attempted = []
+
     def open_file(path, *args, **kwargs):
-        if path == blocked:
+        attempted.append(Path(path))
+        if Path(path) == blocked:
             raise PermissionError('file locked')
-        return original(path, *args, **kwargs)
-    monkeypatch.setattr(Path, 'open', open_file)
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(search, 'open', open_file, raising=False)
     result = search.grep_sync({'path': str(tmp_path), 'base': str(tmp_path), 'pattern': 'needle'},
                               [str(blocked), str(good)])
+    assert attempted == [blocked, good]
     assert not result.is_error and 'b.txt:1:needle' in result.content
+    assert result.truncated
     assert '可读部分' in result.content and 'truncated' in result.content
 
 

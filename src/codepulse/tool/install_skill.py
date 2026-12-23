@@ -1,7 +1,7 @@
 """InstallSkill：从 URL 拉取 zip 形态的第三方 Skill 装到用户级目录。
 
-写磁盘 + 网络请求，有外部副作用，因此是普通工具：受权限模式约束，
-需要用户授权（对比 LoadSkill 的系统工具待遇）。
+写磁盘 + 网络请求，有外部副作用；权限由 PermissionEngine 按 SKILL_TOOLS 统一裁决
+（用户确认/拒绝）。
 """
 from __future__ import annotations
 

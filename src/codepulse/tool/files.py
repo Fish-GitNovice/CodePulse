@@ -5,12 +5,15 @@ import asyncio
 import codecs
 import csv
 from decimal import Decimal, InvalidOperation
+import hashlib
 import io
 import json
 import threading
 import time
+from _thread import LockType
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from ..permission.rule import secret_file_name
 from ..permission.sandbox import PathSandbox
@@ -70,11 +73,14 @@ class ReadFile(BaseTool):
         # 把同一份内容再灌一遍上下文；按 Conversation ID 隔离，防止主/子 Agent 串扰。
         self._reads: dict[tuple[Any, str], dict[str, Any]] = {}
         self._reads_lock = threading.Lock()
+        self._read_locks: WeakValueDictionary[tuple[Any, str], LockType] = WeakValueDictionary()
+        self._read_generation = 0
 
     def clear_read_cache(self) -> None:
         """清空已读文件缓存（压缩或切换会话后原内容已不在上下文中）。"""
         with self._reads_lock:
             self._reads.clear()
+            self._read_generation += 1
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
@@ -94,12 +100,8 @@ class ReadFile(BaseTool):
             table = path.suffix.lower() in {'.csv', '.tsv'}
             offset = args.get('offset', 1)
             limit = args.get('limit', TABLE_PREVIEW_LINES if table else DEFAULT_READ_LINES)
-            output_limit = MAX_TABLE_OUTPUT_CHARS if table else MAX_READ_OUTPUT_CHARS
-            force = bool(args.get("force"))
             if path.suffix.lower() in DOCUMENT_SUFFIXES:
                 return self._read_document(io_path, offset, limit)
-            stat = io_path.stat()
-            stamp = (stat.st_mtime_ns, stat.st_size)
             # 按当前 Conversation 实例隔离缓存键：主 Agent 与子 Agent 共享同一个 Registry，
             # 且不能用裸 id(conv)，否则会话回收重分配内存地址后新会话会误撞旧缓存。
             if caller is not None:
@@ -108,8 +110,25 @@ class ReadFile(BaseTool):
             else:
                 conv_scope = 0
             key = (conv_scope, str(path))
+            # Serialize cache fills only for the same conversation and file.
+            # Re-stat after waiting; failed or incomplete reads are never reused.
             with self._reads_lock:
-                cached = self._reads.get(key)
+                generation = self._read_generation
+                lock = self._read_locks.get(key)
+                if lock is None:
+                    lock = self._read_locks[key] = threading.Lock()
+            with lock:
+                return read_text(path, key, generation, archived, table, offset, limit)
+
+        def read_text(path: Path, key: tuple[Any, str], generation: int, archived: bool,
+                      table: bool, offset: int, limit: int) -> Result:
+            io_path = win_long_path(path)
+            output_limit = MAX_TABLE_OUTPUT_CHARS if table else MAX_READ_OUTPUT_CHARS
+            force = bool(args.get("force"))
+            stat = io_path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            with self._reads_lock:
+                cached = self._reads.get(key) if generation == self._read_generation else None
             if (not archived and not force and cached is not None and cached["stamp"] == stamp
                     and cached["complete"] and cached["offset"] <= offset):
                 # complete=True 表示整份文件都已进入上下文：这次请求不管要多少
@@ -145,7 +164,11 @@ class ReadFile(BaseTool):
             except UnicodeDecodeError:
                 return Result('文件不是合法 UTF-8 文本，无法可靠读取或统计；请确认源文件编码。',
                               True, 'decode_error')
-            lines = text.splitlines()
+            # Match binary readline() used by offset. Unicode separators and
+            # embedded carriage returns do not advance a physical file line.
+            lines = text.replace("\r\n", "\n").split("\n")
+            if not lines[-1]:
+                lines.pop()
             truncated = truncated or len(lines) > limit
             shown, output_size, clipped_line = [], 0, False
             for index, line in enumerate(lines[:limit], offset):
@@ -161,7 +184,7 @@ class ReadFile(BaseTool):
                 clipped_line = clipped_line or clipped
             # A byte limit can cut a line. Re-read that line on the next page.
             partial = (byte_truncated and not data.endswith(b"\n")
-                       and len(shown) == len(lines) and len(lines[-1]) <= MAX_READ_LINE_CHARS)
+                       and bool(lines) and len(shown) == len(lines) and len(lines[-1]) <= MAX_READ_LINE_CHARS)
             next_offset = offset + len(shown) - int(partial)
             content = "\n".join(shown)
             if truncated:
@@ -181,14 +204,17 @@ class ReadFile(BaseTool):
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
             end = offset + len(shown) - 1
             with self._reads_lock:
-                if len(self._reads) >= MAX_READ_CACHE_ENTRIES:
-                    oldest = min(self._reads, key=lambda key_: self._reads[key_]["at"])
-                    self._reads.pop(oldest)
-                self._reads[key] = {
-                    "stamp": stamp, "offset": offset, "end": end,
-                    "at": time.monotonic(), "complete": snapshot is not None,
-                    "snapshot": snapshot,
-                }
+                # A compaction or conversation switch may have removed the
+                # original result while this worker was reading the file.
+                if generation == self._read_generation:
+                    if key not in self._reads and len(self._reads) >= MAX_READ_CACHE_ENTRIES:
+                        oldest = min(self._reads, key=lambda key_: self._reads[key_]["at"])
+                        self._reads.pop(oldest)
+                    self._reads[key] = {
+                        "stamp": stamp, "offset": offset, "end": end,
+                        "at": time.monotonic(), "complete": snapshot is not None,
+                        "snapshot": snapshot,
+                    }
             final_content = content or "（空文件或已到文件末尾）"
             return Result(
                 final_content,
@@ -467,6 +493,17 @@ def _locate_unique_span(
     return idx, idx + len(old), new
 
 
+def _apply_edit_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
+    """Apply sorted, disjoint spans whose offsets refer to the original text."""
+    parts: list[str] = []
+    cursor = 0
+    for start, end, replacement in spans:
+        parts.extend((text[cursor:start], replacement))
+        cursor = end
+    parts.append(text[cursor:])
+    return ''.join(parts)
+
+
 class EditFile(BaseTool):
     name = "edit"
     description = (
@@ -580,17 +617,16 @@ class EditFile(BaseTool):
             for prev, curr in zip(spans, spans[1:]):
                 if prev[1] > curr[0]:
                     return Result("edits 中存在相互重叠的替换范围，已取消全部编辑", True, "match_count")
-            updated = text
-            for start, end, replacement in reversed(spans):
-                updated = updated[:start] + replacement + updated[end:]
-            data = updated.encode("utf-8")
+            data = _apply_edit_spans(text, spans).encode("utf-8")
             if len(data) > MAX_EDIT_BYTES:
                 return Result("编辑结果超过 16 MiB 上限", True, "size_limit")
             staged = prepare_backup(history, path)
             operation.publish(path, data, raw)
             commit_backup(history, staged)
             from ..ui_quality import probe_ui_content
-            return Result(f"已编辑 {path}（唯一匹配替换 {len(spans)} 处）", ui_probe=probe_ui_content(path, data))
+            return Result(f"已编辑 {path}（唯一匹配替换 {len(spans)} 处）",
+                          ui_probe=probe_ui_content(path, data),
+                          expected_edit_sha256=hashlib.sha256(data).hexdigest())
         try:
             return await run_mutation(self.cwd, path, edit)
         except SandboxViolation:

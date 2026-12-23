@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 from functools import partial
+import hmac
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -13,10 +14,11 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import BinaryIO, Callable
 from pathlib import Path
+import secrets
 import threading
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 
 from ..background import TerminalView, current_scope, killed, running, scope_key
@@ -29,6 +31,58 @@ PREVIEW_CSP = (
     "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
     "form-action 'self'; object-src 'none'; frame-ancestors 'self'"
 )
+
+# 桌面端内置预览请求头令牌：仅进程内 QWebEngine 预览视图通过拦截器携带，
+# 使内置预览默认放行 https 外链 CDN 资源，同时让直接 HTTP 访问与 ui_test
+# 自动化校验继续维持严格同源 PREVIEW_CSP。
+DESKTOP_PREVIEW_MODE_HEADER = 'X-CodePulse-Preview-Mode'
+DESKTOP_PREVIEW_TOKEN = secrets.token_urlsafe(32)
+
+# 桌面端内置预览默认放行 https 外链 CDN 资源（脚本/样式/字体/图片/媒体/fetch），
+# 以便完整渲染引用 CDN 的静态页面；仍保留 form-action/object-src/frame-ancestors
+# 及仅 https 协议限制。自动化验收 ui_test 与默认 HTTP 访问继续使用 PREVIEW_CSP。
+DESKTOP_PREVIEW_CSP = (
+    "default-src 'self' https:; connect-src 'self' https: ws: wss: data: blob:; "
+    "img-src 'self' data: blob: https:; "
+    "media-src 'self' data: blob: https:; "
+    "font-src 'self' data: https:; "
+    "style-src 'self' https: 'unsafe-inline'; "
+    "script-src 'self' https: 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; "
+    "worker-src 'self' blob: https:; "
+    "frame-src 'self' https: data: blob:; "
+    "form-action 'self'; object-src 'none'; frame-ancestors 'self'"
+)
+
+
+_DESKTOP_FRAME_ANCESTORS: set[str] = set()
+_DESKTOP_FRAME_ANCESTORS_LOCK = threading.Lock()
+
+
+def register_desktop_frame_ancestor(origin: str) -> None:
+    """Allow an exact loopback CodePulse Web shell origin to frame tokenized previews."""
+    parsed = urlsplit((origin or "").strip())
+    if parsed.scheme == "http" and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost"} and parsed.port:
+        with _DESKTOP_FRAME_ANCESTORS_LOCK:
+            _DESKTOP_FRAME_ANCESTORS.add(f"http://{parsed.hostname}:{parsed.port}")
+
+
+def unregister_desktop_frame_ancestor(origin: str) -> None:
+    """Remove a previously registered loopback frame ancestor on server shutdown."""
+    parsed = urlsplit((origin or "").strip())
+    if parsed.scheme == "http" and (parsed.hostname or "").lower() in {"127.0.0.1", "localhost"} and parsed.port:
+        with _DESKTOP_FRAME_ANCESTORS_LOCK:
+            _DESKTOP_FRAME_ANCESTORS.discard(f"http://{parsed.hostname}:{parsed.port}")
+
+
+def _effective_desktop_csp() -> str:
+    with _DESKTOP_FRAME_ANCESTORS_LOCK:
+        ancestors = sorted(_DESKTOP_FRAME_ANCESTORS)
+    if not ancestors:
+        return DESKTOP_PREVIEW_CSP
+    return DESKTOP_PREVIEW_CSP.replace(
+        "frame-ancestors 'self'",
+        "frame-ancestors 'self' " + " ".join(ancestors),
+    )
 
 
 def validate_preview_path(args: object) -> None:
@@ -49,12 +103,14 @@ class _Handler(SimpleHTTPRequestHandler):
     # 静态页面只可能引用这些资源类型；`.py`、`.env`、密钥、数据库等
     # 一律 403。
     ALLOWED_SUFFIXES = frozenset({
-        '.html', '.htm', '.css', '.js', '.mjs', '.json', '.map', '.txt', '.xml',
-        '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico',
+        '.html', '.htm', '.css', '.js', '.mjs', '.json', '.map', '.txt', '.xml', '.webmanifest',
+        '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.ico', '.bmp', '.tif', '.tiff',
         '.woff', '.woff2', '.ttf', '.otf', '.eot',
-        '.mp3', '.mp4', '.webm', '.ogg', '.wav',
-        '.wasm', '.glb', '.gltf', '.obj', '.mtl', '.fbx', '.hdr', '.ktx2',
-        '.csv', '.md', '.vtt',
+        '.mp3', '.mp4', '.webm', '.ogg', '.wav', '.m4a', '.flac', '.aac',
+        '.wasm', '.bin', '.glb', '.gltf', '.obj', '.mtl', '.fbx', '.hdr', '.exr',
+        '.tga', '.dds', '.ktx', '.ktx2', '.basis', '.ply', '.stl', '.dae', '.usdz',
+        '.glsl', '.vert', '.frag', '.wgsl', '.onnx', '.tflite',
+        '.csv', '.tsv', '.md', '.vtt', '.yaml', '.yml', '.toml', '.pdf',
     })
 
     def handle_one_request(self) -> None:
@@ -125,11 +181,23 @@ class _Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self) -> None:
         self.send_header('Cache-Control', 'no-store')
-        # 一律限本源：预览页不需要出网，connect-src 'self' 掐断 fetch/XHR 外带，
-        # default-src 'self' 掐断 <img>/<script> 指向第三方（外带通道的最后一环）。
-        # 代价是引用 CDN 资源的页面在预览里加载不出来——预览以安全优先，
-        # 需要真联网验收时用 browser 工具打开线上地址。
-        self.send_header('Content-Security-Policy', PREVIEW_CSP)
+        # 默认严格同源 PREVIEW_CSP（保障 ui_test 自动化校验及时捕获外链依赖）；
+        # 仅当请求携带当前进程桌面端内置预览拦截器附加的合法令牌时，才放行
+        # https 外链 CDN 资源（DESKTOP_PREVIEW_CSP）。
+        # 两种模式都保留扩展名白名单、Host 校验、隐藏/敏感文件拦截与 object-src 'none'。
+        token = (self.headers.get(DESKTOP_PREVIEW_MODE_HEADER) or '').strip()
+        if not token:
+            try:
+                qs = parse_qs(urlsplit(self.path).query)
+                token = (qs.get('_cp_preview') or [''])[0].strip()
+            except ValueError:
+                token = ''
+        csp = (
+            _effective_desktop_csp()
+            if token and hmac.compare_digest(token, DESKTOP_PREVIEW_TOKEN)
+            else PREVIEW_CSP
+        )
+        self.send_header('Content-Security-Policy', csp)
         super().end_headers()
 
 
@@ -300,6 +368,13 @@ class StaticPreviews:
         items.sort(key=lambda view: view.started_at)
         return tuple(items)
 
+    def has_port(self, port: int) -> bool:
+        with self._lock:
+            return any(
+                thr.is_alive() and srv.server_port == port
+                for srv, thr in self._servers.values()
+            )
+
     def url_of(self, service_id: str) -> str | None:
         with self._lock:
             rec = self._records.get(service_id)
@@ -394,7 +469,8 @@ class StartPreview(BaseTool):
     name = 'start_preview'
     timeout = 15
     description = ('为静态 HTML 入口启动或复用本机预览服务，自动分配空闲端口并 HTTP 探活，返回实际 URL。'
-                   '默认启用严格同源 CSP（拦截外链 CDN 脚本/字体），页面应使用同目录本地依赖或内联脚本。'
+                   '桌面端内置预览默认放行 https 外链 CDN 资源，但默认 HTTP 访问与 ui_test 本地校验仍启用严格同源 CSP，'
+                   '建议优先使用同目录本地依赖或内联脚本。'
                    '不使用 shell、pythonw 或独立进程；同目录重复调用复用服务，文件修改立即生效。'
                    '然后用 open_preview 在右侧展示，用 browser 或 run 做交互测试。'
                    '仅支持静态 HTML；Vite/Next 等已有开发服务应按项目命令启动并探活。')

@@ -180,7 +180,12 @@ def _word(path, text, cancelled):
         if isinstance(block, Table):
             for row in block.rows:
                 _check_cancel(cancelled)
-                values = [''] * row.grid_cols_before + ['\n'.join(paragraph_text(p._p) for p in cell.paragraphs) for cell in row.cells]
+                before = row.grid_cols_before
+                if not 0 <= before <= MAX_COLUMNS or any(
+                    not 1 <= cell.grid_span <= MAX_COLUMNS for cell in row._tr.tc_lst
+                ):
+                    raise ValueError(f'Word 表格列偏移或合并跨度超出范围（上限 {MAX_COLUMNS}）')
+                values = [''] * before + ['\n'.join(paragraph_text(p._p) for p in cell.paragraphs) for cell in row.cells]
                 if not text.add('\t'.join(values)):
                     return
         elif not text.add(paragraph_text(block._p)):

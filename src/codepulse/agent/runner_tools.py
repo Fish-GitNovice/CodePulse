@@ -46,6 +46,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..skills import ActiveSkills
     from ..tool import Registry
     from .repair_guard import RepairGuard
+    from .explicit_steps import FirstProbe
     from .steering import SteeringInbox
     from .tool_loading import ToolLoading
     from .types import ApprovalUpgrader
@@ -108,6 +109,7 @@ class _AgentToolsMixin:
         provider: Any
         _strict_schema_valid: dict[tuple[str, int], tuple[dict[str, Any], bool]]
         _repair_guard: RepairGuard
+        _first_probe: FirstProbe | None
         _tool_loading: ToolLoading | None
         _input_failures: dict[str, str]
         cwd: str
@@ -198,6 +200,21 @@ class _AgentToolsMixin:
                     pass
         return render_active_skills_block(entries)
 
+    def _uses_strict_schema(self, name: str, schema: dict[str, Any]) -> bool:
+        if not getattr(self.provider, 'strict_tools', False):
+            return False
+        key = (name, id(schema))
+        cached = self._strict_schema_valid.get(key)
+        if cached is not None and cached[0] is schema:
+            return cached[1]
+        try:
+            strict_schema(schema)
+            supported = True
+        except ValueError:
+            supported = False
+        self._strict_schema_valid[key] = (schema, supported)
+        return supported
+
     async def _execute_one(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
         """PreToolUse → 权限判定与执行 → PostToolUse，工具级的两个 Hook 点都在这里。
 
@@ -222,23 +239,16 @@ class _AgentToolsMixin:
             )
         if not self._tool_allowed(call.tool_name):
             return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
+        if self.tool_filter is not None and not self.tool_filter(call.tool_name):
+            return Result("该工具在当前团队或协调模式中不可用", True, "tool_filtered")
+        if (call.tool_name in FILE_TOOLS and isinstance(call.arguments.get('path'), str)
+                and '\x00' in call.arguments['path']):
+            return Result("文件路径包含无效字符，未执行操作。", True, "invalid_path")
         tool = self.registry.get(call.tool_name)
         schema = (tool.parameters if tool is not None else
                   DISCOVERY_DEFINITION['input_schema'] if call.tool_name == DISCOVERY_NAME and self._discovery_allowed() else None)
-        if schema is not None and getattr(self.provider, 'strict_tools', False):
-            skey = (call.tool_name, id(schema))
-            cached_strict = self._strict_schema_valid.get(skey)
-            if cached_strict is not None and cached_strict[0] is schema:
-                is_strict = cached_strict[1]
-            else:
-                try:
-                    strict_schema(schema)
-                    is_strict = True
-                except ValueError:
-                    is_strict = False
-                self._strict_schema_valid[skey] = (schema, is_strict)
-            if is_strict:
-                call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
+        if schema is not None and self._uses_strict_schema(call.tool_name, schema):
+            call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
         blocked = await self._dispatch_hook(HookEvent.PRE_TOOL_USE, tool_name=call.tool_name, tool_input=call.arguments)
         if blocked.blocked:
             result = Result(blocked.blocked_result(), True, "hook_blocked")
@@ -260,18 +270,22 @@ class _AgentToolsMixin:
                     self._tool_loading.loaded.add(sibling)
         if call.tool_name == 'read' and not result.is_error and result.file_snapshot is not None:
             self._repair_guard.observe(result.file_snapshot)
-        elif call.tool_name == 'read' and not result.is_error and isinstance(call.arguments.get('path'), str):
-            self._repair_guard.observe_preview(str((Path(self.cwd) / call.arguments['path']).resolve()), result.content)
-        elif call.tool_name == 'read' and result.code == 'file_not_found' and isinstance(call.arguments.get('path'), str):
-            self._repair_guard.observe_missing(str((Path(self.cwd) / call.arguments['path']).resolve()))
         if call.tool_name == 'read' and isinstance(call.arguments.get('path'), str):
-            path = str((Path(self.cwd) / call.arguments['path']).resolve())
-            if result.is_error and result.code in {'decode_error', 'binary_file', 'csv_parse_error', 'document_read_error', 'non_numeric_column', 'size_limit'}:
-                self._input_failures[path] = result.code
-            elif not result.is_error and (result.file_snapshot is not None or call.arguments.get('count_rows') or call.arguments.get('stat')):
-                if (self._input_failures.get(path) not in {'non_numeric_column', 'size_limit'}
-                        or call.arguments.get('stat') or call.arguments.get('count_rows')):
-                    self._input_failures.pop(path, None)
+            try:
+                path = str((Path(self.cwd) / call.arguments['path']).resolve())
+            except (OSError, RuntimeError, ValueError):
+                path = ''
+            if path:
+                if not result.is_error and result.file_snapshot is None:
+                    self._repair_guard.observe_preview(path, result.content)
+                elif result.code == 'file_not_found':
+                    self._repair_guard.observe_missing(path)
+                if result.is_error and result.code in {'decode_error', 'binary_file', 'csv_parse_error', 'document_read_error', 'non_numeric_column', 'size_limit'}:
+                    self._input_failures[path] = result.code
+                elif not result.is_error and (result.file_snapshot is not None or call.arguments.get('count_rows') or call.arguments.get('stat')):
+                    if (self._input_failures.get(path) not in {'non_numeric_column', 'size_limit'}
+                            or call.arguments.get('stat') or call.arguments.get('count_rows')):
+                        self._input_failures.pop(path, None)
         if (not result.is_error and result.content
                 and (call.tool_name in {'read', 'search', 'run', 'web_fetch', 'web_search'}
                      or call.tool_name.startswith('mcp__'))
@@ -357,6 +371,10 @@ class _AgentToolsMixin:
     async def _execute_guarded(self, call: ToolCallComplete, mode: PlanMode, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
         if call.error:
             return Result(call.error, True, "invalid_arguments")
+        if not self._tool_allowed(call.tool_name):
+            return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
+        if self.tool_filter is not None and not self.tool_filter(call.tool_name):
+            return Result("该工具在当前团队或协调模式中不可用", True, "tool_filtered")
         if call.tool_name == DISCOVERY_NAME and self._discovery_allowed():
             assert self._tool_loading is not None
             available = self._available_tool_definitions(mode)
@@ -380,7 +398,8 @@ class _AgentToolsMixin:
                 )
             self._schedule_mcp_prewarm(self._tool_loading.loaded - prev_loaded)
             return result
-        if self.registry.get(call.tool_name) is None:
+        tool = self.registry.get(call.tool_name)
+        if tool is None:
             return Result(f"工具未注册或已禁用：{call.tool_name}", True, "unknown_tool")
         was_deferred = (
             self._tool_loading is not None
@@ -389,6 +408,19 @@ class _AgentToolsMixin:
         )
         if self._tool_loading is not None:
             self._tool_loading.loaded.add(call.tool_name)
+        probe = self._first_probe
+        if (probe and probe.name == call.tool_name and self.registry.is_read_only(call.tool_name)
+                and not probe.accept(call.arguments)):
+            # Strict decoding may make an incompatible literal impossible to emit.
+            # Check the original locally. Neither argument set is dispatched here.
+            if not probe.attempted and self._uses_strict_schema(probe.name, tool.parameters):
+                failure = self.registry.validate_arguments(probe.name, json.loads(probe.arguments))
+                if failure is not None and failure.code == 'invalid_arguments':
+                    probe.attempted = True
+                    return Result('本次调用未执行。严格模式下，用户指定的原参数未通过本地校验，未发送到工具。'
+                                  '请据实说明并按用户要求决定下一步。' + failure.content, True, 'probe_validation_failed')
+            return Result('本次未执行。用户明确要求先原样试调，当前调用与指定的首步不一致。'
+                          '保留原参数，取得实际结果后再按用户要求决定下一步。', True, 'step_mismatch')
         invalid = self.registry.validate_arguments(call.tool_name, call.arguments)
         if invalid is not None:
             if was_deferred:
@@ -398,10 +430,6 @@ class _AgentToolsMixin:
                     invalid.code,
                 )
             return invalid
-        if not self._tool_allowed(call.tool_name):
-            return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
-        if self.tool_filter is not None and not self.tool_filter(call.tool_name):
-            return Result("该工具在当前团队或协调模式中不可用", True, "tool_filtered")
         if mode is PlanMode.PLAN and not self.registry.is_read_only(call.tool_name):
             if self.permission_engine is None or self.permission_engine.check(call.tool_name, call.arguments).code != "plan_file":
                 return Result("规划模式只允许只读工具或写入 .codepulse/plans 规划文件；该操作未执行。", True, "plan_mode_blocked")
@@ -437,7 +465,9 @@ class _AgentToolsMixin:
         path = call.arguments.get('path')
         if call.tool_name in FILE_TOOLS and isinstance(path, str) and path.strip():
             try:
-                entry = await asyncio.to_thread(self._project_rules.load, path)
+                entry = await asyncio.to_thread(
+                    self._project_rules.load, path, strict=not self.registry.is_read_only(call.tool_name),
+                )
             except (OSError, ValueError, RuntimeError, UnicodeError) as exc:
                 return Result(f'无法检查适用项目规范，操作未执行：{exc}', True, 'project_instructions_unavailable')
             unseen = self._project_rules.observe(entry)
@@ -541,9 +571,13 @@ class _AgentToolsMixin:
                 path = tool.path(call.arguments['path'])
                 with path_lock(tool.cwd), file_lock(path):
                     content = path.read_bytes()
+                digest = hashlib.sha256(content).hexdigest()
                 if call.tool_name == 'write':
                     passed = content == call.arguments['content'].encode('utf-8')
                     detail = '落盘全文与提交内容一致'
+                elif result.expected_edit_sha256:
+                    passed = digest == result.expected_edit_sha256
+                    detail = '落盘全文与按原文件应用指定替换后的预期结果逐字节一致，未改动其他内容'
                 else:
                     decoded = content.decode('utf-8')
 
@@ -571,7 +605,7 @@ class _AgentToolsMixin:
                     result.ui_probe = probe_ui_content(path, content)
                 syntax_note = _syntax_check_note(path, content) if passed else ''
                 return {'status': 'passed' if passed else 'failed', 'path': str(path),
-                        'sha256': hashlib.sha256(content).hexdigest(), 'scope': 'written_content',
+                        'sha256': digest, 'scope': 'written_content',
                         'detail': detail, 'syntax_note': syntax_note}
             try:
                 verification = await asyncio.to_thread(check_write)
@@ -579,6 +613,7 @@ class _AgentToolsMixin:
                 result.verification = verification
                 if verification['status'] == 'failed':
                     result.is_error, result.code = True, 'verification_failed'
+                    result.content += '\n读回内容与预期不符，文件可能已变化。先检查当前内容，不要直接重复写入。'
                 else:
                     detail = verification.pop('detail', '') or (
                         '落盘全文与提交内容一致' if call.tool_name == 'write'
@@ -652,6 +687,7 @@ class _AgentToolsMixin:
 
     async def _execute(self, calls: list[ToolCallComplete], mode: PlanMode, conv: Conversation, *, on_complete: Callable[[ToolCallComplete, Result], None] | None = None, audit: Callable[..., None] | None = None, timings: dict[str, tuple[float, float | None]] | None = None) -> AsyncGenerator[tuple[ToolCallComplete, Result | ToolEvent | None], None]:
         """按只读连续批次并发执行，写操作和命令保持串行。"""
+        received_at = time.perf_counter()
         completed_ids: set[str] = set()
         completed_results: dict[str, Result] = {}
         def complete(call: ToolCallComplete, result: Result) -> None:
@@ -676,10 +712,10 @@ class _AgentToolsMixin:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError()
-            parallel = self.registry.is_read_only(calls[index].tool_name)
+            parallel = self.registry.can_run_in_parallel(calls[index].tool_name)
             end = index + 1
             if parallel:
-                while end < len(calls) and self.registry.is_read_only(calls[end].tool_name):
+                while end < len(calls) and self.registry.can_run_in_parallel(calls[end].tool_name):
                     end += 1
             batch = calls[index:end]
             # A queue also carries approval states while a single mutating
@@ -713,6 +749,7 @@ class _AgentToolsMixin:
                         if audit is not None:
                             audit('tool_timing', tool_id=call.tool_id, tool_name=call.tool_name,
                                   queue_ms=round((started - queued_at) * 1000, 3),
+                                  total_queue_ms=round((started - received_at) * 1000, 3),
                                   run_ms=run_ms)
                         queue.put_nowait((call, result))
                         running = asyncio.current_task()

@@ -383,3 +383,67 @@ def test_static_preview_records_lru_eviction_and_shared_server_stop(tmp_path):
         unsub()
     finally:
         mgr.close()
+
+
+def test_desktop_preview_csp_allows_https_cdn_while_keeping_preview_csp_strict(frontend):
+    from urllib.parse import urlsplit
+    from urllib.request import Request
+    from codepulse.tool.static_preview import (
+        DESKTOP_PREVIEW_CSP,
+        DESKTOP_PREVIEW_MODE_HEADER,
+        DESKTOP_PREVIEW_TOKEN,
+        PREVIEW_CSP,
+    )
+
+    url, _ = frontend
+    port = urlsplit(url).port
+    assert port is not None and previews.has_port(port)
+    assert not previews.has_port(port + 1 if port < 65535 else port - 1)
+
+    # Default direct request and wrong token keep strict same-origin PREVIEW_CSP.
+    with urlopen(url, timeout=3) as response:
+        assert response.headers['Content-Security-Policy'] == PREVIEW_CSP
+    bad_req = Request(url, headers={DESKTOP_PREVIEW_MODE_HEADER: 'wrong-token'})
+    with urlopen(bad_req, timeout=3) as response:
+        assert response.headers['Content-Security-Policy'] == PREVIEW_CSP
+
+    # Built-in desktop preview token unlocks https CDN assets while blocking plain http:.
+    desktop_req = Request(url, headers={DESKTOP_PREVIEW_MODE_HEADER: DESKTOP_PREVIEW_TOKEN})
+    with urlopen(desktop_req, timeout=3) as response:
+        csp = response.headers['Content-Security-Policy']
+    assert csp == DESKTOP_PREVIEW_CSP
+    for directive in (
+        "default-src 'self' https:",
+        "connect-src 'self' https:",
+        "img-src 'self' data: blob: https:",
+        "media-src 'self' data: blob: https:",
+        "font-src 'self' data: https:",
+        "style-src 'self' https: 'unsafe-inline'",
+        "script-src 'self' https: 'unsafe-inline' 'unsafe-eval'",
+        "worker-src 'self' blob:",
+        "form-action 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'self'",
+    ):
+        assert directive in csp
+    assert ' http:' not in csp
+    assert 'https:' not in PREVIEW_CSP
+    assert "default-src 'self'" in PREVIEW_CSP
+    assert 'ws: wss: data: blob:' in csp
+    assert "'wasm-unsafe-eval'" in csp
+    assert "worker-src 'self' blob: https:" in csp
+    assert "frame-src 'self' https: data: blob:" in csp
+
+
+def test_static_preview_serves_modern_3d_and_web_assets(tmp_path):
+    from codepulse.tool.static_preview import previews
+
+    entry = tmp_path / 'index.html'
+    entry.write_text('<!doctype html><h1>ok</h1>', encoding='utf-8')
+    for name in ('model.bin', 'shader.glsl', 'clip.m4a', 'manifest.webmanifest', 'scene.exr'):
+        (tmp_path / name).write_bytes(b'ok')
+    info = previews.start(entry)
+    base = info['url'].rsplit('/', 1)[0]
+    for name in ('model.bin', 'shader.glsl', 'clip.m4a', 'manifest.webmanifest', 'scene.exr'):
+        with urlopen(f'{base}/{name}', timeout=3) as resp:
+            assert resp.status == 200 and resp.read() == b'ok'

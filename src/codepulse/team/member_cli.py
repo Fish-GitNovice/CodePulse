@@ -13,7 +13,8 @@ from ..agent import ToolPhase
 from ..config import load_effective
 from ..llm import new_provider, summary_provider_for
 from ..permission import PermissionEngine
-from ..subagent import load_catalog
+from ..hook import load_with_pending as load_hooks_with_pending
+from ..subagent import load_catalog_with_pending
 from ..task import Manager
 from ..tool import new_default_registry
 from .mailbox import atomic_json
@@ -34,21 +35,35 @@ async def run(args):
     ) or next((p for p in cfg.providers if p.name == member.provider_name), None)
     if provider_cfg is None:
         raise ValueError(f"找不到队员的 provider：{member.provider_name}")
+    from ..safe_paths import plain_child
+    from ..worktree.manager import WORKTREE_DIRNAME
+    cwd = root
+    if member.worktree_path:
+        relative = Path(member.worktree_path).relative_to(root)
+        if relative.parent != Path(WORKTREE_DIRNAME):
+            raise ValueError("队员 Worktree 目录无效")
+        cwd = plain_child(root, relative)
+        if not cwd.is_dir():
+            raise ValueError("队员 Worktree 不存在")
+    hook_engine, _ = load_hooks_with_pending(root)
+    catalog, _ = load_catalog_with_pending(root)
     provider = new_provider(provider_cfg)
     summary_provider = summary_provider_for(provider_cfg)
-    registry = new_default_registry(root)
+    registry = new_default_registry(cwd)
+    registry.sandbox.root_only = bool(member.worktree_path)
     # 与工具层共享同一沙箱实例：否则规则里的 additionalDirectories 只对引擎生效，
     # 工具层仍按项目根判定，受信任目录静默失效。
-    engine = PermissionEngine(root, mode=member.permission_mode, sandbox=registry.sandbox)
+    parent = PermissionEngine(root, mode=member.permission_mode) if member.worktree_path else None
+    engine = PermissionEngine(cwd, mode=member.permission_mode, sandbox=registry.sandbox, parent=parent)
     # Pane workers inherit explicit modes and persistent rules; interactive Ask
     # remains denied because this process has no lead TUI permission prompt.
     def _member_provider(model: str):
         switched = provider_cfg.for_subagent_model(model)
         return new_provider(switched) if switched is not None else None
 
-    host = SubAgentHost(provider, registry, permission_engine=engine, cwd=str(root),
+    host = SubAgentHost(provider, registry, permission_engine=engine, cwd=str(cwd), hook_engine=hook_engine,
                         provider_factory=_member_provider, summary_provider=summary_provider)
-    tool = AgentTool(load_catalog(root), Manager(), lambda: host)
+    tool = AgentTool(catalog, Manager(), lambda: host)
     runtime = TeamRuntime(manager, tool)
     agent = runtime._make_agent(team, member)
     conv = runtime._conversation(member)
@@ -67,7 +82,7 @@ async def run(args):
                 continue
             if approvals:
                 member.plan_mode_required = not bool(approvals[-1].payload.get("approve", False))
-                agent.permission_engine.set_mode("plan" if member.plan_mode_required else engine.mode)
+                agent.apply_plan_requirement(member.plan_mode_required)
             if not messages:
                 await asyncio.sleep(0.5)
                 continue
@@ -95,7 +110,9 @@ async def run(args):
                 atomic_json(progress, asdict(member))
             recorder = asyncio.create_task(record_progress())
             try:
-                result = await agent.run_to_completion(conv, "处理团队邮箱中的指令。", events)
+                from ..tool import with_cwd
+                with with_cwd(str(cwd)):
+                    result = await agent.run_to_completion(conv, "处理团队邮箱中的指令。", events)
             finally:
                 events.put_nowait(None)
                 await recorder
@@ -112,23 +129,26 @@ async def run(args):
         team.mailbox("lead").send(member.name, str(exc), type="idle_notification", summary="failed")
         raise
     finally:
-        if team.directory.exists():
-            try:
-                if member.status != "failed":
-                    member.status = "stopped"
-                    team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
-                atomic_json(progress, asdict(member))
-            except OSError:
-                pass
-        for writer in runtime.writers.values():
-            writer.close()
-        from ..runtime_services import close_provider
-        for client_provider in (summary_provider, provider):
-            if client_provider is not None:
+        try:
+            await hook_engine.drain_on_exit()
+        finally:
+            if team.directory.exists():
                 try:
-                    await close_provider(client_provider)
-                except Exception:
-                    logging.getLogger(__name__).debug("关闭队员模型客户端失败", exc_info=True)
+                    if member.status != "failed":
+                        member.status = "stopped"
+                        team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
+                    atomic_json(progress, asdict(member))
+                except OSError:
+                    pass
+            for writer in runtime.writers.values():
+                writer.close()
+            from ..runtime_services import close_provider
+            for client_provider in (summary_provider, provider):
+                if client_provider is not None:
+                    try:
+                        await close_provider(client_provider)
+                    except Exception:
+                        logging.getLogger(__name__).debug("关闭队员模型客户端失败", exc_info=True)
 
 
 def main(argv):

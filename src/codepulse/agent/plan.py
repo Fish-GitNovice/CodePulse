@@ -65,6 +65,10 @@ class PlanDoc:
         return json.dumps(self.payload(), ensure_ascii=False, separators=(',', ':'))
 
 
+class PlanExplanationRequired(ValueError):
+    """A structural change to a saved plan requires an explanation."""
+
+
 class PlanStore:
     def __init__(self, root: str | Path, session: str) -> None:
         if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', session):
@@ -88,6 +92,18 @@ class PlanStore:
         if len(raw) > 32_768:
             raise ValueError('已保存的计划超过大小限制。')
         return PlanDoc.parse(json.loads(raw.decode('utf-8')))
+
+    def update(self, args: dict[str, Any]) -> PlanDoc:
+        from ..mutations import file_lock
+
+        with file_lock(self._path()):
+            previous = self.load()
+            doc = PlanDoc.parse({**args, 'revision': previous.revision + 1 if previous else 1})
+            if (previous and not doc.explanation
+                    and tuple(s.title for s in previous.steps) != tuple(s.title for s in doc.steps)):
+                raise PlanExplanationRequired('改变计划步骤或顺序时，须用 explanation 说明改动原因。')
+            self.save(doc)
+            return doc
 
     def save(self, doc: PlanDoc) -> None:
         path = self._path()

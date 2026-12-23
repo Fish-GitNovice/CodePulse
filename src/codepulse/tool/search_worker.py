@@ -10,12 +10,12 @@ import asyncio
 import json
 import os
 import subprocess
-import sys
 import threading
 import time
 from typing import Any
 
 from ..child_env import filtered_environment
+from ..worker_launch import worker_argv
 from .base import Result
 
 MAX_PACKET_BYTES = 8 * 1024 * 1024
@@ -104,9 +104,9 @@ class SearchPool:
         extra: dict[str, Any] = ({'creationflags': subprocess.CREATE_NO_WINDOW}
                                  if os.name == 'nt' else {})
         return subprocess.Popen(
-            [sys.executable, '-m', 'codepulse.tool._grep_worker', '--serve'],
+            worker_argv('codepulse.tool._grep_worker', '--serve'),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=filtered_environment(), **extra,
+            env=filtered_environment(internal_worker=True), **extra,
         )
 
     def warm(self) -> None:

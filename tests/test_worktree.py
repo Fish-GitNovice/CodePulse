@@ -173,6 +173,22 @@ def test_run_git_injects_noninteractive_env(repo):
         asyncio.run(run_git(repo, "rev-parse", "--verify", "nope"))
 
 
+def test_worktree_probe_failure_waits_for_sibling_cleanup(monkeypatch, tmp_path):
+    from codepulse.worktree import git as worktree_git
+    finished = []
+
+    async def probe(path, command, *args):
+        if command == "rev-list":
+            raise RuntimeError("no repository")
+        await asyncio.sleep(0.02)
+        finished.append(command)
+        return ""
+
+    monkeypatch.setattr(worktree_git, "run_git", probe)
+    assert asyncio.run(has_worktree_changes(tmp_path, "HEAD"))
+    assert finished == ["status"]
+
+
 def test_has_worktree_changes_detects_and_fails_closed(repo):
     assert asyncio.run(has_worktree_changes(repo, "HEAD")) is False
     (repo / "main.txt").write_text("changed", encoding="utf-8")
@@ -380,8 +396,8 @@ def test_hook_inheritance_reads_the_users_config_not_the_probe_sandbox(repo):
                 "GIT_CONFIG_VALUE_0": "sandbox-value"}
     sandbox = inspection_environment(injected)
     count = int(sandbox["GIT_CONFIG_COUNT"])
-    assert count == 7
-    assert [sandbox[f"GIT_CONFIG_KEY_{index}"] for index in range(count)].count("core.hooksPath") == 2
+    assert "sandbox-value" not in sandbox.values()
+    assert [sandbox[f"GIT_CONFIG_KEY_{index}"] for index in range(count)].count("core.hooksPath") == 1
     clean = config_environment(injected)
     assert not any(name.startswith("GIT_CONFIG_") for name in clean)
     assert clean["GIT_TERMINAL_PROMPT"] == "0" and clean["NoDefaultCurrentDirectoryInExePath"] == "1"

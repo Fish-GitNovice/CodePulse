@@ -140,6 +140,7 @@ def test_external_resource_is_not_fetched_by_renderer(tmp_path, converter):
 
 @pytest.mark.parametrize('cancel', [False, True])
 def test_conversion_timeout_or_cancellation_stops_real_child(tmp_path, monkeypatch, cancel):
+    monkeypatch.setattr(layout, '_isolate_renderer', lambda command, *_: command)
     real_popen = subprocess.Popen
     processes = []
 
@@ -218,6 +219,7 @@ def test_renderer_profile_is_shared_outside_the_conversion_temp_dir(tmp_path, mo
         return Done()
 
     monkeypatch.setattr(layout.subprocess, 'Popen', fake_popen)
+    monkeypatch.setattr(layout, '_isolate_renderer', lambda command, *_: command)
     source = word(tmp_path / 'work.docx')
 
     for index in range(2):

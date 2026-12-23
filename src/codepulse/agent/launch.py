@@ -21,6 +21,7 @@ from ..hook import Engine as HookEngine
 from ..llm import Provider
 from ..permission import PermissionEngine, PermissionPrompt
 from ..tool import Registry
+from ..toolnames import canonical_tool_name
 from . import MAX_ITERATIONS, Agent, AgentOptions, AgentRuntime, Event, Origin
 from .context import current_caller
 
@@ -68,6 +69,9 @@ async def launch_fork(opts: ForkLaunchOpts) -> str:
         limit = min(limit, parent.max_iterations)
         if history is None and Path(opts.cwd or opts.registry.cwd).resolve() == Path(parent.cwd).resolve():
             history = parent.file_history
+    # Forked skills have an explicit manifest. System tools and discovery
+    # must not silently extend it when the skill lists no tools.
+    skill_tools = frozenset(canonical_tool_name(name) for name in opts.allowed_tools or ())
     agent = Agent(
         opts.provider,
         opts.registry,
@@ -85,6 +89,7 @@ async def launch_fork(opts: ForkLaunchOpts) -> str:
             permission_engine=opts.permission_engine,
             permission_prompt=opts.permission_prompt,
             context_runtime=runtime,
+            tool_filter=skill_tools.__contains__ if opts.origin == "skill" else None,
             hook_engine=opts.hook_engine,
         ),
     )

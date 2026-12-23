@@ -1,0 +1,497 @@
+{
+  "model": "raccoon/sn-deepseek-v4-1-flash-1214",
+  "mode": "balanced",
+  "reasoning": "max",
+  "rows": [
+    {
+      "stage": "description",
+      "case": "symbol",
+      "arm": "current",
+      "passed": true,
+      "status": "answered",
+      "rounds": 3,
+      "input": 23359,
+      "output": 282,
+      "calls": 2,
+      "sequence": [
+        "search",
+        "read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "symbol",
+      "arm": "lookup",
+      "passed": true,
+      "status": "answered",
+      "rounds": 2,
+      "input": 15470,
+      "output": 288,
+      "calls": 2,
+      "sequence": [
+        "search+search",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "symbol",
+      "arm": "focus",
+      "passed": true,
+      "status": "answered",
+      "rounds": 2,
+      "input": 15370,
+      "output": 100,
+      "calls": 1,
+      "sequence": [
+        "search",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "config",
+      "arm": "focus",
+      "passed": true,
+      "status": "answered",
+      "rounds": 2,
+      "input": 15418,
+      "output": 141,
+      "calls": 2,
+      "sequence": [
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "config",
+      "arm": "lookup",
+      "passed": true,
+      "status": "answered",
+      "rounds": 4,
+      "input": 31356,
+      "output": 296,
+      "calls": 4,
+      "sequence": [
+        "find",
+        "find",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "config",
+      "arm": "current",
+      "passed": true,
+      "status": "answered",
+      "rounds": 2,
+      "input": 15343,
+      "output": 130,
+      "calls": 2,
+      "sequence": [
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "locate",
+      "arm": "current",
+      "passed": true,
+      "status": "partial",
+      "rounds": 5,
+      "input": 48226,
+      "output": 3158,
+      "calls": 7,
+      "sequence": [
+        "find+search",
+        "read+read",
+        "edit",
+        "read+search",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "locate",
+      "arm": "lookup",
+      "passed": true,
+      "status": "partial",
+      "rounds": 5,
+      "input": 42450,
+      "output": 1195,
+      "calls": 4,
+      "sequence": [
+        "search",
+        "read",
+        "edit",
+        "read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "locate",
+      "arm": "focus",
+      "passed": true,
+      "status": "partial",
+      "rounds": 5,
+      "input": 55891,
+      "output": 4690,
+      "calls": 4,
+      "sequence": [
+        "search",
+        "read",
+        "edit",
+        "read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "sync",
+      "arm": "focus",
+      "passed": true,
+      "status": "partial",
+      "rounds": 4,
+      "input": 41872,
+      "output": 3871,
+      "calls": 6,
+      "sequence": [
+        "read+read",
+        "edit+edit",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "sync",
+      "arm": "lookup",
+      "passed": true,
+      "status": "partial",
+      "rounds": 5,
+      "input": 43750,
+      "output": 1451,
+      "calls": 8,
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "description",
+      "case": "sync",
+      "arm": "current",
+      "passed": true,
+      "status": "partial",
+      "rounds": 5,
+      "input": 46229,
+      "output": 2055,
+      "calls": 8,
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "baseline_and_batch",
+      "case": "brace",
+      "arm": "verify",
+      "passed": true,
+      "status": "answered",
+      "rounds": 4,
+      "input": 32631,
+      "output": 368,
+      "calls": 6,
+      "sequence": [
+        "find",
+        "find+find+find",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "baseline_and_batch",
+      "case": "brace",
+      "arm": "batch",
+      "passed": true,
+      "status": "answered",
+      "rounds": 4,
+      "input": 32706,
+      "output": 432,
+      "calls": 7,
+      "sequence": [
+        "find",
+        "find+find+find+find",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "baseline_and_batch",
+      "case": "sync",
+      "arm": "batch",
+      "passed": true,
+      "status": "completed",
+      "rounds": 6,
+      "input": 58242,
+      "output": 2348,
+      "calls": 8,
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "baseline_and_batch",
+      "case": "sync",
+      "arm": "verify",
+      "passed": true,
+      "status": "completed",
+      "rounds": 7,
+      "input": 96392,
+      "output": 7082,
+      "calls": 10,
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "read+read",
+        "discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "baseline_and_batch",
+      "case": "dependent",
+      "arm": "verify",
+      "passed": true,
+      "status": "partial",
+      "rounds": 5,
+      "input": 41997,
+      "output": 886,
+      "calls": 4,
+      "sequence": [
+        "read",
+        "read",
+        "edit",
+        "read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "baseline_and_batch",
+      "case": "dependent",
+      "arm": "batch",
+      "passed": true,
+      "status": "completed",
+      "rounds": 7,
+      "input": 62164,
+      "output": 1215,
+      "calls": 6,
+      "sequence": [
+        "find",
+        "read",
+        "read",
+        "edit",
+        "discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "search_fix",
+      "case": "brace",
+      "arm": "release",
+      "passed": true,
+      "status": "answered",
+      "rounds": 3,
+      "input": 23998,
+      "output": 200,
+      "calls": 3,
+      "sequence": [
+        "find",
+        "read+read",
+        "reply"
+      ]
+    },
+    {
+      "stage": "search_fix",
+      "case": "sync",
+      "arm": "release",
+      "passed": true,
+      "status": "completed",
+      "rounds": 7,
+      "input": 73398,
+      "output": 3645,
+      "calls": 10,
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "read+read",
+        "discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "search_fix",
+      "case": "dependent",
+      "arm": "release",
+      "passed": true,
+      "status": "completed",
+      "rounds": 7,
+      "input": 64092,
+      "output": 1457,
+      "calls": 6,
+      "sequence": [
+        "read",
+        "read",
+        "edit",
+        "read",
+        "discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "preload_trial",
+      "case": "sync",
+      "arm": "preload",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 47395,
+      "output": 1704,
+      "calls": 7,
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "preload_trial",
+      "case": "dependent",
+      "arm": "preload",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 43648,
+      "output": 811,
+      "calls": 4,
+      "sequence": [
+        "read",
+        "read",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "integrated",
+      "case": "sync",
+      "arm": "release",
+      "passed": true,
+      "status": "completed",
+      "rounds": 6,
+      "input": 76100,
+      "output": 5801,
+      "calls": 11,
+      "sequence": [
+        "find+find+find",
+        "read+read",
+        "edit+edit",
+        "read+read+discover_tools",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "integrated",
+      "case": "dependent",
+      "arm": "release",
+      "passed": true,
+      "status": "completed",
+      "rounds": 5,
+      "input": 44525,
+      "output": 1075,
+      "calls": 5,
+      "sequence": [
+        "find+read",
+        "read",
+        "edit",
+        "verify_task",
+        "reply"
+      ]
+    },
+    {
+      "stage": "repeat",
+      "case": "sync",
+      "arm": "release",
+      "passed": true,
+      "status": "completed",
+      "rounds": 6,
+      "input": 63502,
+      "output": 3714,
+      "calls": 12,
+      "sequence": [
+        "find+find",
+        "read+read",
+        "edit+edit+discover_tools",
+        "verify_task!invalid_arguments+verify_task!invalid_arguments+read+read",
+        "verify_task",
+        "reply"
+      ],
+      "verify_exposed": [
+        4,
+        5,
+        6
+      ]
+    },
+    {
+      "stage": "schema_hint",
+      "case": "sync",
+      "arm": "shape",
+      "passed": true,
+      "status": "partial",
+      "rounds": 7,
+      "input": 75679,
+      "output": 3409,
+      "calls": 11,
+      "sequence": [
+        "find+find+search",
+        "read+read",
+        "edit+edit",
+        "read+read",
+        "load_tools!unknown_tool",
+        "verify_task",
+        "reply"
+      ],
+      "verify_exposed": [
+        4,
+        5,
+        6,
+        7
+      ]
+    }
+  ]
+}

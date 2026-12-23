@@ -4,9 +4,9 @@ from __future__ import annotations
 import json
 import uuid
 
-from ..tool.base import Result
+from ..tool.base import Result, limit_result
 from ..agent.context import current_caller
-from .manager import TeamContext, TeamManager, current_team
+from .manager import Team, TeamContext, TeamManager, current_team
 
 TEAM_ONLY_TOOLS = frozenset({"TaskCreate", "TaskUpdate"})
 TEAM_ADMIN_TOOLS = frozenset({"TeamCreate", "TeamDelete", "SpawnTeammate", "ListTeams"})
@@ -66,7 +66,8 @@ class TeamTool:
             if self.name in TEAM_ADMIN_TOOLS and (current_team.get() or caller and caller[0].is_subagent):
                 raise ValueError("团队管理只能由 lead 执行")
             value = await self.run(args)
-            return value if isinstance(value, Result) else Result(json.dumps(value, ensure_ascii=False))
+            result = value if isinstance(value, Result) else Result(json.dumps(value, ensure_ascii=False))
+            return await limit_result(result)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             return Result(str(exc), True, "invalid_arguments")
         except Exception as exc:
@@ -142,6 +143,19 @@ class SendMessageTool(TeamTool):
         return {"delivered_to": recipients}
 
 
+def _check_task_owner(team: Team, ctx: TeamContext, row: dict, assignee: str | None = None) -> None:
+    actor = team.resolve(ctx.member)
+    owner = row.get("assignee")
+    if assignee:
+        team.resolve(assignee)
+    if actor.name == "lead":
+        return
+    if owner and team.resolve(owner) is not actor:
+        raise ValueError("队员只能修改自己的任务，其他成员的任务请由负责人调整")
+    if assignee and team.resolve(assignee) is not actor:
+        raise ValueError("队员只能领取自己的任务，转派请由负责人操作")
+
+
 class TaskCreateTool(TeamTool):
     name = "TaskCreate"
     description = "创建团队共享任务：title、description、assignee、blocked_by（依赖任务 ID）。"
@@ -149,12 +163,10 @@ class TaskCreateTool(TeamTool):
 
     async def run(self, args):
         ctx = self.context(args)
-        if args.get("assignee"):
-            self.manager.require(ctx.team).resolve(args["assignee"])
+        team = self.manager.require(ctx.team)
         def mutate(rows):
+            _check_task_owner(team, ctx, {}, args.get("assignee"))
             deps = args.get("blocked_by", [])
-            if any(dep not in {r["id"] for r in rows} for dep in deps):
-                raise ValueError("依赖任务不存在")
             row = {"id": "task_" + uuid.uuid4().hex[:8], "title": args["title"], "description": args.get("description", ""), "assignee": args.get("assignee", ""), "status": "pending", "blocked_by": list(dict.fromkeys(deps))}
             rows.append(row)
             return row
@@ -190,49 +202,30 @@ class TaskGetTool(TeamTool):
 
 class TaskUpdateTool(TeamTool):
     name = "TaskUpdate"
-    description = "更新团队任务 status（pending/in_progress/completed）、assignee、add_blocked_by、add_blocks；未完成依赖会阻止启动。"
+    description = "更新团队任务 status（pending/in_progress/completed）、assignee、add_blocked_by、add_blocks。队员可认领未分配任务、更新自己的任务。转派由负责人操作。未完成依赖会阻止启动。"
     parameters = obj(["task_id"], team=str, task_id=str, status=str, assignee=str, add_blocked_by=list, add_blocks=list)
 
     async def run(self, args):
         ctx = self.context(args)
-        if args.get("assignee"):
-            self.manager.require(ctx.team).resolve(args["assignee"])
+        team = self.manager.require(ctx.team)
         def mutate(rows):
             by_id = {r["id"]: r for r in rows}
             row = by_id.get(args["task_id"])
             if row is None:
                 raise ValueError("任务不存在")
-            for dep in args.get("add_blocked_by", []):
-                if dep not in by_id:
-                    raise ValueError("依赖任务不存在")
-                row["blocked_by"] = list(dict.fromkeys([*row["blocked_by"], dep]))
+            _check_task_owner(team, ctx, row, args.get("assignee"))
+            row["blocked_by"] = list(dict.fromkeys([*row["blocked_by"], *args.get("add_blocked_by", [])]))
             for target in args.get("add_blocks", []):
                 if target not in by_id:
                     raise ValueError("目标任务不存在")
+                _check_task_owner(team, ctx, by_id[target])
                 by_id[target]["blocked_by"] = list(dict.fromkeys([*by_id[target]["blocked_by"], row["id"]]))
-            state: dict[str, int] = {}
-
-            def visit(key: str) -> None:
-                cur = state.get(key, 0)
-                if cur == 1:
-                    raise ValueError("任务依赖不能构成环")
-                if cur == 2:
-                    return
-                state[key] = 1
-                for dep in by_id[key]["blocked_by"]:
-                    visit(dep)
-                state[key] = 2
-
-            for key in by_id:
-                visit(key)
             if "status" in args:
-                status = args["status"]
-                if status not in {"pending", "in_progress", "completed"}:
-                    raise ValueError("无效的任务状态")
-                if status in {"in_progress", "completed"} and any(by_id[d]["status"] != "completed" for d in row["blocked_by"]):
-                    raise ValueError("依赖任务尚未完成")
-                row["status"] = status
+                row["status"] = args["status"]
             if "assignee" in args:
                 row["assignee"] = args["assignee"]
+            actor = team.resolve(ctx.member)
+            if actor.name != "lead" and not row.get("assignee") and row["status"] != "pending":
+                row["assignee"] = actor.name
             return row
         return self.manager.update_tasks(ctx.team, mutate)

@@ -45,6 +45,161 @@ def commit_file(root, call, name='文档 空格.txt', content='first\n', message
     return call('git_commit', {'message': message})
 
 
+@pytest.mark.parametrize("url", [
+    "https://127.0.0.1/x", "ssh://git@[::1]/x", "git@localhost:repo", "git://10.2.3.4/x",
+    "http://169.254.169.254/x", "http://127.1/x", "http://2130706433/x", "https://example.org\\@localhost/x",
+    "https://user:pass@example.org/x", "https://@example.org/x", "https://foo.localhost./x",
+    "https://example.org:99999/x", "https://example.org%00.local/x", "https://[::ffff:127.0.0.1]/x",
+    "file:///outside.git", "ext::invalid", "https://example.org/foo bar",
+])
+def test_remote_network_validation_rejects_unsafe_destinations(url):
+    from codepulse.git_specs import validate_git
+    with pytest.raises(ValueError):
+        validate_git("git_clone", {"url": url, "path": "clone"})
+    with pytest.raises(ValueError):
+        validate_git("git_remote", {"action": "add", "name": "origin", "url": url})
+
+
+def test_git_inspection_drops_repository_and_command_overrides():
+    from codepulse.git_safety import inspection_environment, config_environment
+    base = {"Git_Dir": "shadow", "git_exec_path": "shadow", "GIT_WORK_TREE": "shadow",
+            "GIT_CONFIG_COUNT": "1", "git_config_key_0": "filter.a.clean", "git_config_value_0": "shadow",
+            "GIT_CONFIG_PARAMETERS": "shadow", "git_common_dir": "shadow"}
+    for build in (inspection_environment, config_environment):
+        assert "shadow" not in build(base).values()
+    assert base["Git_Dir"] == "shadow"
+
+
+def test_git_status_and_diff_disable_real_filter_drivers(workspace):
+    root, call, _ = workspace
+    call("git_init")
+    (root / "tracked.txt").write_text("first\n")
+    git(root, "add", "tracked.txt")
+    (root / ".gitattributes").write_text("tracked.txt filter=demo.case\n")
+    git(root, "config", "filter.demo.case.clean", "echo invoked > filter-marker && cat")
+    (root / "tracked.txt").write_text("changed data\n")
+    call("git_status")
+    assert "changed data" in call("git_diff")["patch"]
+    assert not (root / "filter-marker").exists()
+    # Positive control: the same repository would otherwise run this filter.
+    git(root, "diff")
+    assert (root / "filter-marker").exists()
+
+
+def test_git_new_remote_rejects_rewrites_and_local_dns(workspace, monkeypatch):
+    from codepulse import git_runtime
+    root, call, _ = workspace
+    call("git_init")
+    url = "https://example.org/repo"
+    args = {"action": "add", "name": "origin", "url": url}
+    git(root, "config", "url.file:///private/.insteadOf", "https://example.org/")
+    async def reject(*args, **kwargs):
+        pytest.fail("unexpected DNS")
+    monkeypatch.setattr(git_runtime, "public_target_async", reject)
+    assert call("git_remote", args, ok=False).code == "git_unsafe_remote"
+    git(root, "config", "--unset", "url.file:///private/.insteadOf")
+    async def local_only(*args, **kwargs):
+        raise ValueError("non-public address")
+    monkeypatch.setattr(git_runtime, "public_target_async", local_only)
+    assert call("git_remote", args, ok=False).code == "git_unsafe_remote"
+    assert call("git_clone", {"url": url, "path": "clone"}, ok=False).code == "git_unsafe_remote"
+    assert not (root / "clone").exists()
+    assert not git(root, "remote").stdout
+
+
+def test_git_sync_rechecks_configured_fetch_and_every_push_url(workspace, monkeypatch):
+    from codepulse import git_runtime
+    root, call, _ = workspace
+    call("git_init")
+    commit_file(root, call, "note.md")
+    git(root, "remote", "add", "origin", "https://127.0.0.1/private")
+    git(root, "remote", "set-url", "--add", "--push", "origin", "https://example.org/repo")
+    git(root, "remote", "set-url", "--add", "--push", "origin", "https://[::1]/repo")
+    async def reject(*args, **kwargs):
+        pytest.fail("all URLs should be validated before DNS")
+    original = git_runtime.GitRepository.call
+    async def offline(repo, root, *args, **kwargs):
+        if any(command in args for command in ("fetch", "pull", "push")):
+            pytest.fail("unsafe transport started")
+        return await original(repo, root, *args, **kwargs)
+    monkeypatch.setattr(git_runtime.GitRepository, "call", offline)
+    monkeypatch.setattr(git_runtime, "public_target_async", reject)
+    for tool in ("git_fetch", "git_pull", "git_push"):
+        assert call(tool, ok=False).code == "git_unsafe_remote"
+    git(root, "remote", "set-url", "origin", str(root.parent / "outside.git"))
+    assert call("git_fetch", ok=False).code == "git_unsafe_remote"
+
+
+def test_git_clone_pins_checked_address_and_disallows_files(workspace, monkeypatch):
+    from codepulse import git_runtime
+    from codepulse.permission.sandbox import PathSandbox
+    root, _, _ = workspace
+    repo = git_runtime.GitRepository(root, PathSandbox(root))
+    url = "https://example.org/repo"
+    original = repo.text
+    async def resolve(*args, **kwargs):
+        return "example.org", "93.184.216.34"
+    async def capture(root, *args, **kwargs):
+        if "clone" not in args:
+            return await original(root, *args, **kwargs)
+        assert "protocol.file.allow=never" in args
+        assert "http.followRedirects=false" in args
+        assert "http.curloptResolve=example.org:443:93.184.216.34" in args
+        raise git_runtime.GitError("captured", "offline test")
+    monkeypatch.setattr(git_runtime, "public_target_async", resolve)
+    monkeypatch.setattr(repo, "text", capture)
+    with pytest.raises(git_runtime.GitError, match="offline test"):
+        asyncio.run(repo.execute("git_clone", {"url": url, "path": "clone"}))
+
+
+def test_git_remotes_redacts_text_and_query(workspace):
+    root, call, _ = workspace
+    call("git_init")
+    git(root, "remote", "add", "origin", "https://user:private@example.org/repo?sig=secret")
+    output = call("git_remotes")["remotes"]
+    assert "example.org/repo" in output and "private" not in output and "secret" not in output
+
+
+def test_git_discard_refuses_linked_metadata_before_probing(tmp_path, monkeypatch):
+    from codepulse import git_runtime
+    from codepulse.permission.sandbox import PathSandbox
+    root, other = tmp_path / "project", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    (other / "keep").write_bytes(b"untouched")
+    link = root / ".git"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(other), str(link))
+    else:
+        link.symlink_to(other, target_is_directory=True)
+    try:
+        repo = git_runtime.GitRepository(root, PathSandbox(root))
+        monkeypatch.setattr(repo, "call", lambda *a: pytest.fail("git probed linked metadata"))
+        with pytest.raises(git_runtime.GitError) as blocked:
+            asyncio.run(repo.discard("."))
+        assert blocked.value.code == "git_unsafe_metadata"
+        assert (other / "keep").read_bytes() == b"untouched"
+    finally:
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()
+
+
+def test_git_discard_rechecks_metadata_before_removal(workspace, monkeypatch):
+    from codepulse import git_runtime
+    from codepulse.permission.sandbox import PathSandbox
+    root, call, _ = workspace
+    call("git_init")
+    repo = git_runtime.GitRepository(root, PathSandbox(root))
+    checks = iter([False, True])
+    monkeypatch.setattr(git_runtime, "is_link", lambda _: next(checks))
+    with pytest.raises(git_runtime.GitError) as blocked:
+        asyncio.run(repo.discard("."))
+    assert blocked.value.code == "git_unsafe_metadata" and (root / ".git/HEAD").exists()
+
+
 def test_real_lifecycle_and_staged_separation(workspace):
     root, call, registry = workspace
     assert set(GIT_TOOL_NAMES) <= set(registry.names())
@@ -119,7 +274,7 @@ def test_real_remote_roundtrip_and_divergence(workspace):
     assert (source / 'local.txt').exists()
     # file_exists 在执行期、连网之前抛出（目标目录非空）；URL 用 validate
     # 接受的 scp 形式，实际不会连出去。
-    assert call('git_clone', {'path': str(clone), 'url': 'git@localhost:remote.git'}, ok=False).code == 'file_exists'
+    assert call('git_clone', {'path': str(clone), 'url': 'git@example.org:remote.git'}, ok=False).code == 'file_exists'
     local('git_remote', {'action': 'remove', 'name': 'origin'})
     assert not local('git_remotes')['remotes']
 
@@ -250,6 +405,15 @@ def test_missing_identity_and_rejected_hook_are_real_failures(workspace, monkeyp
 
 @pytest.mark.parametrize('rule,tool,args', [
     ('run(git push *)', 'git_push', {}),
+    ('run(git push origin main)', 'git_push', {'branch': 'main'}),
+    ('run(git push origin main)', 'git_push', {'branch': 'topic', 'remote_branch': 'main'}),
+    ('run(git push --set-upstream *)', 'git_push', {'branch': 'topic', 'set_upstream': True}),
+    ('run(git pull --ff-only *)', 'git_pull', {'branch': 'release'}),
+    ('run(git branch -d *)', 'git_branch', {'name': 'release', 'action': 'delete'}),
+    ('run(git remote add origin *)', 'git_remote', {'name': 'origin', 'action': 'add', 'url': 'https://example.org/r'}),
+    ('run(git clone --branch stable *)', 'git_clone', {'path': 'dst', 'url': 'https://example.org/r', 'branch': 'stable'}),
+    ('run(git diff --staged *)', 'git_diff', {'staged': True, 'paths': ['one']}),
+    ('run(git add private.txt)', 'git_stage', {'paths': ['public.txt', 'private.txt']}),
     ('run(git add *)', 'git_stage', {'paths': ['a.txt']}),
     ('git_push', 'git_push', {}),
     ('git_status', 'git_status', {}),

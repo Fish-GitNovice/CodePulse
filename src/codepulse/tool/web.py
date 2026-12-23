@@ -262,8 +262,8 @@ async def _provider_request_once(method: str, url: str, *, trust_env: bool = Fal
                     target = urljoin(str(response.url), response.headers.get("location", ""))
                     parsed = urlsplit(target)
                     if (not response.headers.get("location") or parsed.scheme != "https"
-                            or parsed.hostname not in allowed_hosts or parsed.username
-                            or parsed.password or parsed.port not in {None, 443}):
+                            or parsed.hostname not in allowed_hosts or parsed.username is not None
+                            or parsed.password is not None or parsed.port not in {None, 443}):
                         raise WebError("搜索服务返回了不受支持的重定向")
                     url = target
                     kwargs.pop("params", None)
@@ -686,37 +686,11 @@ _IMAGE_CONTENT_TYPES = ("image/png", "image/jpeg", "image/jpg", "image/webp", "i
 
 async def fetch_public_resource(url: str) -> tuple[str, bytes, str, str]:
     """Fetch a public text webpage or direct image resource through SSRF-pinned HTTP."""
-    import httpx
-    from ..public_http import proxy_url_for
 
     url = _http_url(url)
     for _ in range(5):
-        proxy_fallback: str | None = None
-        try:
-            host, address = await _public_target(url)
-        except OSError:
-            proxy_fallback = proxy_url_for(url)
-            if not proxy_fallback:
-                raise
-            host = address = ""
-        except WebError as exc:
-            if "未能解析出任何地址" in str(exc):
-                proxy_fallback = proxy_url_for(url)
-            if not proxy_fallback:
-                raise
-            host = address = ""
-
-        if proxy_fallback:
-            client = httpx.AsyncClient(
-                proxy=proxy_fallback,
-                trust_env=False,
-                timeout=12,
-                follow_redirects=False,
-                headers={"User-Agent": USER_AGENT},
-            )
-            pooled = False
-        else:
-            client, pooled = _get_pinned_client(host, address)
+        host, address = await _public_target(url)
+        client, pooled = _get_pinned_client(host, address)
 
         async def _read_with(
             active_client: httpx.AsyncClient,
@@ -739,22 +713,7 @@ async def fetch_public_resource(url: str) -> tuple[str, bytes, str, str]:
                 return (None, (url, raw, content_type, encoding))
 
         try:
-            try:
-                redirect_url, result = await _read_with(client)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                if proxy_fallback:
-                    raise
-                fallback = proxy_url_for(url)
-                if not fallback:
-                    raise
-                async with httpx.AsyncClient(
-                    proxy=fallback,
-                    trust_env=False,
-                    timeout=12,
-                    follow_redirects=False,
-                    headers={"User-Agent": USER_AGENT},
-                ) as proxy_client:
-                    redirect_url, result = await _read_with(proxy_client)
+            redirect_url, result = await _read_with(client)
         finally:
             if not pooled:
                 await client.aclose()
@@ -808,8 +767,26 @@ def _decode_web_image(data: bytes) -> tuple[str, int, int, float]:
 def _dim_px(value: str | None) -> int | None:
     if not value:
         return None
-    m = re.match(r"^\s*(\d+)", value)
+    m = re.match(r"^\s*(\d{1,9})", value)
     return int(m.group(1)) if m else None
+
+
+_VOID_TAGS = frozenset("area base br col embed hr img input link meta param source track wbr".split())
+_HIDDEN_STYLE = re.compile(
+    r"(?:^|;)(?:display:none|visibility:(?:hidden|collapse)|opacity:0+(?:\.0+)?%?|font-size:0+(?:px|em|rem|pt|%)?)"
+    r"(?:!important)?(?:;|$)"
+)
+
+
+def _hidden_element(tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+    if tag in {"script", "style", "noscript", "template", "svg", "iframe"}:
+        return True
+    for name, value in attrs:
+        if name == "hidden" or (name == "aria-hidden" and (value or "").strip().lower() == "true"):
+            return True
+        if name == "style" and value and _HIDDEN_STYLE.search("".join(value.lower().split())):
+            return True
+    return False
 
 
 class _PageText(HTMLParser):
@@ -818,7 +795,8 @@ class _PageText(HTMLParser):
         self.base_url = base_url
         self.parts: list[str] = []
         self.title_parts: list[str] = []
-        self.hidden = 0
+        self._hidden_tag = ""
+        self._hidden_depth = 0
         self.in_title = False
         self.descriptions: list[str] = []
         self.images: list[dict[str, str]] = []
@@ -832,7 +810,7 @@ class _PageText(HTMLParser):
             return
         resolved = urljoin(self.base_url, src) if self.base_url else src
         parsed = urlsplit(resolved)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username is not None:
             return
         lower_path = parsed.path.lower()
         if lower_path.endswith((".svg", ".ico")):
@@ -847,6 +825,14 @@ class _PageText(HTMLParser):
         self.images.append(entry)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._hidden_depth:
+            if tag == self._hidden_tag:
+                self._hidden_depth += 1
+            return
+        if _hidden_element(tag, attrs):
+            if tag not in _VOID_TAGS:
+                self._hidden_tag, self._hidden_depth = tag, 1
+            return
         if tag == 'meta':
             values: dict[str, str | None] = dict(attrs)
             name = (values.get('name') or '').lower()
@@ -865,23 +851,23 @@ class _PageText(HTMLParser):
                 return
             src = (values.get('data-original') or values.get('data-src') or values.get('src') or '').strip()
             self._add_image(src, values.get('alt') or values.get('title') or '')
-        if tag in {"script", "style", "noscript"}:
-            self.hidden += 1
         if tag == "title":
             self.in_title = True
         if tag in {"p", "div", "br", "li", "h1", "h2", "h3", "tr", "article", "section"}:
             self.parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in {"script", "style", "noscript"}:
-            self.hidden = max(0, self.hidden - 1)
+        if self._hidden_depth:
+            if tag == self._hidden_tag:
+                self._hidden_depth -= 1
+            return
         if tag == "title":
             self.in_title = False
         if tag in {"p", "div", "li", "h1", "h2", "h3", "tr", "article", "section"}:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self.hidden:
+        if self._hidden_depth:
             return
         if self.in_title:
             self.title_parts.append(data)

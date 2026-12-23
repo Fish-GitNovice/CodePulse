@@ -1,8 +1,10 @@
 """工具协议、参数校验与结构化结果；与任何 LLM SDK 无关。"""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -10,6 +12,7 @@ from typing import Any, Protocol
 from ..mutations import atomic_write, win_long_path
 from ..permission.sandbox import PathSandbox, SandboxViolation as SandboxViolation
 from ..llm import ImageBlock
+from ..secret_guard import redact, redact_json_value
 from .ctx import resolve_path
 
 DEFAULT_TIMEOUT = 30.0
@@ -47,6 +50,8 @@ class Result:
     archive_path: str = field(default="", repr=False)
     data_version: str = field(default="", repr=False)
     ui_probe: tuple[bool, bool] | None = field(default=None, repr=False, compare=False)
+    # Computed from the intended edit, independently of the Agent's disk read.
+    expected_edit_sha256: str = field(default='', repr=False, compare=False)
 
     def to_content(self) -> str:
         """发给模型的统一结果；失败标记在三个协议下均不会丢失。
@@ -104,6 +109,99 @@ _TYPE_LABELS = {
 }
 
 
+def _validate_value(name: str, value: Any, spec: dict[str, Any]) -> None:
+    """Apply basic constraints even when a built-in is called without Registry."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} 必须是有限数字")
+    raw_type = spec.get("type")
+    if raw_type is not None:
+        kinds = [str(k) for k in raw_type] if isinstance(raw_type, (list, tuple)) else [str(raw_type)]
+        if not any(_matches_schema_type(value, k) for k in kinds):
+            expected = " 或 ".join(_TYPE_LABELS.get(k, k) for k in kinds)
+            raise ValueError(f"{name} 必须是{expected}")
+    if "enum" in spec and not any(value == choice and isinstance(value, bool) == isinstance(choice, bool)
+                                  for choice in spec["enum"]):
+        raise ValueError(f"{name} 不在允许的选项中")
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        if value < spec.get("minimum", value) or value > spec.get("maximum", value):
+            raise ValueError(f"{name} 超出允许范围")
+    if isinstance(value, list):
+        item = spec.get("items")
+        for index, child in enumerate(value):
+            _validate_value(f"{name}[{index}]", child, item if isinstance(item, dict) else {})
+    if isinstance(value, dict):
+        properties = spec.get("properties", {})
+        for key, child in value.items():
+            _validate_value(f"{name}.{key}", child, properties.get(key, {}))
+
+
+def archive_redacted_text(text: str) -> str:
+    """Persist a masked result in the active session only, verifying its bytes before advertising it."""
+    from ..agent.context import current_caller
+    from ..safe_paths import plain_child
+
+    caller = current_caller()
+    manager = getattr(caller[0], "context_manager", None) if caller else None
+    runtime = getattr(manager, "runtime", None)
+    if runtime is None or getattr(runtime, "preview_only", False):
+        return ""
+    try:
+        encoded = text.encode("utf-8")
+        digest = hashlib.sha256(encoded).hexdigest()[:24]
+        root = Path(runtime.root)
+        relative = Path(runtime.session_dir).relative_to(root) / "tool-results" / f"raw-{digest}"
+        # Check ancestors before creating the archive directory. Never traverse
+        # a project-supplied junction just to determine whether a copy exists.
+        path = plain_child(root, relative)
+        target = win_long_path(path)
+        if not target.exists():
+            atomic_write(path, text, mode=0o600)
+        if target.is_file() and target.stat().st_size == len(encoded) and target.read_bytes() == encoded:
+            return str(path)
+    except (OSError, ValueError, RuntimeError, AttributeError, TypeError):
+        pass
+    return ""
+
+
+def _limit_large_result(result: Result) -> None:
+    """Mask before archiving, then make a bounded preview with a valid JSON envelope."""
+
+    result.truncated = True
+    text = result.content
+    structured = False
+    if text.lstrip().startswith(("{", "[")):
+        try:
+            value = json.loads(text)
+            text = json.dumps(redact_json_value(value), ensure_ascii=False, allow_nan=False)
+            structured = True
+        except (ValueError, RecursionError):
+            pass
+    if not structured:
+        text = redact(text)[0]
+    if not result.archive_path:
+        result.archive_path = archive_redacted_text(text)
+    if structured:
+        # A clipped fragment is a string, never a partially valid tool response.
+        preview = {"truncated": True, "original_size": result.raw_size, "preview": text[:8192]}
+        if result.archive_path:
+            preview["archive_path"] = result.archive_path
+        result.content = json.dumps(preview, ensure_ascii=False)
+    else:
+        suffix = "\n[truncated]"
+        if result.archive_path:
+            suffix += f"\n[完整原文已保存至：{result.archive_path}]"
+        result.content = text[:max(0, MAX_CONTENT - len(suffix))] + suffix
+
+
+async def limit_result(result: Result) -> Result:
+    if result.raw_size is None:
+        result.raw_size = len(result.content)
+    if len(result.content) > MAX_CONTENT:
+        await asyncio.to_thread(_limit_large_result, result)
+    result.returned_size = len(result.content)
+    return result
+
+
 class BaseTool:
     name = ""
     description = ""
@@ -123,9 +221,18 @@ class BaseTool:
     def path(self, value: str) -> Path:
         # ctx cwd（Worktree 隔离副本）优先；没有时原样交给沙箱按项目根解析。
         target = resolve_path(value)
-        if not self.sandbox.contains(target):
-            raise SandboxViolation(f"{self.sandbox.check(target)}（也可在确认弹窗中允许）")
-        return self.sandbox.resolve(target)
+        # Return exactly the resolved path that passed the policy check.
+        # A custom sandbox may add checks in contains(), so keep its protocol.
+        if type(self.sandbox) is PathSandbox and 'contains' not in vars(self.sandbox):
+            try:
+                resolved = self.sandbox.resolve(target)
+            except (OSError, ValueError, RuntimeError):
+                resolved = None
+            if resolved is not None and self.sandbox.contains_resolved(resolved):
+                return resolved
+        elif self.sandbox.contains(target):
+            return self.sandbox.resolve(target)
+        raise SandboxViolation(f"{self.sandbox.check(target)}（也可在确认弹窗中允许）")
 
     async def execute(self, args: str | dict[str, Any]) -> Result:
         try:
@@ -140,43 +247,11 @@ class BaseTool:
             for name, value in args.items():
                 if name not in properties:
                     raise ValueError(f"未知参数：{name}")
-                prop_schema = properties[name]
-                raw_type = prop_schema.get("type", "string")
-                kinds = [str(k) for k in raw_type] if isinstance(raw_type, (list, tuple)) else [str(raw_type)]
-                if not any(_matches_schema_type(value, k) for k in kinds):
-                    expected = " 或 ".join(_TYPE_LABELS.get(k, k) for k in kinds)
-                    raise ValueError(f"{name} 必须是{expected}")
-                if not isinstance(value, bool) and isinstance(value, (int, float)) and ("integer" in kinds or "number" in kinds):
-                    if value < prop_schema.get("minimum", value) or value > prop_schema.get("maximum", value):
-                        raise ValueError(f"{name} 超出允许范围")
+                _validate_value(name, value, properties[name])
             for name in ("path", "command", "pattern"):
                 if name in args and isinstance(args[name], str) and not args[name].strip():
                     raise ValueError(f"{name} 不能为空")
-            result = await self._execute(args)
-            pre_truncate_len = len(result.content)
-            if result.raw_size is None:
-                result.raw_size = pre_truncate_len
-            if pre_truncate_len > MAX_CONTENT:
-                result.truncated = True
-                raw_content = result.content
-                if not result.archive_path:
-                    try:
-                        from ..agent.context import current_caller
-                        caller = current_caller()
-                        if caller is not None and getattr(caller[0], "context_manager", None) is not None:
-                            rt = caller[0].context_manager.runtime
-                            digest = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()[:12]
-                            out_path = rt.tool_results_dir / f"raw-{digest}"
-                            if not win_long_path(out_path).exists():
-                                atomic_write(out_path, raw_content)
-                            result.archive_path = str(out_path)
-                    except OSError:
-                        pass
-                result.content = truncate(raw_content)
-                if result.archive_path:
-                    result.content += f"\n[完整原文已保存至：{result.archive_path}]"
-            result.returned_size = len(result.content)
-            return result
+            return await limit_result(await self._execute(args))
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             return Result(str(exc), True, "invalid_arguments")
         except SandboxViolation as exc:

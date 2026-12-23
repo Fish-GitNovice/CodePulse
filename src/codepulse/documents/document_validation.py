@@ -11,12 +11,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import threading
 from time import monotonic
 from zipfile import ZipFile
 
 from codepulse.child_env import filtered_environment
+from codepulse.worker_launch import worker_argv
 from .document_text import DOCUMENT_SIZE_LIMIT, _check_package
 
 CALC_CELLS = 5000
@@ -26,13 +26,10 @@ CALC_FORMULAS = 200
 def _calculate(cells, targets):
     try:
         options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
-        executable = Path(sys.executable)
-        if executable.name.lower() == 'pythonw.exe' and executable.with_name('python.exe').is_file():
-            executable = executable.with_name('python.exe')
-        result = subprocess.run([str(executable), '-m', 'codepulse.formula_worker'],
+        result = subprocess.run(worker_argv('codepulse.formula_worker'),
                                 input=json.dumps({'cells': cells, 'targets': targets}, ensure_ascii=True),
                                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
-                                env=filtered_environment(), **options)
+                                env=filtered_environment(internal_worker=True), **options)
         if result.returncode:
             return {'status': 'unverified', 'reason': '公式核算引擎无法完成，未验证计算结果'}
         return json.loads(result.stdout)

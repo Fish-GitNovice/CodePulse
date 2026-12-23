@@ -92,7 +92,7 @@ def register_builtins(reg: Registry) -> None:
         Command("clear", "开始新会话", Kind.UI, action("clear_and_new_session")),
         Command("help", "查看可用命令", Kind.LOCAL, help_command, ("?",)),
         Command("status", "查看当前会话与系统状态", Kind.LOCAL, status),
-        Command("memory", "查看或管理记忆文件", Kind.LOCAL, memory, accepts_arguments=True, argument_kind=Kind.UI),
+        Command("memory", "管理记忆，使用 review、trust、revoke 查看、确认或撤销项目上下文", Kind.LOCAL, memory, accepts_arguments=True, argument_kind=Kind.UI),
         Command("permission", "查看或切换权限模式", Kind.LOCAL, permission, accepts_arguments=True, argument_kind=Kind.UI),
         Command("session", "查看会话标识与路径", Kind.LOCAL, session),
         Command("schedules", "查看与管理定时任务", Kind.LOCAL, handle_schedules, accepts_arguments=True, argument_kind=Kind.UI),

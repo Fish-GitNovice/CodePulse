@@ -271,7 +271,7 @@ def test_edit_and_followup_preserve_source_until_model_is_reselected(task_worksp
     assert changed['_execution']['model_config_path'] != original['model_config_path']
 
 
-def test_task_chat_permission_selector_persists_full_policy(task_workspace):
+def test_task_chat_permission_selector_persists_full_policy(task_workspace, monkeypatch):
     """任务聊天的权限下拉与会话输入栏同款：直接切档，带着完整执行策略保存。"""
     app, page, calls = task_workspace
     create_from_template(app, page, 0)
@@ -282,6 +282,12 @@ def test_task_chat_permission_selector_persists_full_policy(task_workspace):
     assert detail.model.currentData()[1] == 'test-model'
     mode_index = next(index for index in range(detail.permission.count())
                       if detail.permission.itemData(index) == 'bypassPermissions')
+    gate = "codepulse.desktop.chat.desktop_full_access.confirm_access_change"
+    monkeypatch.setattr(gate, lambda *_a, **_kw: False)
+    detail.permission.setCurrentIndex(mode_index)
+    assert detail.permission.currentData() == "default"
+    assert not any(method == "schedule" and args.get("action") == "update" for method, _, args in calls)
+    monkeypatch.setattr(gate, lambda *_a, **_kw: True)
     detail.permission.setCurrentIndex(mode_index)
     wait_for(app, lambda: not page.jobs)
     update = next(args for method, _project, args in calls

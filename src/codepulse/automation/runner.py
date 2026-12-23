@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import subprocess
+import threading
 from typing import Any
 
 from filelock import FileLock, Timeout
@@ -17,13 +18,61 @@ from .store import Store
 from .notifications import notify
 
 
+class ServiceWorkers:
+    """Keep scheduler jobs serializable while tracking local subprocesses by service home."""
+
+    _services: dict[Path, ServiceWorkers] = {}
+    _lock = threading.Lock()
+
+    def __init__(self, home: Path, *, register: bool = True):
+        self.home = home.resolve()
+        self.stopping = False
+        self.active: dict[str, subprocess.Popen] = {}
+        if register:
+            with self._lock:
+                self._services[self.home] = self
+
+    @classmethod
+    def lookup(cls, home: Path):
+        with cls._lock:
+            return cls._services.get(home)
+
+    def start(self, run_id, args, *, env, **kwargs):
+        with self._lock:
+            if self.stopping:
+                return None
+            process = subprocess.Popen(args, env=env, **kwargs)
+            self.active[run_id] = process
+            return process
+
+    def release(self, run_id):
+        with self._lock:
+            self.active.pop(run_id, None)
+
+    def close(self):
+        with self._lock:
+            self.stopping = True
+            processes = list(self.active.values())
+        for process in processes:
+            if not kill_process_tree_sync(process, timeout=3.0):
+                logging.getLogger(__name__).warning("未能确认定时任务进程 %s 已退出", process.pid)
+
+    def unregister(self):
+        with self._lock:
+            if self._services.get(self.home) is self:
+                del self._services[self.home]
+
+
 def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | None = None, resume_from: str | None = None):
     store = Store(Path(home))
+    workers = ServiceWorkers.lookup(store.home) or ServiceWorkers(store.home, register=False)
+    if workers.stopping:
+        return
     try:
         task = store.get(task_id)
     except ValueError:
         return
-    if revision is not None and task['spec'].get('revision') != revision:
+    if scheduled and task['spec'].get('revision') != revision:
         return  # A stale trigger cannot execute a newly edited task early.
     lock_path = store.home / 'running' / f'{task_id}.lock'
     lock_path.parent.mkdir(exist_ok=True)
@@ -35,7 +84,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                 return
             if scheduled and task['state'] != 'active':
                 return
-            if revision is not None and task['spec'].get('revision') != revision:
+            if scheduled and task['spec'].get('revision') != revision:
                 return
             spec = task['spec']
             if resume_from:
@@ -97,20 +146,31 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     else:
                         exec_spawn_kwargs['start_new_session'] = True
                     with logfile.open('wb') as output:
-                        process = subprocess.Popen(
+                        process = workers.start(
+                            run_id,
                             [windowless_python(), '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
                              '--task-id', task_id, '--run-id', run_id] + (['--resume-from', resume_from] if resume_from else []),
                             cwd=task['project'], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
                             env=task_environment(config_paths),
                             **exec_spawn_kwargs,
                         )
+                        if process is None:
+                            store.finish(run_id, 'interrupted', '后台服务正在停止，本次任务未启动。')
+                            return
                         try:
                             process.wait(timeout=spec.get('timeout_seconds', 300))
                         except subprocess.TimeoutExpired:
                             # 整树终止并回收；超时预算与兜底统一走共享实现。
                             kill_process_tree_sync(process)
                             raise
-                    if process.returncode:
+                        finally:
+                            workers.release(run_id)
+                    if workers.stopping:
+                        with store.connect() as db:
+                            db.execute("UPDATE runs SET status='interrupted',finished=?,result=? "
+                                       "WHERE id=? AND status='running'",
+                                       (datetime.now(timezone.utc).isoformat(), '后台服务已停止，请核对已执行的操作。', run_id))
+                    elif process.returncode:
                         store.finish(run_id, 'failed', f'后台任务进程退出码 {process.returncode}；诊断：{logfile}')
                     else:
                         with store.connect() as db:
@@ -135,6 +195,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
         if run_id is None:
             return
         store.finish(run_id, 'skipped', '此任务仍在执行，本次触发已跳过，避免重复副作用。')
+        if scheduled and task['spec']['trigger'] == 'date':
+            store.complete_once(task)
 
 
 async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: str | None = None):
@@ -144,14 +206,15 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
     from ..conversation import Conversation
     from ..llm import new_provider, summary_provider_for
     from ..permission import PermissionEngine
-    from ..memory.instructions import load_instructions
+    from ..hook import load_with_pending as load_hooks_with_pending
+    from ..memory.context_trust import prompt_instructions
     from ..prompt import build_system_prompt, render_skills_catalog
     from ..skills import ActiveSkills, load_catalog_with_pending
     from ..tool import new_default_registry
     from ..tool.load_skill import LoadSkillTool
     from ..execution import ExecutionJournal, RecoveryBlocked
     from ..memory.manager import MemoryManager
-    from ..runtime_services import connect_background_mcp, close_provider
+    from ..runtime_services import connect_background_mcp
 
     store = Store(home)
     # Snapshot at the start of this run; editing a task must not change an
@@ -163,7 +226,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         raise ValueError('执行记录与任务不匹配')
     project = run['project']
     provider = None
-    summary_provider = mcp = recovery_lease = None
+    summary_provider = mcp = recovery_lease = hook_engine = None
     try:
         journal = ExecutionJournal(project)
         if resume_from:
@@ -247,9 +310,10 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         for name in ('deliver', 'verify_task'):
             if name not in allowed:
                 allowed.append(name)
-        system = build_system_prompt(instructions=load_instructions(project),
+        system = build_system_prompt(instructions=prompt_instructions(project),
                                      memory=MemoryManager(project).build_system_reminder(),
                                      skills_catalog=render_skills_catalog(catalog.to_prompt_records()))
+        hook_engine, _ = load_hooks_with_pending(project)
         agent = Agent(
             provider,
             registry,
@@ -263,6 +327,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             ),
             runtime=AgentRuntime(
                 active_skills=active,
+                hook_engine=hook_engine,
                 permission_engine=engine,
                 permission_prompt=no_interactive_approval,
                 summary_provider=summary_provider,
@@ -294,8 +359,12 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         ]
         text = answers[-1] if answers else '任务未产生可交付的文本结果。'
         report = agent.completion_report
-        status = ('failed' if error else 'needs_attention' if blocked or outcome != 'answered'
-                  else 'completed' if report.get('status') == 'answered' else report.get('status', 'partial'))
+        from ..verification import task_status
+        status = task_status(report, blocked=bool(blocked))
+        if error:
+            status = 'failed'
+        elif outcome != 'answered' or status == 'blocked' or mcp_problems:
+            status = 'needs_attention'
         text += '\n\n执行记录：' + run_id + '\n验收状态：' + status
         if report.get('unverified_operations'):
             text += '\n仍有步骤未经成果验收。'
@@ -317,13 +386,23 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         logging.getLogger(__name__).exception("后台任务 %s 执行失败", run_id)
         store.finish(run_id, 'failed', f'{type(exc).__name__}：任务无法完成，请检查模型连接、依赖、任务授权和工作目录。')
     finally:
-        if recovery_lease is not None:
-            recovery_lease.__exit__(None, None, None)
-        for resource in (mcp, summary_provider, provider):
-            try:
-                if resource is mcp and resource is not None:
-                    await resource.close()
-                else:
-                    await close_provider(resource)
-            except Exception:
-                logging.getLogger(__name__).debug("关闭后台任务资源失败", exc_info=True)
+        try:
+            if hook_engine is not None:
+                await hook_engine.drain_on_exit()
+        finally:
+            await _close_resources(recovery_lease, mcp, summary_provider, provider)
+
+
+async def _close_resources(recovery_lease, mcp, summary_provider, provider):
+    from ..runtime_services import close_provider
+
+    if recovery_lease is not None:
+        recovery_lease.__exit__(None, None, None)
+    for resource in (mcp, summary_provider, provider):
+        try:
+            if resource is mcp and resource is not None:
+                await resource.close()
+            else:
+                await close_provider(resource)
+        except Exception:
+            logging.getLogger(__name__).debug("关闭后台任务资源失败", exc_info=True)

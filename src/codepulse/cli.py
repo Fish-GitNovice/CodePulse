@@ -40,7 +40,7 @@ def _claim_client_scope(argv: list[str]) -> list[str]:
     rest: list[str] = []
     requested: str | None = None
     index = 0
-    subcommands = {"run", "doctor", "automation", "desktop"}
+    subcommands = {"run", "doctor", "automation", "desktop", "sessions"}
     while index < len(argv):
         item = argv[index]
         if item == "--" or item in subcommands:
@@ -68,7 +68,7 @@ def _claim_client_scope(argv: list[str]) -> list[str]:
 def _usage() -> str:
     return (
         f"CodePulse v{__version__}\n"
-        "用法：codepulse [--client terminal|desktop] [desktop | doctor | run ... | automation ... | --teammate ...]\n"
+        "用法：codepulse [--client terminal|desktop] [desktop | doctor | run ... | automation ... | sessions ... | --teammate ...]\n"
         "选项：\n"
         "  -h, --help      显示此帮助信息并退出\n"
         "  -V, --version   显示版本号并退出\n"
@@ -78,6 +78,7 @@ def _usage() -> str:
         "  desktop         启动 PySide6 桌面端工作台\n"
         "  doctor          运行环境、配置、日志与 MCP 自检（支持 --quick / --project）\n"
         "  run             非交互（headless）模式执行一次任务\n"
+        "  sessions        预览归档或恢复终端历史会话\n"
         "  automation      后台定时任务与浏览器自动化服务"
     )
 
@@ -111,6 +112,36 @@ def _launch_desktop(argv: list[str]) -> int:
     return 0
 
 
+def _maintain_sessions(argv: list[str]) -> int:
+    import argparse
+
+    from . import sessions
+
+    parser = argparse.ArgumentParser(prog="codepulse sessions", description="本项目的终端会话维护")
+    actions = parser.add_subparsers(dest="action", required=True)
+    archive = actions.add_parser("archive", help="预览过期会话，指定 --apply 才移动")
+    archive.add_argument("--days", type=int, required=True)
+    archive.add_argument("--apply", action="store_true")
+    restore = actions.add_parser("restore", help="按 ID 恢复已归档会话")
+    restore.add_argument("session_id")
+    args = parser.parse_args(argv)
+    if sessions.current_client() != sessions.CLIENT_TERMINAL:
+        parser.error("此命令只适用于终端会话")
+    if args.action == "restore":
+        if not sessions.restore_expired_session(Path.cwd(), args.session_id):
+            print("无法恢复，请核对 ID、同名会话和目录权限。", file=sys.stderr)
+            return 1
+        print("已恢复", args.session_id)
+        return 0
+    if args.days <= 0:
+        parser.error("--days 必须为正整数")
+    ids = sessions.clean_expired_sessions(Path.cwd(), max_age_days=args.days, preview=not args.apply)
+    print("已归档" if args.apply else "预览，未移动", len(ids), "个会话")
+    for session_id in ids:
+        print(session_id)
+    return 0
+
+
 def main() -> None:
     # 会话存储按客户端分域：终端与桌面端各自独立的记录。必须在读任何会话路径之前
     # 定下来（TUI 构造 `SessionController` 时就会用到，teammate 进程也会写会话）。
@@ -119,6 +150,8 @@ def main() -> None:
         from . import sessions as session_store
         session_store.set_client(session_store.CLIENT_DESKTOP)
         raise SystemExit(_launch_desktop(argv[1:]))
+    if argv and argv[0] == 'sessions':
+        raise SystemExit(_maintain_sessions(argv[1:]))
     if argv and argv[0] == "doctor":
         raise SystemExit(_run_doctor_cli(argv[1:]))
     if argv and argv[0] == 'automation':

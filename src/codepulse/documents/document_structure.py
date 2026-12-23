@@ -10,10 +10,15 @@ def _tag(node):
     return node.tag.rsplit('}', 1)[-1]
 
 
-def _math(node):
+def _math(node, depth=0):
+    if depth >= 64:
+        return '[公式嵌套过深，需核对原式]'
     name = _tag(node)
     parts = {_tag(child): child for child in node}
-    value = lambda key: _math(parts[key]) if key in parts else ''
+
+    def value(key):
+        return _math(parts[key], depth + 1) if key in parts else ''
+
     if name.endswith('Pr'):
         return ''
     if name == 'f':
@@ -32,13 +37,14 @@ def _math(node):
         chars = [child for child in props if _tag(child) == 'chr'] if props is not None else []
         symbol = next(iter(chars[0].attrib.values()), '∑') if chars else '∑'
         command = {'∑': r'\sum', '∏': r'\prod', '∫': r'\int', '∬': r'\iint', '∮': r'\oint'}.get(symbol, symbol)
-        return command + ('_{' + value('sub') + '}' if value('sub') else '') + ('^{' + value('sup') + '}' if value('sup') else '') + '{' + value('e') + '}'
+        sub, sup = value('sub'), value('sup')
+        return command + ('_{' + sub + '}' if sub else '') + ('^{' + sup + '}' if sup else '') + '{' + value('e') + '}'
     if name == 'd':
         props = parts.get('dPr')
         delimiters = {_tag(child): next(iter(child.attrib.values()), '') for child in props} if props is not None else {}
-        return delimiters.get('begChr', '(') + delimiters.get('sepChr', '|').join(_math(child) for child in node if _tag(child) == 'e') + delimiters.get('endChr', ')')
+        return delimiters.get('begChr', '(') + delimiters.get('sepChr', '|').join(_math(child, depth + 1) for child in node if _tag(child) == 'e') + delimiters.get('endChr', ')')
     if name == 'm':
-        rows = [' & '.join(_math(child) for child in row if _tag(child) == 'e') for row in node if _tag(row) == 'mr']
+        rows = [' & '.join(_math(child, depth + 1) for child in row if _tag(child) == 'e') for row in node if _tag(row) == 'mr']
         return r'\begin{matrix}' + r' \\ '.join(rows) + r'\end{matrix}'
     if name in {'limLow', 'limUpp'}:
         return ('\\underset' if name == 'limLow' else '\\overset') + '{' + value('lim') + '}{' + value('e') + '}'
@@ -46,7 +52,7 @@ def _math(node):
         return r'\overline{' + value('e') + '}'
     if name == 't':
         return node.text or ''
-    content = ''.join(_math(child) for child in node)
+    content = ''.join(_math(child, depth + 1) for child in node)
     if name not in {'oMath', 'oMathPara', 'r', 'e', 'num', 'den', 'deg', 'sub', 'sup', 'lim', 'box', 'fName', 'func', 'eqArr', 'mr'}:
         return '[复杂公式结构 ' + name + '，需核对原式：' + content + ']'
     return content

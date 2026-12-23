@@ -65,6 +65,7 @@ from .types import (
 )
 
 
+_STREAM_IDLE_TIMEOUT = 120.0
 _FENCED_CODE_RE = re.compile(r"(```|~~~).*?\1", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _DSML_BAR = r"[|｜│¦]"
@@ -215,8 +216,21 @@ class _AgentStreamMixin:
             remapped_ids[raw_id] = candidate
             return candidate
 
+        text_parts: list[str] = []
+        stream_text = response.text
+        text_synced = False
+        raw_stream = stream_request(self.provider, request)
+        stream_iter = raw_stream.__aiter__()
         try:
-            async for event in stream_request(self.provider, request):
+            while True:
+                try:
+                    event = await asyncio.wait_for(stream_iter.__anext__(), timeout=_STREAM_IDLE_TIMEOUT)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError as exc:
+                    raise UpstreamError(
+                        f"模型流式响应超时（超过 {int(_STREAM_IDLE_TIMEOUT)} 秒无新输出），已中断等待"
+                    ) from exc
                 kind = ('text' if isinstance(event, TextDelta) and event.text else
                         'thinking' if isinstance(event, ThinkingDelta) and event.text else
                         'tool' if isinstance(event, (ToolCallStart, ToolCallComplete)) else None)
@@ -231,13 +245,23 @@ class _AgentStreamMixin:
                         units = text_units(event.text)
                         stream_tokens += units
                         response.text_units += units
-                    response.text += event.text
-                    if request.output_contract is None:
+                    if request.output_contract is None and not buffer_tail:
+                        if event.text:
+                            text_parts.append(event.text)
+                            response.visible_chars += len(event.text)
+                            yield Event(
+                                text=event.text,
+                                stream_output_tokens=stream_tokens,
+                                stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                                ttft_ms=ttft_ms,
+                            )
+                    elif request.output_contract is None:
                         # Clean completed sentences stream immediately. Only a
                         # possible optional suffix waits for semantic review.
-                        visible = streaming_boundary(response.text, response.visible_chars) if buffer_tail else len(response.text)
+                        stream_text += event.text
+                        visible = streaming_boundary(stream_text, response.visible_chars)
                         if visible > response.visible_chars:
-                            chunk = response.text[response.visible_chars:visible]
+                            chunk = stream_text[response.visible_chars:visible]
                             response.visible_chars = visible
                             yield Event(
                                 text=chunk,
@@ -245,6 +269,9 @@ class _AgentStreamMixin:
                                 stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
                                 ttft_ms=ttft_ms,
                             )
+                    else:
+                        if event.text:
+                            text_parts.append(event.text)
                 elif isinstance(event, TextComplete):
                     if request.output_contract is None and not review_tail:
                         yield Event(text_done=True)
@@ -306,9 +333,15 @@ class _AgentStreamMixin:
                                 ttft_ms=ttft_ms,
                             )
                         continue
-                    raw = (raw_arguments.get(tool_id, "")+event.text)[:TOOL_ARGUMENT_PREVIEW_BYTES]
-                    raw_arguments[tool_id] = raw
-                    arguments = preview_tool_arguments(raw)
+                    # Only the preview is bounded. Keep accounting for every
+                    # delta and let ToolCallComplete supply the full arguments.
+                    raw = raw_arguments.get(tool_id, "")
+                    remaining = TOOL_ARGUMENT_PREVIEW_BYTES - len(raw)
+                    arguments = None
+                    if remaining > 0:
+                        raw += event.text[:remaining]
+                        raw_arguments[tool_id] = raw
+                        arguments = preview_tool_arguments(raw)
                     if arguments and arguments != previews.get(tool_id):
                         previews[tool_id] = arguments
                         last_tool_progress_emit = now_perf
@@ -333,6 +366,12 @@ class _AgentStreamMixin:
                 elif isinstance(event, StreamEnd):
                     response.end = event
                     break
+            if text_parts:
+                response.text += "".join(text_parts)
+                text_parts.clear()
+            elif stream_text is not response.text:
+                response.text = stream_text
+            text_synced = True
             if response.end is None:
                 raise UpstreamError("模型响应异常结束，工具未执行")
             if remapped_ids and response.end.response_items:
@@ -414,6 +453,7 @@ class _AgentStreamMixin:
                     yield Event(notice='回复格式未通过校验，正在进行一次格式修正。', notice_kind='output_format')
                     async for retry_event in self._stream_once(conv, response, retry_request, format_retry=False):
                         yield retry_event
+                    response.usage_request = retry_request
                     return
                 if validated != response.text:
                     record('output_format', action='remove_valid_json_fence_or_outer_whitespace')
@@ -437,6 +477,34 @@ class _AgentStreamMixin:
         except Exception as exc:
             record('request_error', error_type=type(exc).__name__)
             raise
+        finally:
+            if not text_synced:
+                if text_parts:
+                    response.text += "".join(text_parts)
+                    text_parts.clear()
+                elif stream_text is not response.text:
+                    response.text = stream_text
+            aclose = getattr(stream_iter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+
+    async def _retry_interrupted(self, delay: float) -> bool:
+        """Stop waiting for an outdated request when the user changes the task."""
+        loop, changed = asyncio.get_running_loop(), asyncio.Event()
+        self.steering.subscribe_waiter(loop, changed)
+        timer = asyncio.create_task(asyncio.sleep(delay))
+        steering = asyncio.create_task(changed.wait())
+        try:
+            await asyncio.wait((timer, steering), return_when=asyncio.FIRST_COMPLETED)
+            return self.steering.pending
+        finally:
+            self.steering.unsubscribe_waiter(loop, changed)
+            for task in (timer, steering):
+                task.cancel()
+            await asyncio.gather(timer, steering, return_exceptions=True)
 
     async def _stream_until_steering(self, conv: Conversation, response: _Response,
                                      request: Request, *, cuttable: bool = True) -> AsyncGenerator[Event, None]:
@@ -565,6 +633,9 @@ class _AgentStreamMixin:
         truncation_elapsed = 0.0
         malformed_tool_retries = 0
         consecutive_retries = 0
+        failed_seconds = 0.0
+        rate_limits = 0
+        partial_replays = 0
         emergency_compacted = False
         state.pending_tools = {}
         while True:
@@ -668,7 +739,7 @@ class _AgentStreamMixin:
                 grown = grow_output_budget(state.output_budget, available=available)
                 # 运行时自发现：任何未收录的新模型只要实测吐出思考 token 且撞上 thinking_exhausted，
                 # 在未手动钉死 max_output_tokens 且窗口足够时，直接跃迁到安全思考基线（65,536）
-                # 并缓存在当前 provider 实例上，避免每次换新模型都要先硬编码再多轮撞墙。
+                # 只在本轮保留提高后的预算，避免影响复用同一模型的并行会话。
                 explicit_cap = bool(getattr(self.provider, '_explicit_output_budget', False))
                 if (
                     cause == 'thinking_exhausted'
@@ -680,15 +751,7 @@ class _AgentStreamMixin:
                     discovered = min(DISCOVERED_THINKING_OUTPUT_BUDGET, max(0, int(available)))
                     if discovered > grown and discovered > state.output_budget:
                         grown = discovered
-                        underlying = getattr(self.provider, 'provider', self.provider)
-                        if hasattr(underlying, '_max_output_tokens'):
-                            cur = int(getattr(underlying, '_max_output_tokens', 0) or 0)
-                            if discovered > cur:
-                                underlying._max_output_tokens = discovered
-                        if hasattr(underlying, '_reasoning_floor'):
-                            cur_floor = int(getattr(underlying, '_reasoning_floor', 0) or 0)
-                            if discovered > cur_floor:
-                                underlying._reasoning_floor = discovered
+                        self._turn_output_floor = max(getattr(self, '_turn_output_floor', 0), discovered)
                 for tool_id, (name, arguments) in state.pending_tools.items():
                     yield Event(tool=ToolEvent(
                         tool_id, name, arguments, ToolPhase.END,
@@ -715,9 +778,19 @@ class _AgentStreamMixin:
                         or (not had_pending_tools and resp.text_units == 0 and attempt_elapsed >= TRUNCATION_SLOW_RETRY_SECONDS * 2)
                     )
                 )
+                # 当默认预算已达到或高于自动放大天花板（例如推理模型默认 65,536）导致
+                # grown == 0 时，若首轮并未在长思考中耗尽过久，允许 1 次同预算策略纠偏重试
+                # （要求精简思考、先写骨架再用 edit 分段补全），避免零重试直接报错。
+                same_budget_retry = (
+                    not grown
+                    and truncated == 1
+                    and state.output_budget > 0
+                    and (self.context_manager.context_window <= 0 or available >= state.output_budget)
+                    and not (cause == 'thinking_exhausted' and attempt_elapsed >= TRUNCATION_SLOW_RETRY_SECONDS)
+                )
                 if (
                     truncated > TRUNCATION_MAX_RETRIES
-                    or not grown
+                    or (not grown and not same_budget_retry)
                     or repeated_thinking_loop
                     or slow_zero_progress
                     or slow_thinking_exhausted
@@ -730,31 +803,45 @@ class _AgentStreamMixin:
                         attempts=max(0, truncated - 1),
                         elapsed_seconds=truncation_elapsed,
                     ) from exc
+                retry_budget = grown if grown else state.output_budget
                 state.total_retries += 1
                 yield Event(reset_text=True)
                 state.active_response = _Response()
+                budget_action = (
+                    f"把上限提到 {retry_budget:,}" if retry_budget > state.output_budget
+                    else f"保持上限 {retry_budget:,}"
+                )
                 if cause == 'thinking_exhausted':
                     notice = (
                         f"思考过程耗尽单轮上限（{state.output_budget:,} tokens），"
-                        f"已要求精简思考并改为分步交付，把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
+                        f"已要求精简思考并改为分步交付，{budget_action} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
                     )
                 elif cause == 'tool_args_truncated':
                     tool_label = "、".join(truncated_tools) if truncated_tools else "工具"
                     notice = (
                         f"工具调用（{tool_label}）达到单轮上限（{state.output_budget:,} tokens）被截断且未落盘，"
-                        f"已改为先写骨架再分段补全，并把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
+                        f"已改为先写骨架再分段补全，并{budget_action} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
                     )
                 else:
                     notice = (
                         f"输出达到单轮上限（{state.output_budget:,} tokens），"
-                        f"已改为精简分步并把上限提到 {grown:,} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
+                        f"已改为精简分步并{budget_action} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
                     )
                 yield Event(notice=notice, notice_kind="retry")
-                state.output_budget = grown
-                request.max_output_tokens = grown
+                if grown and cause != 'thinking_exhausted' and not explicit_cap:
+                    prev_floor = int(getattr(self, '_turn_output_floor', 0) or 0)
+                    self._turn_output_floor = max(prev_floor, grown)
+                state.output_budget = retry_budget
+                request.max_output_tokens = retry_budget
                 request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(guidance)
             except (RateLimitError, NetworkError) as exc:
                 consecutive_retries += 1
+                attempt_seconds = time.monotonic() - attempt_started
+                failed_seconds += attempt_seconds
+                rate_limits += int(isinstance(exc, RateLimitError))
+                response = state.active_response
+                started = emitted or bool(response.text or response.calls or response.thinking_units
+                                          or response.tool_arg_units or response.thinking)
                 if consecutive_retries > STREAM_MAX_RETRIES:
                     for tool_id, (name, arguments) in state.pending_tools.items():
                         yield Event(tool=ToolEvent(
@@ -785,10 +872,14 @@ class _AgentStreamMixin:
                         max_delay=retry_max_delay,
                         jitter=retry_jitter,
                     )
-                    response = state.active_response
-                    started = emitted or bool(response.text or response.calls or response.thinking_units
-                                              or response.tool_arg_units or response.thinking)
-                    delay = _remaining_backoff(delay, time.monotonic() - attempt_started, exc, started)
+                    delay = _remaining_backoff(delay, attempt_seconds, exc, started)
+                partial_replays += int(started)
+                if request.audit is not None:
+                    request.audit('retry_scheduled', attempt=consecutive_retries,
+                                  attempt_ms=round(attempt_seconds * 1000, 3),
+                                  failed_ms=round(failed_seconds * 1000, 3),
+                                  backoff_ms=round(delay * 1000, 3),
+                                  rate_limits=rate_limits, partial_replays=partial_replays)
                 if emitted:
                     for tool_id, (name, arguments) in state.pending_tools.items():
                         yield Event(tool=ToolEvent(
@@ -805,7 +896,12 @@ class _AgentStreamMixin:
                     notice_kind="retry",
                     retry=retry,
                 )
-                await asyncio.sleep(delay)
+                if final_round:
+                    await asyncio.sleep(delay)
+                elif await self._retry_interrupted(delay):
+                    self._steering_cut_stream = True
+                    yield Event(retry=replace(retry, retry_at=None))
+                    return
                 yield Event(retry=replace(retry, retry_at=None))
                 state.total_retries += 1
             except Exception:
