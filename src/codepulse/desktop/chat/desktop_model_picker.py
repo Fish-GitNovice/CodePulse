@@ -27,6 +27,8 @@ from codepulse.desktop.theme.desktop_popup import (
     POPUP_MARGIN,
     POPUP_ROW_HEIGHT,
     arm_trigger_replay_guard,
+    conversation_bounds_widget,
+    popup_conversation_bounds,
     popup_font,
     popup_screen_area,
     popup_window_bounds,
@@ -517,28 +519,35 @@ class ModelReasoningSelector(GlassSelector):
         self._set_popup_open(True)
 
     def position_popup(self):
-        """Anchor the popup directly above the model pill within window & screen bounds."""
+        """Anchor the popup directly above the model pill within conversation & screen bounds."""
+        if self.popup is None:
+            return
+        if hasattr(self.popup, "sync_card_width"):
+            self.popup.sync_card_width()
         origin = self.mapToGlobal(QPoint(0, 0))
         screen_area = popup_screen_area(self)
-        win_bounds = popup_window_bounds(self)
-        min_x = max(screen_area.left() + 4, win_bounds.left() + 4 - POPUP_MARGIN)
+        bounds = popup_conversation_bounds(self)
+        pad = 8
+        min_x = max(screen_area.left() + 4, bounds.left() + pad - POPUP_MARGIN)
         max_x = min(
             screen_area.right() + 1 - self.popup.width() - 4,
-            win_bounds.right() + 1 - self.popup.width() - 4 + POPUP_MARGIN,
+            bounds.right() + 1 - self.popup.width() - pad + POPUP_MARGIN,
         )
         x = origin.x() + self.width() - self.popup.width() + POPUP_MARGIN
-        x = max(min_x, x) if max_x < min_x else max(min_x, min(x, max_x))
+        x = min_x if max_x < min_x else max(min_x, min(x, max_x))
 
-        min_y = max(screen_area.top() + 4, win_bounds.top() + 4 - POPUP_MARGIN)
+        min_y = max(screen_area.top() + 4, bounds.top() + pad - POPUP_MARGIN)
         max_y = min(
             screen_area.bottom() + 1 - self.popup.height() - 4,
-            win_bounds.bottom() + 1 - self.popup.height() - 4 + POPUP_MARGIN,
+            bounds.bottom() + 1 - self.popup.height() - pad + POPUP_MARGIN,
         )
         y = origin.y() - self.popup.height() - 6 + POPUP_MARGIN
         if y < min_y:
             y = origin.y() + self.height() + 6 - POPUP_MARGIN
-        y = max(min_y, y) if max_y < min_y else max(min_y, min(y, max_y))
+        y = min_y if max_y < min_y else max(min_y, min(y, max_y))
         self.popup.move(x, y)
+        if self.popup.submenu is not None and self.popup.submenu.isVisible() and self.popup.submenu_row_index is not None:
+            self.popup.submenu.move(self.popup._submenu_origin(self.popup.submenu, self.popup.submenu_row_index))
 
 
 class _ModelCascadeGuard(QObject):
@@ -1363,6 +1372,7 @@ class ModelSettingsPopup(GlassPopup):
     # 行内容为「品牌标识 + 模型名 + 推理等级 + 右侧指示」，宽度按最长行估算，
     # 连接名另起一行小标题放在组上方，不再占行内横向空间。
     MAX_CARD_WIDTH = 440
+    EDGE_MARGIN = 8
 
     def _compute_card_width(self) -> int:
         pad = POPUP_MARGIN + 4
@@ -1379,7 +1389,19 @@ class ModelSettingsPopup(GlassPopup):
             if row_w > widest_row:
                 widest_row = row_w
         needed = 2 * pad + 4 + ceil(widest_row)
-        return max(ui_px(self.MIN_CARD_WIDTH), min(ui_px(self.MAX_CARD_WIDTH), needed))
+        width = max(ui_px(self.MIN_CARD_WIDTH), min(ui_px(self.MAX_CARD_WIDTH), needed))
+        pane = conversation_bounds_widget(self.selector)
+        if pane is not None:
+            max_card = max(1, pane.width() - 2 * self.EDGE_MARGIN)
+            width = min(width, max_card + 2 * POPUP_MARGIN)
+        return width
+
+    def sync_card_width(self) -> bool:
+        target = self._compute_card_width()
+        if self.width() == target:
+            return False
+        self.setFixedWidth(target)
+        return True
 
     def __init__(self, selector: ModelReasoningSelector):
         super().__init__(selector)
@@ -1479,9 +1501,12 @@ class ModelSettingsPopup(GlassPopup):
         changed = super().refresh_typography()
         if getattr(self, "choice_page", None) is not None:
             self.choice_page.refresh_typography()
-            pad = POPUP_MARGIN + 5
+            pad = POPUP_MARGIN + 4
             self.setFixedWidth(self._compute_card_width())
-            self.setFixedHeight(2 * pad + ui_px(HEADING_HEIGHT) + 2 + self.choice_page.sizeHint().height())
+            self.setFixedHeight(2 * pad + ui_px(HEADING_HEIGHT) + 1 + self.choice_page.sizeHint().height())
+            position = getattr(self.selector, "position_popup", None)
+            if self.isVisible() and callable(position) and getattr(self.selector, "popup", None) is self:
+                position()
         return changed
 
     def _set_hovered(self, index: int | None) -> None:
@@ -1533,29 +1558,42 @@ class ModelSettingsPopup(GlassPopup):
         card = _card_global_rect(self)
         row_rect = self.choice_page.row_rect_global(row_index)
         screen_area = popup_screen_area(self.selector)
+        conv_bounds = popup_conversation_bounds(self.selector)
         win_bounds = popup_window_bounds(self.selector)
 
         sub_card_w = submenu.width() - 2 * POPUP_MARGIN
         sub_card_h = submenu.height() - 2 * POPUP_MARGIN
+        pad = self.EDGE_MARGIN
 
         right_card_x = card.right() + 1 + gap
-        fits_right_win = right_card_x + sub_card_w <= win_bounds.right() + 1 - 6
-        fits_right_screen = right_card_x + sub_card_w + POPUP_MARGIN <= screen_area.right() + 1 - 4
-        if fits_right_win and fits_right_screen:
+        left_card_x = card.left() - gap - sub_card_w
+        # 子菜单行尾箭头指向右侧：先优先放右侧（对话列内 → 主窗内），
+        # 只有主窗/屏幕右侧确实放不下时才翻到左侧（对话列内 → 主窗内）。
+        if (right_card_x + sub_card_w <= conv_bounds.right() + 1 - pad
+                and right_card_x + sub_card_w + POPUP_MARGIN <= screen_area.right() + 1 - 4):
             sub_card_x = right_card_x
+            y_bounds = conv_bounds
+        elif (right_card_x + sub_card_w <= win_bounds.right() + 1 - 6
+              and right_card_x + sub_card_w + POPUP_MARGIN <= screen_area.right() + 1 - 4):
+            sub_card_x = right_card_x
+            y_bounds = win_bounds
+        elif (left_card_x >= conv_bounds.left() + pad
+              and left_card_x - POPUP_MARGIN >= screen_area.left() + 4):
+            sub_card_x = left_card_x
+            y_bounds = conv_bounds
         else:
-            left_card_x = card.left() - gap - sub_card_w
+            y_bounds = win_bounds
             min_card_x = max(win_bounds.left() + 6, screen_area.left() + 4 + POPUP_MARGIN)
             sub_card_x = max(min_card_x, left_card_x)
 
         anchor_y = row_rect.top() if row_rect.isValid() else card.top()
         sub_card_y = anchor_y - ui_px(4)
-        min_card_y = max(win_bounds.top() + 6, screen_area.top() + 4 + POPUP_MARGIN)
+        min_card_y = max(y_bounds.top() + 6, screen_area.top() + 4 + POPUP_MARGIN)
         max_card_y = min(
-            win_bounds.bottom() + 1 - sub_card_h - 6,
+            y_bounds.bottom() + 1 - sub_card_h - 6,
             screen_area.bottom() + 1 - sub_card_h - 4 - POPUP_MARGIN,
         )
-        sub_card_y = max(min_card_y, sub_card_y) if max_card_y < min_card_y else max(min_card_y, min(sub_card_y, max_card_y))
+        sub_card_y = min_card_y if max_card_y < min_card_y else max(min_card_y, min(sub_card_y, max_card_y))
         return QPoint(sub_card_x - POPUP_MARGIN, sub_card_y - POPUP_MARGIN)
 
     def open_submenu(self, index: int, *, keyboard: bool = False) -> bool:

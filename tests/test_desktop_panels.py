@@ -1320,3 +1320,189 @@ def test_context_ring_arc_and_percentage_share_vertical_center(window):
         assert abs(ring_mid - text_mid) <= 0.5, (win_h, ring_ys[0], ring_ys[-1], text_ys[0], text_ys[-1])
 
 
+@pytest.mark.parametrize("font_size", [14, 18])
+def test_context_and_model_popups_stay_inside_stage_at_large_font_and_narrow_chat(window, monkeypatch, font_size):
+    """窄对话列与大字号下，上下文卡和模型选择卡都不允许溢出到侧栏或右侧工作区。"""
+    from PySide6.QtCore import QPoint, QRect
+    from codepulse.config import ProviderConfig
+    from codepulse.desktop.chat import desktop_model_picker
+    from codepulse.desktop.chat.desktop_model_picker import HEADING_HEIGHT, ModelSettingsPopup
+    from codepulse.desktop.theme import desktop_popup
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, popup_window_bounds
+    from codepulse.desktop.theme.desktop_scaling import apply_font_size
+    from codepulse.desktop.workspace.desktop_workspace import CHAT_MIN_WIDTH
+
+    # 离屏 Qt 默认屏幕仅 800×600；这里模拟桌面 1920×1080，真实覆盖 1440×960 主窗内右侧放得下子菜单的分支。
+    fake_screen = QRect(0, 0, 1920, 1080)
+    monkeypatch.setattr(desktop_popup, "popup_screen_area", lambda _w=None: fake_screen)
+    monkeypatch.setattr(desktop_model_picker, "popup_screen_area", lambda _w=None: fake_screen)
+
+    window.providers.append(ProviderConfig(
+        "flyrouter", "openai-compat", "offline-key",
+        "DeepSeek-V4.1-Flash-1214-Free",
+        display_name="api.flyrouter.ai",
+        connection_id="flyrouter",
+    ))
+    window.provider_menu.add_provider(window.providers[-1])
+    window.conversation.add_user("检查上下文面板和模型面板在窄对话列及大字号下是否溢出。" * 20)
+    window._set_chat_mode(True)
+    window.resize(1440, 960)
+    window.file_workspace.set_open(True)
+    window._layout_stage()
+    window.workspace_splitter.moveSplitter(-100000, 1)
+    window._layout_stage()
+    QApplication.processEvents()
+    apply_font_size(window, font_size)
+    window._layout_stage()
+    QApplication.processEvents()
+    assert window.workspace_splitter.sizes()[0] == CHAT_MIN_WIDTH
+
+    stage = window.stage
+    stage_in_win = QRect(stage.mapTo(window, QPoint(0, 0)), stage.size())
+    stage_global = QRect(stage.mapToGlobal(QPoint(0, 0)), stage.size())
+
+    ring = window.context_ring
+    ring.show_popup()
+    QApplication.processEvents()
+    ctx_popup = ring.popup
+    assert ctx_popup.isVisible()
+    assert ctx_popup.width() <= stage.width() - 16
+    ctx_geo = ctx_popup.geometry()
+    assert ctx_geo.left() >= stage_in_win.left() + 8, (ctx_geo, stage_in_win)
+    assert ctx_geo.right() <= stage_in_win.right() - 8, (ctx_geo, stage_in_win)
+    ring.hide_popup()
+
+    menu = window.provider_menu
+    menu.showPopup()
+    QApplication.processEvents()
+    model_popup = menu.popup
+    assert model_popup is not None and model_popup.isVisible()
+    card = QRect(
+        model_popup.x() + POPUP_MARGIN,
+        model_popup.y() + POPUP_MARGIN,
+        model_popup.width() - 2 * POPUP_MARGIN,
+        model_popup.height() - 2 * POPUP_MARGIN,
+    )
+    assert card.width() <= stage.width() - 16, (card, stage_global)
+    assert card.left() >= stage_global.left() + 8, (card, stage_global)
+    assert card.right() <= stage_global.right() - 8, (card, stage_global)
+    expected_h = (
+        2 * (POPUP_MARGIN + 4)
+        + typography.ui_px(HEADING_HEIGHT)
+        + 1
+        + model_popup.choice_page.sizeHint().height()
+    )
+    assert model_popup.height() == expected_h
+    model_popup.close()
+    QApplication.processEvents()
+
+    # 切回宽列并验证实时调字号 + 再次收窄都会重新收敛两个已打开的浮层。
+    apply_font_size(window, 14)
+    window.file_workspace.set_open(False)
+    window._layout_stage()
+    QApplication.processEvents()
+    ring.show_popup()
+    QApplication.processEvents()
+    for target_size in (18, 14):
+        apply_font_size(window, target_size)
+        window._layout_stage()
+        QApplication.processEvents()
+        s_win = QRect(stage.mapTo(window, QPoint(0, 0)), stage.size())
+        assert ring.popup.geometry().left() >= s_win.left() + 8
+        assert ring.popup.geometry().right() <= s_win.right() - 8
+    window.file_workspace.set_open(True)
+    window._layout_stage()
+    window.workspace_splitter.moveSplitter(-100000, 1)
+    window._layout_stage()
+    QApplication.processEvents()
+    s_win = QRect(stage.mapTo(window, QPoint(0, 0)), stage.size())
+    assert ring.popup.width() <= stage.width() - 16
+    assert ring.popup.geometry().left() >= s_win.left() + 8
+    assert ring.popup.geometry().right() <= s_win.right() - 8
+    ring.hide_popup()
+
+    # 验证模型子菜单：宽列保持在 stage 内，窄列放不下并排双卡时退回主窗边界且不压住父卡。
+    from codepulse.desktop.chat.desktop_model_picker import ReasoningSubmenuPopup
+    menu.showPopup()
+    QApplication.processEvents()
+    mp = menu.popup
+    sub = ReasoningSubmenuPopup(mp, 0, (("low", "低"), ("high", "高")), "high")
+    origin_narrow = mp._submenu_origin(sub, 0)
+    sub_card_narrow = QRect(
+        origin_narrow.x() + POPUP_MARGIN,
+        origin_narrow.y() + POPUP_MARGIN,
+        sub.width() - 2 * POPUP_MARGIN,
+        sub.height() - 2 * POPUP_MARGIN,
+    )
+    parent_card_narrow = QRect(
+        mp.x() + POPUP_MARGIN,
+        mp.y() + POPUP_MARGIN,
+        mp.width() - 2 * POPUP_MARGIN,
+        mp.height() - 2 * POPUP_MARGIN,
+    )
+    win_bounds = popup_window_bounds(menu)
+    assert win_bounds.contains(sub_card_narrow)
+    assert sub_card_narrow.left() >= parent_card_narrow.right(), (sub_card_narrow, parent_card_narrow)
+    sub.close()
+    mp.close()
+    QApplication.processEvents()
+
+    # 中等对话列（右侧贴着工作区，左侧其实够放子菜单）仍优先把推理等级放在右侧。
+    window.workspace_splitter.setSizes([580, max(1, window.workspace_splitter.width() - 580)])
+    window._layout_stage()
+    QApplication.processEvents()
+    menu.showPopup()
+    QApplication.processEvents()
+    mp = menu.popup
+    sub = ReasoningSubmenuPopup(mp, 0, (("low", "低"), ("high", "高")), "high")
+    origin_mid = mp._submenu_origin(sub, 0)
+    sub_card_mid = QRect(
+        origin_mid.x() + POPUP_MARGIN,
+        origin_mid.y() + POPUP_MARGIN,
+        sub.width() - 2 * POPUP_MARGIN,
+        sub.height() - 2 * POPUP_MARGIN,
+    )
+    parent_card_mid = QRect(
+        mp.x() + POPUP_MARGIN,
+        mp.y() + POPUP_MARGIN,
+        mp.width() - 2 * POPUP_MARGIN,
+        mp.height() - 2 * POPUP_MARGIN,
+    )
+    assert popup_window_bounds(menu).contains(sub_card_mid)
+    assert sub_card_mid.left() >= parent_card_mid.right(), (sub_card_mid, parent_card_mid)
+    sub.close()
+    mp.close()
+    QApplication.processEvents()
+
+    window.file_workspace.set_open(False)
+    window._layout_stage()
+    QApplication.processEvents()
+    menu.showPopup()
+    QApplication.processEvents()
+    mp = menu.popup
+    sub = ReasoningSubmenuPopup(mp, 0, (("low", "低"), ("high", "高")), "high")
+    origin_wide = mp._submenu_origin(sub, 0)
+    sub_card_wide = QRect(
+        origin_wide.x() + POPUP_MARGIN,
+        origin_wide.y() + POPUP_MARGIN,
+        sub.width() - 2 * POPUP_MARGIN,
+        sub.height() - 2 * POPUP_MARGIN,
+    )
+    parent_card_wide = QRect(
+        mp.x() + POPUP_MARGIN,
+        mp.y() + POPUP_MARGIN,
+        mp.width() - 2 * POPUP_MARGIN,
+        mp.height() - 2 * POPUP_MARGIN,
+    )
+    wide_stage = QRect(stage.mapToGlobal(QPoint(0, 0)), stage.size())
+    assert wide_stage.contains(sub_card_wide), (sub_card_wide, wide_stage)
+    assert sub_card_wide.left() >= parent_card_wide.right(), (sub_card_wide, parent_card_wide)
+    sub.close()
+    mp.close()
+    QApplication.processEvents()
+    assert isinstance(mp, ModelSettingsPopup)
+    apply_font_size(window, 14)
+
+
+

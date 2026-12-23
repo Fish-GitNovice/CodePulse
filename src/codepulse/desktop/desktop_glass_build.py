@@ -636,6 +636,13 @@ class _GlassBuildMixin:
         # 顺便把它抬回最上层——别被后来 raise 的导航条盖住。
         if self._clarification_card is not None:
             self._clarification_card.relayout()
+        # 窗口缩窄、侧栏开合或拖拽工作区分栏时，已打开的上下文卡与模型卡需同步收敛在对话列内。
+        ring = getattr(self, "context_ring", None)
+        if ring is not None and ring.popup.isVisible():
+            ring.reposition_popup()
+        picker_menu = getattr(self, "provider_menu", None)
+        if picker_menu is not None and picker_menu.popup is not None and picker_menu.popup.isVisible():
+            picker_menu.position_popup()
 
     def _restore_transcript_scrollbar(self, transcript=None) -> None:
         """将外浮在 chat_panel 右缘的滚动条还原回原 ChatTranscript 容器。"""

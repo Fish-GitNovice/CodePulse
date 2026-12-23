@@ -19,7 +19,7 @@ from pathlib import Path
 from codepulse.desktop import ASSETS
 from codepulse.token_display import compact_count as tokens_text
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFontMetricsF,
@@ -412,18 +412,26 @@ def _select_effective_tools(
     all_defs: list[dict],
     sys_tools: set[str],
     history_tools: frozenset[str],
+    *,
+    context_window: int = 0,
+    goal: str = "",
 ) -> tuple[list[dict], str]:
-    """按 Agent 同款 adaptive/full 策略筛出实际会随请求发送的工具定义。"""
+    """按 Agent 同款 adaptive/guided/full 策略筛出实际会随请求发送的工具定义。"""
     if not all_defs:
         return [], ""
-    loading = os.getenv("CODEPULSE_TOOL_LOADING", "adaptive")
-    if loading != "adaptive":
-        return all_defs, ""
-    from codepulse.agent.contracts import ToolLoading
+    from codepulse.agent.tool_loading import ToolLoading, guided_tools, select_tool_loading_mode
 
+    loading = select_tool_loading_mode(all_defs, context_window, os.getenv("CODEPULSE_TOOL_LOADING"))
+    if loading == "full":
+        return all_defs, ""
     loader = ToolLoading()
     loader.loaded.update(sys_tools)
     loader.loaded.update(history_tools)
+    if loading == "guided":
+        initial = guided_tools(goal, {str(d.get("name", "")) for d in all_defs if d.get("name")})
+        if initial is None:
+            return all_defs, ""
+        loader.loaded.update(initial)
     return loader.select(all_defs)
 
 
@@ -574,6 +582,9 @@ def _overhead_snapshot(
     provider_cfg = providers[p_idx] if 0 <= p_idx < len(providers) else None
     model_name = str(getattr(provider_cfg, "model", "") or "")
     model_caps = getattr(provider_cfg, "capabilities", None)
+    explicit_window = getattr(provider_cfg, "context_window", None)
+    from codepulse.llm.validator import resolve_context_window
+    context_window = int(resolve_context_window(explicit_window, model_name) or 0) if (explicit_window or model_name) else 0
 
     history_tools = _history_tool_names(window, conversation) if include_history_tools else frozenset()
 
@@ -591,8 +602,9 @@ def _overhead_snapshot(
         team_count,
         extra_counts,
         model_name,
+        context_window,
         getattr(model_caps, "vision", None) if model_caps is not None else None,
-        os.getenv("CODEPULSE_TOOL_LOADING", "adaptive"),
+        os.getenv("CODEPULSE_TOOL_LOADING", ""),
         history_tools,
     )
     if live_reg is not None and hasattr(live_reg, "definitions"):
@@ -625,6 +637,7 @@ def _overhead_snapshot(
         "team_snapshots": team_snapshots,
         "worktree_enabled": worktree_mgr is not None,
         "model_name": model_name,
+        "context_window": context_window,
         "model_caps": model_caps,
         "history_tools": history_tools,
         "tool_source": tool_source,
@@ -652,7 +665,12 @@ def _compute_overhead_from_snapshot(snapshot: dict) -> dict[str, int]:
     else:
         _, enabled_sig, extra_defs, extra_sys = tool_source
         all_defs, sys_tools = _merge_default_tool_definitions(enabled_sig, extra_defs, extra_sys)
-    sent_defs, tool_directory = _select_effective_tools(all_defs, sys_tools, snapshot["history_tools"])
+    sent_defs, tool_directory = _select_effective_tools(
+        all_defs,
+        sys_tools,
+        snapshot["history_tools"],
+        context_window=int(snapshot.get("context_window") or 0),
+    )
     exposed_names = {str(d.get("name", "")) for d in sent_defs if d.get("name")}
 
     core_stable = project_system_prompt(build_system_prompt())
@@ -894,6 +912,7 @@ class ContextPopup(QWidget):
     RADIUS = 14
     TAIL = 0
     CARD_WIDTH = 296
+    EDGE_MARGIN = 8
     TITLE_PX = 12
     USAGE_PX = 13
     FRACTION_PX = 12
@@ -902,13 +921,17 @@ class ContextPopup(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setProperty("_codepulseDeferredTheme", True)
+        self.setProperty("_codepulseStandaloneStyle", True)
+        self._style_key = None
         # 卡片是「可读、可圈选」的：鼠标事件必须落在卡面上，文字才能选中复制。
         # 以前这里设了 `WA_TransparentForMouseEvents`，点卡片的那一下会穿透到
         # 下面的对话区，钉住态的应用级过滤器把它当「点外面」直接收掉——用户
         # 看到的就是「点弹窗，弹窗消失」。
         self.setVisible(False)
         self._tip_x = 0
-        self.setFixedWidth(typography.ui_px(self.CARD_WIDTH))
+        self._model_note_full = ""
+        self.setFixedWidth(self._target_card_width())
 
         root = QVBoxLayout(self)
         root.setContentsMargins(15, 12, 15, 13)
@@ -985,6 +1008,8 @@ class ContextPopup(QWidget):
                       self._threshold, self._headroom, self._cache_title, self._cache_total):
             label.setTextFormat(Qt.TextFormat.PlainText)
             self._selectable(label)
+        from codepulse.desktop.theme.desktop_scaling import mark_deferred_typography
+        mark_deferred_typography(self)
 
     @staticmethod
     def _selectable(label: QLabel) -> QLabel:
@@ -1266,7 +1291,7 @@ class ContextPopup(QWidget):
         window_tokens = max(1, int(window_tokens))
         pressure = evaluate_context_pressure(used, window_tokens, threshold)
         # 次数即本会话真正生效过的压缩次数（见 ContextManager.acompact）。
-        self.setFixedWidth(typography.ui_px(self.CARD_WIDTH))
+        self.setFixedWidth(self._target_card_width())
         self._compact_pill.set_count(int(compactions or 0))
         source = window_source_label(window_source) if window_source else ""
         explanation = " · ".join(part for part in (basis, source) if part)
@@ -1274,16 +1299,15 @@ class ContextPopup(QWidget):
             explanation += "\n用量参考当前会话，窗口上限以服务商实际限制为准。"
         self._title.setToolTip(explanation)
         self._title.setAccessibleDescription(explanation)
+        self._model_note_full = ""
         self._model_note.clear()
         self._model_note.setToolTip("")
         self._model_note.setVisible(bool(previous_model))
         if previous_model:
             target = f" {tokens_text(target_window)}" if show_usage and target_window else ""
-            note = f"上次请求 {previous_model}  →  已选模型{target}"
-            self._model_note.setText(self._model_note.fontMetrics().elidedText(
-                note, Qt.TextElideMode.ElideMiddle, self.width() - 32
-            ))
-            self._model_note.setToolTip(note)
+            self._model_note_full = f"上次请求 {previous_model}  →  已选模型{target}"
+            self._sync_model_note_elide()
+            self._model_note.setToolTip(self._model_note_full)
         self._set_budget_detail(pressure, show_usage, auto_compact)
         self._sync_ink()
 
@@ -1432,27 +1456,94 @@ class ContextPopup(QWidget):
             layout.activate()
         self.adjustSize()
 
+    def _conversation_bounds(self) -> QRect | None:
+        """返回对话区域在父控件坐标系内的矩形；无独立对话区时退回父控件矩形。"""
+        from codepulse.desktop.theme.desktop_popup import conversation_bounds_widget
+
+        window = self.parentWidget()
+        if window is None:
+            return None
+        pane = conversation_bounds_widget(window)
+        if pane is not None and pane is not window:
+            pane_rect = QRect(pane.mapTo(window, QPoint(0, 0)), pane.size())
+            overlap = window.rect().intersected(pane_rect)
+            if overlap.width() >= 120 and overlap.height() >= 120:
+                return overlap
+        return window.rect()
+
+    def _target_card_width(self) -> int:
+        desired = typography.ui_px(self.CARD_WIDTH)
+        bounds = self._conversation_bounds()
+        if bounds is None or bounds.width() <= 0:
+            return desired
+        avail = max(1, bounds.width() - 2 * self.EDGE_MARGIN)
+        if avail >= desired:
+            return desired
+        # 优先按对话列可用宽度收窄，避免放大字号或拉窄聊天列时卡片溢出到侧栏/工作区。
+        min_hint = self.minimumSizeHint().width() if self.layout() is not None else 0
+        floor = max(1, min(desired, min_hint)) if min_hint > 0 else 1
+        return min(desired, max(floor, avail))
+
+    def _sync_model_note_elide(self) -> None:
+        if not self._model_note_full:
+            return
+        self._model_note.setText(self._model_note.fontMetrics().elidedText(
+            self._model_note_full, Qt.TextElideMode.ElideMiddle, max(1, self.width() - 32)
+        ))
+
+    def sync_width(self) -> bool:
+        target = self._target_card_width()
+        if self.width() == target:
+            return False
+        self.setFixedWidth(target)
+        self._sync_model_note_elide()
+        self._relayout_after_rebuild()
+        return True
+
+    def refresh_typography(self) -> None:
+        self._sync_ink()
+        self.sync_width()
+        if self._last_anchor is not None and self.isVisible():
+            self.show_at(self._last_anchor)
+
     def show_at(self, anchor: QPoint) -> None:
         self._last_anchor = QPoint(anchor)
+        self.sync_width()
         self.adjustSize()
         self._sync_ink()
-        window = self.parentWidget()
+        bounds = self._conversation_bounds()
         x = anchor.x() - self.width() // 2
         y = anchor.y() - self.height() - 10
-        if window is not None:
-            x = max(8, min(x, window.width() - self.width() - 8))
-            y = max(8, min(y, window.height() - self.height() - 8))
+        if bounds is not None:
+            pad = self.EDGE_MARGIN
+            min_x = bounds.left() + pad
+            max_x = bounds.right() + 1 - self.width() - pad
+            x = min_x if max_x < min_x else max(min_x, min(x, max_x))
+            min_y = bounds.top() + pad
+            max_y = bounds.bottom() + 1 - self.height() - pad
+            y = min_y if max_y < min_y else max(min_y, min(y, max_y))
         self.move(x, y)
         self._tip_x = max(11, min(self.width() - 11, anchor.x() - x))
         self.update()
         self.raise_()
         self.show()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        from codepulse.desktop.theme.desktop_scaling import sync_deferred_typography_on_show
+        sync_deferred_typography_on_show(self)
+        self._sync_ink()
+
     def _sync_ink(self) -> None:
         ink = theme.token("ink")
         muted = theme.token("muted")
         border = theme.token("border")
+        headroom_color = theme.token(self._headroom_tone)
         font_css = typography.font_css()
+        key = (ink, muted, border, headroom_color, font_css, round(float(typography.ui_scale()), 3))
+        if getattr(self, "_style_key", None) == key:
+            return
+        self._style_key = key
 
         def style(label: QLabel, size: int, weight: int, color: str) -> None:
             label.setFont(self._tabular_font(size, weight))
@@ -1466,7 +1557,7 @@ class ContextPopup(QWidget):
         style(self.usage, self.USAGE_PX, 600, ink)
         style(self._fraction, self.FRACTION_PX, 500, ink)
         style(self._threshold, 10, 400, muted)
-        style(self._headroom, 10, 400, theme.token(self._headroom_tone))
+        style(self._headroom, 10, 400, headroom_color)
         style(self._cache_title, 11, 500, ink)
         style(self._cache_total, 11, 500, ink)
         self._cache_divider.setStyleSheet(f"background:{border}; border:none;")
@@ -2024,6 +2115,18 @@ class ContextRing(QWidget):
             # 只有真钉住才挂应用级过滤器：纯悬停预览一律不碰全局事件流，
             # 免得每次划过输入栏都多一道派发开销。
             self._arm_click_away()
+
+    def reposition_popup(self) -> None:
+        if not self.popup.isVisible():
+            return
+        self.popup.sync_width()
+        self.popup.show_at(self.mapTo(self.app_window, QPoint(self.width() // 2, 0)))
+
+    def refresh_typography(self) -> None:
+        self._sync_capsule_width()
+        self.update()
+        if self.popup.isVisible():
+            self.show_popup()
 
     def hide_popup(self):
         # 任何一次收起都撤销「钉住」，否则下一次悬停离开会被残留的钉住状态挡住。

@@ -172,6 +172,40 @@ def popup_window_bounds(owner: QWidget | None) -> QRect:
     return overlap
 
 
+def conversation_bounds_widget(owner: QWidget | None) -> QWidget | None:
+    """Return the active conversation pane (``stage`` or ``chat_panel``) for *owner*."""
+    if owner is None:
+        return None
+    win = owner.window()
+    if win is None:
+        return None
+    for attr in ("stage", "chat_panel"):
+        pane = getattr(win, attr, None)
+        if pane is None or not isValid(pane):
+            continue
+        try:
+            if pane.width() >= 120 and pane.height() >= 120 and pane.isVisibleTo(win):
+                return pane
+        except RuntimeError:
+            continue
+    return None
+
+
+def popup_conversation_bounds(owner: QWidget | None) -> QRect:
+    """Return usable global bounds constrained to the conversation pane, window, and screen."""
+    fallback = popup_window_bounds(owner)
+    pane = conversation_bounds_widget(owner)
+    if pane is None:
+        return fallback
+    pane_rect = QRect(pane.mapToGlobal(QPoint(0, 0)), pane.size())
+    if fallback.isNull():
+        return pane_rect
+    overlap = fallback.intersected(pane_rect)
+    if overlap.width() < 120 or overlap.height() < 120:
+        return fallback
+    return overlap
+
+
 def clamp_popup_to_screen(popup: QWidget) -> None:
     """Ensure a popup never overflows outside the available screen geometry."""
     area = popup_screen_area(popup)
