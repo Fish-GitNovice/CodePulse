@@ -367,7 +367,7 @@ class _AgentPhasesMixin:
         # Only locally authored text can join the system prefix. The deferred
         # directory may contain external descriptions and stays in the tail.
         prefix = (builtin and not final_round and mode is PlanMode.NORMAL
-                  and self.tool_loading == 'guided' and tool_directory
+                  and self.tool_loading in {'guided', 'adaptive'} and tool_directory
                   and getattr(self.provider, 'cache_guided_instructions', False) is True)
         if prefix:
             stable_system += '\n\n' + guidance + '\n\n' + capabilities

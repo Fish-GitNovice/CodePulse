@@ -199,7 +199,7 @@ def test_loader_state_resets_and_is_not_shared(tmp_path):
 
 
 def test_strict_tool_nullable_optionals_work_for_virtual_discovery(tmp_path):
-    provider = Provider([call(DISCOVERY_NAME, {'names': ['web_fetch'], 'query': None, 'load_all': None}), finish()])
+    provider = Provider([call(DISCOVERY_NAME, {'names': ['web_fetch'], 'query': None, 'server': None, 'load_all': None}), finish()])
     provider.strict_tools = True
     run(agent_for(tmp_path, provider))
     assert 'web_fetch' in names(provider.requests[1])
@@ -389,6 +389,7 @@ def test_discovery_rolls_back_when_expanded_tools_exceed_context_budget(tmp_path
 
     provider = Provider([
         call(DISCOVERY_NAME, {'names': ['nonexistent_tool']}),
+        call(DISCOVERY_NAME, {'load_all': True}),
         call(DISCOVERY_NAME, {'names': ['web_fetch']}),
         finish(),
     ])
@@ -400,10 +401,11 @@ def test_discovery_rolls_back_when_expanded_tools_exceed_context_budget(tmp_path
     )
     events = run(agent)
     results = [e.tool.result for e in events if e.tool and e.tool.result]
-    assert results[0].is_error and results[0].code == 'tool_budget_exceeded'
-    assert not results[1].is_error
-    assert 'web_fetch' in names(provider.requests[2])
-    assert 'mcp__rea__op_000' not in names(provider.requests[2])
+    assert not results[0].is_error and json.loads(results[0].content)['full_fallback'] is False
+    assert results[1].is_error and results[1].code == 'tool_budget_exceeded'
+    assert not results[2].is_error
+    assert 'web_fetch' in names(provider.requests[3])
+    assert 'mcp__rea__op_000' not in names(provider.requests[3])
 
 
 def test_ui_workflow_reminder_omits_disabled_preview_tools(tmp_path):
@@ -494,3 +496,86 @@ def test_ui_workflow_reminder_discourages_reading_ui_test_source(tmp_path):
     reminder = provider.requests[0].reminder
     assert '不要读取 CodePulse 的 ui_test.py' in reminder
     assert '不要用 discover_tools 反复搜索' in reminder
+
+
+@pytest.mark.parametrize('args', [{'names': ['read_image']}, {'query': 'read_image'}, {}])
+def test_large_catalog_implicit_miss_never_triggers_full_fallback(args):
+    loading = ToolLoading()
+    available = [
+        {
+            'name': f'mcp__big__tool_{i:03}',
+            'description': 'Binary inspection helper',
+            'input_schema': {'type': 'object', 'properties': {'payload': {'type': 'string', 'description': 'x' * 400}}},
+        }
+        for i in range(180)
+    ]
+    res = json.loads(loading.discover(args, available).content)
+    assert res['full_fallback'] is False
+    assert res['loaded'] == []
+    assert loading.full is False
+    assert '体积较大' in res['next']
+    explicit = json.loads(loading.discover({'load_all': True}, available).content)
+    assert explicit['full_fallback'] is True
+    assert loading.full is True
+
+
+def test_tool_loading_preserves_initial_prefix_order_when_appending(tmp_path):
+    agent = agent_for(tmp_path, Provider([]))
+    available = agent._available_tool_definitions(PlanMode.NORMAL)
+    loading = agent._tool_loading
+    first_defs, _ = loading.select(available)
+    first_names = [d['name'] for d in first_defs]
+    assert 'deliver' in first_names
+    assert 'browser' not in first_names
+    loading.discover({'names': ['browser', 'web_fetch']}, available)
+    second_defs, _ = loading.select(available)
+    second_names = [d['name'] for d in second_defs]
+    assert second_names[:len(first_names)] == first_names
+    assert second_names[len(first_names):] == ['browser', 'web_fetch']
+
+
+def test_multi_server_directory_quota_keeps_small_servers_visible_and_supports_server_discovery():
+    loading = ToolLoading()
+    available = [
+        {
+            'name': f'mcp__rea__op_{i:03}',
+            'description': 'Inspect binary offset image file structure ' * 3,
+            'input_schema': {'type': 'object', 'properties': {'payload': {'type': 'string', 'description': 'x' * 700}}},
+        }
+        for i in range(206)
+    ] + [
+        {
+            'name': f'mcp__notion__page_{i:02}',
+            'description': 'Read and update notion page content ' * 2,
+            'input_schema': {'type': 'object', 'properties': {'id': {'type': 'string'}}},
+        }
+        for i in range(24)
+    ] + [
+        {'name': 'mcp__context7__resolve', 'description': 'Resolve library docs', 'input_schema': {'type': 'object', 'properties': {}}},
+        {'name': 'mcp__figma__download_figma_images', 'description': 'Download figma image', 'input_schema': {'type': 'object', 'properties': {}}},
+        {'name': 'mcp__tavily__search', 'description': 'Search the web', 'input_schema': {'type': 'object', 'properties': {}}},
+    ]
+    _, directory = loading.select(available)
+    for marker in ('mcp__context7__resolve', 'mcp__figma__download_figma_images', 'mcp__tavily__search', 'mcp__notion__page_00', 'mcp__rea__op_000'):
+        assert marker in directory
+    assert 'server="rea"' in directory
+
+    # Explicit load_all on massive multi-server catalog is soft-guarded with breakdown.
+    blocked = json.loads(loading.discover({'load_all': True}, available).content)
+    assert blocked['full_fallback'] is False and blocked['loaded'] == [] and not loading.full
+    assert 'rea(206)' in blocked['next'] and 'notion(24)' in blocked['next']
+
+    # Query with generic stopwords does not pull unrelated rea/figma tools.
+    noise = json.loads(loading.discover({'query': 'read_image view image file'}, available).content)
+    assert noise['full_fallback'] is False and noise['loaded'] == []
+
+    # Single generic keyword still works when stopwords are all that was asked.
+    single = json.loads(loading.discover({'query': 'image'}, available).content)
+    assert 'mcp__figma__download_figma_images' in single['loaded']
+
+    # Server-scoped discovery loads only that server without touching rea.
+    scoped = json.loads(loading.discover({'server': 'notion'}, available).content)
+    assert scoped['full_fallback'] is False
+    assert len(scoped['loaded']) == 24 and all(n.startswith('mcp__notion__') for n in scoped['loaded'])
+
+
