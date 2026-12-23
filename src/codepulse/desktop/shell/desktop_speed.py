@@ -93,6 +93,8 @@ class SessionStatsPopup(QWidget):
     def __init__(self, app_window, parent=None) -> None:
         super().__init__(parent if parent is not None else app_window)
         self.app_window = app_window
+        self.setProperty("_codepulseDeferredTheme", True)
+        self.setProperty("_codepulseStandaloneStyle", True)
         self.setVisible(False)
         self.setFixedWidth(self.CARD_WIDTH)
 
@@ -144,6 +146,8 @@ class SessionStatsPopup(QWidget):
         self._last_anchor: QPoint | None = None
         self._style_key: tuple | None = None
         self._sync_ink()
+        from codepulse.desktop.theme.desktop_scaling import mark_deferred_typography
+        mark_deferred_typography(self)
 
     def set_summary(self, summary: TelemetrySummary) -> None:
         self._sync_ink()
@@ -197,6 +201,12 @@ class SessionStatsPopup(QWidget):
             self.show()
         elif moved:
             self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        from codepulse.desktop.theme.desktop_scaling import sync_deferred_typography_on_show
+        sync_deferred_typography_on_show(self)
+        self._sync_ink()
 
     def _sync_ink(self) -> None:
         ink = theme.token("ink")

@@ -205,6 +205,9 @@ class PluginsPage(QWidget):
         super().__init__(window)
         self.host = window
         self.setObjectName("pluginsPage")
+        self.setProperty("_codepulseDeferredTheme", True)
+        self._rendered_theme_key = None
+        self._refreshing_theme = False
         self._skip_next_show_refresh = True
         self._remote_market_entries: list[MarketplaceEntry] = []
         self._registries_synced = False
@@ -234,6 +237,7 @@ class PluginsPage(QWidget):
             self.timer.setInterval(1000)
             self.timer.timeout.connect(self.refresh)
             self.refresh()
+            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
         mark_deferred_typography(self)
 
     def _run_async(self, busy_message: str, worker_fn, on_success, on_error=None):
@@ -293,9 +297,23 @@ class PluginsPage(QWidget):
         if rail is not None and hasattr(rail, "_refresh_badges"):
             rail._refresh_badges(force=True)
 
+    def _refresh_theme_palette(self):
+        if getattr(self, "_refreshing_theme", False):
+            return
+        self._refreshing_theme = True
+        try:
+            theme.refresh_widgets(self)
+            self.catalog._refresh_theme_palette()
+            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self.update()
+        finally:
+            self._refreshing_theme = False
+
     def showEvent(self, event):
         super().showEvent(event)
         sync_deferred_typography_on_show(self)
+        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.animation_enabled()):
+            self._refresh_theme_palette()
         if self._skip_next_show_refresh:
             self._skip_next_show_refresh = False
         else:

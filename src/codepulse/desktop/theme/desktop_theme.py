@@ -1467,16 +1467,23 @@ def _refresh_widgets_inner(root, *, yield_ms, update_widgets, QApplication, QWid
                 continue
             if widget is not root and widget.property('_codepulseDeferredTheme'):
                 boundaries.append(widget)
-                # 边界不参与下面的遍历，但要能带着自己那份样式表随主题重算：
-                # 万一将来有边界自己也持有 QSS，不至于停在旧色上。
-                template = widget.property(STYLE_TEMPLATE_PROPERTY)
-                if template:
-                    combined = (widget.property('_codepulseScopeStyle') or '') + template
-                    rendered = (_substitute_light_tokens_cached(combined)
-                                if widget.property("_codepulseLightSurface") else css(combined))
-                    rendered = _scaled_for(widget, rendered)
-                    if widget.styleSheet() != rendered:
-                        widget.setStyleSheet(rendered)
+                # 隐藏的延迟边界不参与本次遍历，也不在这里重贴它自己的 QSS
+                # （否则 Qt 仍会递归重抛光其全部隐藏子控件）；由各自的 showEvent
+                # 在上屏前补齐。可见边界直接委派 `_refresh_theme_palette`（若有），
+                # 避免先套旧模板、再被回调覆盖成新样式的两次全子树重抛光。
+                if widget.isVisibleTo(root):
+                    refresh = getattr(widget, '_refresh_theme_palette', None)
+                    if callable(refresh):
+                        refresh()
+                    else:
+                        template = widget.property(STYLE_TEMPLATE_PROPERTY)
+                        if template:
+                            combined = (widget.property('_codepulseScopeStyle') or '') + template
+                            rendered = (_substitute_light_tokens_cached(combined)
+                                        if widget.property("_codepulseLightSurface") else css(combined))
+                            rendered = _scaled_for(widget, rendered)
+                            if widget.styleSheet() != rendered:
+                                widget.setStyleSheet(rendered)
                 continue
             widgets.append(widget)
             pending.extend(widget.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly))

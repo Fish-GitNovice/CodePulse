@@ -95,6 +95,10 @@ class AutomationPage(QWidget):
         self.host = window
         self.project = window.project
         self.setObjectName('automationPage')
+        self.setProperty('_codepulseDeferredTheme', True)
+        self._rendered_theme_key = None
+        self._refreshing_theme = False
+        self._appearance_pending = False
         self.setFont(control_font(14))
         self.jobs = {}
         self.job_kinds = {}
@@ -176,6 +180,7 @@ class AutomationPage(QWidget):
             self.content.addWidget(self.form_scroll)
 
             style_workspace(self)
+            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
             if saved_snapshot is not None:
                 self.data = saved_snapshot
                 self.render_list()
@@ -184,13 +189,31 @@ class AutomationPage(QWidget):
         self.timer.timeout.connect(self.refresh)
 
     def _refresh_theme_palette(self):
-        style_workspace(self)
-        self.hub.refresh_theme()
-        self.detail.refresh_theme()
+        if getattr(self, '_refreshing_theme', False):
+            return
+        self._refreshing_theme = True
+        try:
+            style_workspace(self)
+            theme.refresh_widgets(self)
+            self.hub.refresh_theme()
+            self.detail.refresh_theme()
+            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._appearance_pending = False
+        finally:
+            self._refreshing_theme = False
 
     def showEvent(self, event):
         super().showEvent(event)
         sync_deferred_typography_on_show(self)
+        key = (theme.is_dark(), theme.animation_enabled())
+        if getattr(self, '_rendered_theme_key', None) != key:
+            self._refresh_theme_palette()
+        elif getattr(self, '_appearance_pending', False):
+            self._appearance_pending = False
+            prefs = (getattr(self.host, '_appearance_preferences', None)
+                     or getattr(self.host, 'preferences', None))
+            if prefs is not None:
+                self.detail.apply_appearance(prefs, None, live=False)
         self.timer.start(5000)
         self.refresh()
 

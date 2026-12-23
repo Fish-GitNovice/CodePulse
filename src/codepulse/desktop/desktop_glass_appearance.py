@@ -395,7 +395,10 @@ class _GlassAppearanceMixin:
             slicer.tick()
             automation = self._automation_page
             if automation is not None:
-                automation.detail.apply_appearance(preferences, {'theme'}, smooth=smooth)
+                if automation.isVisible():
+                    automation.detail.apply_appearance(preferences, {'theme'}, smooth=smooth)
+                else:
+                    automation._appearance_pending = True
             palette = getattr(self, "_command_palette", None)
             if palette is not None:
                 from shiboken6 import isValid
@@ -518,8 +521,11 @@ class _GlassAppearanceMixin:
             self.file_workspace.sync_code_preferences(font_size=getattr(preferences, "code_font_size", 14))
         automation = self._automation_page
         if automation is not None:
-            automation.detail.apply_appearance(
-                self._appearance_preferences, None if full else fields, live=live)
+            if automation.isVisible():
+                automation.detail.apply_appearance(
+                    self._appearance_preferences, None if full else fields, live=live)
+            else:
+                automation._appearance_pending = True
         # 拖动中的中间态若输入框不可见（设置页嵌在 main_stack 里就是这种情况），
         # 就不必为它重贴一次样式表——setStyleSheet 会触发整棵子树的样式重抛光。
         if (fonts_changed or full) and not (live and not self.input.isVisible()):

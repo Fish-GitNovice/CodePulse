@@ -44,7 +44,11 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     usage_tone_color as _usage_tone_color,
 )
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_scaling import hold_typography
+from codepulse.desktop.theme.desktop_scaling import (
+    hold_typography,
+    mark_deferred_typography,
+    sync_deferred_typography_on_show,
+)
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_typography import ui_px, workspace_mono_font
 from codepulse.tool.static_preview import previews
@@ -419,6 +423,9 @@ class RuntimePage(QWidget):
         self._doctor_running = False
         self._doctor_error_count = 0
         self.setObjectName("runtimePage")
+        self.setProperty("_codepulseDeferredTheme", True)
+        self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+        self._refreshing_theme = False
 
         root_outer = QVBoxLayout(self)
         root_outer.setContentsMargins(0, 0, 0, 0)
@@ -495,6 +502,7 @@ class RuntimePage(QWidget):
         self._timer.timeout.connect(self._on_tick)
 
         self.refresh()
+        mark_deferred_typography(self)
 
     def _set_tab(self, key: str) -> None:
         self._tab = key
@@ -511,11 +519,19 @@ class RuntimePage(QWidget):
         self.refresh()
 
     def _refresh_theme_palette(self) -> None:
-        self.update()
-        for child in self.findChildren(QWidget):
-            child.update()
-        if self.isVisible():
-            self.refresh()
+        if getattr(self, "_refreshing_theme", False):
+            return
+        self._refreshing_theme = True
+        try:
+            theme.refresh_widgets(self)
+            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self.update()
+            for child in self.findChildren(QWidget):
+                child.update()
+            if self.isVisible():
+                self.refresh()
+        finally:
+            self._refreshing_theme = False
 
     def _on_tick(self) -> None:
         if self.isVisible() and self._tab != "logs":
@@ -523,6 +539,9 @@ class RuntimePage(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        sync_deferred_typography_on_show(self)
+        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.animation_enabled()):
+            self._refresh_theme_palette()
         self.refresh()
         self._timer.start()
 

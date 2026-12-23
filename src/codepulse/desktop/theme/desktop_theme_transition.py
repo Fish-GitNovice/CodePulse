@@ -394,6 +394,7 @@ class ThemeReveal(QWidget):
     def __init__(self, window, snapshot, origin, *, live=False, media_rects=()):
         super().__init__(window)
         self.setObjectName('themeReveal')
+        self.setProperty('_codepulseStandaloneStyle', True)
         self._host = window
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
@@ -649,8 +650,9 @@ class ThemeReveal(QWidget):
         self._last_radius_tick = time.monotonic()
         if self._dialog_reveal is not None:
             self._dialog_reveal.set_radius(self.radius)
-        self._apply_mask()
-        self._expose_delta(previously_covered)
+        if self.live:
+            self._apply_mask()
+            self._expose_delta(previously_covered)
         if not self.covered.isEmpty():
             if self.live:
                 delta = (previously_covered ^ self.covered).intersected(self.covered)
@@ -1056,21 +1058,16 @@ def begin_theme_reveal(window, *, origin=None):
     # 否则切换的 560ms 里用户看到的是定格的一张图——这就是"切主题把视频卡住"。
     media = live_media_rects(window)
     live = bool(running) or bool(media)
-    # 右侧面板开着时整树重贴重得多（面板那一大块 QSS 一次重抛光约 300ms）。
-    # 这时也切片：窗口不会连着几百毫秒不处理事件（系统会把它标成"未响应"，
-    # 播放中的视频/计时器也全被堵住）。遮罩本身不是 live 时就盖着旧帧，
-    # 切片不会让半新半旧的状态露出来。
-    workspace = getattr(window, 'file_workspace', None)
-    panel_open = workspace is not None and workspace.isVisible()
     if origin is None:
         origin = window.rect().topRight()
     reveal = ThemeReveal(window, snapshot, origin, live=live, media_rects=media)
     window._theme_reveal = reveal
     # 有实时画面（视频/网页）或对话正在进行（流光圆环、顶部忙线）时，把整树
-    # 重贴切成小片（见 `apply_theme(smooth=...)`）：否则一次 150–200ms 的独占
-    # 会把定时器和视频帧全部堵在事件队列里，画面先冻住再跳一格。
+    # 重贴切成小片（见 `apply_theme(smooth=...)`）：否则独占会把定时器和视频帧
+    # 堵在事件队列里。空闲窗口（含静态打开的工作区面板）走同步重贴，避免 4ms
+    # 切片反复 `processEvents` 触发额外事件派发把切换拖慢一倍以上。
     # 半新半旧的中间态由上面的旧帧遮罩盖着，用户看不到。
-    window._theme_smooth_restyle = bool(media) or panel_open or bool(running)
+    window._theme_smooth_restyle = bool(media) or bool(running)
     reveal.show()
     reveal.raise_()
     if reveal._dialog_reveal is not None:

@@ -1632,7 +1632,8 @@ def style_workspace(page):
     if theme.animation_enabled():
         template = template.replace('@sheet', '@glass_bg')
     page.setProperty('_codepulseStandaloneStyle', True)
-    theme.style_widget(page, template)
-    for branch in (page.hub_scroll, page.form_scroll, page.detail):
-        branch.setProperty('_codepulseStandaloneStyle', True)
-        theme.style_widget(branch, template)
+    # 样式表仅挂在 page 根节点一次：hub_scroll / form_scroll / detail 均是其后代，
+    # 重复写入会触发整棵子树多次重抛光；且不登记 STYLE_TEMPLATE_PROPERTY，
+    # 避免 refresh_widgets 先套旧字面量模板、_refresh_theme_palette 再重写第二遍。
+    page.setProperty(theme.STYLE_TEMPLATE_PROPERTY, None)
+    theme.apply_stylesheet(page, theme.css(template))

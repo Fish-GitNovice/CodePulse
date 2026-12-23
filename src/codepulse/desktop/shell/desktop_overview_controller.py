@@ -32,7 +32,11 @@ from codepulse.desktop.shell.desktop_overview_rows import (
 from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, OverviewStore
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow
-from codepulse.desktop.theme.desktop_scaling import hold_typography
+from codepulse.desktop.theme.desktop_scaling import (
+    hold_typography,
+    mark_deferred_typography,
+    sync_deferred_typography_on_show,
+)
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPINNER_PERIOD, paint_spinner
 from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, ui_px
@@ -110,6 +114,9 @@ class OverviewDockFrame(QWidget):
     def __init__(self, parent: QWidget):
         super().__init__(parent)
         self.setObjectName("overviewDockFrame")
+        self.setProperty("_codepulseDeferredTheme", True)
+        self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+        self._refreshing_theme = False
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._right_reserve = ui_px(DOCK_FRAME_MARGINS[2])
         self._layout = QVBoxLayout(self)
@@ -118,6 +125,7 @@ class OverviewDockFrame(QWidget):
         self.card = _DockCardHost(self)
         self._layout.addWidget(self.card, 0)
         self._layout.addStretch(1)
+        mark_deferred_typography(self)
         self.hide()
 
     def _sync_margins(self) -> None:
@@ -168,6 +176,23 @@ class OverviewDockFrame(QWidget):
     def refresh_surface(self) -> None:
         self.card.update()
         self.update()
+
+    def _refresh_theme_palette(self) -> None:
+        if getattr(self, "_refreshing_theme", False):
+            return
+        self._refreshing_theme = True
+        try:
+            theme.refresh_widgets(self)
+            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self.refresh_surface()
+        finally:
+            self._refreshing_theme = False
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        sync_deferred_typography_on_show(self)
+        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.animation_enabled()):
+            self._refresh_theme_palette()
 
 
 class _OverviewPill(QPushButton):
@@ -783,8 +808,10 @@ class OverviewController(QObject):
         self._last_float_geo: tuple[int, int, int, int] | None = None
         self._filter_installed = False
         self._content_dirty = True
+        self._content_theme_key = (theme.is_dark(), theme.animation_enabled())
 
         self.content = OverviewPanelContent(store, self, chat_panel)
+        mark_deferred_typography(self.content)
         self.dock_frame = OverviewDockFrame(chat_panel)
         self.floating_card = OverviewFloatingCard(chat_panel)
         # 默认偏好钉住停靠时直接挂在 dock_frame 下，避免首次点击概览按钮时再跨容器重挂引发 QSS 全树重抛光。
@@ -871,6 +898,7 @@ class OverviewController(QObject):
         if self._docked_active or self.dock_frame.isVisible():
             self._deactivate_dock(reflow=False)
         self.floating_card.set_content(self.content)
+        self._ensure_content_theme()
         self.content.set_pinned_visual(pinned_visual)
         self._floating_open = True
         if refresh_data:
@@ -947,6 +975,7 @@ class OverviewController(QObject):
         self.dock_frame.set_right_reserve(self._desired_right_reserve())
         self.dock_frame.setFixedWidth(self.dock_frame.dock_total_width())
         self.dock_frame.set_content(self.content)
+        self._ensure_content_theme()
         self.content.set_pinned_visual(True)
         self._docked_active = True
         self._dock_suspended = False
@@ -1139,12 +1168,26 @@ class OverviewController(QObject):
         if old_rect.isValid() and (new_rect.height() < old_rect.height() or new_rect.width() < old_rect.width()):
             parent.update(old_rect.united(new_rect))
 
+    def _ensure_content_theme(self) -> None:
+        sync_deferred_typography_on_show(self.content)
+        key = (theme.is_dark(), theme.animation_enabled())
+        if getattr(self, "_content_theme_key", None) != key:
+            theme.refresh_widgets(self.content)
+            self.content.sync_theme()
+            self._content_theme_key = key
+
     def refresh_theme(self) -> None:
-        self.content.sync_theme()
+        if self.dock_frame.isVisible() or self.floating_card.isVisible():
+            self.content.sync_theme()
+            self._content_theme_key = (theme.is_dark(), theme.animation_enabled())
+        else:
+            self._content_theme_key = None
         self.capsule.sync_theme()
         self.topbar_button.sync_theme()
-        self.floating_card.update()
-        self.dock_frame.refresh_surface()
+        if self.floating_card.isVisible():
+            self.floating_card.update()
+        if self.dock_frame.isVisible():
+            self.dock_frame.refresh_surface()
 
     def _on_store_changed(self) -> None:
         snap = self.store.snapshot

@@ -40,7 +40,11 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     usage_max_width,
 )
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_scaling import hold_typography
+from codepulse.desktop.theme.desktop_scaling import (
+    hold_typography,
+    mark_deferred_typography,
+    sync_deferred_typography_on_show,
+)
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_typography import ui_px
 
@@ -356,6 +360,9 @@ class InboxPage(QWidget):
         self.w = window
         self._filter = "all"
         self.setObjectName("inboxPage")
+        self.setProperty("_codepulseDeferredTheme", True)
+        self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+        self._refreshing_theme = False
 
         root_outer = QVBoxLayout(self)
         root_outer.setContentsMargins(0, 0, 0, 0)
@@ -465,15 +472,24 @@ class InboxPage(QWidget):
         self._timer.timeout.connect(self._on_tick)
 
         self.refresh()
+        mark_deferred_typography(self)
 
     def _refresh_theme_palette(self) -> None:
-        for card in self._kpi_cards:
-            card.refresh_theme()
-        self.update()
-        for child in self.findChildren(QWidget):
-            child.update()
-        if self.isVisible():
-            self.refresh()
+        if getattr(self, "_refreshing_theme", False):
+            return
+        self._refreshing_theme = True
+        try:
+            theme.refresh_widgets(self)
+            for card in self._kpi_cards:
+                card.refresh_theme()
+            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self.update()
+            for child in self.findChildren(QWidget):
+                child.update()
+            if self.isVisible():
+                self.refresh()
+        finally:
+            self._refreshing_theme = False
 
     def _on_tick(self) -> None:
         if self.isVisible():
@@ -481,6 +497,9 @@ class InboxPage(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        sync_deferred_typography_on_show(self)
+        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.animation_enabled()):
+            self._refresh_theme_palette()
         self.refresh()
         self._timer.start()
 
