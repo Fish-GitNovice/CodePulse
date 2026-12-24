@@ -6,15 +6,22 @@
 
 ```
 desktop/
-├── desktop_glass.py     组合根：SilverDesktopApp 与 main()
-├── desktop_events.py    worker / Qt 边界的类型化消息
-├── desktop_tools.py     内置工具词汇表（唯一来源）
-├── shell/      （41）窗口外壳、启动与生命周期、导航、后台任务
-├── chat/       （41）对话区：消息渲染、输入、流式输出、审批、澄清
-├── settings/   （25）设置窗口及各分区：外观、模型、工具、账号、插件
-├── workspace/  （24）对话右侧的工作台：文件、预览、Git、终端、产物
-├── theme/      （25）主题、字体、缩放、通用绘制原语与浮层
-└── automation/ （ 4）定时任务的创建与呈现
+├── desktop_glass.py            组合根：SilverDesktopApp 与 main()
+├── desktop_glass_account.py    主窗口账号、权限模式与安全交互拆分
+├── desktop_glass_appearance.py 主窗口外观、主题与壁纸呈现拆分
+├── desktop_glass_build.py      主窗口控件树与菜单构建拆分
+├── desktop_glass_startup.py    主窗口启动初始化与预热拆分
+├── desktop_glass_turns.py      主窗口对话轮次与事件调度拆分
+├── desktop_glass_window.py     主窗口几何、生命周期与关闭拆分
+├── desktop_events.py           worker / Qt 边界的类型化消息
+├── desktop_tools.py            内置工具词汇表（唯一来源）
+├── shell/      （44）窗口外壳、启动与生命周期、导航、后台任务
+├── chat/       （40）对话区：消息渲染、输入、流式输出、审批、澄清
+├── settings/   （27）设置窗口及各分区：外观、模型、工具、账号、插件
+├── workspace/  （23）对话右侧的工作台：文件、预览、Git、终端、产物
+├── theme/      （21）主题、字体、缩放、通用绘制原语与浮层
+├── plugins/    （ 4）桌面端主题/扩展插件适配与清单桥接
+└── automation/ （ 3）定时任务的创建与呈现
 ```
 
 归属判据是「这块界面为谁服务」，不是文件名的前缀：
@@ -85,8 +92,7 @@ from codepulse.desktop import PROJECT_ROOT      # 仓库根
   现在统一走 `ASSETS`；另有 4 处项目根改为 `PROJECT_ROOT`（含 `main()` 构造
   主窗口的 2 处，此前是 `parents[2]`，下沉后要数到 `parents[3]`——正是这种
   「多一层就多一个数字」的写法该被消掉）。
-- `docs/architecture-review.md`、`docs/project-review.md` 里的行号与统计是
-  当时的快照，未随本次迁移更新。
+- 早期过程审查快照（原 `docs/architecture-review.md`、`docs/project-review.md`）已在后续仓库清理中归档移除。
 
 ## 迁移后的回归收尾（2026-11-07）
 

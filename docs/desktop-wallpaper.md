@@ -6,12 +6,11 @@
 
 | 件 | 路径 |
 | --- | --- |
-| 合成与裁切 | `src/codepulse/desktop_wallpaper.py` |
-| 存储对齐 | `src/codepulse/desktop_background_state.py` |
-| 设置页入口 | `src/codepulse/desktop_wallpaper_picker.py` |
-| 内置壁纸 | `src/codepulse/assets/wallpapers/blue-whale.png` |
-| 绘制与叠化 | `src/codepulse/desktop_glass.py`（`_paint_background_image` / `_start_background_fade`） |
-| 验收脚本 | `scripts/preview_wallpaper_settings.py`、`scripts/build_wallpaper_whale.py` |
+| 合成与裁切 | `src/codepulse/desktop/theme/desktop_wallpaper.py` |
+| 宿主挂接 | `src/codepulse/desktop/theme/desktop_wallpaper_host.py` |
+| 设置页入口 | `src/codepulse/desktop/settings/desktop_wallpaper_picker.py` |
+| 扩展壁纸资源 | `plugins/transparent-theme/`（已由内置 `assets/wallpapers/` 迁出至主题插件） |
+| 绘制与叠化 | `src/codepulse/desktop/desktop_glass_appearance.py` / `src/codepulse/desktop/desktop_glass.py` |
 | 回归测试 | `tests/test_wallpaper_picker.py`、`tests/test_background_state.py` |
 
 ---

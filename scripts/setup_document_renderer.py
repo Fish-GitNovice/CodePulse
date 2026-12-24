@@ -26,7 +26,7 @@ def main():
     root = Path.home() / '.codepulse' / 'runtimes'
     root.mkdir(parents=True, exist_ok=True)
     manifest = root / 'document-renderer.json'
-    if manifest.is_file() and Path(json.loads(manifest.read_text())['executable']).is_file():
+    if manifest.is_file() and Path(json.loads(manifest.read_text(encoding='utf-8'))['executable']).is_file():
         print('Document renderer already available', flush=True)
         return
     # Administrative extraction only: no application registration, services or PATH changes.

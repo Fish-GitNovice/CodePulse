@@ -8,7 +8,8 @@ $target = (Get-Item -LiteralPath $Path -ErrorAction Stop).FullName
 $bytes = [Convert]::FromBase64String($env:WINDOWS_PFX_BASE64)
 $cert = $null
 try {
-    $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:WINDOWS_PFX_PASSWORD)
+    $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+    $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($bytes, $env:WINDOWS_PFX_PASSWORD, $flags)
     if (-not $cert.HasPrivateKey) { throw 'The signing certificate has no private key' }
     $signed = Set-AuthenticodeSignature -LiteralPath $target -Certificate $cert -HashAlgorithm SHA256 -TimestampServer $env:WINDOWS_TIMESTAMP_URL
     $checked = Get-AuthenticodeSignature -LiteralPath $target

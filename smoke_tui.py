@@ -9,11 +9,12 @@
 """
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from codepulse.config import load
+from codepulse.config import load, user_config_path
 from codepulse.memory import MemoryManager
 from codepulse.tool import new_default_registry
 from codepulse.tui.app import InputArea, CodePulseApp
@@ -36,7 +37,9 @@ async def _submit_and_wait(pilot, app, text: str, seconds: int = 180) -> None:
 
 async def main() -> None:
     project_root = Path(__file__).resolve().parent
-    cfg = load(project_root / ".codepulse" / "config.yaml")
+    project_cfg = project_root / ".codepulse" / "config.yaml"
+    cfg_path = user_config_path() if os.environ.get("CODEPULSE_HOME") or not project_cfg.exists() else project_cfg
+    cfg = load(cfg_path)
     with TemporaryDirectory(prefix="codepulse-smoke-") as temporary:
         root = Path(temporary)
         (root / "pyproject.toml").write_bytes((project_root / "pyproject.toml").read_bytes())

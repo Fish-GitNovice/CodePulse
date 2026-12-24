@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from urllib.request import ProxyHandler, build_opener
 
@@ -80,6 +81,15 @@ def main(argv: list[str] | None = None) -> int:
         if not ready_line:
             print("[CodePulse Next] Backend exited before reporting ready URL.", file=sys.stderr)
             return 1
+        # Keep draining server stdout in the background so PIPE buffer never deadlocks.
+        def _drain_stdout(stream) -> None:
+            try:
+                for _ in stream:
+                    pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain_stdout, args=(server_proc.stdout,), name="cp-next-stdout", daemon=True).start()
         info = json.loads(ready_line)
         port = int(info["port"])
         url = str(info["url"])

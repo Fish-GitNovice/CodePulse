@@ -8,6 +8,7 @@
 AppId={{8D6B8E5C-4B6E-4D1F-9B6B-7E91A5F30101}
 AppName=CodePulse
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher=CodePulse
 AppPublisherURL=https://github.com/Fish-GitNovice/CodePulse
 DefaultDirName={localappdata}\Programs\CodePulse

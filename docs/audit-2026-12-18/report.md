@@ -5,7 +5,6 @@
   （`pyproject.toml`、`.github/workflows/`、`scripts/*.py`、`scripts/*.json`、`tests/` 389 个测试文件）
 - **方法**：只读静态阅读 + AST/文本全仓扫描 + 定向实测（实跑 1 个测试文件、内联脚本验证 2 个关键判定）。
   **未修改任何源码。**
-- **配套记录**：`.workbuddy/memory/2026-12-18.md`
 
 ---
 

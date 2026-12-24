@@ -3,9 +3,9 @@
 The type-check targets come from [tool.mypy].files in pyproject.toml.
 The desktop shell is excluded because Qt uses dynamic attributes.
 
-Why a ratchet instead of "zero errors": the four packages are ~9 000 lines that
-were written before this gate existed, so a strict run starts at a few hundred
-findings. Failing the build on all of them on day one would only get the job
+Why a ratchet instead of "zero errors": the checked targets in [tool.mypy].files
+are tens of thousands of lines that were written before this gate existed, so a
+strict run starts at a few hundred findings. Failing the build on all of them on day one would only get the job
 disabled. The baseline therefore records, per file and per error code, how many
 findings exist today; the gate fails when any of those counts grows, and when a
 *new* file or error code appears. ``--update`` rewrites the baseline -- it is

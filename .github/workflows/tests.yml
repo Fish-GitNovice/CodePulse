@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
           version: "0.12.10"
@@ -25,7 +27,7 @@ jobs:
           enable-cache: true
       # 独立安装而不是写进 test extra：uv lock 的校验范围不应因一个检查工具而变。
       - name: Lint for errors ruff can prove
-        run: uvx ruff@0.17.2 check src tests scripts
+        run: uvx ruff@0.17.2 check src tests scripts mcp_servers plugins packaging
 
   gates:
     runs-on: windows-latest
@@ -35,6 +37,8 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
           version: "0.12.10"
@@ -61,6 +65,8 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
           version: "0.12.10"
@@ -84,24 +90,30 @@ jobs:
       QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
           version: "0.12.10"
           python-version: "3.12"
           enable-cache: true
-      - name: Exercise portable session, stream, tool and filesystem behavior
+      - name: Exercise portable session, stream, tool, security and filesystem behavior
         run: >-
           uv run --locked --extra test python -m pytest -q -rs
           tests/test_audit_compaction.py tests/test_compact.py
           tests/test_compact_archive_reread.py tests/test_audit_stream_events.py
           tests/test_audit_serial_tools.py
           tests/test_search_efficiency.py::test_changed_symlink_never_uses_cached_authority
+          tests/test_mcp_trust.py tests/test_skills.py
+          tests/test_turn_budget_pause.py tests/test_audit_remediation_20261224.py
 
   distribution:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
         with:
           version: "0.12.10"

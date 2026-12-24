@@ -93,6 +93,8 @@ dist/
 !.codepulse/agents/**
 
 # 助手工作目录里的临时产物：探针脚本、QA 截图、中间文档都不入库。
+.workbuddy/
+.workbuddy-ai/
 
 # 壁纸素材中体积大且代码未引用的原始视频（本地保留，不进仓库）
 # 运行时真正需要的是 whale-fantasy-continuous.mp4、whale-fantasy*.png 与 boot/intro.mp4

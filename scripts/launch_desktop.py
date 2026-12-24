@@ -16,6 +16,7 @@ FROZEN_WORKER_MODULES = frozenset({
     "codepulse.pdf_worker",
     "codepulse.formula_worker",
     "codepulse.automation",
+    "codepulse.server",
     "codepulse.account.server",
     "codepulse.agent.headless_runtime",
     "codepulse.ui_test",

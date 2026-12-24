@@ -62,6 +62,8 @@ vertical = [
 ]
 full = [
     "playwright>=1.58,<2",
+    "starlette>=1.0,<2",
+    "uvicorn>=0.30,<1",
     "rapidocr>=3.10,<3.11",
     "onnxruntime>=1.20,<2",
     "pypdfium2>=4.30,<6",
@@ -72,7 +74,6 @@ test = [
     "pytest-asyncio>=0.24",
     "pytest-xdist>=3.6",
     "pytest-timeout>=2.3",
-    "jsonschema>=4.20,<5",
     "playwright>=1.58,<2",
     "rapidocr>=3.10,<3.11",
     "onnxruntime>=1.20,<2",
@@ -92,7 +93,7 @@ packages = ["src/codepulse"]
 # Ship reproducible sources, never local recordings, sessions or database files.
 include = [
     "/src", "/tests", "/scripts",
-    "/mcp_servers", "/docs", "/.github", "/README.md", "/CODEPULSE.md",
+    "/mcp_servers", "/plugins", "/docs", "/.github", "/README.md", "/LICENSE", "/CHANGELOG.md",
     "/pyproject.toml", "/uv.lock", "/start_codepulse.bat", "/start_codepulse_desktop.bat",
     "/evals/harness/*.py", "/evals/compare/*.py", "/packaging",
     "/evals/*.py", "/evals/*.md", "/evals/*.json", "/evals/*.yaml",

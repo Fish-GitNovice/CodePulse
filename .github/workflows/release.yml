@@ -18,7 +18,44 @@ env:
   INPUT_VERSION: ${{ github.event.inputs.version }}
 
 jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: "0.12.10"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Verify release tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $tagVer = $tag.Substring(1)
+          $pyVer = uv run --no-project python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
+          $initVer = uv run --no-project python -c "import re, pathlib; m = re.search(r'__version__\s*=\s*[\x22\x27]([^\x22\x27]+)', pathlib.Path('src/codepulse/__init__.py').read_text(encoding='utf-8')); print(m.group(1) if m else '')"
+          if ($tagVer -ne $pyVer.Trim() -or $tagVer -ne $initVer.Trim()) {
+            throw "Tag version ($tagVer) != pyproject.toml ($pyVer) or __init__.py ($initVer)"
+          }
+
+      - name: Install locked dependencies and run lint + type gate + core smoke
+        run: |
+          uvx ruff@0.17.2 check src tests scripts mcp_servers plugins packaging
+          uv sync --locked --extra test
+          uv run --locked --extra test --with mypy==2.4.1 python scripts/check_types.py
+          uv run --locked --extra test python scripts/run_regressions.py --group core
+
   build-windows:
+    needs: [verify]
     runs-on: windows-latest
     environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'build-preview' }}
     timeout-minutes: 45
@@ -38,7 +75,13 @@ jobs:
           uv sync --locked --extra release
 
       - name: Build CodePulse Windows bundle
-        run: uv run --no-sync pyinstaller packaging/codepulse.spec --noconfirm
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = if ($tag -match '^v(.+)$') { $matches[1] } elseif ($env:INPUT_VERSION) { $env:INPUT_VERSION } else { "0.1.0" }
+          if ($ver -notmatch '^[0-9][0-9A-Za-z.+-]{0,63}$') { throw "Invalid version label" }
+          $env:CODEPULSE_VERSION = $ver
+          uv run --no-sync pyinstaller packaging/codepulse.spec --noconfirm
 
       - name: Verify bundled runtime data trees (Windows)
         shell: pwsh
@@ -49,7 +92,9 @@ jobs:
             "prompt/text/tools.json",
             "skills/builtin/commit/SKILL.md",
             "subagent/builtin/explore.md",
-            "desktop/settings/settings_panel.html"
+            "desktop/settings/settings_panel.html",
+            "desktop_web/index.html",
+            "desktop_web/app.js"
           )) {
             if (-not (Test-Path "$root/$rel")) { throw "Missing bundled resource: $root/$rel" }
           }
@@ -93,6 +138,7 @@ jobs:
           path: dist/installer/CodePulse-Setup.exe
 
   build-macos:
+    needs: [verify]
     runs-on: macos-latest
     environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release-signing' || 'build-preview' }}
     timeout-minutes: 45
@@ -111,13 +157,23 @@ jobs:
         run: |
           uv sync --locked --extra release
 
+      - name: Assert macOS arm64 runner architecture
+        shell: bash
+        run: |
+          arch="$(uname -m)"
+          if [[ "$arch" != "arm64" ]]; then
+            echo "Expected arm64 runner for CodePulse-macOS-arm64.dmg, got: $arch" >&2
+            exit 1
+          fi
+
       - name: Generate macOS app icon (codepulse.icns)
         run: |
           mkdir -p build
           uv run --no-sync python -c "
           from PIL import Image
-          im = Image.open('src/codepulse/assets/codepulse.ico')
-          im.save('build/codepulse.icns', format='ICNS')
+          im = Image.open('src/codepulse/assets/codepulse.ico').convert('RGBA')
+          im_hi = im.resize((1024, 1024), Image.Resampling.LANCZOS)
+          im_hi.save('build/codepulse.icns', format='ICNS', sizes=[(16,16),(32,32),(64,64),(128,128),(256,256),(512,512),(1024,1024)])
           "
 
       - name: Import Developer ID for the tagged release
@@ -165,7 +221,9 @@ jobs:
             "prompt/text/tools.json" \
             "skills/builtin/commit/SKILL.md" \
             "subagent/builtin/explore.md" \
-            "desktop/settings/settings_panel.html"; do
+            "desktop/settings/settings_panel.html" \
+            "desktop_web/index.html" \
+            "desktop_web/app.js"; do
             test -f "dist/CodePulse.app/Contents/Resources/codepulse/$rel" || test -f "dist/CodePulse.app/Contents/Frameworks/codepulse/$rel"
           done
 

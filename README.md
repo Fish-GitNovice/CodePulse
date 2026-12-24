@@ -183,7 +183,7 @@ CodePulse 在核心对话循环之外提供可组合的记忆、压缩与扩展�
 
 ### 目录概览
 - `src/codepulse/`：核心运行时与 CLI/TUI；`codepulse.command` 独立于界面框架，统一注册本地查询、界面动作与提示词命令。
-- `src/codepulse/desktop/`：按 `shell` / `chat` / `settings` / `workspace` / `theme` / `automation` 六个职责组拆分，组合根为 `desktop_glass.py`（详见 [桌面端模块布局](docs/desktop-layout.md)）。
+- `src/codepulse/desktop/`：按 `shell` / `chat` / `settings` / `workspace` / `theme` / `plugins` / `automation` 七个职责组拆分，组合根为 `desktop_glass.py`（详见 [桌面端模块布局](docs/desktop-layout.md)）。
 - `tests/`、`docs/`、`scripts/`：离线测试集、设计与审计文档、质量门禁脚本。
 
 ### 运行回归测试
@@ -195,7 +195,7 @@ CI 在 Windows 上分别运行核心和桌面回归组。另设 `portable` 任�
 .venv/Scripts/python scripts/run_regressions.py --group desktop   # Qt 桌面测试（独立进程隔离）
 ```
 
-> 已知本机环境相关用例（与代码逻辑无关）：`test_permission.py::test_path_sandbox_resolves_symlink_and_new_children`、`test_worktree.py::test_setup_symlinks_large_dirs`、`test_team.py::test_mailbox_concurrent_send_and_consume`。`smoke_tui.py` 会真实请求模型并消耗 token。
+> 已知本机环境相关用例（与代码逻辑无关，例如依赖管理员符号链接权限或高并发文件锁时序）：`test_permission.py::test_path_sandbox_resolves_symlink_and_new_children`、`test_worktree.py::test_setup_symlinks_large_dirs`、`test_team.py::test_mailbox_concurrent_send_and_consume`（另可使用 `-m "not env_sensitive"` 跳过标有 `@pytest.mark.env_sensitive` 的环境敏感用例）。`smoke_tui.py` 会真实请求模型并消耗 token。
 
 ### 质量门禁（`gates`）
 
@@ -216,7 +216,7 @@ CI 在 Windows 上分别运行核心和桌面回归组。另设 `portable` 任�
 ## 文档导航
 
 <details>
-<summary><b>查看精选 23 篇设计与使用文档（docs/ 共 46 篇）</b></summary>
+<summary><b>查看精选 23 篇设计与使用文档（docs/ 共 67 篇）</b></summary>
 
 | 分类 | 文档 | 说明 |
 | --- | --- | --- |
@@ -237,7 +237,7 @@ CI 在 Windows 上分别运行核心和桌面回归组。另设 `portable` 任�
 | | [远端图片生成](docs/comfyui-image-generation.md) / [视频生成](docs/comfyui-video-generation.md) | ComfyUI 地址配置与工作流自动读取 |
 | **界面与架构审计** | [桌面主题与外观设置](docs/theme-settings.md) | 偏好来源、预览 / 保存 / 回滚机制 |
 | | [终端界面改版](docs/terminal-ui-redesign.md) / [桌面端重设计](docs/desktop-redesign-2026-10.md) | 双端界面演进动因与设计取舍 |
-| | [桌面端模块布局](docs/desktop-layout.md) | 六大职责分组、绝对导入约定与目录锚点 |
+| | [桌面端模块布局](docs/desktop-layout.md) | 七大职责分组、绝对导入约定与目录锚点 |
 | | [终端与核心接口边界](docs/ui-core-boundary.md) | UI 层与核心运行时解耦边界 |
 | | [桌面端 UI 组件审计](docs/ui-component-audit.md) | 桌面端组件规范与一致性检查 |
 | | [双端功能同步审计](docs/terminal-parity.md) | 桌面端与终端功能对齐状态 |

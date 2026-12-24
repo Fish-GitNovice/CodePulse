@@ -30,4 +30,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - 通用 AI Agent ReAct 循环、三层权限引擎、上下文九段式压缩、FileHistory 检查点回滚（`/rewind`）与执行账本续做（`ExecutionJournal`）。
 - PySide6 毛玻璃桌面端工作台与 Textual 终端 TUI、16 个结构化 Git 工具、文档/PDF/OCR/Excel 工具链、Playwright + APScheduler 后台自动化及 MCP / Skill / Hook / SubAgent / Team / Worktree 体系。
-- 本地与 Django SSO 账号服务（`account/`、`services/auth/`）以及垂类能力 MCP 外置服务（`mcp_servers/`）。
+- 本地账号认证服务（`account/`）以及垂类能力 MCP 外置服务（`mcp_servers/`）。
