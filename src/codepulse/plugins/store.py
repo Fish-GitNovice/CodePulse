@@ -210,6 +210,10 @@ class PluginStore:
             state["enabled"].pop(plugin_id, None)
             state["sources"].pop(plugin_id, None)
             self._write_state(state)
+            try:
+                trust_store.revoke(self.trust_file, str(self.installed_dir.resolve()), plugin_id)
+            except OSError:
+                log.warning("卸载插件 %s 时撤回信任记录失败", plugin_id, exc_info=True)
             return True
 
     # ---- Custom marketplace registry URLs -------------------------------

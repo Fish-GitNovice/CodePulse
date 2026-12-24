@@ -89,14 +89,34 @@ def is_tracked(root: str | Path, path: str | Path) -> bool:
 
 def _exclude_path(root: Path) -> Path | None:
     git_dir = root / ".git"
+    if git_dir.is_symlink():
+        return None
     if git_dir.is_dir():
-        return git_dir / "info" / "exclude"
+        target = git_dir / "info" / "exclude"
+        if target.parent.is_symlink() or target.is_symlink():
+            return None
+        return target
     result = _run(root, "rev-parse", "--git-path", "info/exclude")
     if result is None or result.returncode != 0 or not result.stdout.strip():
         return None
     target = Path(result.stdout.strip())
     if not target.is_absolute():
         target = root / target
+    common = _run(root, "rev-parse", "--git-common-dir")
+    if common is None or common.returncode != 0 or not common.stdout.strip():
+        return None
+    common_dir = Path(common.stdout.strip())
+    if not common_dir.is_absolute():
+        common_dir = root / common_dir
+    try:
+        common_resolved = common_dir.resolve()
+        target_resolved = target.resolve(strict=False)
+    except OSError:
+        return None
+    if not target_resolved.is_relative_to(common_resolved):
+        return None
+    if target.is_symlink() or target.parent.is_symlink():
+        return None
     return target
 
 

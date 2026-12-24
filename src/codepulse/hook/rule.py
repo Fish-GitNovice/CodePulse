@@ -93,6 +93,7 @@ class Rule:
     # 拦截标记：动作输出即拒绝原因。等价的写法是 shell `exit 2`，
     # 两种都支持；只允许出现在 PreToolUse 上。
     reject: bool = False
+    before_approval: bool = True
     plugin_approval: PluginApproval | None = field(default=None, repr=False, compare=False)
     project_approval: tuple[str, str | None, str] | None = field(default=None, repr=False, compare=False)
     pending_digest: str = field(default="", repr=False, compare=False)
@@ -113,4 +114,7 @@ class DispatchResult:
 
     def blocked_result(self) -> str:
         """回灌给模型的工具结果文本。"""
-        return f"[hook {self.hook_name}] {self.reason}"
+        prefix = f"[hook {self.hook_name}]"
+        if self.reason.startswith(prefix):
+            return self.reason
+        return f"{prefix} {self.reason}"

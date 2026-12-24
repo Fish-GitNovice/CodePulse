@@ -69,11 +69,11 @@ def test_catalog_builtin_and_project_user_precedence(tmp_path):
     write_skill(user, "custom", "user custom")
     write_skill(work / ".codepulse" / "skills", "commit", "project commit")
     write_skill(work / ".codepulse" / "skills", "custom", "custom skill")
-    catalog = Catalog.load(work, user_dir=user)
+    catalog = Catalog.load(work, user_dir=user, allow_untrusted=True)
     assert catalog.names() == ["commit", "custom", "documents", "frontend", "game-2d", "graphics", "homework", "person", "research", "review", "spreadsheets", "test", "writing"]
     assert catalog.get("commit").source is SkillSource.BUILTIN
     assert catalog.get("custom").meta.description == "custom skill"
-    catalog.reload(work, user_dir=user)
+    catalog.reload(work, user_dir=user, allow_untrusted=True)
     assert catalog.get("custom") is not None
 
 
@@ -352,7 +352,7 @@ def test_skill_upgrade_restores_existing_target_if_replace_fails(tmp_path, monke
     monkeypatch.setattr(Path, "replace", flaky_replace)
     with zipfile.ZipFile(buf) as archive:
         try:
-            _extract(archive, existing)
+            _extract(archive, existing, overwrite=True)
         except OSError:
             pass
     assert (existing / "SKILL.md").is_file()

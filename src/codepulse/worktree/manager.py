@@ -32,6 +32,7 @@ from .session import WorktreeSession, load_session, save_session
 from .setup import DEFAULT_SYMLINK_DIRS, perform_post_creation_setup, warn
 from .slug import flat_slug, is_ephemeral, unflat_slug, validate_slug
 from ..mutations import atomic_write
+from ..safe_paths import is_link
 
 WORKTREE_DIRNAME = ".codepulse/worktrees"
 SESSION_FILENAME = ".codepulse/worktree_session.json"
@@ -64,6 +65,15 @@ class AutoCleanupReport:
     kept: bool
     path: str = ""
     branch: str = ""
+
+
+@dataclass
+class MergeReport:
+    merged: bool
+    branch: str
+    base_branch: str = ""
+    commit: str = ""
+    detail: str = ""
 
 
 class WorktreeHasChangesError(RuntimeError):
@@ -188,6 +198,22 @@ class Manager:
                         await _finish_operation(self._remove_path(wt_path, "" if branch_exists else branch))
                     except Exception as cleanup_error:
                         warn(f"Worktree 回滚失败，已保留待核对的路径 {wt_path}：{cleanup_error}")
+                elif not added and not existed_before:
+                    # Partial failure before add completed: remove leftover dir & empty new branch safely.
+                    if wt_path.exists() and not is_link(wt_path):
+                        try:
+                            shutil.rmtree(wt_path)
+                        except OSError as rm_err:
+                            warn(f"Worktree 半创建目录清理失败 {wt_path}：{rm_err}")
+                    with contextlib.suppress(RuntimeError):
+                        await run_git(self.repo_root, "worktree", "prune")
+                    if not branch_exists:
+                        created_branch = await self._git_or_empty("show-ref", "--verify", f"refs/heads/{branch}")
+                        if created_branch:
+                            ahead_raw = await self._git_or_empty("rev-list", "--count", f"{base_ref}..{branch}")
+                            if ahead_raw.strip() == "0":
+                                with contextlib.suppress(RuntimeError):
+                                    await run_git(self.repo_root, "branch", "-D", branch)
                 raise
             self.active[name] = worktree
             return worktree
@@ -260,8 +286,54 @@ class Manager:
         await self._remove_path(Path(worktree.path), worktree.branch, prune=prune)
         self.active.pop(worktree.name, None)
 
+    async def merge_back(self, name: str, *, allow_dirty: bool = False) -> MergeReport:
+        """将 Worktree 分支合并回主仓库；默认拒绝脏主工作区，失败自动 abort。"""
+        async with self.lock:
+            worktree = self.active.get(name)
+            if worktree is None:
+                raise ValueError(f"没有这个 Worktree：{name}")
+            if not allow_dirty:
+                main_status = await run_git(self.repo_root, "status", "--porcelain", "--untracked-files=all", "-z")
+                dirty_main = [
+                    entry for entry in main_status.split("\0")
+                    if entry and not (
+                        entry.startswith("?? .codepulse/")
+                    )
+                ]
+                if dirty_main:
+                    raise RuntimeError("主仓库存在未提交修改，已取消合并以防覆盖用户工作；请先提交/暂存或显式允许 allow_dirty=True")
+            wt_status = await run_git(worktree.path, "status", "--porcelain", "--untracked-files=all", "-z")
+            dirty_wt = [
+                entry for entry in wt_status.split("\0")
+                if entry and not (
+                    entry.startswith("?? .codepulse/sessions/")
+                    or entry.startswith("?? .codepulse/execution-history/")
+                    or entry.startswith("?? .codepulse/executions.sqlite3")
+                    or entry == "?? .codepulse/journal.gc.lock"
+                    or re.fullmatch(r"\?\? \.codepulse/[0-9a-f]{32}\.execution\.lock", entry)
+                    or re.fullmatch(r"\?\? \.codepulse/metrics/turns/[0-9a-f]{64}\.json", entry)
+                )
+            ]
+            if dirty_wt:
+                raise RuntimeError(f"Worktree {name} 存在未提交修改，请先在副本中提交后再合并回主仓库")
+            base_branch = await self._git_or_empty("rev-parse", "--abbrev-ref", "HEAD")
+            try:
+                out = await run_git(self.repo_root, "merge", "--no-ff", "--no-edit", worktree.branch)
+            except RuntimeError as exc:
+                with contextlib.suppress(RuntimeError):
+                    await run_git(self.repo_root, "merge", "--abort")
+                raise RuntimeError(f"合并 Worktree 分支 {worktree.branch} 失败（已尝试自动中止合并）：{exc}") from exc
+            new_head = await self._git_or_empty("rev-parse", "HEAD")
+            return MergeReport(
+                merged=True,
+                branch=worktree.branch,
+                base_branch=base_branch,
+                commit=new_head,
+                detail=out,
+            )
+
     async def auto_cleanup(self, name: str) -> AutoCleanupReport:
-        """子 Agent 跑完后的自动清理：干净就删，有东西就留着让主 Agent review。"""
+        """子 Agent 跑完后的自动清理：干净就删，有东西或失败就留着让主 Agent review。"""
         worktree = self.active.get(name)
         if worktree is None:
             return AutoCleanupReport(kept=False)
@@ -270,6 +342,9 @@ class Manager:
         try:
             await self.remove(name)
         except WorktreeHasChangesError:
+            return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
+        except (RuntimeError, OSError) as exc:
+            warn(f"auto_cleanup {name}: {exc}")
             return AutoCleanupReport(kept=True, path=worktree.path, branch=worktree.branch)
         except ValueError:
             return AutoCleanupReport(kept=False)
@@ -289,6 +364,9 @@ class Manager:
                 return removed
             current = Path(self._session.worktree_path) if self._session is not None else None
             for child in sorted(self.worktree_dir.iterdir()):
+                if is_link(child):
+                    warn(f"跳过过期清理中的符号链接/联接目录：{child}")
+                    continue
                 if not child.is_dir() or not is_ephemeral(child.name):
                     continue
                 if current is not None and child == current:
@@ -327,14 +405,25 @@ class Manager:
             await run_git(self.repo_root, "worktree", "remove", "--force", str(path))
         except RuntimeError as exc:
             # 目录还在但 git 已经不认它（例如手工删过）——退化成直接删目录。
-            if path.exists():
+            if path.is_symlink():
+                try:
+                    path.unlink()
+                except OSError as rm_exc:
+                    with contextlib.suppress(RuntimeError):
+                        await run_git(self.repo_root, "worktree", "prune")
+                    raise RuntimeError(f"无法删除 Worktree 符号链接（{rm_exc}）：{path}") from rm_exc
+            elif path.exists():
                 try:
                     shutil.rmtree(path)
                 except OSError as rm_exc:
+                    with contextlib.suppress(RuntimeError):
+                        await run_git(self.repo_root, "worktree", "prune")
                     raise RuntimeError(f"无法彻底删除 Worktree 目录（{rm_exc}）：{path}") from rm_exc
             warn(f"worktree remove {path.name}: {exc}")
         await asyncio.sleep(REMOVE_DELAY_SECONDS)
         if path.exists():
+            with contextlib.suppress(RuntimeError):
+                await run_git(self.repo_root, "worktree", "prune")
             raise RuntimeError(f"无法彻底删除 Worktree 目录（可能被其他进程占用）：{path}")
         if branch:
             try:
@@ -372,6 +461,9 @@ class Manager:
         if not self.worktree_dir.is_dir():
             return
         for child in sorted(self.worktree_dir.iterdir()):
+            if is_link(child):
+                warn(f"跳过符号链接/联接目录：{child}")
+                continue
             if not child.is_dir():
                 continue
             name = unflat_slug(child.name)
@@ -421,6 +513,7 @@ __all__ = [
     "ExitOptions",
     "ExitReport",
     "Manager",
+    "MergeReport",
     "REMOVE_DELAY_SECONDS",
     "SESSION_FILENAME",
     "WORKTREE_DIRNAME",

@@ -126,6 +126,13 @@ async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...
         return
     if not configured:
         return
+    if os.getenv("CODEPULSE_WORKTREE_HOOKS", "").strip().lower() != "inherit":
+        if (wt_path / ".git").is_file():
+            # Linked worktrees inherit the main repo's .git/config unless overridden.
+            await run_git_config(repo_root, "config", "extensions.worktreeConfig", "true")
+            await run_git_config(wt_path, "config", "--worktree", "core.hooksPath", os.devnull)
+        warn("已忽略主仓库的 core.hooksPath（Worktree 内的 git 操作不会执行该 hook），需要继承请设置 CODEPULSE_WORKTREE_HOOKS=inherit")
+        return
     candidate = Path(configured).expanduser()
     if not candidate.is_absolute():
         candidate = repo_root / candidate
@@ -137,7 +144,11 @@ async def _setup_git_hooks(repo_root: Path, wt_path: Path, _dirs: tuple[str, ...
 
 
 async def _symlink_large_dirs(repo_root: Path, wt_path: Path, dirs: tuple[str, ...]) -> None:
-    """C：软链依赖目录，让所有 Worktree 共享同一份。"""
+    """C：软链依赖目录，让所有 Worktree 共享同一份。
+
+    注意：此类链接指向主仓库依赖树，仅供运行依赖复用；受限文件工具的
+    ``root_only`` 边界仍会拒绝通过重解析点读写主仓库目录。
+    """
     for name in dirs:
         paths = _copy_paths(repo_root, wt_path, name)
         if paths is None:

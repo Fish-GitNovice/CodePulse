@@ -25,6 +25,14 @@ from ..project_scripts import script_hashes
 from .types import Skill, SkillSource, ToolSpec
 
 DEFAULT_TRUST_PATH = userdirs.path("skill_trust.yaml")
+REMOTE_USER_TRUST_KEY = "__remote_user__"
+
+
+def requires_trust(skill: Skill) -> bool:
+    """Project skills and all remote-installed user skills require explicit approval."""
+    return skill.source is SkillSource.PROJECT or (
+        skill.source is SkillSource.USER and bool(getattr(skill, "is_remote_installed", False))
+    )
 
 
 @dataclass(frozen=True)
@@ -33,6 +41,8 @@ class ProjectSkillApproval:
     path: Path
     name: str
     digest: str
+    boundary_dir: Path | None = None
+    skill_source: str = "project"
 
     def current(self, spec: ToolSpec) -> bool:
         from ..safe_paths import plain_child
@@ -41,24 +51,42 @@ class ProjectSkillApproval:
         try:
             if not is_trusted(load_trust(self.path), self.project_root, self.name, self.digest):
                 return False
-            root = Path(self.project_root)
+            root = self.boundary_dir if self.boundary_dir is not None else Path(self.project_root)
             directory = plain_child(root, Path(spec.base_dir).relative_to(root))
             plain_child(directory, Path("SKILL.md"))
             plain_child(directory, Path("tool.json"))
-            live = parse_skill_dir(directory, SkillSource.PROJECT, use_cache=False)
+            live = parse_skill_dir(directory, SkillSource(self.skill_source), use_cache=False)
             return spec in live.tool_specs and skill_fingerprint(live, strict=True) == self.digest
         except (OSError, ValueError, RuntimeError):
             return False
 
 
+def trust_key_for(skill: Skill, work_dir: str | Path | None) -> str:
+    """Return the trust-store scope key for a project skill or remote-installed user skill."""
+    if skill.source is SkillSource.USER and bool(getattr(skill, "is_remote_installed", False)):
+        return REMOTE_USER_TRUST_KEY
+    if work_dir is None:
+        raise ValueError("缺少项目路径，无法确定 Skill 信任作用域")
+    return str(Path(work_dir).resolve())
+
+
 def approved_skill(skill: Skill, trust: dict[str, dict[str, str]], root: str, path: Path) -> Skill | None:
-    if skill.source is not SkillSource.PROJECT:
+    if not requires_trust(skill):
         return skill
+    is_remote_user = skill.source is SkillSource.USER
+    trust_key = trust_key_for(skill, root)
     digest = skill_fingerprint(skill)
-    if not is_trusted(trust, root, skill.meta.name, digest):
+    if not is_trusted(trust, trust_key, skill.meta.name, digest):
         return None
     # The directory cache is shared across sessions and trust stores.
-    approval = ProjectSkillApproval(root, path.absolute(), skill.meta.name, digest)
+    approval = ProjectSkillApproval(
+        trust_key,
+        path.absolute(),
+        skill.meta.name,
+        digest,
+        boundary_dir=Path(skill.source_dir).resolve().parent if is_remote_user else None,
+        skill_source=skill.source.value,
+    )
     return replace(skill, tool_specs=[replace(spec, project_approval=approval) for spec in skill.tool_specs])
 
 
@@ -113,11 +141,14 @@ def verify_project_body(skill: Skill, body: str, *, trust_path: str | Path | Non
         if skill.plugin_approval is None or not skill.plugin_approval.current() or body != skill.prompt_body:
             raise ValueError("插件已停用或发生变化，请重新加载并确认后再使用技能")
         return
-    if skill.source is not SkillSource.PROJECT or trust_path is None or work_dir is None:
+    if not requires_trust(skill):
         return
-    trust = load_trust(Path(trust_path))
+    if skill.source is SkillSource.PROJECT and work_dir is None:
+        raise ValueError(f"缺少项目路径，无法核验项目 Skill {skill.meta.name} 的信任状态")
+    resolved_trust = Path(trust_path) if trust_path is not None else DEFAULT_TRUST_PATH
+    trust = load_trust(resolved_trust)
     fingerprint = skill_fingerprint(skill, body=body, strict=True)
-    root = str(Path(work_dir).resolve())
+    root = trust_key_for(skill, work_dir)
     if not is_trusted(trust, root, skill.meta.name, fingerprint):
         raise ValueError(
             f"Skill {skill.meta.name} 的内容或配置在确认后被改动过（指纹不一致），"

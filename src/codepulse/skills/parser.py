@@ -14,6 +14,7 @@ from ..toolnames import RESERVED_SKILL_TOOL_NAMES
 
 FRONTMATTER_DELIMITER = "---"
 TOOL_JSON = "tool.json"
+ORIGIN_MARKER = ".codepulse-origin.json"
 
 
 def read_skill_text(path: Path) -> str:
@@ -28,7 +29,7 @@ def warn(message: str) -> None:
     print(f"[skills] warning: {message}", file=sys.stderr)
 
 
-_SKILL_DIR_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int, int], Skill]] = {}
+_SKILL_DIR_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int, int, int, int], Skill]] = {}
 
 
 def parse_skill_dir(dir_path: str | Path, source: SkillSource, *, use_cache: bool = True) -> Skill:
@@ -43,12 +44,18 @@ def parse_skill_dir(dir_path: str | Path, source: SkillSource, *, use_cache: boo
         tool_st = (base / TOOL_JSON).stat()
     except OSError:
         tool_st = None
+    try:
+        origin_st = (base / ORIGIN_MARKER).stat()
+    except OSError:
+        origin_st = None
     if use_cache and md_st is not None and source is not SkillSource.PLUGIN:
         stamp = (
             md_st.st_mtime_ns,
             md_st.st_size,
             tool_st.st_mtime_ns if tool_st is not None else -1,
             tool_st.st_size if tool_st is not None else -1,
+            origin_st.st_mtime_ns if origin_st is not None else -1,
+            origin_st.st_size if origin_st is not None else -1,
         )
         cached = _SKILL_DIR_CACHE.get(raw_key)
         if cached is not None and cached[0] == stamp:
@@ -59,6 +66,7 @@ def parse_skill_dir(dir_path: str | Path, source: SkillSource, *, use_cache: boo
                 source_dir=hit.source_dir,
                 source=hit.source,
                 tool_specs=list(hit.tool_specs),
+                is_remote_installed=hit.is_remote_installed,
             )
     else:
         stamp = None
@@ -72,7 +80,15 @@ def parse_skill_dir(dir_path: str | Path, source: SkillSource, *, use_cache: boo
     tool_json = directory / TOOL_JSON
     if tool_json.is_file():
         tool_specs = parse_tool_json(read_skill_text(tool_json), base_dir=directory)
-    skill = Skill(meta=meta, prompt_body=body, source_dir=str(directory), source=source, tool_specs=tool_specs)
+    is_remote = (directory / ORIGIN_MARKER).is_file()
+    skill = Skill(
+        meta=meta,
+        prompt_body=body,
+        source_dir=str(directory),
+        source=source,
+        tool_specs=tool_specs,
+        is_remote_installed=is_remote,
+    )
     if stamp is not None:
         if len(_SKILL_DIR_CACHE) >= 128:
             _SKILL_DIR_CACHE.clear()
@@ -83,6 +99,7 @@ def parse_skill_dir(dir_path: str | Path, source: SkillSource, *, use_cache: boo
         source_dir=skill.source_dir,
         source=skill.source,
         tool_specs=list(skill.tool_specs),
+        is_remote_installed=skill.is_remote_installed,
     )
 
 

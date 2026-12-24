@@ -184,11 +184,23 @@ def parse_theme_file(plugin_dir: Path, theme_rel: str) -> ThemeSpec:
     if not isinstance(raw, dict):
         raise PluginManifestError("theme.json 必须是 JSON 对象")
 
+    _SAFE_COLOR_RE = re.compile(r"^[#A-Za-z0-9(),.% +\-]{1,64}$")
+
+    def _safe_color(raw_val: str, field: str) -> str:
+        val = raw_val.strip()
+        if not _SAFE_COLOR_RE.fullmatch(val) or "url(" in val.lower() or "expression(" in val.lower():
+            raise PluginManifestError(f"theme.json 颜色字段 {field!r} 包含非法字符：{val!r}")
+        return val
+
     def _str_map(key: str) -> dict[str, str]:
         val = raw.get(key) or {}
         if not isinstance(val, dict):
             raise PluginManifestError(f"theme.json 字段 {key!r} 必须是对象")
-        return {str(k): str(v) for k, v in val.items() if isinstance(k, str) and isinstance(v, str)}
+        out: dict[str, str] = {}
+        for k, v in val.items():
+            if isinstance(k, str) and isinstance(v, str):
+                out[k] = _safe_color(v, f"{key}.{k}")
+        return out
 
     def _alpha_map(key: str) -> dict[str, int]:
         val = raw.get(key) or {}
@@ -212,8 +224,8 @@ def parse_theme_file(plugin_dir: Path, theme_rel: str) -> ThemeSpec:
         dark=_str_map("dark"),
         wash_alpha=_alpha_map("wash_alpha"),
         token_alpha=_alpha_map("token_alpha"),
-        glass_bg_light=str(raw.get("glass_bg_light") or "rgba(225,237,250,120)"),
-        glass_bg_dark=str(raw.get("glass_bg_dark") or "rgba(16,30,53,120)"),
+        glass_bg_light=_safe_color(str(raw.get("glass_bg_light") or "rgba(225,237,250,120)"), "glass_bg_light"),
+        glass_bg_dark=_safe_color(str(raw.get("glass_bg_dark") or "rgba(16,30,53,120)"), "glass_bg_dark"),
         wallpaper=wallpaper_path,
     )
 
@@ -268,7 +280,8 @@ def inspect_plugin_dir(plugin_dir: Path) -> PluginInspection:
             doc = bounded_yaml.loads(raw_hooks.decode("utf-8")) or {}
         except PluginManifestError:
             raise
-        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, RecursionError):
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
+            warnings.append(f"hooks.yaml 解析失败（可能包含未审查的执行规则）：{type(exc).__name__}")
             doc = {}
         rules = doc.get("hooks", []) if isinstance(doc, dict) else []
         if isinstance(rules, list):

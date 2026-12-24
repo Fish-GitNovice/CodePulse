@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -35,13 +36,20 @@ BUNDLED_SERVERS: dict[str, tuple[str, ...]] = {
 }
 
 
+_BUNDLED_PYTHON_COMMANDS = frozenset({
+    ".venv/Scripts/python.exe",
+    ".venv/bin/python",
+    ".venv/bin/python3",
+})
+
+
 def is_bundled_server(project: Path, config: MCPServerConfig) -> bool:
     """The app's own fixed MCP entrypoints share the trust of its running code."""
     return (
         project == APP_ROOT
         and config.type == "stdio"
         and config.name in BUNDLED_SERVERS
-        and config.command == ".venv/Scripts/python.exe"
+        and (config.command in _BUNDLED_PYTHON_COMMANDS or config.command == sys.executable)
         and config.args == BUNDLED_SERVERS[config.name]
         and not config.env
     )

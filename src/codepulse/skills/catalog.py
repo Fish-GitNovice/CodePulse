@@ -41,10 +41,21 @@ class Catalog:
         self.pending: list[Skill] = []
 
     @classmethod
-    def load(cls, work_dir: str | Path, *, user_dir: Path | None = None) -> "Catalog":
-        """Build a catalog from builtin, user, and project directories."""
+    def load(
+        cls,
+        work_dir: str | Path,
+        *,
+        user_dir: Path | None = None,
+        trust_path: str | Path | None = None,
+        allow_untrusted: bool = False,
+    ) -> "Catalog":
+        """Build a catalog from builtin, user, and project directories (fail-closed by default)."""
+        from . import trust as skill_trust
+
         catalog = cls()
-        catalog.replace_all(scan_skills(work_dir, user_dir=user_dir))
+        if not allow_untrusted:
+            catalog.trust_path = Path(trust_path) if trust_path is not None else skill_trust.DEFAULT_TRUST_PATH
+        catalog.reload(work_dir, user_dir=user_dir, allow_untrusted=allow_untrusted)
         return catalog
 
     def register(self, skill: Skill) -> None:
@@ -81,22 +92,30 @@ class Catalog:
         with self._lock:
             self._by_name = {skill.meta.name: skill for skill in skills}
 
-    def reload(self, work_dir: str | Path, *, user_dir: Path | None = None) -> None:
-        """重扫三层目录；信任上下文存在时未确认的项目级 Skill 仍停在 pending。
+    def reload(
+        self,
+        work_dir: str | Path,
+        *,
+        user_dir: Path | None = None,
+        allow_untrusted: bool = False,
+    ) -> None:
+        """重扫三层目录；默认 fail-closed，未确认的项目级或远端可执行 Skill 停留在 pending。
 
         install_skill 与宿主共用同一个 catalog 对象，安装后靠这里刷新清单。
-        先在本地完成信任过滤再原子替换，避免并发读者在窗口期看到未受信任的项目 Skill。
+        先在本地完成信任过滤再原子替换，避免并发读者在窗口期看到未受信任的 Skill。
         """
+        from . import trust as skill_trust
+
         scanned = scan_skills(work_dir, user_dir=user_dir)
         self.work_dir = Path(work_dir)
         if user_dir is not None:
             self.user_dir = user_dir
         if self.trust_path is None:
-            self.replace_all(scanned)
-            self.pending = []
-            return
-        from . import trust as skill_trust
-
+            if allow_untrusted:
+                self.replace_all(scanned)
+                self.pending = []
+                return
+            self.trust_path = skill_trust.DEFAULT_TRUST_PATH
         root = str(Path(self.work_dir).resolve())
         kept: list[Skill] = []
         pending: list[Skill] = []
@@ -225,8 +244,14 @@ def _merge_skills(skills: list[Skill], seen: dict[str, int], parsed: list[Skill]
             skills.append(skill)
 
 
-def load_catalog(work_dir: str | Path, *, user_dir: Path | None = None) -> Catalog:
-    return Catalog.load(work_dir, user_dir=user_dir)
+def load_catalog(
+    work_dir: str | Path,
+    *,
+    user_dir: Path | None = None,
+    trust_path: str | Path | None = None,
+    allow_untrusted: bool = False,
+) -> Catalog:
+    return Catalog.load(work_dir, user_dir=user_dir, trust_path=trust_path, allow_untrusted=allow_untrusted)
 
 
 def load_catalog_with_pending(

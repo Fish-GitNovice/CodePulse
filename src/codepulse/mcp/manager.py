@@ -12,14 +12,14 @@ from typing import Any, Sequence
 _LOG = logging.getLogger(__name__)
 
 from ..config import DEFAULT_MCP_CALL_TIMEOUT, MCPServerConfig
-from ..tool.base import Result
+from ..tool.base import Result, limit_result
 from .catalog_cache import (
     clear_server_cooldown,
     load_server_cooldown,
     record_server_failure,
     save_cached_tools,
 )
-from .client import MCPClient, MCPTool, MCPToolInfo
+from .client import MCPClient, MCPTool, MCPToolInfo, _abort_failed_transport, _safe_json_loads
 from .trust import server_fingerprint
 
 DEFAULT_COOLDOWN_SECONDS = 180.0
@@ -62,17 +62,35 @@ class LazyMCPTool:
         await self._manager.warm_server(self.config.name)
 
     async def execute(self, args: str | dict[str, Any]) -> Result:
+        return await limit_result(await self._execute(args))
+
+    async def _execute(self, args: str | dict[str, Any]) -> Result:
         try:
-            parsed = json.loads(args or "{}") if isinstance(args, str) else args
+            if isinstance(args, str):
+                ok_json, parsed = _safe_json_loads(args or "{}")
+                if not ok_json:
+                    return Result("MCP 工具参数不是合法 JSON 或嵌套过深", True, "invalid_arguments")
+            else:
+                parsed = args
             if not isinstance(parsed, dict):
                 raise ValueError("MCP 工具参数必须是对象")
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             return Result(str(exc), True, "invalid_arguments")
-        client = await self._manager.ensure_connected(self.config.name, force=True)
+        client = await self._manager.ensure_connected(self.config.name, force=False)
         if client is None:
             reason = self._manager.errors.get(self.config.name) or "连接失败"
             return Result(f"MCP 服务 {self.config.name} 连接失败：{reason}", True, "mcp_error")
-        return await client.call_tool(self.info.name, parsed)
+        try:
+            return await asyncio.wait_for(client.call_tool(self.info.name, parsed), self.timeout)
+        except asyncio.TimeoutError:
+            await _abort_failed_transport(
+                client,
+                client.transport,
+                manager=self._manager,
+                failure_reason=f"TimeoutError: tool call {self.info.name} timed out",
+                persist_cooldown=False,
+            )
+            return Result(f"MCP 工具调用超时：{self.config.name}.{self.info.name}", True, "mcp_error")
 
 
 class MCPManager:
@@ -97,6 +115,7 @@ class MCPManager:
         self._connect_locks: dict[str, asyncio.Lock] = {}
         self._lock_owners: dict[str, asyncio.Task[Any] | None] = {}
         self._disconnect_gen: dict[str, int] = {}
+        self._closing_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
 
     def _cooldown_key(self, config: MCPServerConfig) -> tuple[str, str, str]:
@@ -192,12 +211,13 @@ class MCPManager:
         previous = self.clients.pop(config.name, None)
         if previous is not None:
             try:
-                await asyncio.wait_for(previous.close(), 5)
+                await asyncio.wait_for(previous.close(), 8)
             except (asyncio.TimeoutError, Exception):
                 pass
         if self._closed or generation != self._disconnect_gen.get(config.name, 0):
             return []
         client = MCPClient(config, cwd=self.cwd)
+        client._manager = self
         try:
             await asyncio.wait_for(client.connect(), 30)
         except asyncio.CancelledError:
@@ -281,6 +301,26 @@ class MCPManager:
                 raise group
         return [tool for group in results if isinstance(group, list) for tool in group]
 
+    def evict_client(
+        self,
+        name: str,
+        client: MCPClient,
+        *,
+        reason: str = "",
+        persist_cooldown: bool = True,
+    ) -> None:
+        """Drop a broken client reference only if it is still the active entry, and optionally record cooldown."""
+        if self.clients.get(name) is client:
+            self.clients.pop(name, None)
+        self.tools = [
+            tool for tool in self.tools
+            if not (isinstance(tool, MCPTool) and tool.client is client)
+        ]
+        if reason:
+            self.errors[name] = reason
+            if persist_cooldown:
+                self._record_failure(client.config, reason)
+
     def tools_of(self, name: str) -> list[MCPTool | LazyMCPTool]:
         return [tool for tool in self.tools if _tool_server_name(tool) == name]
 
@@ -319,9 +359,19 @@ class MCPManager:
             self.clients.clear()
             self.tools.clear()
             try:
-                await asyncio.wait_for(asyncio.gather(*(client.close() for client in clients), return_exceptions=True), 5)
+                await asyncio.wait_for(asyncio.gather(*(client.close() for client in clients), return_exceptions=True), 8)
             except asyncio.TimeoutError:
                 print("[mcp] warning: timed out while closing MCP servers", file=sys.stderr)
         else:
             self.tools.clear()
+        if self._closing_tasks:
+            pending = list(self._closing_tasks)
+            self._closing_tasks.clear()
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 5)
+            except asyncio.TimeoutError:
+                for task in pending:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
 

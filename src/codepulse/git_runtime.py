@@ -11,13 +11,79 @@ import stat
 import time
 from typing import Any
 
-from .git_safety import config_environment, git_executable, inspection_environment
+from .git_safety import _filter_overrides, config_environment, git_executable, inspection_environment
 from .git_specs import remote_target, validate_git
+from .permission.rule import secret_file_name
 from .permission.sandbox import PathSandbox, SandboxViolation
 from .process_runtime import run_process
 from .public_http import public_target_async
 from .safe_paths import is_link, plain_child
 from .secret_guard import redact
+
+_SECRET_DIFF_EXCLUDES: tuple[str, ...] = (
+    ":(exclude,icase,glob)**/.env",
+    ":(exclude,icase,glob)**/.envrc",
+    ":(exclude,icase,glob)**/.htpasswd",
+    ":(exclude,icase,glob)**/.git-credentials",
+    ":(exclude,icase,glob)**/.netrc",
+    ":(exclude,icase,glob)**/_netrc",
+    ":(exclude,icase,glob)**/.npmrc",
+    ":(exclude,icase,glob)**/.pypirc",
+    ":(exclude,icase,glob)**/credentials.json",
+    ":(exclude,icase,glob)**/.aws/credentials",
+    ":(exclude,icase,glob)**/.docker/config.json",
+    ":(exclude,icase,glob)**/.ssh/config",
+    ":(exclude,icase,glob)**/.kube/config",
+    ":(exclude,icase,glob)**/.codepulse.yaml",
+    ":(exclude,icase,glob)**/.codepulse/config.yaml",
+    ":(exclude,icase,glob)**/.codepulse/config.json",
+    ":(exclude,icase,glob)**/.codepulse/settings.local.yaml",
+    ":(exclude,icase,glob)**/.codepulse/settings.local.json",
+    ":(exclude,icase,glob)**/id_rsa",
+    ":(exclude,icase,glob)**/id_dsa",
+    ":(exclude,icase,glob)**/id_ecdsa",
+    ":(exclude,icase,glob)**/id_ed25519",
+    ":(exclude,icase,glob)**/id_ed25519_sk",
+    ":(exclude,icase,glob)**/id_ecdsa_sk",
+    ":(exclude,icase,glob)**/privkey.pem",
+    ":(exclude,icase,glob)**/id_rsa.pem",
+    ":(exclude,icase,glob)**/terraform.tfstate",
+    ":(exclude,icase,glob)**/terraform.tfstate.backup",
+    ":(exclude,icase,glob)**/secrets.json",
+    ":(exclude,icase,glob)**/secrets.yaml",
+    ":(exclude,icase,glob)**/secrets.yml",
+    ":(exclude,icase,glob)**/secret.json",
+    ":(exclude,icase,glob)**/secret.yaml",
+    ":(exclude,icase,glob)**/secret.yml",
+    ":(exclude,icase,glob)**/*.p12",
+    ":(exclude,icase,glob)**/*.pfx",
+    ":(exclude,icase,glob)**/*.jks",
+)
+_DIFF_HEADER_RE = re.compile(r'^diff --git (?:"a/(.+?)"|a/(.+?)) (?:"b/(.+?)"|b/(.+?))$')
+
+
+def _filter_secret_diff_sections(patch: str) -> str:
+    """Redact any diff section whose old or new path matches ``secret_file_name``."""
+    if not patch:
+        return patch
+    lines = patch.splitlines(keepends=True)
+    out: list[str] = []
+    omitted = False
+    for line in lines:
+        if line.startswith("diff --git "):
+            head = line.rstrip("\r\n")
+            match = _DIFF_HEADER_RE.match(head)
+            if match:
+                old_path = match.group(1) or match.group(2) or ""
+                new_path = match.group(3) or match.group(4) or ""
+                if secret_file_name(old_path) is not None or secret_file_name(new_path) is not None:
+                    out.append(head + "\n[已省略凭据文件差异]\n")
+                    omitted = True
+                    continue
+            omitted = False
+        if not omitted:
+            out.append(line)
+    return "".join(out)
 
 class GitError(Exception):
     def __init__(self, code: str, message: str):
@@ -67,13 +133,41 @@ def _git_executable() -> str | None:
     return _git_executable_cache or None
 
 
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    '-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix',
+})
+
+
+def _extract_git_verb(arguments: tuple[str, ...]) -> str:
+    idx = 0
+    while idx < len(arguments):
+        tok = arguments[idx]
+        if tok == '--':
+            return ''
+        if tok in _GIT_GLOBAL_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith('-'):
+            idx += 1
+            continue
+        return tok
+    return ''
+
+
+def _clean_path_segment(segment: str) -> str:
+    # Strip NTFS alternate data stream suffixes (e.g. .git::$DATA) and trailing dots/spaces.
+    base = segment.split(':', 1)[0]
+    return base.rstrip(' .').casefold()
+
+
 class GitRepository:
     def __init__(self, cwd: str | Path, sandbox: PathSandbox):
         self.cwd, self.sandbox = Path(cwd).resolve(), sandbox
         self.executable = _git_executable()
 
     async def call(self, root: Path, *arguments: str, read_only: bool = True,
-                   stdin: bytes | None = None, timeout: float = 30, limit: int = 120000):
+                   stdin: bytes | None = None, timeout: float = 30, limit: int = 120000,
+                   literal_pathspecs: bool = True, allow_hooks: bool = False):
         if not self.executable:
             raise GitError('git_unavailable', '未找到 Git，请先安装 Git 并加入 PATH。')
         if read_only and arguments and arguments[0] in {'status', 'diff', 'log', 'show'}:
@@ -95,9 +189,58 @@ class GitRepository:
         if arguments[:2] == ('-c', 'protocol.file.allow=never'):
             env.pop('GIT_ALLOW_PROTOCOL', None)
         env.setdefault('GIT_SSH_COMMAND', 'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes')
+        argv = [self.executable, '--no-pager']
+        if literal_pathspecs:
+            argv.append('--literal-pathspecs')
+        argv += ['-c', 'color.ui=false', '-c', 'core.quotepath=false', '-c', 'protocol.ext.allow=never']
+        if not read_only:
+            extra_cfg: list[str] = []
+            if arguments:
+                verb = _extract_git_verb(arguments)
+                if verb in {'fetch', 'pull', 'push', 'ls-remote', 'clone'}:
+                    probe = await self.call(root, 'config', '--null', '--list', read_only=True, limit=262144)
+                    if probe.timed_out or probe.exit_code != 0 or probe.stdout_truncated:
+                        raise GitError('git_unsafe_remote', '无法完整核验 Git 远端配置，已拒绝执行以防任意命令执行。')
+                    for entry in _decode(probe.stdout).split('\0'):
+                        if not entry:
+                            continue
+                        key, _, value = entry.partition('\n')
+                        k_low = key.casefold()
+                        val = value.strip()
+                        if k_low.startswith('remote.') and k_low.endswith('.uploadpack') and val and val != 'git-upload-pack':
+                            raise GitError('git_unsafe_remote', f'检测到自定义 {key}，已拒绝执行以防任意命令执行。')
+                        if k_low.startswith('remote.') and k_low.endswith('.receivepack') and val and val != 'git-receive-pack':
+                            raise GitError('git_unsafe_remote', f'检测到自定义 {key}，已拒绝执行以防任意命令执行。')
+                    # Inspect repo-local credential.helper / credential.*.helper (only when inside a repo).
+                    local_probe = await self.call(root, 'config', '--local', '--null', '--list', read_only=True, limit=262144)
+                    local_bare = 'protocol.file.allow=user' in arguments
+                    if local_probe.timed_out or local_probe.stdout_truncated:
+                        raise GitError('git_unsafe_remote', '无法完整核验本地 Git 凭据配置，已拒绝执行。')
+                    if local_probe.exit_code == 0 and local_probe.stdout:
+                        for entry in _decode(local_probe.stdout).split('\0'):
+                            if not entry:
+                                continue
+                            key, _, value = entry.partition('\n')
+                            k_low = key.casefold()
+                            val = value.strip()
+                            if (k_low == 'credential.helper' or (k_low.startswith('credential.') and k_low.endswith('.helper'))) and val:
+                                if not local_bare:
+                                    raise GitError('git_unsafe_remote', f'检测到仓库本地自定义 {key}，已拒绝执行以防任意命令执行。')
+                                extra_cfg += ['-c', f'{key}=']
+                if verb in {'add', 'restore', 'rm', 'commit', 'switch', 'checkout', 'merge', 'pull', 'clone', 'reset'}:
+                    if (root / '.git').exists():
+                        try:
+                            filter_pairs = await asyncio.to_thread(_filter_overrides, root, env, self.executable)
+                        except OSError as exc:
+                            raise GitError('git_filter_error', str(exc)) from exc
+                        for fkey, fval in filter_pairs:
+                            extra_cfg += ['-c', f'{fkey}={fval}']
+            argv += ['-c', 'core.fsmonitor=false', '-c', 'diff.external=', *extra_cfg]
+            if not allow_hooks:
+                argv += ['-c', f'core.hooksPath={os.devnull}']
+        argv += ['-C', str(root), *arguments]
         return await run_process(
-            argv=[self.executable, '--no-pager', '--literal-pathspecs', '-c', 'color.ui=false',
-                  '-c', 'core.quotepath=false', '-c', 'protocol.ext.allow=never', '-C', str(root), *arguments],
+            argv=argv,
             cwd=str(root), env=env, stdin=stdin, timeout=timeout, output_limit=limit,
         )
 
@@ -138,13 +281,18 @@ class GitRepository:
         只写本地排除（不碰用户的 `.gitignore`，也不会被提交），这样终端里
         `git status` 和面板看到的是同一件事；失败不影响初始化本身。
         """
-        exclude = root / '.git' / 'info' / 'exclude'
+        git_dir = root / '.git'
+        exclude = git_dir / 'info' / 'exclude'
         try:
+            if is_link(git_dir) or is_link(exclude.parent) or is_link(exclude):
+                return
             existing = exclude.read_text(encoding='utf-8') if exclude.exists() else ''
             missing = [value for value in INTERNAL_PATHS if value not in existing]
             if not missing:
                 return
             exclude.parent.mkdir(parents=True, exist_ok=True)
+            if is_link(exclude.parent) or is_link(exclude):
+                return
             prefix = '' if not existing or existing.endswith('\n') else '\n'
             exclude.write_text(existing + prefix + ''.join(value + '\n' for value in missing),
                                encoding='utf-8')
@@ -159,8 +307,8 @@ class GitRepository:
                 raise ValueError('文件路径必须相对仓库根目录')
             full = (root / candidate).resolve()
             if (not full.is_relative_to(root) or not self.sandbox.contains(full)
-                    or any(part.casefold() == '.git' for part in candidate.parts)
-                    or any(part.casefold() == '.git' for part in full.relative_to(root).parts)):
+                    or any(_clean_path_segment(part) == '.git' for part in candidate.parts)
+                    or any(_clean_path_segment(part) == '.git' for part in full.relative_to(root).parts)):
                 raise SandboxViolation('文件路径超出仓库或指向 Git 内部目录')
             result.append(full.relative_to(root).as_posix() or '.')
         return result
@@ -318,6 +466,25 @@ class GitRepository:
         flags = ['--push', '--all'] if push else []
         raw = await self.text(root, 'remote', 'get-url', *flags, '--', remote, limit=8192)
         urls = raw.splitlines()
+        # Check custom uploadpack/receivepack helpers (Git gives .git/config
+        # precedence over `-c remote.<name>.uploadpack=...`). Fail closed on
+        # timeout, non-zero exit, or truncation so oversized configs cannot bypass it.
+        cfg_probe = await self.call(root, 'config', '--null', '--list', read_only=True, limit=262144)
+        if cfg_probe.timed_out or cfg_probe.exit_code != 0 or cfg_probe.stdout_truncated:
+            raise GitError('git_unsafe_remote', f'无法完整核验远端 {remote} 的 Git 配置（超时、失败或超出大小上限），已拒绝执行。')
+        if cfg_probe.stdout:
+            upload_key = f'remote.{remote}.uploadpack'.casefold()
+            receive_key = f'remote.{remote}.receivepack'.casefold()
+            for entry in _decode(cfg_probe.stdout).split('\0'):
+                if not entry:
+                    continue
+                key, _, value = entry.partition('\n')
+                k_low = key.casefold()
+                val = value.strip()
+                if k_low == upload_key and val and val != 'git-upload-pack':
+                    raise GitError('git_unsafe_remote', f'远端 {remote} 配置了自定义 uploadpack，已拒绝执行以防任意命令执行。')
+                if k_low == receive_key and val and val != 'git-receive-pack':
+                    raise GitError('git_unsafe_remote', f'远端 {remote} 配置了自定义 receivepack，已拒绝执行以防任意命令执行。')
         # Keep existing project-local bare remotes usable without enabling local
         # paths for clone / remote add or mixing file and network destinations.
         if len(urls) == 1 and not urls[0].replace('\\', '/').startswith('//'):
@@ -327,7 +494,10 @@ class GitRepository:
                     repo = plain_child(self.sandbox.root, path.relative_to(self.sandbox.root))
                     if (plain_child(repo, Path('HEAD')).is_file() and plain_child(repo, Path('objects')).is_dir()
                             and not plain_child(repo, Path('objects/info/alternates')).exists()):
-                        return ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=user']
+                        return [
+                            '-c', 'protocol.allow=never',
+                            '-c', 'protocol.file.allow=user',
+                        ]
                 except (ValueError, OSError, RuntimeError):
                     pass
         return await self._network_options(urls)
@@ -347,7 +517,7 @@ class GitRepository:
                 command = ['clone', '--', args['url'], str(target)]
                 if args.get('branch'):
                     command[1:1] = ['--branch', args['branch']]
-                output = await self.text(target.parent, *options, *command, read_only=False, timeout=180)
+                output = await self.text(target.parent, *options, *command, read_only=False, allow_hooks=False, timeout=180)
             else:
                 target.mkdir(parents=True, exist_ok=True)
                 if (target / '.git').exists():
@@ -366,16 +536,25 @@ class GitRepository:
         if name == 'git_status':
             return await self.status(root)
         if name == 'git_diff':
+            if any(secret_file_name(rel) is not None for rel in paths):
+                raise SandboxViolation('内置规则：禁止通过 git_diff 读取凭据文件差异')
             command = ['diff', '--no-ext-diff', '--no-textconv', '--no-color']
             if args.get('staged'):
                 command.append('--cached')
             if args.get('ref'):
                 command += ['--end-of-options', args['ref']]
-            result = await self.call(root, *command, '--', *paths, limit=30000)
+            if paths and '.' not in paths:
+                result = await self.call(root, *command, '--', *paths, limit=30000)
+            else:
+                targets = paths or ['.']
+                result = await self.call(root, *command, '--', *targets, *_SECRET_DIFF_EXCLUDES,
+                                         limit=30000, literal_pathspecs=False)
             payload = self.output(result, staged=args.get('staged', False))
-            payload['patch'] = payload.pop('stdout')
+            payload['patch'] = _filter_secret_diff_sections(payload.pop('stdout'))
             return payload
         if name == 'git_log':
+            if any(secret_file_name(rel) is not None for rel in paths):
+                raise SandboxViolation('内置规则：禁止通过 git_log 查询凭据文件历史')
             state = await self.status(root, untracked=False)
             if not state['head']:
                 return {'commits': [], 'unborn': True}
@@ -458,8 +637,22 @@ class GitRepository:
                         command.append('--set-upstream')
                     command += ['--', remote, f'refs/heads/{branch}:refs/heads/{destination}']
             options = await self._configured_remote_options(root, remote, push=name == 'git_push')
+            if 'protocol.file.allow=user' in options:
+                if name == 'git_fetch':
+                    command = ['fetch', '--upload-pack=git-upload-pack', *command[1:]]
+                elif name == 'git_pull':
+                    command = ['pull', '--upload-pack=git-upload-pack', *command[1:]]
+                else:
+                    push_idx = command.index('push')
+                    command = [*command[:push_idx + 1], '--receive-pack=git-receive-pack', *command[push_idx + 1:]]
             command = [*options, '-c', 'fetch.recurseSubmodules=false', *command]
-        result = await self.call(root, *command, read_only=False, stdin=stdin, timeout=180 if name in {'git_fetch', 'git_pull', 'git_push'} else 60,
+        allow_hooks = (
+            name not in {'git_fetch', 'git_pull', 'git_push'}
+            and not self.sandbox.root_only
+            and os.getenv('CODEPULSE_WORKTREE_HOOKS', '').strip().lower() == 'inherit'
+        )
+        result = await self.call(root, *command, read_only=False, stdin=stdin, allow_hooks=allow_hooks,
+                                 timeout=180 if name in {'git_fetch', 'git_pull', 'git_push'} else 60,
                                  limit=20000)
         payload = self.output(result, operation=name)
         try:
@@ -481,10 +674,15 @@ class GitRepository:
             raise GitError('git_no_head', '当前分支尚无提交记录，无法追加提交。')
         if state['conflict_count']:
             raise GitError('git_conflict', '仍有未解决冲突，无法追加提交。')
+        allow_hooks = (
+            not self.sandbox.root_only
+            and os.getenv('CODEPULSE_WORKTREE_HOOKS', '').strip().lower() == 'inherit'
+        )
         result = await self.call(
             root,
             'commit', '--amend', '--file=-', '--cleanup=verbatim',
             read_only=False,
+            allow_hooks=allow_hooks,
             stdin=message.encode('utf-8'),
             timeout=60,
             limit=20000,

@@ -8,6 +8,11 @@
 hooks:
 
   # ── 工具执行之前：拦截 ─────────────────────────────────────
+  # 执行顺序与边界说明：
+  # 1. PreToolUse 早于参数校验 / plan 检查 / 权限判定（仅对权限硬拒提前拦截，不派发前置 Hook）；
+  # 2. Hook 能阻断、能注入提示，但不能授权或放宽权限模式；
+  # 3. 被用户拒绝的调用，其前置 Hook（默认 beforeApproval: true）已执行；
+  #    若希望审批通过后再运行，可设 beforeApproval: false（不得与 reject: true 同时使用）。
   # 拦截用 shell 动作的退出码 2 表达：stderr（或 stdout）就是给模型的拒绝原因。
   # 能说「不」的只有 PreToolUse 和 UserPromptSubmit 两个事件（见下方 warn-delete）；
   # 工具层就是 PreToolUse，而且它不允许 async——异步没法表达拦截。

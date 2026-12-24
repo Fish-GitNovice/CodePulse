@@ -397,6 +397,8 @@ def test_missing_identity_and_rejected_hook_are_real_failures(workspace, monkeyp
     hook = root / '.git' / 'hooks' / 'pre-commit'
     hook.write_text('#!/bin/sh\necho rejected-by-test-hook >&2\nexit 1\n', encoding='utf-8', newline='\n')
     hook.chmod(0o755)
+    # Hooks are disabled by default unless the user explicitly opts in via CODEPULSE_WORKTREE_HOOKS=inherit.
+    monkeypatch.setenv('CODEPULSE_WORKTREE_HOOKS', 'inherit')
     rejected = call('git_commit', {'message': 'must reject'}, ok=False)
     assert 'rejected-by-test-hook' in rejected.content
     assert call('git_status')['staged_count'] == 1

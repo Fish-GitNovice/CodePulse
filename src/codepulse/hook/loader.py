@@ -201,6 +201,20 @@ def _load_file(path: Path) -> list[Rule]:
     return rules
 
 
+def _parse_bool(raw: Any, default: bool, name: str, field: str) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"true", "yes", "on", "1"}:
+            return True
+        if low in {"false", "no", "off", "0", ""}:
+            return False
+    raise ValueError(f'hook "{name}": {field} 必须是布尔值 (true/false), skipped')
+
+
 def _compile_rule(entry: Any, source: str, seen: set[str]) -> Rule:
     if not isinstance(entry, dict):
         raise ValueError(f"{source}: hook 条目必须是对象")
@@ -213,18 +227,21 @@ def _compile_rule(entry: Any, source: str, seen: set[str]) -> Rule:
     event = parse_event(entry.get("event"))
     if event is None:
         raise ValueError(f'hook "{name}": unknown event "{entry.get("event")}", skipped')
-    is_async = bool(entry.get("async", False))
+    is_async = _parse_bool(entry.get("async"), False, name, "async")
     if is_async and is_blocking(event):
         raise ValueError(f'hook "{name}": async not allowed for blocking events, skipped')
-    only_once = bool(entry.get("only_once", False))
-    reject = bool(entry.get("reject", False))
+    only_once = _parse_bool(entry.get("only_once"), False, name, "only_once")
+    reject = _parse_bool(entry.get("reject"), False, name, "reject")
     if reject and event is not Event.PRE_TOOL_USE:
         raise ValueError(f'hook "{name}": reject 只能用在 PreToolUse 上, skipped')
+    before_approval = _parse_bool(entry.get("beforeApproval"), True, name, "beforeApproval")
+    if reject and not before_approval:
+        raise ValueError(f'hook "{name}": reject 为 true 时 beforeApproval 必须为 true, skipped')
     timeout = _parse_duration(entry.get("timeout"), name)
     condition = _compile_condition(entry.get("if"), name)
     action = _compile_action(entry.get("action"), name)
     seen.add(name)
-    return Rule(name, event, action, condition, only_once, is_async, timeout, source, reject)
+    return Rule(name, event, action, condition, only_once, is_async, timeout, source, reject, before_approval)
 
 
 def _parse_duration(raw: Any, name: str) -> float:

@@ -33,6 +33,30 @@ FORK_RECENT_MESSAGES = 5
 FORK_TIMEOUT_SECONDS = 300.0
 
 
+def align_recent_messages(messages: list, count: int | None = None) -> list:
+    """Slice recent messages without breaking assistant tool_use / user tool_result pairs."""
+    if not messages:
+        return []
+    if count is None:
+        start = 0
+    else:
+        if count <= 0:
+            return []
+        start = max(0, len(messages) - count)
+    # If the slice starts on a user message carrying tool_results, step back one
+    # message to include the preceding assistant tool_use (or skip forward if none).
+    while start < len(messages) and getattr(messages[start], "tool_results", None):
+        if start > 0 and getattr(messages[start - 1], "role", "") == "assistant" and getattr(messages[start - 1], "tool_uses", None):
+            start -= 1
+            break
+        start += 1
+    sliced = list(messages[start:])
+    # Never leave a dangling assistant message with tool_uses at the tail without tool_results.
+    while sliced and getattr(sliced[-1], "role", "") == "assistant" and getattr(sliced[-1], "tool_uses", None):
+        sliced.pop()
+    return sliced
+
+
 class Executor:
     def __init__(
         self,
@@ -104,6 +128,8 @@ class Executor:
         await self._run_fork(ui, skill, rendered)
 
     async def _run_fork(self, ui: "UI", skill: Skill, rendered: str) -> None:
+        import time
+
         ui.lock_input()
         fork_provider: Provider | None = None
         try:
@@ -114,20 +140,29 @@ class Executor:
             fork_provider = self._provider_for(skill)
             conversation = Conversation()
             context_mode = skill.meta.fork_context
-            if context_mode in {"recent", "full"}:
-                if context_mode == "full":
-                    summary = await ContextManager(fork_provider, new_session_runtime(ui.cwd())).request_summary(
-                        ui.recent_messages(10_000)
-                    )
-                    conversation.add_user(f"<context-summary>\n{summary}\n</context-summary>")
-                else:
-                    conversation = Conversation.from_messages(ui.recent_messages(FORK_RECENT_MESSAGES))
-            # 任务装进子对话，交给 SubAgent 公共底座跑到底（与 Agent 工具的
-            # Fork 路径共用同一段构造逻辑）。
-            conversation.add_user(rendered)
+            deadline = time.monotonic() + FORK_TIMEOUT_SECONDS
             events: asyncio.Queue = asyncio.Queue()
             failure = ""
+            final_text = ""
             try:
+                if context_mode in {"recent", "full"}:
+                    if context_mode == "full":
+                        rem = max(1.0, deadline - time.monotonic())
+                        summary = await asyncio.wait_for(
+                            ContextManager(fork_provider, new_session_runtime(ui.cwd())).request_summary(
+                                ui.recent_messages(10_000)
+                            ),
+                            timeout=rem,
+                        )
+                        conversation.add_user(f"<context-summary>\n{summary}\n</context-summary>")
+                    else:
+                        conversation = Conversation.from_messages(
+                            align_recent_messages(ui.recent_messages(FORK_RECENT_MESSAGES))
+                        )
+                # 任务装进子对话，交给 SubAgent 公共底座跑到底（与 Agent 工具的
+                # Fork 路径共用同一段构造逻辑）。
+                conversation.add_user(rendered)
+                rem = max(0.1, deadline - time.monotonic())
                 final_text = await asyncio.wait_for(launch_fork(
                     ForkLaunchOpts(
                         provider=fork_provider,
@@ -147,7 +182,7 @@ class Executor:
                         origin="skill",
                         file_history=self._file_history() if self._file_history is not None else None,
                     )
-                ), timeout=FORK_TIMEOUT_SECONDS)
+                ), timeout=rem)
             except asyncio.CancelledError:
                 raise
             except TimeoutError:

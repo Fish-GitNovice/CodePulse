@@ -68,6 +68,7 @@ class Skill:
     source: SkillSource
     tool_specs: list[ToolSpec] = field(default_factory=list)
     plugin_approval: PluginApproval | None = field(default=None, repr=False, compare=False)
+    is_remote_installed: bool = False
 
 
 class ActiveEntry(NamedTuple):

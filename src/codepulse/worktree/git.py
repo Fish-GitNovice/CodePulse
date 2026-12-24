@@ -33,7 +33,10 @@ async def run_git(work_dir: str | Path, *args: str) -> str:
     """在指定目录跑一条 git 命令，返回 stdout（去尾换行）；失败抛 RuntimeError。"""
     try:
         git = await asyncio.to_thread(git_executable)
-        if args and args[0] in {"status", "diff", "show", "log", "worktree"}:
+        if args and args[0] in {
+            "status", "diff", "show", "log", "worktree",
+            "add", "commit", "checkout", "switch", "merge", "reset", "cherry-pick", "restore",
+        }:
             env = await asyncio.to_thread(inspection_environment, work_dir=work_dir, git=git)
         else:
             env = _git_env()

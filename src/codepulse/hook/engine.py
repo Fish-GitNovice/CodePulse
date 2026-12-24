@@ -91,7 +91,13 @@ class Engine:
 
     # ── 分派 ──────────────────────────────────────────────────
 
-    async def dispatch(self, event: Event | str, payload: Payload | None = None) -> DispatchResult:
+    async def dispatch(
+        self,
+        event: Event | str,
+        payload: Payload | None = None,
+        *,
+        before_approval: bool | None = None,
+    ) -> DispatchResult:
         result = DispatchResult()
         resolved = event if isinstance(event, Event) else parse_event(event)
         if resolved is None:
@@ -103,6 +109,12 @@ class Engine:
         blocking = is_blocking(resolved)
         for rule in self.rules:
             if rule.event is not resolved:
+                continue
+            if (
+                before_approval is not None
+                and resolved is Event.PRE_TOOL_USE
+                and bool(getattr(rule, "before_approval", True)) is not before_approval
+            ):
                 continue
             claimed = False
             if rule.only_once:
@@ -131,7 +143,7 @@ class Engine:
                     # PreToolUse）。它连一次判定都跑不出来时按「拒绝」处理：否则
                     # 「脚本崩了 / 超时 → 操作照常执行」与声明意图正好相反。
                     result.blocked = True
-                    result.reason = f"[hook {rule.name}] 拦截判定失败，已按拒绝处理：{outcome.error}"
+                    result.reason = f"拦截判定失败，已按拒绝处理：{outcome.error}"
                     result.hook_name = rule.name
                     break
             if outcome.prompt:

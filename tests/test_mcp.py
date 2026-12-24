@@ -214,7 +214,9 @@ def test_allow_always_and_session_persist_for_mcp_tools(tmp_path):
         reloaded = PermissionEngine(tmp_path, user_dir=tmp_path / "home")
         reloaded.register_external_tool("mcp__fake__mutate", False)  # 真实流程在 on_mount 重新注册
         reloaded.register_external_tool("mcp__fake__other", False)
-        assert reloaded.check("mcp__fake__mutate", {"text": "任意参数"}).allowed
+        # Audit P0-1: allow_always binds MCP grants by exact parameter sha256 fingerprint.
+        assert reloaded.check("mcp__fake__mutate", {}).allowed
+        assert reloaded.check("mcp__fake__mutate", {"text": "任意参数"}).effect == "ask"
         assert reloaded.check("mcp__fake__other", {}).effect == "ask"
         engine2 = PermissionEngine(tmp_path, user_dir=tmp_path / "home")
         engine2.register_external_tool("mcp__fake__echo", True)

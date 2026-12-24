@@ -80,6 +80,11 @@ def _extract_zip_to_temp(archive: zipfile.ZipFile, parent: Path) -> Path:
     if sum(info.file_size for info in entries) > MAX_EXTRACTED_BYTES:
         raise PluginInstallError(f"插件压缩包解压后超过 {MAX_EXTRACTED_BYTES // (1024 * 1024)}MB 上限")
 
+    _RESERVED_WIN = frozenset({
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    })
     for info in entries:
         normalized = info.filename.replace("\\", "/")
         parts = PurePosixPath(normalized).parts
@@ -90,6 +95,12 @@ def _extract_zip_to_temp(archive: zipfile.ZipFile, parent: Path) -> Path:
             or ":" in normalized
         ):
             raise PluginInstallError(f"插件压缩包包含不安全路径：{info.filename}")
+        for segment in parts:
+            if segment.endswith((".", " ")):
+                raise PluginInstallError(f"插件压缩包路径包含非法尾部点号或空格：{info.filename}")
+            stem = segment.lower().split(".", 1)[0].rstrip(" ")
+            if stem in _RESERVED_WIN:
+                raise PluginInstallError(f"插件压缩包路径包含 Windows 保留设备名：{info.filename}")
         if (info.external_attr >> 16) & 0o170000 == S_IFLNK:
             raise PluginInstallError(f"插件压缩包不允许包含符号链接：{info.filename}")
 

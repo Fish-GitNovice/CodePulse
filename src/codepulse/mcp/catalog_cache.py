@@ -15,6 +15,8 @@ from .client import MCPToolInfo
 
 _LOCK = threading.Lock()
 _MAX_ENTRIES = 256
+_MAX_SINGLE_ENTRY_BYTES = 2 * 1024 * 1024
+_MAX_CATALOG_BYTES = 16 * 1024 * 1024
 _DOC_CACHE: dict[str, tuple[int, int, dict[str, Any], dict[str, Any]]] = {}
 
 
@@ -44,6 +46,8 @@ def _read_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     cached = _DOC_CACHE.get(cache_key)
     if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         return dict(cached[2]), dict(cached[3])
+    if st.st_size > _MAX_CATALOG_BYTES * 2:
+        return {}, {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
@@ -53,7 +57,7 @@ def _read_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             c_map = dict(cooldowns) if isinstance(cooldowns, dict) else {}
             _DOC_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, e_map, c_map)
             return dict(e_map), dict(c_map)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         pass
     return {}, {}
 
@@ -74,6 +78,13 @@ def _write_doc(path: Path, entries: dict[str, Any], cooldowns: dict[str, Any]) -
     cooldowns = _trim_records(cooldowns)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps({"version": 1, "entries": entries, "cooldowns": cooldowns}, ensure_ascii=False, indent=2)
+    while entries and len(payload.encode("utf-8")) > _MAX_CATALOG_BYTES:
+        oldest_key = min(
+            entries,
+            key=lambda k: float(entries[k].get("updated_at", 0.0)) if isinstance(entries[k], dict) else 0.0,
+        )
+        entries.pop(oldest_key, None)
+        payload = json.dumps({"version": 1, "entries": entries, "cooldowns": cooldowns}, ensure_ascii=False, indent=2)
     fd, tmp_name = tempfile.mkstemp(prefix=".mcp_catalog_", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
@@ -105,17 +116,41 @@ def load_cached_tools(
     record = entries.get(key)
     if not isinstance(record, dict) or not isinstance(record.get("tools"), list):
         return None
+    import re
+    from .client import (
+        MAX_TOOL_DESCRIPTION_CHARS,
+        MAX_TOOL_NAME_CHARS,
+        MAX_TOOL_SCHEMA_BYTES,
+        _UNSAFE_TOOL_TEXT,
+    )
+
     parsed: list[MCPToolInfo] = []
+    seen_names: set[str] = set()
     for raw in record["tools"]:
         if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
             return None
+        tname = raw["name"]
+        full_name = f"mcp__{config.name}__{tname}"
+        if not tname or len(full_name) > MAX_TOOL_NAME_CHARS or not re.fullmatch(r"[A-Za-z0-9_-]+", full_name):
+            return None
+        if full_name in seen_names:
+            continue
         schema = raw.get("schema")
         if not isinstance(schema, dict):
             schema = {"type": "object", "properties": {}}
+        else:
+            try:
+                if len(json.dumps(schema, ensure_ascii=False).encode("utf-8")) > MAX_TOOL_SCHEMA_BYTES:
+                    return None
+            except (TypeError, ValueError, RecursionError):
+                return None
+        raw_desc = str(raw.get("description") or f"MCP tool {tname}")
+        clean_desc = _UNSAFE_TOOL_TEXT.sub("", raw_desc)[:MAX_TOOL_DESCRIPTION_CHARS]
+        seen_names.add(full_name)
         parsed.append(
             MCPToolInfo(
-                name=raw["name"],
-                description=str(raw.get("description") or f"MCP tool {raw['name']}"),
+                name=tname,
+                description=clean_desc,
                 schema=schema,
                 read_only=bool(raw.get("read_only", False)),
             )
@@ -144,14 +179,26 @@ def save_cached_tools(
         }
         for tool in tools
     ]
+    record = {
+        "name": config.name,
+        "fingerprint": fingerprint,
+        "updated_at": time.time(),
+        "tools": serialized,
+    }
+    try:
+        entry_bytes = len(json.dumps(record, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        return
+    if entry_bytes > _MAX_SINGLE_ENTRY_BYTES:
+        import logging
+        logging.getLogger(__name__).warning(
+            "[mcp] skip caching oversized catalog entry for %s (%d bytes > %d)",
+            config.name, entry_bytes, _MAX_SINGLE_ENTRY_BYTES,
+        )
+        return
     with _LOCK:
         entries, cooldowns = _read_doc(target)
-        entries[key] = {
-            "name": config.name,
-            "fingerprint": fingerprint,
-            "updated_at": time.time(),
-            "tools": serialized,
-        }
+        entries[key] = record
         cooldowns.pop(key, None)
         try:
             _write_doc(target, entries, cooldowns)

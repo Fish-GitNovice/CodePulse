@@ -65,7 +65,10 @@ async def connect_background_mcp(project, policy, registry, *, trust_path=None):
     try:
         tools = await manager.connect_all()
         for tool in tools:
-            registry.register(tool)
+            try:
+                registry.register(tool)
+            except ValueError as exc:
+                problems.append(f'{tool.name} 注册冲突，已跳过：{exc}')
         problems.extend(f'{name} 连接失败' for name in manager.errors)
         return manager, problems
     except BaseException:

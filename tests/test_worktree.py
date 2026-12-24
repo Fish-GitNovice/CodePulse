@@ -368,7 +368,8 @@ def test_setup_does_not_enable_husky_hooks(repo):
     assert configured == ""
 
 
-def test_setup_inherits_explicit_core_hooks_path(repo):
+def test_setup_inherits_explicit_core_hooks_path(repo, monkeypatch):
+    monkeypatch.setenv("CODEPULSE_WORKTREE_HOOKS", "inherit")
     hooks = repo / "tools" / "hooks"
     hooks.mkdir(parents=True)
     git(["config", "core.hooksPath", "tools/hooks"], repo)
@@ -379,7 +380,7 @@ def test_setup_inherits_explicit_core_hooks_path(repo):
     assert Path(configured).resolve() == hooks.resolve()
 
 
-def test_hook_inheritance_reads_the_users_config_not_the_probe_sandbox(repo):
+def test_hook_inheritance_reads_the_users_config_not_the_probe_sandbox(repo, monkeypatch):
     """回归：读配置必须走干净环境，否则读回的是我们自己注入的哨兵值。
 
     探测环境为了"仓库内容不能在探测时执行"往命令级配置里塞
@@ -407,6 +408,7 @@ def test_hook_inheritance_reads_the_users_config_not_the_probe_sandbox(repo):
     assert "tools/hooks" not in sandboxed, "探测环境已经不再注入哨兵值？这条用例的前提变了"
     assert asyncio.run(run_git_config(repo, "config", "--get", "core.hooksPath")).strip() == "tools/hooks"
 
+    monkeypatch.setenv("CODEPULSE_WORKTREE_HOOKS", "inherit")
     from codepulse.worktree.setup import _setup_git_hooks
 
     target = repo / "inherited"
@@ -1053,9 +1055,14 @@ def test_remove_path_aborts_before_branch_or_metadata_cleanup_when_rmtree_fails(
     meta_file = manager.metadata_dir / f"{wt_path.name}.json"
     assert meta_file.is_file()
 
+    pruned = []
+
     async def failing_git(root, *args):
         if args and args[0] == "worktree" and args[1] == "remove":
             raise RuntimeError("locked")
+        if args == ("worktree", "prune"):
+            pruned.append(args)
+            return ""
         raise AssertionError(f"unexpected git call after rmtree failure: {args}")
 
     def failing_rmtree(p, *args, **kwargs):
@@ -1067,6 +1074,7 @@ def test_remove_path_aborts_before_branch_or_metadata_cleanup_when_rmtree_fails(
     with pytest.raises(RuntimeError, match="无法彻底删除 Worktree 目录"):
         asyncio.run(manager._remove_path(wt_path, worktree.branch))
 
+    assert pruned == [("worktree", "prune")]
     assert wt_path.exists()
     assert meta_file.is_file()
     assert worktree.branch in git(["branch", "--list"], repo).stdout
