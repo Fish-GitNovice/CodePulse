@@ -72,6 +72,69 @@ def test_large_preview_highlights_visible_blocks_and_recolors_after_scrolling(wi
     assert code.firstVisibleBlock().userState() == int(theme.is_dark())
 
 
+def test_large_diff_highlights_only_visible_blocks_and_reads_line_kinds_once(qapp):
+    """切变更范围时 4000 行补丁不能整篇着色，也不能逐块回读 `_line_kinds`。
+
+    之前每个块调一次 document().property('_line_kinds')，PySide 每次都会把整条
+    Python 列表重新封送，4000 行补丁单次点击阻塞 UI 线程 ~1.1s；且 DiffHighlighter
+    不理会 visible_blocks，首屏之外的块也全量着色。这里把两件事都钉住。
+    """
+    from codepulse.desktop.workspace.desktop_workspace import DiffHighlighter
+    from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
+
+    editor = WorkspaceCode()
+    original_theme = theme.current()
+    try:
+        editor.resize(620, 420)
+        editor.show()
+        editor.set_diff_bands(True, round_bottom=False)
+        editor.highlighter.setDocument(None)
+        highlighter = DiffHighlighter(editor.document())
+        highlighter.band_mode = True
+        highlighter.visible_blocks = (0, 0)
+        editor.highlighter = highlighter
+        doc = editor.document()
+        reads = []
+        original_property = doc.property
+
+        def counting_property(name):
+            if name == '_line_kinds':
+                reads.append(1)
+            return original_property(name)
+
+        doc.property = counting_property
+        rows = [f'+const value_{i} = "text_{i}"; // note' for i in range(4000)]
+        editor.set_patch('@@ -0,0 +1,4000 @@\n' + '\n'.join(rows))
+        qapp.processEvents()
+
+        assert editor.blockCount() == 4001
+        # 行类型表由 set_patch 直接推给着色器；逐块回读 document.property 会退化成平方级。
+        assert len(reads) <= 2, f'4000 个块逐块回读 _line_kinds：{len(reads)} 次'
+        assert doc.findBlockByNumber(1).layout().formats()
+        far = doc.findBlockByNumber(3900)
+        assert far.layout() is None or not far.layout().formats()
+
+        editor.verticalScrollBar().setValue(3000)
+        qapp.processEvents()
+        visible = editor.firstVisibleBlock()
+        assert visible.blockNumber() >= 3000
+        assert highlighter.visible_blocks[0] >= 3000
+        assert visible.layout().formats()
+        assert len(reads) <= 2
+
+        before = {f.format.foreground().color().name() for f in visible.layout().formats()}
+        theme.set_theme(theme.LIGHT if original_theme == theme.DARK else theme.DARK)
+        highlighter.dark = theme.is_dark()
+        highlighter.rehighlight()
+        editor.refresh_colors()
+        qapp.processEvents()
+        after = {f.format.foreground().color().name() for f in visible.layout().formats()}
+        assert after and after != before
+    finally:
+        theme.set_theme(original_theme)
+        editor.close()
+
+
 def test_theme_switch_preserves_parsed_markdown_selection_and_scroll(window, monkeypatch):
     workspace = window.file_workspace
     path = window.project/'article.md'

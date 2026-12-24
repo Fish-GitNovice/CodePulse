@@ -707,6 +707,7 @@ def test_filter_capsule_keeps_crisp_pill_proportions_and_clear_button(window, qa
         box = workspace._change_filter_box
         edit = workspace.change_filter
         assert box.isVisible()
+        assert workspace._change_filter_wrap.height() == workspace.change_actions.height() == 34
         assert box.height() == 30
         assert edit.font().pixelSize() == 12
         assert box.height() - edit.fontMetrics().height() >= 10

@@ -1365,8 +1365,6 @@ class _HairlineSplitterGrip(QWidget):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             ratio = painter.device().devicePixelRatioF() or 1.0
-            color = QColor(theme.token_color('sidebar_border'))
-            color.setAlpha(155 if theme.is_dark() else 175)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             line_w = 1.0 / ratio
             if self._splitter.orientation() == Qt.Orientation.Horizontal:
@@ -1377,7 +1375,11 @@ class _HairlineSplitterGrip(QWidget):
                 y = round((float(self._seam_offset) - line_w / 2.0) * ratio) / ratio
                 y = max(0.0, min(float(self.height()) - line_w, y))
                 rect = QRectF(0.0, y, float(self.width()), line_w)
-            painter.fillRect(rect, _hairline_fade(rect, color))
+            # 整条同色同宽、两端不渐隐：之前走 `_hairline_fade`，改了底盘色之后
+            # 渐隐到的两头直接融进 #08090c，用户截图里就是"这条线两端变浅"。
+            # 静息色与主分隔（`WorkspaceEdge`）共用 `border_strong`：原先把
+            # `sidebar_border` 压到 alpha 155 只剩 RGB(22,25,31)，深色底上看不清。
+            painter.fillRect(rect, WorkspaceEdge._idle_color())
 
 
 class _HairlineSplitterHandle(QSplitterHandle):
@@ -2108,6 +2110,9 @@ def _diff_band_token_formats():
 class DiffHighlighter(QSyntaxHighlighter):
     dark = True
     band_mode = False
+    # 只着色视口内的块（由 WorkspaceCode.refresh_colors 按首块与行高写入）。
+    # 与 CodeHighlighter 同一套节流：4000 行补丁整篇着色会把点击切范围卡住。
+    visible_blocks = None
     _HTML_DETECT_RE = re.compile(r'^\s*</?[A-Za-z_?]|</[A-Za-z_][\w:.-]*>|^\s*<!--|^\s*[A-Za-z_][\w:.-]*\s*=\s*["\']')
     _HTML_TAG_RE = re.compile(r'</?[A-Za-z_?][\w:.-]*|\??/?\s*>')
     _HTML_ATTR_RE = re.compile(r'\b[A-Za-z_][\w:.-]*(?=\s*=)')
@@ -2131,11 +2136,50 @@ class DiffHighlighter(QSyntaxHighlighter):
         self._cached_muted_fmt = (mode, fmt)
         return fmt
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._doc_line_kinds = None
+        self._kinds_seq = 0
+        self._paint_key = None
+        self._painted_blocks = set()
+
+    def set_line_kinds(self, kinds):
+        """WorkspaceCode.set_patch 推进来的行类型表；逐块再查 document().property() 会把
+        整条 Python 列表重新封送一遍，4000 行补丁的着色就成了平方级。"""
+        self._doc_line_kinds = kinds if isinstance(kinds, list) else None
+        self._kinds_seq += 1
+        self._paint_key = None
+        self._painted_blocks.clear()
+
+    def _sync_paint_state(self):
+        # 块状态存三引号字符串跨越行（0/1/2），不能像 CodeHighlighter 那样拿 userState
+        # 当主题戳；改用「主题 + 行类型批次」为键记录已经着过色的块，滚动时只补新入屏的块。
+        key = (theme.current(), theme.animation_enabled(), self._kinds_seq)
+        if self._paint_key != key:
+            self._paint_key = key
+            self._painted_blocks.clear()
+
+    def needs_rehighlight(self, block):
+        self._sync_paint_state()
+        return block.blockNumber() not in self._painted_blocks
+
+    def mark_rehighlighted(self, block):
+        self._painted_blocks.add(block.blockNumber())
+
+    def _document_line_kinds(self):
+        if self._doc_line_kinds is not None:
+            return self._doc_line_kinds
+        kinds = self.document().property('_line_kinds')
+        return kinds if isinstance(kinds, list) else None
+
     def highlightBlock(self, text):
+        number = self.currentBlock().blockNumber()
+        visible = self.visible_blocks
+        if visible is not None and not visible[0] <= number <= visible[1]:
+            return
         code_token_formats, format_cjk_runs, tokenize_code_line = self._preview_helpers()
 
-        kinds = self.document().property('_line_kinds') if self.band_mode else None
-        number = self.currentBlock().blockNumber()
+        kinds = self._document_line_kinds() if self.band_mode else None
         kind = kinds[number] if isinstance(kinds, list) and 0 <= number < len(kinds) else None
         mode = theme.current()
 

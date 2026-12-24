@@ -67,6 +67,8 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         # 只在构造时连一次：apply_code_preferences 每次换主题/改字号都会重跑，
         # 放在里面会让同一根滚动条接出 N 条同样的信号，滚动一次刷 N 遍。
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
+        # 行号位数按视口里看得见的行号算（见 `_diff_gutter_digits`），滚动跨位数边界时重算。
+        self.verticalScrollBar().valueChanged.connect(self._sync_diff_gutter)
         self.updateRequest.connect(self._repaint_scrolled_diff_corner)
 
     def apply_code_preferences(self):
@@ -344,13 +346,19 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         doc_margin = doc.documentMargin() * 2.0
         return max(28, round(total + doc_margin + margins.top() + margins.bottom() + 4))
 
+    def _sync_highlighter_kinds(self):
+        self.document().setProperty('_line_kinds', self._line_kinds)
+        setter = getattr(self.highlighter, 'set_line_kinds', None)
+        if callable(setter):
+            setter(self._line_kinds)
+
     def clear(self):
         self._raw_patch = None
         self._diff_numbers = []
         self._line_kinds = []
         self._inline_ranges = {}
         self._unpaired_emphasis = set()
-        self.document().setProperty('_line_kinds', [])
+        self._sync_highlighter_kinds()
         super().clear()
 
     def toPlainText(self):
@@ -370,7 +378,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self._line_kinds = []
         self._inline_ranges = {}
         self._unpaired_emphasis = set()
-        self.document().setProperty('_line_kinds', [])
+        self._sync_highlighter_kinds()
         self._set_document_text(text)
 
     def begin_live_resize(self):
@@ -395,12 +403,18 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             first = block.blockNumber()
             count = max(1, self.viewport().height() // max(1, self.fontMetrics().lineSpacing())) + 4
             self.highlighter.visible_blocks = (first, first + count)
+            needs_rehighlight = getattr(self.highlighter, 'needs_rehighlight', None)
+            mark_rehighlighted = getattr(self.highlighter, 'mark_rehighlighted', None)
+            theme_state = int(theme.is_dark())
             while block.isValid():
                 area = self.blockBoundingGeometry(block).translated(self.contentOffset())
                 if area.top() > self.viewport().height():
                     break
-                if block.userState() != int(theme.is_dark()):
+                due = needs_rehighlight(block) if callable(needs_rehighlight) else block.userState() != theme_state
+                if due:
                     self.highlighter.rehighlightBlock(block)
+                    if callable(mark_rehighlighted):
+                        mark_rehighlighted(block)
                 block = block.next()
         finally:
             self._refreshing_colors = False
@@ -413,13 +427,46 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         super().resizeEvent(event)
         if hasattr(self, 'highlighter'):
             self.refresh_colors()
+        if self._diff_bands:
+            self._sync_gutter_metrics()
         overlay = getattr(self, '_scrollbar_overlay', None)
         if overlay is not None:
             overlay.sync()
 
+    def _sync_diff_gutter(self, *_):
+        if self._diff_bands:
+            self._sync_gutter_metrics()
+
+    def _diff_gutter_digits(self):
+        """diff 行号栏当前要预留几位数字。
+
+        只按**视口里看得见的行号**取最大位数，而不是整份补丁的最大行号：
+        一份 1200 行的新增文件按 4 位预留时栏宽 52px，滚在第 23 行看到的
+        两位数就缩在右缘，左边空出 22px 一整条黑带（用户截图里那栏）。
+        滚进 3/4 位数区域（或换文件）时由 `_sync_diff_gutter` 重算一次。
+        """
+        highest = 0
+        numbers = self.line_numbers
+        height = self.viewport().height()
+        block = self.firstVisibleBlock()
+        while block.isValid():
+            if block.isVisible():
+                band = self.blockBoundingGeometry(block).translated(self.contentOffset())
+                if band.top() > height:
+                    break
+                if band.bottom() >= 0:
+                    index = block.blockNumber()
+                    number = numbers[index] if index < len(numbers) else None
+                    if number is not None and number > highest:
+                        highest = number
+            block = block.next()
+        if not highest:
+            highest = max((n for n in numbers if n is not None), default=1)
+        return max(2, len(str(highest)))
+
     def _sync_gutter_metrics(self):
         if getattr(self, '_diff_bands', False):
-            digits = max(2, len(str(max((n for n in self.line_numbers if n is not None), default=1))))
+            digits = self._diff_gutter_digits()
             width = max(26, round(self.fontMetrics().horizontalAdvance('9') * digits + 12)) + self.DIFF_CODE_LEFT_PAD
         else:
             digits = len(str(max(1, self.blockCount())))
@@ -498,7 +545,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         else:
             self._inline_ranges = {}
             self._unpaired_emphasis = set()
-        self.document().setProperty('_line_kinds', self._line_kinds)
+        self._sync_highlighter_kinds()
         self._set_document_text('\n'.join(display_lines) if self._diff_bands else patch)
         doc = self.document()
         for index in hidden_indices:

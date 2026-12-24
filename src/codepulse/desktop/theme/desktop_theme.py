@@ -11,6 +11,7 @@ import math
 import re
 from functools import lru_cache
 from time import perf_counter
+from typing import Callable
 from weakref import WeakSet
 from contextlib import contextmanager
 
@@ -367,13 +368,21 @@ def animation_enabled() -> bool:
     return bool(_animation_theme and _ANIMATION_PALETTES is not None)
 
 
+_overlay_loader: Callable[[], None] | None = None
+
+
+def register_overlay_loader(loader: Callable[[], None] | None) -> None:
+    """Register an upper-layer plugin discovery callback without reverse-importing plugins/."""
+    global _overlay_loader
+    _overlay_loader = loader
+
+
 def set_animation_theme(enabled: bool) -> bool:
     """Set the app-wide optional theme, just like the existing base theme."""
     global _animation_theme
     requested = bool(enabled)
-    if requested and _ANIMATION_PALETTES is None:
-        from codepulse.desktop.plugins.registry import ensure_discovered
-        ensure_discovered()
+    if requested and _ANIMATION_PALETTES is None and _overlay_loader is not None:
+        _overlay_loader()
     effective = requested and (_ANIMATION_PALETTES is not None)
     changed = _animation_theme != effective
     _animation_theme = effective
@@ -1582,6 +1591,6 @@ __all__ = [
     "style_widget", "ThemeSlicer",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
     "ANIMATION_TOKENS", "all_palettes", "animation_enabled", "has_palette_overlay",
-    "register_palette_overlay", "set_animation_theme",
+    "register_overlay_loader", "register_palette_overlay", "set_animation_theme",
     "animation_surface_color", "paint_animation_surface",
 ]

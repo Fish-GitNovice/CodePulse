@@ -346,7 +346,8 @@ class PtyWorker(QObject):
     def run(self):
         error = ''
         try:
-            env = {**os.environ, 'TERM': 'xterm-256color', 'COLORTERM': 'truecolor',
+            from codepulse.child_env import filtered_environment
+            env = {**filtered_environment(), 'TERM': 'xterm-256color', 'COLORTERM': 'truecolor',
                    'CHERE_INVOKING': '1', 'PYTHONIOENCODING': 'utf-8'}
             if 'bash' in Path(self.command[0]).name:
                 env['PROMPT_COMMAND'] = _GIT_BASH_PROMPT if os.name == 'nt' else _BASH_PROMPT
@@ -397,8 +398,12 @@ class PtyWorker(QObject):
             return
         try:
             if os.name == 'nt' and process.isalive():
-                subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                from codepulse.child_env import runtime_environment
+                from codepulse.process_runtime import _taskkill_argv
+
+                subprocess.run(_taskkill_argv(process.pid),
                                capture_output=True, timeout=2,
+                               env=runtime_environment(),
                                creationflags=subprocess.CREATE_NO_WINDOW)
             process.close(force=True)
         except (OSError, EOFError, subprocess.SubprocessError):
@@ -432,7 +437,7 @@ class PtyWorker(QObject):
             try:
                 self.stop()
                 if self.thread.ident is not None:
-                    self.thread.join()
+                    self.thread.join(timeout=5.0)
             finally:
                 self.cleanup_done.set()
                 try:

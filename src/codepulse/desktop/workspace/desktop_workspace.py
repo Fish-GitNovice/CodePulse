@@ -177,6 +177,10 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         self._live_resizing = False
         self._changes = WorkspaceChangesController(self)
         self._build()
+        # 图片预览画布右键：复制图片 / 图片另存为（见 `build_image_menu`）。
+        self.image_menu_popup = None
+        self.canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.canvas.customContextMenuRequested.connect(self._show_image_context_menu)
         self._palette_pending = True
         self._animation_palette = theme.animation_enabled()
         self.canvas.dark = self.dark
@@ -1691,6 +1695,50 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             bounds = screen_bounds
         menu.move(anchored_position(menu.size(), aligned, 'below', align=align,
                                     gap=6 - POPUP_MARGIN, bounds=bounds))
+
+    def build_image_menu(self):
+        """图片预览画布的右键菜单：只给「复制图片」和「图片另存为」。
+
+        与 ⋯ 菜单的图片项同一套回调（`copy_content` / `save_image`），但
+        右键要的是最短路径，不重复放打开文件夹、加入对话等低频项；弹层
+        仍走全应用统一的 `GlassSessionPopup`。
+        """
+        from codepulse.glass.controls import GlassSessionPopup
+
+        path = self.active_path
+        entries = [
+            {'title': '复制图片', 'callback': self.copy_content,
+             'enabled': self._image is not None},
+            {'title': '图片另存为…', 'callback': self.save_image,
+             'enabled': path is not None and path.is_file()},
+        ]
+        menu = GlassSessionPopup(self, entries, width=None, compact=True)
+        menu.setObjectName('workspaceImageMenu')
+        return menu
+
+    def _close_image_menu(self):
+        if popup_open(getattr(self, 'image_menu_popup', None)):
+            self.image_menu_popup.close()
+
+    def _show_image_context_menu(self, point):
+        """在画布上右键：紧贴光标弹出图片菜单，越屏夹回可用区。"""
+        if self._preview_kind != 'image' or self._image is None:
+            return
+        self._close_image_menu()
+        if popup_open(self.file_menu_popup):
+            self.file_menu_popup.close()
+        menu = self.build_image_menu()
+        self.image_menu_popup = menu
+        menu.adjustSize()
+        position = self.canvas.mapToGlobal(point)
+        screen = QApplication.screenAt(position) or QApplication.primaryScreen()
+        bounds = screen.availableGeometry()
+        # 与文本右键菜单同一口径：减掉 POPUP_MARGIN 透明投影环，让卡面贴着光标。
+        menu.move(
+            max(bounds.left(), min(position.x() - POPUP_MARGIN, bounds.right() - menu.width())),
+            max(bounds.top(), min(position.y() - POPUP_MARGIN, bounds.bottom() - menu.height())),
+        )
+        menu.show()
 
     def _file_menu(self):
         if popup_open(self.file_menu_popup):

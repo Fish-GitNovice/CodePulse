@@ -384,6 +384,9 @@ class _WorkspaceSetupMixin:
         self.diff.setPlaceholderText("这个会话还没有改动过的文件")
         self.diff_highlighter = DiffHighlighter(self.diff.document())
         self.diff_highlighter.band_mode = True
+        self.diff_highlighter.visible_blocks = (0, 0)
+        # 让 WorkspaceCode 的行内着色节流/滚动重刷驱动真正挂着的那只着色器。
+        self.diff.highlighter = self.diff_highlighter
         self._change_layout.addWidget(self.change_actions)
         self._change_layout.addWidget(self.diff, 1)
         self._change_collapsed_spacer = QWidget(self.change_detail_body)
@@ -468,11 +471,11 @@ class _WorkspaceSetupMixin:
         right_col = QVBoxLayout(self.change_sidebar)
         right_col.setContentsMargins(0, 0, 0, 0)
         right_col.setSpacing(0)
-        self._change_filter_wrap = _PaneHeaderBar(self.change_sidebar, height=None, token='sidebar_border',
-                                                  dark_alpha=115, light_alpha=140)
+        self._change_filter_wrap = _PaneHeaderBar(self.change_sidebar, height=34, token='sidebar_border',
+                                                  dark_alpha=155, light_alpha=180)
         self._change_filter_wrap.setObjectName('workspaceChangeFilterWrap')
         filter_row = QHBoxLayout(self._change_filter_wrap)
-        filter_row.setContentsMargins(10, 7, 10, 7)
+        filter_row.setContentsMargins(10, 2, 10, 2)
         filter_row.setSpacing(0)
         self.change_filter = QLineEdit()
         self.change_filter.setObjectName('workspaceChangeFilter')

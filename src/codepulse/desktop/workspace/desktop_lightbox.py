@@ -16,12 +16,14 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
+from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow, popup_open
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.chat.desktop_attachments import image_pixmap
 from codepulse.font_catalog import UI_FONT_STACK
@@ -149,7 +151,7 @@ class _LightboxZoomPill(QWidget):
 class ImageLightbox(QWidget):
     """整窗图片浮层。构造后由 :func:`preview_image` 摆好几何并显示。"""
 
-    def __init__(self, host: QWidget, pixmap: QPixmap):
+    def __init__(self, host: QWidget, pixmap: QPixmap, *, name: str = ""):
         super().__init__(host)
         self.setObjectName("imageLightbox")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -158,6 +160,8 @@ class ImageLightbox(QWidget):
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self._host = host
         self._source = pixmap
+        self._name = name or "图片.png"
+        self._context_menu = None
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
         self._drag_origin: QPointF | None = None
@@ -382,7 +386,63 @@ class ImageLightbox(QWidget):
         event.accept()
 
     def contextMenuEvent(self, event):
+        # 只在图片卡片上给右键菜单：点卡片外仍是"关灯箱"的舞台，不弹菜单。
+        if not self.card_rect().contains(event.pos()):
+            event.accept()
+            return
+        self._close_context_menu()
+        menu = self.build_context_menu()
+        self._context_menu = menu
+        menu.adjustSize()
+        position = event.globalPos()
+        screen = QApplication.screenAt(position) or QApplication.primaryScreen()
+        bounds = screen.availableGeometry()
+        # 与文本/工作台右键菜单同一口径：减掉 POPUP_MARGIN 透明投影环，让卡面贴着光标。
+        menu.move(
+            max(bounds.left(), min(position.x() - POPUP_MARGIN, bounds.right() - menu.width())),
+            max(bounds.top(), min(position.y() - POPUP_MARGIN, bounds.bottom() - menu.height())),
+        )
+        menu.show()
         event.accept()
+
+    def build_context_menu(self):
+        from codepulse.glass.controls import GlassSessionPopup
+
+        menu = GlassSessionPopup(self, [
+            {'title': '复制图片', 'callback': self.copy_image},
+            {'title': '图片另存为…', 'callback': self.save_image},
+        ], width=None, compact=True)
+        menu.setObjectName('imageLightboxMenu')
+        return menu
+
+    def _close_context_menu(self):
+        menu = getattr(self, '_context_menu', None)
+        if popup_open(menu):
+            menu.close()
+        self._context_menu = None
+
+    def _set_status(self, text: str) -> None:
+        setter = getattr(self._host, '_set_status', None)
+        if callable(setter):
+            setter(text, timeout_ms=2200)
+
+    def copy_image(self) -> None:
+        """复制原图（不是当前缩放后的显示帧）。"""
+        QApplication.clipboard().setImage(self._source.toImage())
+        self._set_status('已复制图片')
+
+    def save_image(self) -> None:
+        """按原图尺寸另存；默认文件名用来源名，扩展名缺失时补 .png。"""
+        if self._host is None:
+            return
+        suggested = self._name if Path(self._name).suffix else f'{self._name}.png'
+        target, _ = QFileDialog.getSaveFileName(self._host, "图片另存为", suggested)
+        if not target:
+            return
+        if not self._source.save(target):
+            self._set_status('保存图片失败')
+            return
+        self._set_status('图片已保存')
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -402,6 +462,7 @@ class ImageLightbox(QWidget):
         self.close()
 
     def closeEvent(self, event):
+        self._close_context_menu()
         host, self._host = self._host, None
         if host is not None:
             host.removeEventFilter(self)
@@ -451,7 +512,7 @@ def preview_image(image, parent) -> ImageLightbox | None:
     existing = getattr(host, "_image_lightbox", None)
     if existing is not None:
         existing.dismiss()
-    lightbox = ImageLightbox(host, pixmap)
+    lightbox = ImageLightbox(host, pixmap, name=str(getattr(image, "name", "") or ""))
     host._image_lightbox = lightbox
     lightbox.setGeometry(host.rect())
     lightbox._place_zoom_pill()
