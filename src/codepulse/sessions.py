@@ -530,13 +530,13 @@ class Writer:
         clean_usage = _valid_usage(tuple(usage) if isinstance(usage, (list, tuple)) else None) if usage is not None else None
         clean_comp = _valid_count(compactions) if compactions is not None else None
         clean_last = _valid_count(last_input) if last_input is not None else None
-        write_u = clean_usage if (clean_usage is not None and clean_usage != self._recorded_usage) else None
-        write_c = clean_comp if (clean_comp is not None and clean_comp != self._recorded_compactions) else None
-        write_l = clean_last if (clean_last is not None and clean_last != getattr(self, "_recorded_last_input", None)) else None
         context = None
         with self._lock:
             if self._file.closed:
                 return
+            write_u = clean_usage if (clean_usage is not None and clean_usage != self._recorded_usage) else None
+            write_c = clean_comp if (clean_comp is not None and clean_comp != self._recorded_compactions) else None
+            write_l = clean_last if (clean_last is not None and clean_last != getattr(self, "_recorded_last_input", None)) else None
             if conversation is not None:
                 anchor = conversation.usage_anchor()
                 if anchor.input_tokens is not None and anchor.raw_units is not None:
@@ -1714,9 +1714,15 @@ def delete_session(cwd: str, session_id: str) -> bool:
     with _META_MEMO_LOCK:
         _LOADED_META_CACHE.pop((str(directory / "conversation.jsonl"), session_id), None)
     with _META_CACHE_LOCK:
-        key = (current_client(), str(cwd), session_id)
-        _LAST_META.pop(key, None)
-        _LAST_META_FINGERPRINT.pop(key, None)
+        norm_cwd = os.path.normcase(str(Path(cwd).resolve()))
+        raw_cwd = str(cwd)
+        for cache_dict in (_LAST_META, _LAST_META_FINGERPRINT):
+            for cache_key in list(cache_dict):
+                if cache_key[2] == session_id and (
+                    cache_key[1] == raw_cwd
+                    or os.path.normcase(str(Path(cache_key[1]).resolve())) == norm_cwd
+                ):
+                    cache_dict.pop(cache_key, None)
     try:
         win_long_path(json_path).unlink()
         removed = True

@@ -21,6 +21,15 @@ const state = {
   sessions: [],
   sessionFilter: "",
   activeSessionId: "",
+  activeRunId: "",
+  lastSeq: 0,
+  openSeq: 0,
+  openAbort: null,
+  lockedBy: null,
+  isSending: false,
+  reconnectTimer: null,
+  reconnectAttempts: 0,
+  resyncReloadCount: 0,
   running: false,
   abortCtrl: null,
   attachments: [],
@@ -31,7 +40,11 @@ const state = {
   expandedToolCards: new Map(),
   terminalId: "",
   terminalAbort: null,
+  activeRenderCtx: null,
+  contextUsage: null,
 };
+
+const RECONNECT_BACKOFF_MS = [500, 1000, 2000, 4000, 8000];
 
 const $ = (id) => document.getElementById(id);
 
@@ -58,7 +71,7 @@ function highlightCode(raw, lang = "") {
     return escaped;
   }
   return escaped.replace(
-    /(\/\/[^\n]*|#[^\n]*)|(&quot;(?:\\.|[^&])*?&quot;|&#39;(?:\\.|[^&])*?&#39;|'(?:\\.|[^'])*')|\b(const|let|var|function|return|if|else|for|while|async|await|class|import|export|from|def|try|catch|except|finally|True|False|None|true|false|null|new|throw|raise|with|as|in|of)\b|\b(\d+(?:\.\d+)?)\b/g,
+    /(\/\/[^\n]*|#[^\n]*)|(&quot;(?:\\.|[^\\&]|&(?!quot;))*&quot;|&#39;(?:\\.|[^\\&]|&(?!#39;))*&#39;|'(?:\\.|[^'\\])*')|\b(const|let|var|function|return|if|else|for|while|async|await|class|import|export|from|def|try|catch|except|finally|True|False|None|true|false|null|new|throw|raise|with|as|in|of)\b|\b(\d+(?:\.\d+)?)\b/g,
     (m, com, str, kw, num) => {
       if (com) return `<span class="tok-com">${com}</span>`;
       if (str) return `<span class="tok-str">${str}</span>`;
@@ -131,11 +144,15 @@ async function api(path, opts = {}) {
   const resp = await fetch(path, { ...opts, headers });
   if (!resp.ok) {
     let detail = `${resp.status}`;
+    let data = null;
     try {
-      const data = await resp.json();
+      data = await resp.json();
       detail = data.error || detail;
     } catch (_e) {}
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return resp;
 }
@@ -282,7 +299,14 @@ function renderSessionList() {
           method: "DELETE",
         });
         if (s.session_id === state.activeSessionId) {
+          state.openSeq += 1;
+          state.openAbort?.abort();
+          detachLocalStream();
+          setRunning(false);
           state.activeSessionId = "";
+          state.activeRunId = "";
+          state.lastSeq = 0;
+          state.lockedBy = null;
           $("chatTitle").textContent = "新会话";
           clearTranscript(true);
         }
@@ -309,11 +333,18 @@ async function loadSessions() {
 }
 
 async function createNewSession() {
-  if (state.running) await stopTurn();
+  const myOpenSeq = ++state.openSeq;
+  state.openAbort?.abort();
+  detachLocalStream();
+  setRunning(false);
+  state.activeRunId = "";
+  state.lastSeq = 0;
+  state.lockedBy = null;
   const data = await apiJson("/api/sessions", {
     method: "POST",
     body: JSON.stringify({ project: state.activeProject }),
   });
+  if (myOpenSeq !== state.openSeq) return;
   state.activeSessionId = data.session_id;
   $("chatTitle").textContent = "新会话";
   clearTranscript(true);
@@ -393,13 +424,20 @@ function upsertToolCard(tool) {
   const resolvedName = (tool.name && tool.name !== "tool") ? tool.name : (prevName || "tool");
   card.dataset.toolName = resolvedName;
   titleEl.textContent = `${resolvedName}${dur}`;
-  const isDone = tool.phase === "result" || Boolean(tool.result);
+  const isInterrupted = tool.execution_status === "interrupted" || tool.phase === "interrupted";
+  const isDone = !isInterrupted && (tool.phase === "end" || Boolean(tool.result));
   if (isDone) {
     const err = Boolean(tool.result?.is_error);
     statusEl.textContent = err ? "error" : "done";
     statusEl.className = `tool-status ${err ? "err" : "ok"}`;
     const argsHeader = tool.arguments ? JSON.stringify(tool.arguments, null, 2) + "\n---\n" : (card.dataset.args ? card.dataset.args + "\n---\n" : "");
     preEl.textContent = argsHeader + (tool.result?.content || "");
+  } else if (isInterrupted) {
+    statusEl.textContent = "interrupted";
+    statusEl.className = "tool-status err";
+    const argsStr = JSON.stringify(tool.arguments || {}, null, 2);
+    card.dataset.args = argsStr;
+    preEl.textContent = argsStr + "\n---\n（上一轮已中断，未收到工具返回结果）";
   } else {
     statusEl.textContent = tool.phase || "running";
     statusEl.className = "tool-status run";
@@ -410,14 +448,66 @@ function upsertToolCard(tool) {
   scrollTranscript();
 }
 
+function appendNoticeLine(text, kind = "") {
+  removeEmptyState();
+  const div = document.createElement("div");
+  div.className = "msg mono-muted";
+  if (kind === "retry" || kind === "warn") div.style.color = "var(--accent)";
+  else if (kind === "err") div.style.color = "var(--danger)";
+  div.textContent = text;
+  $("transcript").appendChild(div);
+  scrollTranscript();
+  return div;
+}
+
+function findPermissionCard(permissionId) {
+  const pid = String(permissionId || "").trim();
+  if (!pid) return null;
+  for (const card of document.querySelectorAll(".perm-card")) {
+    if (card.dataset.permissionId === pid) return card;
+  }
+  return null;
+}
+
+function expirePermissionCard(permissionId, reason = "expired") {
+  const pid = String(permissionId || "").trim();
+  if (!pid) return;
+  const label = reason === "cancelled" ? "已取消" : "审批已超时";
+  for (const card of document.querySelectorAll(".perm-card")) {
+    if (card.dataset.permissionId !== pid) continue;
+    const actions = card.querySelector(".perm-actions");
+    if (actions && actions.querySelector("button")) {
+      delete actions.dataset.submitting;
+      actions.innerHTML = `<span class="mono-muted">${escapeHtml(label)}</span>`;
+    }
+  }
+}
+
+function expireAllPendingPermissionCards(label = "回合已结束") {
+  for (const card of document.querySelectorAll(".perm-card")) {
+    const actions = card.querySelector(".perm-actions");
+    if (actions && actions.querySelector("button")) {
+      delete actions.dataset.submitting;
+      actions.innerHTML = `<span class="mono-muted">${escapeHtml(label)}</span>`;
+    }
+  }
+}
+
 function appendPermissionCard(req) {
+  if (!req) return;
+  const pid = req.permission_id ? String(req.permission_id).trim() : "";
+  if (pid && findPermissionCard(pid)) return;
   removeEmptyState();
   const card = document.createElement("div");
   card.className = "perm-card";
-  const detail = req.command || req.path || JSON.stringify(req.arguments || {});
+  card.dataset.permissionId = pid;
+  const cardSessionId = req.session_id || state.activeSessionId;
+  const cardProject = state.activeProject;
+  const cardRunId = req.run_id || state.activeRunId;
+  const detail = req.detail || req.command || req.path || JSON.stringify(req.arguments || {});
   card.innerHTML = `<div class="perm-title">需要授权：${escapeHtml(req.tool)}</div>` +
     (req.reason ? `<div class="mono-muted">${escapeHtml(req.reason)}</div>` : "") +
-    `<div class="perm-detail">${escapeHtml(detail)}</div><div class="perm-actions"></div>`;
+    `<pre class="perm-detail">${escapeHtml(detail)}</pre><div class="perm-actions"></div>`;
   const actions = card.querySelector(".perm-actions");
   const labels = { allow_once: "允许一次", allow_session: "本会话允许", allow_always: "始终允许", deny: "拒绝" };
   for (const opt of req.options || ["allow_once", "allow_session", "deny"]) {
@@ -425,14 +515,40 @@ function appendPermissionCard(req) {
     btn.type = "button";
     btn.className = opt === "deny" ? "btn-danger" : "btn-ghost";
     btn.textContent = labels[opt] || opt;
+    if (req.scope_hint) btn.title = req.scope_hint;
     btn.onclick = async () => {
+      if (!pid) {
+        showToast("审批 ID 缺失，请刷新后重试");
+        return;
+      }
+      if (actions.dataset.submitting === "1") return;
+      actions.dataset.submitting = "1";
+      const buttons = Array.from(actions.querySelectorAll("button"));
+      for (const b of buttons) b.disabled = true;
       try {
-        await apiJson(`/api/permissions/${encodeURIComponent(req.permission_id)}`, {
+        const res = await apiJson(`/api/permissions/${encodeURIComponent(pid)}`, {
           method: "POST",
-          body: JSON.stringify({ decision: opt }),
+          body: JSON.stringify({
+            decision: opt,
+            session_id: cardSessionId,
+            project: cardProject,
+            run_id: cardRunId,
+          }),
         });
-        actions.innerHTML = `<span class="mono-muted">已选择：${escapeHtml(labels[opt] || opt)}</span>`;
+        if (res && res.ok === true) {
+          delete actions.dataset.submitting;
+          actions.innerHTML = `<span class="mono-muted">已选择：${escapeHtml(labels[opt] || opt)}</span>`;
+        } else if (res && res.reason === "not_found_or_expired") {
+          delete actions.dataset.submitting;
+          actions.innerHTML = `<span class="mono-muted">审批已失效</span>`;
+        } else {
+          delete actions.dataset.submitting;
+          for (const b of buttons) b.disabled = false;
+          showToast(`授权未生效：${res?.error || res?.reason || "未知原因"}`);
+        }
       } catch (err) {
+        delete actions.dataset.submitting;
+        for (const b of buttons) b.disabled = false;
         showToast(`授权提交失败: ${err.message}`);
       }
     };
@@ -442,12 +558,393 @@ function appendPermissionCard(req) {
   scrollTranscript();
 }
 
-async function openSession(sessionId) {
-  if (state.running) await stopTurn();
+function clearReconnectTimer() {
+  if (state.reconnectTimer !== null) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+}
+
+function detachLocalStream() {
+  clearReconnectTimer();
+  state.reconnectAttempts = 0;
+  if (state.activeRenderCtx) {
+    state.activeRenderCtx.flush();
+    state.activeRenderCtx = null;
+  }
+  if (state.abortCtrl) {
+    const prev = state.abortCtrl;
+    state.abortCtrl = null;
+    prev.abort();
+  }
+}
+
+function scheduleReconnect(sessionId, runId, after) {
+  clearReconnectTimer();
+  if (sessionId !== state.activeSessionId || !runId) return;
+  if (state.reconnectAttempts >= RECONNECT_BACKOFF_MS.length) {
+    setRunning(false);
+    expireAllPendingPermissionCards("连接已断开，刷新页面可重新同步");
+    setStatus("连接已断开（重连已耗尽）", "err");
+    return;
+  }
+  const delay = RECONNECT_BACKOFF_MS[state.reconnectAttempts];
+  state.reconnectAttempts += 1;
+  setStatus(`连接波动，${(delay / 1000).toFixed(1)}s 后重连（${state.reconnectAttempts}/${RECONNECT_BACKOFF_MS.length}）…`, "err");
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    if (sessionId !== state.activeSessionId) return;
+    attachSessionEvents(sessionId, runId, state.lastSeq || after, { isRetry: true });
+  }, delay);
+}
+
+function parseSseBlocks(buffer) {
+  const normalized = buffer.replaceAll("\r\n", "\n");
+  const parts = normalized.split("\n\n");
+  const rest = parts.pop() || "";
+  const events = [];
+  for (const rawBlock of parts) {
+    if (!rawBlock.trim()) continue;
+    let evName = "message";
+    let evId = null;
+    const dataLines = [];
+    for (const line of rawBlock.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) evName = line.slice(6).trim();
+      else if (line.startsWith("id:")) {
+        const parsed = Number.parseInt(line.slice(3).trim(), 10);
+        if (Number.isFinite(parsed) && parsed >= 0) evId = parsed;
+      } else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    if (!dataLines.length) continue;
+    let payload;
+    try { payload = JSON.parse(dataLines.join("\n")); } catch (_e) { continue; }
+    events.push({ evName, evId, payload });
+  }
+  return { events, rest };
+}
+
+function createStreamContext(sessionId, ctrl) {
+  const scheduleRaf = typeof requestAnimationFrame === "function"
+    ? (fn) => requestAnimationFrame(fn)
+    : (fn) => setTimeout(fn, 0);
+  const cancelRaf = typeof cancelAnimationFrame === "function"
+    ? (id) => cancelAnimationFrame(id)
+    : (id) => clearTimeout(id);
+  const ctx = {
+    sessionId,
+    ctrl,
+    assistantEl: null,
+    assistantText: "",
+    thinkingEl: null,
+    thinkingText: "",
+    dirtyText: false,
+    dirtyThinking: false,
+    rafId: null,
+    sawTerminal: false,
+    reloadSnapshot: false,
+    outcome: "",
+    taskStatus: "",
+    seenSteeringIds: new Set(),
+    flush() {
+      if (ctx.rafId !== null) {
+        cancelRaf(ctx.rafId);
+        ctx.rafId = null;
+      }
+      if (ctx.ctrl !== state.abortCtrl || ctx.sessionId !== state.activeSessionId) return;
+      if (ctx.dirtyThinking) {
+        ctx.dirtyThinking = false;
+        if (!ctx.thinkingEl) ctx.thinkingEl = appendThinkingBlock(ctx.thinkingText);
+        else ctx.thinkingEl.querySelector("pre").textContent = ctx.thinkingText;
+      }
+      if (ctx.dirtyText) {
+        ctx.dirtyText = false;
+        if (!ctx.assistantEl) ctx.assistantEl = createAssistantMsg();
+        ctx.assistantEl.innerHTML = renderMarkdown(ctx.assistantText);
+        bindCopyButtons(ctx.assistantEl);
+        scrollTranscript();
+      }
+    },
+    scheduleFlush() {
+      if (ctx.rafId !== null) return;
+      ctx.rafId = scheduleRaf(() => {
+        ctx.rafId = null;
+        ctx.flush();
+      });
+    },
+  };
+  state.activeRenderCtx = ctx;
+  return ctx;
+}
+
+function handleAgentStreamFrame(evName, payload, evId, ctx) {
+  if (ctx.ctrl !== state.abortCtrl || ctx.sessionId !== state.activeSessionId) return;
+  if (payload && payload.run_id) {
+    if (!state.activeRunId || state.activeRunId === payload.run_id || evName === "ready") {
+      state.activeRunId = String(payload.run_id);
+    }
+  }
+  const seqVal = Number.isFinite(evId) ? evId : (Number.isFinite(payload?.seq) ? payload.seq : null);
+  if (seqVal !== null && (!payload?.run_id || payload.run_id === state.activeRunId)) {
+    state.lastSeq = Math.max(state.lastSeq, seqVal);
+  }
+  if (evName === "ready") {
+    state.reconnectAttempts = 0;
+    state.resyncReloadCount = 0;
+    setRunning(true);
+    setStatus("生成中…", "ok");
+    return;
+  }
+  if (evName === "permission_request") {
+    ctx.flush();
+    appendPermissionCard(payload);
+    return;
+  }
+  if (evName === "permission_expired") {
+    expirePermissionCard(payload?.permission_id, payload?.reason || "expired");
+    return;
+  }
+  if (evName === "resync_required") {
+    ctx.flush();
+    const reason = String(payload?.reason || "");
+    if (reason === "turn_finished" || reason === "no_active_turn") {
+      ctx.sawTerminal = true;
+      const cancelled = payload?.status === "cancelled";
+      expireAllPendingPermissionCards(cancelled ? "已取消" : "回合已结束");
+      setRunning(false);
+      state.activeRunId = "";
+      state.lastSeq = 0;
+      setStatus(cancelled ? "已停止" : "核心已连接 · 原生 Chromium", cancelled ? "" : "ok");
+    } else {
+      ctx.reloadSnapshot = true;
+    }
+    return;
+  }
+  if (evName === "done") {
+    ctx.flush();
+    ctx.sawTerminal = true;
+    const cancelled = Boolean(payload?.cancelled);
+    expireAllPendingPermissionCards(cancelled ? "已取消" : "回合已结束");
+    setRunning(false);
+    state.activeRunId = "";
+    state.lastSeq = 0;
+    if (cancelled) {
+      if (!payload?.already_finished) appendNoticeLine("已停止本轮生成。", "warn");
+      setStatus("已停止", "");
+    } else {
+      if (payload?.persist_error) appendNoticeLine(`${payload.persist_error}：本轮内容可能未写入会话记录，刷新后可能丢失。`, "warn");
+      if (ctx.outcome === "needs_input") appendNoticeLine("等待补充信息，请直接输入答复继续。", "warn");
+      else if (ctx.taskStatus === "partial" || ctx.outcome === "partial") appendNoticeLine("任务部分完成，请核对验收结果。", "warn");
+      else if (ctx.taskStatus === "blocked" || ctx.outcome === "blocked") appendNoticeLine("任务受阻，请查看回复中的原因。", "warn");
+      setStatus("核心已连接 · 原生 Chromium", "ok");
+    }
+    return;
+  }
+  if (evName === "error") {
+    ctx.flush();
+    ctx.sawTerminal = true;
+    expireAllPendingPermissionCards("回合已出错");
+    setRunning(false);
+    state.activeRunId = "";
+    state.lastSeq = 0;
+    createAssistantMsg().innerHTML = `<p style="color:var(--danger)">执行出错：${escapeHtml(payload?.message || payload?.type || "未知错误")}</p>`;
+    setStatus("执行出错", "err");
+    return;
+  }
+  if (evName !== "agent" || !payload) return;
+  state.resyncReloadCount = 0;
+
+  if (payload.outcome) ctx.outcome = String(payload.outcome);
+  if (payload.task_status) ctx.taskStatus = String(payload.task_status);
+  if (payload.reset_text) {
+    ctx.assistantText = "";
+    ctx.dirtyText = false;
+    if (ctx.assistantEl) ctx.assistantEl.innerHTML = "";
+  }
+  if (payload.user_message) {
+    ctx.flush();
+    const sid = payload.steering_id ? String(payload.steering_id) : "";
+    if (!sid || !ctx.seenSteeringIds.has(sid)) {
+      if (sid) ctx.seenSteeringIds.add(sid);
+      const pending = Array.from(document.querySelectorAll(".msg-user[data-steering-pending='1']"))
+        .find((el) => el.dataset.steeringText === payload.user_message);
+      if (pending) {
+        delete pending.dataset.steeringPending;
+        pending.textContent = `[插话 · 已接收] ${payload.user_message}`;
+      } else {
+        appendUserMsg(`[插话] ${payload.user_message}`);
+      }
+    }
+  }
+  if (payload.notice) {
+    ctx.flush();
+    appendNoticeLine(payload.notice, payload.notice_kind === "retry" ? "retry" : "");
+  } else if (payload.retry) {
+    ctx.flush();
+    const r = payload.retry;
+    appendNoticeLine(`请求失败（${r.reason || "网络波动"}），正在自动重试（第 ${r.attempt}/${r.limit} 次）…`, "retry");
+  }
+  if (payload.compact) {
+    ctx.flush();
+    const c = payload.compact;
+    const reason = c.reason || c.kind || "auto";
+    const phase = c.phase || c.stage || "";
+    const before = c.before ?? c.before_tokens ?? 0;
+    const after = c.after ?? c.after_tokens ?? 0;
+    const label = reason === "auto" ? "自动压缩" : "超限恢复";
+    let msg = "";
+    if (phase === "before") msg = `[上下文] 正在${label}（约 ${before} tokens）…`;
+    else if (phase === "after") msg = `[上下文] ${label}完成：约 ${before} → ${after} tokens。`;
+    else msg = `[上下文] ${c.error || "压缩状态更新"}`;
+    appendNoticeLine(msg);
+  }
+  if (payload.plan && Array.isArray(payload.plan.steps) && payload.plan.steps.length) {
+    ctx.flush();
+    const icons = { pending: "○", in_progress: "◉", completed: "✓" };
+    const lines = payload.plan.steps.map((s) => `${icons[s.status] || "○"} ${s.title}`).join("\n");
+    appendNoticeLine(`计划进度：\n${lines}`);
+  }
+  if (payload.usage && payload.usage_purpose !== "reply_review") {
+    state.contextUsage = payload.usage;
+  }
+  if (payload.thinking) {
+    ctx.thinkingText += payload.thinking;
+    ctx.dirtyThinking = true;
+    ctx.scheduleFlush();
+  }
+  if (payload.text) {
+    ctx.assistantText += payload.text;
+    ctx.dirtyText = true;
+    ctx.scheduleFlush();
+  }
+  if (payload.tool) {
+    ctx.flush();
+    upsertToolCard(payload.tool);
+  }
+  if (payload.error) {
+    ctx.flush();
+    createAssistantMsg().innerHTML = `<p style="color:var(--danger)">${escapeHtml(payload.error.message || payload.error.type)}</p>`;
+  }
+}
+
+async function consumeAgentSse(resp, ctx) {
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (ctx.ctrl !== state.abortCtrl || ctx.sessionId !== state.activeSessionId) return;
+    buffer += decoder.decode(value, { stream: true });
+    const parsed = parseSseBlocks(buffer);
+    buffer = parsed.rest;
+    for (const item of parsed.events) {
+      handleAgentStreamFrame(item.evName, item.payload, item.evId, ctx);
+      if (ctx.reloadSnapshot || ctx.sawTerminal) return;
+    }
+  }
+  if (buffer.trim()) {
+    const parsed = parseSseBlocks(buffer + "\n\n");
+    for (const item of parsed.events) {
+      handleAgentStreamFrame(item.evName, item.payload, item.evId, ctx);
+    }
+  }
+  ctx.flush();
+}
+
+async function attachSessionEvents(sessionId, runId, after = 0, { isRetry = false } = {}) {
+  if (!isRetry) detachLocalStream();
+  else {
+    clearReconnectTimer();
+    if (state.abortCtrl) {
+      const prev = state.abortCtrl;
+      state.abortCtrl = null;
+      prev.abort();
+    }
+  }
+  if (sessionId !== state.activeSessionId) return;
+  const ctrl = new AbortController();
+  state.abortCtrl = ctrl;
+  const ctx = createStreamContext(sessionId, ctrl);
+  setRunning(true);
+  try {
+    const qs = new URLSearchParams({
+      project: state.activeProject,
+      after: String(after || 0),
+    });
+    if (runId) qs.set("run_id", runId);
+    const resp = await api(`/api/sessions/${encodeURIComponent(sessionId)}/events?${qs.toString()}`, {
+      signal: ctrl.signal,
+    });
+    state.reconnectAttempts = 0;
+    setStatus("生成中…", "ok");
+    await consumeAgentSse(resp, ctx);
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    if (err.status === 400 || err.status === 401 || err.status === 403) {
+      if (ctrl === state.abortCtrl && sessionId === state.activeSessionId) {
+        setRunning(false);
+        expireAllPendingPermissionCards("连接鉴权或参数错误");
+        setStatus(`同步失败 (${err.status})`, "err");
+      }
+      return;
+    }
+    if (ctrl === state.abortCtrl && sessionId === state.activeSessionId && !ctx.sawTerminal) {
+      scheduleReconnect(sessionId, state.activeRunId || runId, state.lastSeq || after);
+    }
+    return;
+  } finally {
+    if (state.activeRenderCtx === ctx) {
+      ctx.flush();
+      state.activeRenderCtx = null;
+    }
+    if (state.abortCtrl === ctrl) state.abortCtrl = null;
+  }
+  if (sessionId !== state.activeSessionId) return;
+  if (ctx.reloadSnapshot) {
+    if (state.resyncReloadCount >= 3) {
+      setRunning(false);
+      expireAllPendingPermissionCards("同步失败，请刷新页面");
+      setStatus("状态同步失败（请手动刷新）", "err");
+      return;
+    }
+    state.resyncReloadCount += 1;
+    openSession(sessionId, { preserveResyncCount: true });
+    return;
+  }
+  if (!ctx.sawTerminal) {
+    scheduleReconnect(sessionId, state.activeRunId || runId, state.lastSeq || after);
+    return;
+  }
+  await Promise.all([loadSessions(), loadDirectory(state.currentDirRel)]);
+}
+
+async function openSession(sessionId, opts = {}) {
+  const myOpenSeq = ++state.openSeq;
+  state.openAbort?.abort();
+  const openAbort = new AbortController();
+  state.openAbort = openAbort;
+  detachLocalStream();
+  if (!opts.preserveResyncCount) state.resyncReloadCount = 0;
+  let data;
+  try {
+    data = await apiJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}?project=${encodeURIComponent(state.activeProject)}`,
+      { signal: openAbort.signal }
+    );
+  } catch (err) {
+    if (err.name !== "AbortError" && myOpenSeq === state.openSeq) {
+      showToast(`打开会话失败: ${err.message}`);
+    }
+    return;
+  } finally {
+    if (state.openAbort === openAbort) state.openAbort = null;
+  }
+  if (myOpenSeq !== state.openSeq) return;
   state.activeSessionId = sessionId;
-  const data = await apiJson(
-    `/api/sessions/${encodeURIComponent(sessionId)}?project=${encodeURIComponent(state.activeProject)}`
-  );
+  state.activeRunId = data.active_run_id || "";
+  state.lastSeq = Number(data.last_seq || 0);
+  state.lockedBy = data.locked_by || null;
   $("chatTitle").textContent = data.session?.title || "会话";
   clearTranscript(false);
   const msgs = data.messages || [];
@@ -455,9 +952,11 @@ async function openSession(sessionId) {
     clearTranscript(true);
   } else {
     const toolNames = new Map();
+    const resolvedToolIds = new Set();
     for (const m of msgs) {
       for (const b of m.content || []) {
         if (b.type === "tool_use" && b.id) toolNames.set(b.id, b.name);
+        if (b.type === "tool_result" && b.tool_use_id) resolvedToolIds.add(b.tool_use_id);
       }
     }
     for (const m of msgs) {
@@ -469,7 +968,7 @@ async function openSession(sessionId) {
             upsertToolCard({
               tool_id: b.tool_use_id,
               name: toolNames.get(b.tool_use_id) || "tool",
-              phase: "result",
+              phase: "end",
               result: { content: b.content, is_error: b.is_error },
             });
           }
@@ -482,14 +981,35 @@ async function openSession(sessionId) {
             el.innerHTML = renderMarkdown(b.text);
             bindCopyButtons(el);
           } else if (b.type === "tool_use") {
-            upsertToolCard({ tool_id: b.id, name: b.name, arguments: b.arguments, phase: "call" });
+            const unpairedDone = !data.running && !resolvedToolIds.has(b.id);
+            upsertToolCard({
+              tool_id: b.id,
+              name: b.name,
+              arguments: b.arguments,
+              phase: unpairedDone ? "end" : "start",
+              ...(unpairedDone ? { execution_status: "interrupted" } : {}),
+            });
           }
         }
       }
     }
   }
+  if (data.locked_by && !data.running) {
+    const holder = data.locked_by;
+    appendNoticeLine(`只读提示：该会话正被 ${holder.client || "其他端"} (PID ${holder.pid || "?"}) 占用运行中。`, "warn");
+    setStatus(`只读 · 被 ${holder.client || "其他端"} 占用`, "err");
+  } else if (!data.running) {
+    setStatus("核心已连接 · 原生 Chromium", "ok");
+  }
+  for (const perm of data.pending_permissions || []) {
+    appendPermissionCard(perm);
+  }
+  setRunning(Boolean(data.running));
   scrollTranscript();
   renderSessionList();
+  if (data.running && data.active_run_id) {
+    attachSessionEvents(sessionId, data.active_run_id, state.lastSeq);
+  }
 }
 
 // ---------- Image Attachments ----------
@@ -512,11 +1032,16 @@ function renderAttachments() {
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024;
 
 function addImageFiles(fileList) {
   for (const file of fileList || []) {
     if (!ALLOWED_IMAGE_TYPES.has((file.type || "").toLowerCase())) {
       if (file.type && file.type.startsWith("image/")) showToast(`不支持的图片格式：${file.type}`);
+      continue;
+    }
+    if (typeof file.size === "number" && file.size > MAX_IMAGE_FILE_BYTES) {
+      showToast(`图片 ${file.name || ""} 超过 5 MB 上限，已忽略`);
       continue;
     }
     const reader = new FileReader();
@@ -531,46 +1056,73 @@ function addImageFiles(fileList) {
 
 // ---------- Send / SSE ----------
 async function sendPrompt() {
+  if (state.isSending) return;
   const input = $("promptInput");
   const text = input.value.trim();
   const images = state.attachments.map((a) => ({ media_type: a.media_type, data: a.dataUrl }));
   if (!text && !images.length) return;
-  input.value = "";
-  state.attachments = [];
-  renderAttachments();
 
   if (state.running && state.activeSessionId) {
+    if (images.length > 0) {
+      showToast("运行中插话暂不支持图片附件，请移除附件或等待本轮结束。");
+      return;
+    }
+    state.isSending = true;
+    const steerSessionId = state.activeSessionId;
     try {
-      await apiJson(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/steer`, {
+      input.value = "";
+      await apiJson(`/api/sessions/${encodeURIComponent(steerSessionId)}/steer`, {
         method: "POST",
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ project: state.activeProject, text }),
       });
-      appendUserMsg(`[插话] ${text}`);
+      if (steerSessionId === state.activeSessionId) {
+        removeEmptyState();
+        const div = document.createElement("div");
+        div.className = "msg msg-user";
+        div.dataset.steeringPending = "1";
+        div.dataset.steeringText = text;
+        div.textContent = `[插话] ${text}`;
+        $("transcript").appendChild(div);
+        scrollTranscript();
+      }
     } catch (err) {
+      if (!input.value) input.value = text;
       showToast(`插话失败: ${err.message}`);
+    } finally {
+      state.isSending = false;
     }
     return;
   }
 
-  if (!state.activeSessionId) {
-    const created = await apiJson("/api/sessions", {
-      method: "POST",
-      body: JSON.stringify({ project: state.activeProject }),
-    });
-    state.activeSessionId = created.session_id;
-  }
-
-  appendUserMsg(text || "[图片附件]");
-  setRunning(true);
-  const ctrl = new AbortController();
-  state.abortCtrl = ctrl;
-  let assistantEl = null;
-  let assistantText = "";
-  let thinkingEl = null;
-  let thinkingText = "";
-
+  state.isSending = true;
+  let ctrl = null;
+  let ctx = null;
+  let mySessionId = state.activeSessionId;
+  const myOpenSeq = state.openSeq;
+  const savedAttachments = [...state.attachments];
   try {
-    const resp = await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/messages`, {
+    if (!mySessionId) {
+      const created = await apiJson("/api/sessions", {
+        method: "POST",
+        body: JSON.stringify({ project: state.activeProject }),
+      });
+      if (myOpenSeq !== state.openSeq) return;
+      mySessionId = created.session_id;
+      state.activeSessionId = mySessionId;
+    }
+    input.value = "";
+    state.attachments = [];
+    renderAttachments();
+    detachLocalStream();
+    state.activeRunId = "";
+    state.lastSeq = 0;
+    state.lockedBy = null;
+    appendUserMsg(text || "[图片附件]");
+    setRunning(true);
+    ctrl = new AbortController();
+    state.abortCtrl = ctrl;
+    ctx = createStreamContext(mySessionId, ctrl);
+    const resp = await api(`/api/sessions/${encodeURIComponent(mySessionId)}/messages`, {
       method: "POST",
       signal: ctrl.signal,
       body: JSON.stringify({
@@ -582,68 +1134,107 @@ async function sendPrompt() {
         mode: $("planModeToggle").checked ? "plan" : "normal",
       }),
     });
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() || "";
-      for (const rawBlock of parts) {
-        let evName = "message";
-        let dataStr = "";
-        for (const line of rawBlock.split("\n")) {
-          if (line.startsWith("event:")) evName = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-        }
-        if (!dataStr) continue;
-        let payload;
-        try { payload = JSON.parse(dataStr); } catch (_e) { continue; }
-        if (evName === "permission_request") {
-          appendPermissionCard(payload);
-        } else if (evName === "error") {
-          createAssistantMsg().innerHTML = `<p style="color:var(--danger)">执行出错：${escapeHtml(payload.message || payload.type)}</p>`;
-        } else if (evName === "agent") {
-          if (payload.reset_text) { assistantText = ""; if (assistantEl) assistantEl.innerHTML = ""; }
-          if (payload.thinking) {
-            thinkingText += payload.thinking;
-            if (!thinkingEl) thinkingEl = appendThinkingBlock(thinkingText);
-            else thinkingEl.querySelector("pre").textContent = thinkingText;
-          }
-          if (payload.text) {
-            assistantText += payload.text;
-            if (!assistantEl) assistantEl = createAssistantMsg();
-            assistantEl.innerHTML = renderMarkdown(assistantText);
-            bindCopyButtons(assistantEl);
-            scrollTranscript();
-          }
-          if (payload.tool) upsertToolCard(payload.tool);
-          if (payload.error) {
-            createAssistantMsg().innerHTML = `<p style="color:var(--danger)">${escapeHtml(payload.error.message)}</p>`;
-          }
+    // Release handshake lock before consuming SSE so steering works in the same tab.
+    state.isSending = false;
+    await consumeAgentSse(resp, ctx);
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    if (err.status === 409 && err.data?.locked_by) {
+      const holder = err.data.locked_by;
+      state.lockedBy = holder;
+      if (!input.value) input.value = text;
+      if (!state.attachments.length && savedAttachments.length) {
+        state.attachments = savedAttachments;
+        renderAttachments();
+      }
+      showToast(`会话正被 ${holder.client || "其他端"} (PID ${holder.pid || "?"}) 占用`);
+      if (mySessionId === state.activeSessionId) {
+        appendNoticeLine(`无法发送：该会话正被 ${holder.client || "其他端"} (PID ${holder.pid || "?"}) 占用。`, "err");
+      }
+      if (ctx) ctx.sawTerminal = true;
+      expireAllPendingPermissionCards("会话被其他端占用");
+      if (state.abortCtrl === ctrl) {
+        setRunning(false);
+        state.abortCtrl = null;
+      }
+      return;
+    }
+    if (ctx && !ctx.sawTerminal && state.activeRunId && ctrl === state.abortCtrl && mySessionId === state.activeSessionId) {
+      scheduleReconnect(mySessionId, state.activeRunId, state.lastSeq);
+      return;
+    }
+    if (mySessionId === state.activeSessionId && (!ctrl || state.abortCtrl === ctrl)) {
+      if (!state.activeRunId) {
+        if (!input.value && text) input.value = text;
+        if (!state.attachments.length && savedAttachments.length) {
+          state.attachments = savedAttachments;
+          renderAttachments();
         }
       }
-    }
-  } catch (err) {
-    if (err.name !== "AbortError") {
+      expireAllPendingPermissionCards("连接中断");
       createAssistantMsg().innerHTML = `<p style="color:var(--danger)">连接中断：${escapeHtml(err.message)}</p>`;
     }
   } finally {
-    if (state.abortCtrl === ctrl) {
-      setRunning(false);
+    state.isSending = false;
+    if (ctx && state.activeRenderCtx === ctx) {
+      ctx.flush();
+      state.activeRenderCtx = null;
+    }
+    if (ctrl && state.abortCtrl === ctrl) {
       state.abortCtrl = null;
     }
-    await Promise.all([loadSessions(), loadDirectory(state.currentDirRel)]);
+    if (mySessionId !== state.activeSessionId) return;
+    if (ctx && ctx.reloadSnapshot) {
+      if (state.resyncReloadCount >= 3) {
+        setRunning(false);
+        expireAllPendingPermissionCards("同步失败，请刷新页面");
+        setStatus("状态同步失败（请手动刷新）", "err");
+        return;
+      }
+      state.resyncReloadCount += 1;
+      openSession(mySessionId, { preserveResyncCount: true });
+      return;
+    }
+    if (ctx && !ctx.sawTerminal && state.activeRunId && !state.reconnectTimer) {
+      scheduleReconnect(mySessionId, state.activeRunId, state.lastSeq);
+      return;
+    }
+    if (!state.reconnectTimer) {
+      setRunning(false);
+      await Promise.all([loadSessions(), loadDirectory(state.currentDirRel)]);
+    }
   }
 }
 
 async function stopTurn() {
   if (!state.activeSessionId) return;
-  try { await apiJson(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/cancel`, { method: "POST" }); } catch (_e) {}
-  state.abortCtrl?.abort();
-  setRunning(false);
+  const targetId = state.activeSessionId;
+  const targetProject = state.activeProject;
+  const stopBtn = $("btnStop");
+  if (stopBtn) stopBtn.disabled = true;
+  let cancelOk = false;
+  try {
+    await apiJson(`/api/sessions/${encodeURIComponent(targetId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ project: targetProject }),
+    });
+    cancelOk = true;
+  } catch (err) {
+    showToast(`停止失败: ${err?.message || "请求异常"}`);
+    if (targetId === state.activeSessionId) {
+      setStatus("停止请求失败，后台可能仍在运行", "err");
+    }
+  } finally {
+    if (stopBtn) stopBtn.disabled = false;
+  }
+  if (cancelOk && targetId === state.activeSessionId) {
+    detachLocalStream();
+    expireAllPendingPermissionCards("已取消");
+    setRunning(false);
+    state.activeRunId = "";
+    state.lastSeq = 0;
+    setStatus("已停止", "");
+  }
 }
 
 // ---------- Files, Editor & Preview ----------
@@ -812,7 +1403,8 @@ async function loadGitDiff(path = "") {
 async function ensureTerminal(forceRestart = false) {
   if (state.terminalId && !forceRestart) return;
   if (state.terminalId) {
-    try { await apiJson(`/api/terminal/${encodeURIComponent(state.terminalId)}`, { method: "DELETE" }); } catch (_e) {}
+    const projQuery = state.activeProject ? `?project=${encodeURIComponent(state.activeProject)}` : "";
+    try { await apiJson(`/api/terminal/${encodeURIComponent(state.terminalId)}${projQuery}`, { method: "DELETE" }); } catch (_e) {}
     state.terminalAbort?.abort();
     state.terminalId = "";
   }
@@ -832,11 +1424,13 @@ async function ensureTerminal(forceRestart = false) {
 }
 
 async function streamTerminal(tid) {
-  state.terminalAbort = new AbortController();
+  const myAbort = new AbortController();
+  state.terminalAbort = myAbort;
   const outEl = $("termOutput");
+  const projQuery = state.activeProject ? `?project=${encodeURIComponent(state.activeProject)}` : "";
   try {
-    const resp = await api(`/api/terminal/${encodeURIComponent(tid)}/stream`, {
-      signal: state.terminalAbort.signal,
+    const resp = await api(`/api/terminal/${encodeURIComponent(tid)}/stream${projQuery}`, {
+      signal: myAbort.signal,
     });
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -844,36 +1438,36 @@ async function streamTerminal(tid) {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      if (tid !== state.terminalId || myAbort !== state.terminalAbort) return;
       buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() || "";
-      for (const raw of parts) {
-        let evName = "message";
-        let dataStr = "";
-        for (const line of raw.split("\n")) {
-          if (line.startsWith("event:")) evName = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
-        }
-        if (!dataStr) continue;
-        let payload;
-        try { payload = JSON.parse(dataStr); } catch (_e) { continue; }
+      const parsed = parseSseBlocks(buffer);
+      buffer = parsed.rest;
+      for (const { evName, payload } of parsed.events) {
+        if (tid !== state.terminalId || myAbort !== state.terminalAbort) return;
         if (evName === "output") {
           outEl.textContent += payload.plain ?? payload.data ?? "";
           if (outEl.textContent.length > 120000) outEl.textContent = outEl.textContent.slice(-80000);
+          outEl.scrollTop = outEl.scrollHeight;
+        } else if (evName === "truncated") {
+          outEl.textContent += `\n[提示] ${payload.message || "终端输出过快，已略过部分中间帧"}\n`;
           outEl.scrollTop = outEl.scrollHeight;
         } else if (evName === "exit") {
           $("termStatusLabel").textContent = "终端已退出（点重启重新打开）";
         }
       }
     }
-  } catch (_e) {}
+  } catch (err) {
+    if (err?.name !== "AbortError" && tid === state.terminalId && myAbort === state.terminalAbort) {
+      $("termStatusLabel").textContent = `终端连接中断: ${err?.message || "未知错误"}（点重启恢复）`;
+    }
+  }
 }
 
 async function sendTerminalInput(data) {
   if (!state.terminalId) return;
   await apiJson(`/api/terminal/${encodeURIComponent(state.terminalId)}/input`, {
     method: "POST",
-    body: JSON.stringify({ data }),
+    body: JSON.stringify({ project: state.activeProject, data }),
   });
 }
 
@@ -981,7 +1575,13 @@ $("btnRefreshSessions").onclick = loadSessions;
 $("sessionSearch").oninput = (e) => { state.sessionFilter = e.target.value; renderSessionList(); };
 $("btnRefreshFiles").onclick = () => loadDirectory(state.currentDirRel);
 $("projectSelect").onchange = async (e) => {
-  if (state.running) await stopTurn();
+  state.openSeq += 1;
+  state.openAbort?.abort();
+  detachLocalStream();
+  setRunning(false);
+  state.activeRunId = "";
+  state.lastSeq = 0;
+  state.lockedBy = null;
   state.activeProject = e.target.value;
   state.activeSessionId = "";
   // Reset project-scoped editor, preview, and terminal cleanly.

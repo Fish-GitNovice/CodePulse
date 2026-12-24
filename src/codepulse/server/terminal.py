@@ -9,12 +9,14 @@ from pathlib import Path
 import re
 import select
 import shutil
+import subprocess
 import threading
 import time
 from typing import Any
 import uuid
 
-from ..child_env import filtered_environment
+from ..child_env import filtered_environment, runtime_environment
+from ..process_runtime import _taskkill_argv, kill_process_tree_sync
 
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -51,19 +53,69 @@ class _TerminalSession:
     closed: bool = False
     fd_closed: bool = False
     fd_lock: threading.Lock = field(default_factory=threading.Lock)
-    created_at: float = field(default_factory=time.time)
+    created_at: float = field(default_factory=time.monotonic)
+    closed_at: float | None = None
     history: deque[str] = field(default_factory=lambda: deque(maxlen=400))
+    history_lock: threading.Lock = field(default_factory=threading.Lock)
     subscribers: list[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=list)
+    sub_lock: threading.Lock = field(default_factory=threading.Lock)
+    overflow_counts: dict[int, int] = field(default_factory=dict)
     loop: asyncio.AbstractEventLoop | None = None
     reader_thread: threading.Thread | None = None
+
+    def _offer(self, q: asyncio.Queue[dict[str, Any] | None], event: dict[str, Any] | None) -> None:
+        qid = id(q)
+        if event is None:
+            self.overflow_counts.pop(qid, None)
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+            return
+        if q.full():
+            if event.get("type") == "output":
+                self.overflow_counts[qid] = self.overflow_counts.get(qid, 0) + 1
+                return
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        dropped = self.overflow_counts.get(qid, 0)
+        if dropped > 0 and event.get("type") == "output":
+            if q.qsize() < max(1, q.maxsize - 1):
+                try:
+                    q.put_nowait({
+                        "type": "truncated",
+                        "dropped_chunks": dropped,
+                        "message": f"终端输出过快，已略过 {dropped} 条中间帧",
+                    })
+                    self.overflow_counts.pop(qid, None)
+                except asyncio.QueueFull:
+                    self.overflow_counts[qid] = dropped + 1
+                    return
+            else:
+                self.overflow_counts[qid] = dropped + 1
+                return
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            if event.get("type") == "output":
+                self.overflow_counts[qid] = self.overflow_counts.get(qid, 0) + 1
 
     def publish(self, event: dict[str, Any] | None) -> None:
         loop = self.loop
         if loop is None or loop.is_closed():
             return
-        for q in list(self.subscribers):
+        with self.sub_lock:
+            subs = list(self.subscribers)
+        for q in subs:
             try:
-                loop.call_soon_threadsafe(q.put_nowait, event)
+                loop.call_soon_threadsafe(self._offer, q, event)
             except RuntimeError:
                 pass
 
@@ -72,19 +124,47 @@ class TerminalManager:
     """Manages bounded interactive shells scoped to registered workspaces."""
 
     MAX_TERMINALS = 6
+    CLOSED_TTL_SECONDS = 300.0
 
-    def __init__(self) -> None:
+    def __init__(self, *, closed_ttl_seconds: float = CLOSED_TTL_SECONDS) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, _TerminalSession] = {}
+        self.closed_ttl_seconds = closed_ttl_seconds
 
-    def spawn(self, cwd: Path, *, cols: int = 100, rows: int = 28) -> dict[str, Any]:
+    def _prune_closed_locked(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        expired = [
+            tid
+            for tid, sess in self._sessions.items()
+            if sess.closed
+            and not sess.subscribers
+            and sess.closed_at is not None
+            and (ts - sess.closed_at) >= self.closed_ttl_seconds
+        ]
+        for tid in expired:
+            self._sessions.pop(tid, None)
+
+    def spawn(
+        self,
+        cwd: Path,
+        *,
+        cols: int = 100,
+        rows: int = 28,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> dict[str, Any]:
         cols = max(20, min(300, int(cols)))
         rows = max(5, min(120, int(rows)))
         with self._lock:
+            self._prune_closed_locked()
             evicted = None
             if len(self._sessions) >= self.MAX_TERMINALS:
-                # Close oldest exited session first if possible.
-                oldest = next((s for s in self._sessions.values() if s.closed), None)
+                # Close oldest exited session first (ordered by closed_at).
+                closed_sessions = [s for s in self._sessions.values() if s.closed]
+                oldest = (
+                    min(closed_sessions, key=lambda s: (s.closed_at if s.closed_at is not None else s.created_at))
+                    if closed_sessions
+                    else None
+                )
                 if oldest is None:
                     raise ValueError(f"最多同时打开 {self.MAX_TERMINALS} 个终端")
                 evicted = self._sessions.pop(oldest.terminal_id, None)
@@ -97,7 +177,8 @@ class TerminalManager:
         env["TERM"] = "xterm-256color"
         env.setdefault("PYTHONIOENCODING", "utf-8")
 
-        loop = asyncio.get_running_loop()
+        if loop is None:
+            loop = asyncio.get_running_loop()
         if os.name == "nt":
             from winpty import PtyProcess
             argv = [shell_exe, *shell_args]
@@ -154,17 +235,23 @@ class TerminalManager:
     def _read_loop(self, session: _TerminalSession) -> None:
         try:
             if session.backend == "winpty":
+                consecutive_errors = 0
                 while not session.closed and session.proc.isalive():
                     try:
                         chunk = session.proc.read(4096)
+                        consecutive_errors = 0
                     except EOFError:
                         break
                     except Exception:
-                        time.sleep(0.03)
+                        consecutive_errors += 1
+                        if consecutive_errors >= 20:
+                            break
+                        time.sleep(min(0.5, 0.03 * consecutive_errors))
                         continue
                     if chunk:
                         text = str(chunk)
-                        session.history.append(text)
+                        with session.history_lock:
+                            session.history.append(text)
                         session.publish({"type": "output", "data": text, "plain": strip_ansi(text)})
             else:
                 sub, master_fd = session.proc
@@ -187,34 +274,58 @@ class TerminalManager:
                         if not data:
                             break
                         text = data.decode("utf-8", errors="replace")
-                        session.history.append(text)
+                        with session.history_lock:
+                            session.history.append(text)
                         session.publish({"type": "output", "data": text, "plain": strip_ansi(text)})
                 finally:
                     self._close_master_fd(session)
+                    if sub.poll() is not None:
+                        try:
+                            sub.wait(timeout=0.5)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
         finally:
             with self._lock:
                 session.closed = True
+                session.closed_at = time.monotonic()
                 session.publish({"type": "exit"})
                 session.publish(None)
 
-    def subscribe(self, terminal_id: str) -> tuple[_TerminalSession, asyncio.Queue[dict[str, Any] | None], list[str]] | None:
+    def exists(self, terminal_id: str) -> bool:
+        with self._lock:
+            self._prune_closed_locked()
+            return terminal_id in self._sessions
+
+    def belongs_to_project(self, terminal_id: str, project: Path) -> bool:
         with self._lock:
             session = self._sessions.get(terminal_id)
             if session is None:
+                return False
+            return str(session.cwd.resolve()).casefold() == str(project.resolve()).casefold()
+
+    def subscribe(self, terminal_id: str) -> tuple[_TerminalSession, asyncio.Queue[dict[str, Any] | None], list[str]] | None:
+        with self._lock:
+            self._prune_closed_locked()
+            session = self._sessions.get(terminal_id)
+            if session is None:
                 return None
-            q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-            replay = list(session.history)
+            q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=256)
+            with session.history_lock:
+                replay = list(session.history)
             if session.closed:
                 q.put_nowait({"type": "exit"})
                 q.put_nowait(None)
             else:
-                session.subscribers.append(q)
+                with session.sub_lock:
+                    session.subscribers.append(q)
             return session, q, replay
 
     def unsubscribe(self, session: _TerminalSession, q: asyncio.Queue[dict[str, Any] | None]) -> None:
         with self._lock:
-            if q in session.subscribers:
-                session.subscribers.remove(q)
+            session.overflow_counts.pop(id(q), None)
+            with session.sub_lock:
+                if q in session.subscribers:
+                    session.subscribers.remove(q)
 
     def write(self, terminal_id: str, data: str) -> bool:
         with self._lock:
@@ -295,13 +406,29 @@ class TerminalManager:
         session.closed = True
         try:
             if session.backend == "winpty":
-                if session.proc.isalive():
-                    session.proc.terminate(force=True)
+                pid = getattr(session.proc, "pid", None)
+                if isinstance(pid, int) and pid > 0 and session.proc.isalive():
+                    try:
+                        subprocess.run(
+                            _taskkill_argv(pid),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3.0,
+                            env=runtime_environment(),
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            check=False,
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                try:
+                    session.proc.close(force=True)
+                except Exception:
+                    pass
             else:
                 sub, _master_fd = session.proc
                 cls._close_master_fd(session)
-                if sub.poll() is None:
-                    sub.terminate()
+                kill_process_tree_sync(sub, timeout=2.0, grace_seconds=0.3)
         except Exception:
             pass
         session.publish(None)

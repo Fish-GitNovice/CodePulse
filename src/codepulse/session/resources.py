@@ -24,10 +24,14 @@ class ConnectionPool:
         self._entries: list[ResourceLease] = []
         self._current: dict[str, ResourceLease] = {}
         self._creation_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._evict_generation: dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._closed = False
 
     def _creation_lock(self, kind: str, key: str) -> asyncio.Lock:
+        if len(self._creation_locks) > 64:
+            for k in [slot for slot, lk in self._creation_locks.items() if not lk.locked()]:
+                self._creation_locks.pop(k, None)
         slot = (kind, key)
         lock = self._creation_locks.get(slot)
         if lock is None:
@@ -61,18 +65,21 @@ class ConnectionPool:
                 if entry is not None and entry.key == key and (reusable is None or reusable(entry.resource)):
                     entry.users += 1
                     return entry
+                gen_before = self._evict_generation.get(kind, 0)
             resource = await factory()
             close_rejected = False
             async with self._lock:
                 if self._closed:
                     close_rejected = True
                 else:
-                    previous = self._current.get(kind)
-                    if previous is not None:
-                        previous.retired = True
-                    entry = ResourceLease(kind, key, resource, users=1)
+                    evicted_during_create = self._evict_generation.get(kind, 0) != gen_before
+                    entry = ResourceLease(kind, key, resource, users=1, retired=evicted_during_create)
                     self._entries.append(entry)
-                    self._current[kind] = entry
+                    if not evicted_during_create:
+                        previous = self._current.get(kind)
+                        if previous is not None:
+                            previous.retired = True
+                        self._current[kind] = entry
                     return entry
             if close_rejected:
                 try:
@@ -103,6 +110,7 @@ class ConnectionPool:
         """
         to_close: list[ResourceLease] = []
         async with self._lock:
+            self._evict_generation[kind] = self._evict_generation.get(kind, 0) + 1
             current = self._current.pop(kind, None)
             if current is not None:
                 current.retired = True
