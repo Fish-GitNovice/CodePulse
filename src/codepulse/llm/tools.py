@@ -139,21 +139,26 @@ def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
+import threading
+
 _ACCEPTS_NULL_CACHE: dict[int, tuple[dict[str, Any], bool]] = {}
+_ACCEPTS_NULL_LOCK = threading.Lock()
 
 
 def _schema_accepts_null(child: dict[str, Any], validators: Any, SchemaRegistry: Any) -> bool:
     key = id(child)
-    cached = _ACCEPTS_NULL_CACHE.get(key)
-    if cached is not None and cached[0] is child:
-        return cached[1]
+    with _ACCEPTS_NULL_LOCK:
+        cached = _ACCEPTS_NULL_CACHE.get(key)
+        if cached is not None and cached[0] is child:
+            return cached[1]
     try:
         accepts_null = bool(validators.validator_for(child)(child, registry=SchemaRegistry()).is_valid(None))
     except Exception:
         accepts_null = True
-    if len(_ACCEPTS_NULL_CACHE) >= 512:
-        _ACCEPTS_NULL_CACHE.clear()
-    _ACCEPTS_NULL_CACHE[key] = (child, accepts_null)
+    with _ACCEPTS_NULL_LOCK:
+        if len(_ACCEPTS_NULL_CACHE) >= 512:
+            _ACCEPTS_NULL_CACHE.clear()
+        _ACCEPTS_NULL_CACHE[key] = (child, accepts_null)
     return accepts_null
 
 

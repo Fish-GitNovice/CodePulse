@@ -71,6 +71,8 @@ class _TurnRunState:
     auto_compaction_failed: bool = False
     skip_emergency_compaction: bool = False
     auto_compaction_transient: bool = False
+    auto_compaction_transient_failures: int = 0
+    auto_compaction_retry_at: float = 0.0
     active_response: _Response | None = None
     response_saved: bool = False
     pending_calls: list[ToolCallComplete] = field(default_factory=list)
@@ -180,12 +182,17 @@ def collect_outside_grants(
     targets: list[Any] = [arguments.get("path")]
     if tool_name == "review_ui":
         targets.extend((arguments.get("reference_path"), arguments.get("previous_path")))
+    from ..tool.ctx import resolve_path
+
     grants: set[str] = set()
     for target in targets:
-        if not isinstance(target, str) or not target.strip() or engine.sandbox.contains(target):
+        if not isinstance(target, str) or not target.strip():
+            continue
+        effective = resolve_path(target)
+        if engine.sandbox.contains(effective):
             continue
         try:
-            grants.add(str(engine.sandbox.resolve(target)))
+            grants.add(str(engine.sandbox.resolve(effective)))
         except (OSError, ValueError, RuntimeError):
             continue
     return frozenset(grants)

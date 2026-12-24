@@ -309,6 +309,7 @@ class ToolProgress:
                         self._failure_edited.discard(failure)
                     else:
                         self.failure_counts[failure] = remaining
+                        self._failure_progress_streak[failure] = 0
         elif failures:
             known_failures = set().union(*self.failures)
             self.failure_rounds = self.failure_rounds + 1 if failures <= known_failures else 0

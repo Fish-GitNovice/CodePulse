@@ -171,7 +171,7 @@ def test_mcp_schema_limit_uses_utf8_bytes(monkeypatch):
     async def fake_require():
         return None
 
-    async def fake_request(method, params):
+    async def fake_request(method, params, timeout=None):
         if method == 'initialize':
             return {'result': {'protocolVersion': '2025-11-25'}}
         return {'result': {'tools': [{'name': 'big', 'description': 'd', 'inputSchema': {'type': 'object', 'description': big_cjk_desc}}]}}

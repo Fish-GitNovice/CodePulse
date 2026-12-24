@@ -412,31 +412,46 @@ class AgentTool:
             base_prompt = build_system_prompt(instructions=prompt_instructions(cwd or host.cwd or host.registry.cwd))
         child_provider = self._provider_for(host, definition, args)
         child_summary = host.summary_provider if child_provider is host.provider else None
-        child = Agent(
-            child_provider,
-            host.registry,
-            system_prompt=compose_role_prompt(base_prompt, definition.system_prompt,
-                                              source=definition.file_path),
-            options=AgentOptions(
-                version=host.version,
-                cwd=cwd or host.cwd or None,
-                max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
-                allowed_tools=allowed,
-                denied_tools=denied,
-                dont_ask=definition.dont_ask,
-                origin="fork" if is_fork else "definition",
-                tool_loading=caller[0].tool_loading if caller is not None else None,
-            ),
-            runtime=AgentRuntime(
-                file_history=history,
-                permission_engine=engine,
-                # Background work without an approval channel fails closed on ask.
-                approval_upgrader=upgrader,
-                hook_engine=host.hook_engine,
-                summary_provider=child_summary,
-            ),
-        )
-        child._owns_provider = child_provider is not host.provider
+        owns_provider = child_provider is not host.provider
+        try:
+            child = Agent(
+                child_provider,
+                host.registry,
+                system_prompt=compose_role_prompt(base_prompt, definition.system_prompt,
+                                                  source=definition.file_path),
+                options=AgentOptions(
+                    version=host.version,
+                    cwd=cwd or host.cwd or None,
+                    max_turns=min(definition.max_turns or host.max_iterations, host.max_iterations),
+                    allowed_tools=allowed,
+                    denied_tools=denied,
+                    dont_ask=definition.dont_ask,
+                    origin="fork" if is_fork else "definition",
+                    tool_loading=caller[0].tool_loading if caller is not None else None,
+                ),
+                runtime=AgentRuntime(
+                    file_history=history,
+                    permission_engine=engine,
+                    # Background work without an approval channel fails closed on ask.
+                    approval_upgrader=upgrader,
+                    hook_engine=host.hook_engine,
+                    summary_provider=child_summary,
+                ),
+            )
+        except BaseException:
+            if owns_provider:
+                from ..runtime_services import close_provider
+                try:
+                    asyncio.get_running_loop().create_task(close_provider(child_provider))
+                except RuntimeError:
+                    close_sync = getattr(child_provider, "close", None)
+                    if callable(close_sync):
+                        try:
+                            close_sync()
+                        except Exception:
+                            pass
+            raise
+        child._owns_provider = owns_provider
         return child
 
     @staticmethod
@@ -470,6 +485,10 @@ class AgentTool:
         return upgrade
 
     async def _run_inline(self, agent: Agent, conv: Conversation, task_text: str, args: AgentArgs) -> Result:
+        def _note() -> str:
+            fn = getattr(agent, "permission_note", None)
+            return fn() if callable(fn) else ""
+
         events: asyncio.Queue[Event] = asyncio.Queue(maxsize=FOREGROUND_EVENT_QUEUE)
         inline_bt = self.task_manager.begin_inline(
             agent,
@@ -492,56 +511,69 @@ class AgentTool:
                 try:
                     text = work.result()
                 except asyncio.CancelledError:
-                    await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED)
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED, note=_note())
                     return Result("子 Agent 任务已被停止。", True, "subagent_cancelled")
                 except asyncio.TimeoutError as exc:
-                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc, note=_note())
                     return Result("子 Agent 达到执行时限，已停止。", True, "subagent_timeout")
                 except MaxTurnsReached as exc:
-                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, result=exc.final_text, err=exc)
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, result=exc.final_text, err=exc, note=_note())
                     return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
                 except Exception as exc:
-                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
+                    await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc, note=_note())
                     return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
-                await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "")
+                await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "", note=_note())
                 return _delegation_result(agent, text)
             if not self.bg_enabled:
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
-                await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED)
+                await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED, note=_note())
                 return Result("子 Agent 达到执行时限，且已禁用后台切换，已停止。", True, "subagent_timeout")
-            task_id = await self.task_manager.adopt_running(
-                agent,
-                conv,
-                args.name,
-                events,
-                work,
-                inline_id=inline_bt.id,
-                subagent_type=args.subagent_type,
-                description=args.description,
-                task_text=args.prompt,
-            )
+            try:
+                task_id = await self.task_manager.adopt_running(
+                    agent,
+                    conv,
+                    args.name,
+                    events,
+                    work,
+                    inline_id=inline_bt.id,
+                    subagent_type=args.subagent_type,
+                    description=args.description,
+                    task_text=args.prompt,
+                )
+            except BaseException as exc:
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+                await self.task_manager.finish_inline(
+                    inline_bt.id,
+                    status=Status.FAILED,
+                    err=exc if isinstance(exc, Exception) else None,
+                    note=_note(),
+                )
+                if isinstance(exc, Exception):
+                    return Result(f"子 Agent 切入后台失败：{type(exc).__name__}: {exc}", True, "subagent_background_failed")
+                raise
             adopted = True
             return Result(json.dumps({"task_id": task_id, "status": "timed_out_to_background"}, ensure_ascii=False))
         except asyncio.CancelledError:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
-            await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED)
+            await self.task_manager.finish_inline(inline_bt.id, status=Status.CANCELLED, note=_note())
             current = asyncio.current_task()
             if current is not None and current.cancelling():
                 raise
             return Result("子 Agent 任务已被停止。", True, "subagent_cancelled")
         except MaxTurnsReached as exc:
-            await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, result=exc.final_text, err=exc)
+            await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, result=exc.final_text, err=exc, note=_note())
             return Result(f"子 Agent 达到最大轮次仍未完成。\n{exc.final_text}".strip(), True, "max_turns")
         except Exception as exc:
-            await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc)
+            await self.task_manager.finish_inline(inline_bt.id, status=Status.FAILED, err=exc, note=_note())
             return Result(f"子 Agent 执行失败：{type(exc).__name__}: {exc}", True, "subagent_error")
         finally:
             if not adopted and getattr(agent, "_owns_provider", False):
                 from ..runtime_services import close_provider
                 await asyncio.gather(close_provider(agent.provider), return_exceptions=True)
-        await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "")
+        await self.task_manager.finish_inline(inline_bt.id, status=Status.COMPLETED, result=text or "", note=_note())
         return _delegation_result(agent, text)
 
 

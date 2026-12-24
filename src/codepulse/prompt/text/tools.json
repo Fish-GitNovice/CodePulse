@@ -18,7 +18,7 @@
     },
     {
       "tools": ["validate_file"],
-      "text": "validate_file 的 layout.status=rendered 仅说明渲染完成，不是视觉验收通过；findings 要查看原页确认或修复；unavailable/partial/unverified、不支持和超预算项必须如实保留在报告里。"
+      "text": "validate_file 的 layout.status=rendered 仅说明渲染完成，不是视觉验收通过；findings 要查看原页确认或修复；未检查、部分完成、不支持或超预算的项目须用自然语言如实说明，不要省略或冒充通过。"
     },
     {
       "tools": ["generate_image"],

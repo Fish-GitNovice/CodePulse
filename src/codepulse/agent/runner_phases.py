@@ -680,7 +680,10 @@ class _AgentPhasesMixin:
                                            result, execution_status(call, result),
                                            started_at=mono_started, duration_ms=run_ms), iteration=iteration)
                 if call.tool_name == 'update_plan' and not result.is_error:
-                    yield Event(plan=PlanDoc.parse(json.loads(result.content)), iteration=iteration)
+                    try:
+                        yield Event(plan=PlanDoc.parse(json.loads(result.content)), iteration=iteration)
+                    except (ValueError, KeyError, TypeError):
+                        pass
         # Delivery order is independent of the stable protocol/history order.
         order = {call.tool_id: index for index, call in enumerate(active_response.calls)}
         results.sort(key=lambda result: order[result.tool_use_id])
@@ -722,12 +725,25 @@ class _AgentPhasesMixin:
                     for call in failed_response.calls
                 ])
         elif pending_calls and (not conv.history or conv.history[-1].role == "assistant"):
-            done_ids = {result.tool_use_id for result in completed_results}
-            available = {result.tool_use_id: result for result in completed_results + [
-                ToolResultBlock(call.tool_id, Result(safe_error, True, "agent_error").to_content(), True)
-                for call in pending_calls if call.tool_id not in done_ids
-            ]}
-            conv.add_tool_results([available[call.tool_id] for call in pending_calls])
+            done_ids = {result.tool_use_id for result in completed_results if result.tool_use_id}
+            available: dict[str, ToolResultBlock] = {
+                result.tool_use_id: result for result in completed_results if result.tool_use_id
+            }
+            ordered_results: list[ToolResultBlock] = []
+            seen_ids: set[str] = set()
+            for call in pending_calls:
+                cid = call.tool_id
+                if not cid or cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                if cid in done_ids:
+                    ordered_results.append(available[cid])
+                else:
+                    ordered_results.append(
+                        ToolResultBlock(cid, Result(safe_error, True, "agent_error").to_content(), True)
+                    )
+            if ordered_results:
+                conv.add_tool_results(ordered_results)
         if not conv.history or conv.history[-1].role == "user":
             conv.add_assistant(ERROR_NOTICE, turn_status='failed', turn_error=safe_error)
         elif conv.history[-1].turn_status != 'failed' or conv.history[-1].turn_error != safe_error:
@@ -756,46 +772,47 @@ class _AgentPhasesMixin:
         lease: Any,
     ) -> None:
         self.steering.close()
-        await self._cancel_mcp_warm_tasks()
         try:
-            # An answered turn may have a late supplement for the next turn.
-            # Persist it without fabricating a stop message for the completed reply.
-            if await self._apersist_steering(conv) and outcome != 'answered':
-                conv.add_assistant('执行已停止，以上补充要求已保留，尚未处理。',
-                                   turn_status='cancelled' if outcome == 'interrupted' else outcome)
-            self.completion_report = self._assess_delivery(completion)
-            self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
-            self.completion_report['pending_steering'] = sum(
-                message.turn_status == 'steering_pending' for message in conv.history)
-            from ..verification import should_save_report
-            for index in range(len(conv.history) - 1, -1, -1):
-                message = conv.history[index]
-                if message.turn_status == 'steering_pending':
-                    continue
-                if message.role == 'user' and not message.tool_results:
-                    break
-                if message.role == 'assistant':
-                    if (should_save_report(self.completion_report)
-                            and conv.history[index].completion_report != self.completion_report):
-                        await asyncio.to_thread(conv.patch_message, index, completion_report=self.completion_report)
-                    break
-            journal = self.execution_journal
-            if journal_started and journal is not None:
-                status = self.completion_report['status'] if outcome == 'answered' else outcome
-                await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages(),
-                                        status=status, report=self.completion_report)
+            try:
+                await self._cancel_mcp_warm_tasks()
+                # An answered turn may have a late supplement for the next turn.
+                # Persist it without fabricating a stop message for the completed reply.
+                if await self._apersist_steering(conv) and outcome != 'answered':
+                    conv.add_assistant('执行已停止，以上补充要求已保留，尚未处理。',
+                                       turn_status='cancelled' if outcome == 'interrupted' else outcome)
+                self.completion_report = self._assess_delivery(completion)
+                self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
+                self.completion_report['pending_steering'] = sum(
+                    message.turn_status == 'steering_pending' for message in conv.history)
+                from ..verification import should_save_report
+                for index in range(len(conv.history) - 1, -1, -1):
+                    message = conv.history[index]
+                    if message.turn_status == 'steering_pending':
+                        continue
+                    if message.role == 'user' and not message.tool_results:
+                        break
+                    if message.role == 'assistant':
+                        if (should_save_report(self.completion_report)
+                                and conv.history[index].completion_report != self.completion_report):
+                            await asyncio.to_thread(conv.patch_message, index, completion_report=self.completion_report)
+                        break
+                journal = self.execution_journal
+                if journal_started and journal is not None:
+                    status = self.completion_report['status'] if outcome == 'answered' else outcome
+                    await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages(),
+                                            status=status, report=self.completion_report)
+            finally:
+                if lease is not None:
+                    await asyncio.to_thread(lease.__exit__, None, None, None)
+            if self._trace is not None:
+                self._trace.write('outcome', outcome=outcome,
+                                  duration_ms=round((time.perf_counter() - turn_started) * 1000, 3),
+                                  stop_reason=termination_reason,
+                                  iterations=self._trace_iteration, retries=retried,
+                                  completion_status=self.completion_report.get('status', ''))
         finally:
-            if lease is not None:
-                await asyncio.to_thread(lease.__exit__, None, None, None)
-        assert self._trace is not None
-        try:
-            self._trace.write('outcome', outcome=outcome,
-                              duration_ms=round((time.perf_counter() - turn_started) * 1000, 3),
-                              stop_reason=termination_reason,
-                              iterations=self._trace_iteration, retries=retried,
-                              completion_status=self.completion_report.get('status', ''))
-        finally:
-            self._trace.close()
+            if self._trace is not None:
+                self._trace.close()
 
     def _sync_permission_tools(self) -> None:
         """同步当前 registry 中的外部/Skill/元工具到权限引擎（含运行期动态注册的 Skill 工具）。"""
@@ -886,7 +903,13 @@ class _AgentPhasesMixin:
         state.reuse_budget = True
         if state.auto_compaction_failed or not auto_compact_enabled():
             return
-        if state.auto_compaction_transient_failures >= 2 or time.monotonic() < state.auto_compaction_retry_at:
+        now_mono = time.monotonic()
+        if state.auto_compaction_retry_at > 0.0:
+            if now_mono < state.auto_compaction_retry_at:
+                return
+            state.auto_compaction_transient_failures = 0
+            state.auto_compaction_retry_at = 0.0
+        elif state.auto_compaction_transient_failures >= 2:
             return
         if not manager.should_auto_compact(state.conv, budget_request.messages, full_input, input_limit):
             return
@@ -898,6 +921,8 @@ class _AgentPhasesMixin:
         after = before
         try:
             if await manager.acompact(state.conv, tool_defs, reason="auto", messages=messages, request=budget_request):
+                state.auto_compaction_transient_failures = 0
+                state.auto_compaction_retry_at = 0.0
                 state.compact_messages, _ = await manager.aprepare_messages(state.conv)
                 self._project_rules.reset_exposure()
                 self._clear_read_cache()
@@ -918,7 +943,8 @@ class _AgentPhasesMixin:
             # 本次请求避免立即重复摘要。暂态失败在退避窗口后有限次重试，避免每轮重跑摘要。
             if _is_transient_compaction_error(exc):
                 state.auto_compaction_transient_failures += 1
-                state.auto_compaction_retry_at = time.monotonic() + 60.0
+                if state.auto_compaction_transient_failures >= 2:
+                    state.auto_compaction_retry_at = time.monotonic() + 60.0
             else:
                 state.auto_compaction_failed = True
             state.skip_emergency_compaction = True

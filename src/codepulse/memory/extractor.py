@@ -117,7 +117,7 @@ class MemoryExtractor:
                 elif isinstance(event, (ToolCallStart, ToolCallComplete)):
                     raise ValueError("记忆提取不能调用工具")
                 elif isinstance(event, StreamEnd):
-                    complete = event.stop_reason in {"end_turn", "stop"}
+                    complete = event.stop_reason in {"end_turn", "stop", "stop_sequence"}
                     break
         if not complete:
             return []

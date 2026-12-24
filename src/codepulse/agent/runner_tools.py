@@ -22,6 +22,12 @@ from ..llm import Request, ToolCallComplete
 from ..llm.tools import strict_schema, strip_optional_nulls
 from ..mutations import file_lock, mutation_history, path_lock
 from ..permission import FILE_TOOLS, PermissionDecision, PermissionRequest
+from ..permission.models import (
+    APPROVAL_TTL_SECONDS,
+    DECISION_EXPIRED,
+    DECISION_REUSE,
+    DECISION_UNAVAILABLE,
+)
 from ..permission.sandbox import call_grants
 from ..prompt import render_active_skills_block
 from ..tool import BaseTool, Result
@@ -88,7 +94,9 @@ def _syntax_check_note(path: Path, raw: bytes) -> str:
         except ImportError:
             return ''
         try:
-            yaml.safe_load(text)
+            from .. import bounded_yaml
+
+            bounded_yaml.loads(text)
         except yaml.YAMLError as exc:
             mark = getattr(exc, 'problem_mark', None)
             if mark is not None:
@@ -136,6 +144,10 @@ class _AgentToolsMixin:
         _workspace_mutated: bool
         approval_upgrader: ApprovalUpgrader | None
         permission_prompt: PermissionPrompt | None
+        hook_engine: Any
+        approval_ttl_seconds: float
+        budget: Any
+        permission_unavailable: list[tuple[str, str]]
         max_parallel_tools: int
         _steering_interrupted: list[str]
 
@@ -250,14 +262,57 @@ class _AgentToolsMixin:
                   DISCOVERY_DEFINITION['input_schema'] if call.tool_name == DISCOVERY_NAME and self._discovery_allowed() else None)
         if schema is not None and self._uses_strict_schema(call.tool_name, schema):
             call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
-        blocked = await self._dispatch_hook(HookEvent.PRE_TOOL_USE, tool_name=call.tool_name, tool_input=call.arguments)
+        pre_decision: PermissionDecision | None = None
+        if (
+            self.permission_engine is not None
+            and call.tool_name != DISCOVERY_NAME
+            and tool is not None
+        ):
+            pre_decision = self.permission_engine.check(call.tool_name, call.arguments)
+            if pre_decision.effect == "deny" and pre_decision.code != "invalid_arguments":
+                return Result(f"权限拒绝：{pre_decision.reason}", True, pre_decision.code)
+        hook_rules = getattr(getattr(self, "hook_engine", None), "rules", ()) or ()
+        has_deferred_pre = any(
+            getattr(rule, "event", None) is HookEvent.PRE_TOOL_USE
+            and not getattr(rule, "before_approval", True)
+            for rule in hook_rules
+        )
+        has_before_pre = any(
+            getattr(rule, "event", None) is HookEvent.PRE_TOOL_USE
+            and getattr(rule, "before_approval", True)
+            for rule in hook_rules
+        )
+        pre_hook_state = [False]
+        if has_deferred_pre:
+            if has_before_pre:
+                blocked = await self._dispatch_hook(
+                    HookEvent.PRE_TOOL_USE,
+                    before_approval=True,
+                    tool_name=call.tool_name,
+                    tool_input=call.arguments,
+                )
+                pre_hook_state[0] = True
+            else:
+                from ..hook import DispatchResult
+                blocked = DispatchResult()
+        else:
+            blocked = await self._dispatch_hook(HookEvent.PRE_TOOL_USE, tool_name=call.tool_name, tool_input=call.arguments)
+            pre_hook_state[0] = True
         if blocked.blocked:
             result = Result(blocked.blocked_result(), True, "hook_blocked")
         else:
             precondition = (self._repair_guard.block(call.tool_name, call.arguments) if not self._tool_is_read_only(call.tool_name)
                             and call.tool_name not in {'ask_user', 'update_plan'} else None)
             result = precondition if precondition is not None else await self._execute_call(
-                call, mode, conv, approval_lock, on_state=on_state)
+                call,
+                mode,
+                conv,
+                approval_lock,
+                on_state=on_state,
+                pre_decision=pre_decision,
+                deferred_pre_hook=has_deferred_pre,
+                pre_hook_state=pre_hook_state,
+            )
         if (
             not result.is_error
             and self._tool_loading is not None
@@ -296,19 +351,39 @@ class _AgentToolsMixin:
             # Persist completion before an auxiliary PostToolUse hook can wait
             # or be cancelled; the tool itself has already returned its result.
             on_complete(call, result)
-        await self._dispatch_hook(
-            HookEvent.POST_TOOL_USE,
-            tool_name=call.tool_name,
-            tool_input=call.arguments,
-            tool_result=result.content,
-            is_error=result.is_error,
-        )
+        if pre_hook_state[0]:
+            await self._dispatch_hook(
+                HookEvent.POST_TOOL_USE,
+                tool_name=call.tool_name,
+                tool_input=call.arguments,
+                tool_result=result.content,
+                is_error=result.is_error,
+            )
         return result
 
-    async def _execute_call(self, call: ToolCallComplete, mode: PlanMode, conv: Conversation, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
+    async def _execute_call(
+        self,
+        call: ToolCallComplete,
+        mode: PlanMode,
+        conv: Conversation,
+        approval_lock: asyncio.Lock | None = None,
+        *,
+        on_state: Callable[..., None] | None = None,
+        pre_decision: PermissionDecision | None = None,
+        deferred_pre_hook: bool = False,
+        pre_hook_state: list[bool] | None = None,
+    ) -> Result:
         # 工具执行期间声明「谁在调用」：Agent 工具靠它拦下子 Agent 的嵌套调用。
         with active_agent(cast(Any, self), conv):
-            return await self._execute_guarded(call, mode, approval_lock, on_state=on_state)
+            return await self._execute_guarded(
+                call,
+                mode,
+                approval_lock,
+                on_state=on_state,
+                pre_decision=pre_decision,
+                deferred_pre_hook=deferred_pre_hook,
+                pre_hook_state=pre_hook_state,
+            )
 
     def _would_exceed_tool_budget(self, available: list[dict[str, Any]]) -> bool:
         """Check whether newly selected tool schemas would exhaust the safe window."""
@@ -369,7 +444,17 @@ class _AgentToolsMixin:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-    async def _execute_guarded(self, call: ToolCallComplete, mode: PlanMode, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> Result:
+    async def _execute_guarded(
+        self,
+        call: ToolCallComplete,
+        mode: PlanMode,
+        approval_lock: asyncio.Lock | None = None,
+        *,
+        on_state: Callable[..., None] | None = None,
+        pre_decision: PermissionDecision | None = None,
+        deferred_pre_hook: bool = False,
+        pre_hook_state: list[bool] | None = None,
+    ) -> Result:
         if call.error:
             return Result(call.error, True, "invalid_arguments")
         if not self._tool_allowed(call.tool_name):
@@ -435,13 +520,35 @@ class _AgentToolsMixin:
             if self.permission_engine is None or self.permission_engine.check(call.tool_name, call.arguments).code != "plan_file":
                 return Result("规划模式只允许只读工具或写入 .codepulse/plans 规划文件；该操作未执行。", True, "plan_mode_blocked")
         if self.permission_engine is not None:
-            decision = self.permission_engine.check(call.tool_name, call.arguments)
+            decision = (
+                pre_decision
+                if pre_decision is not None and pre_decision.code != "invalid_arguments"
+                else self.permission_engine.check(call.tool_name, call.arguments)
+            )
             if decision.effect == "deny":
                 return Result(f"权限拒绝：{decision.reason}", True, decision.code)
+            if decision.effect == "allow" and decision.code == "legacy_broad_rule":
+                self._emit_approval_state(
+                    on_state, call, "legacy_broad_rule", decision="allow", code="legacy_broad_rule",
+                )
             if decision.effect == "ask":
                 # Suppressing questions cannot turn missing consent into a grant.
                 answer = "deny" if self.dont_ask else await self._resolve_ask(call, decision, approval_lock, on_state=on_state)
-                if answer == "unavailable":
+                journal = self.execution_journal
+                if journal is not None and self.execution_id:
+                    approval_code = "lock_reuse" if answer == DECISION_REUSE else decision.code
+                    is_ro = self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__')
+                    await asyncio.to_thread(
+                        journal.record_approval,
+                        self.execution_id, call, answer, approval_code, read_only=is_ro,
+                    )
+                budget = getattr(self, "budget", None)
+                if budget is not None and getattr(budget, "reason", "") == "approval_budget_exhausted":
+                    return Result("审批等待累计时间已超过上限，本次操作未执行。", True, "approval_budget_exhausted")
+                if answer == DECISION_EXPIRED:
+                    ttl = getattr(self, 'approval_ttl_seconds', APPROVAL_TTL_SECONDS)
+                    return Result(f"审批超时（{ttl:g}s 内未收到答复），本次操作未执行。", True, "approval_expired")
+                if answer == DECISION_UNAVAILABLE:
                     return Result(f"权限需要确认，但当前界面无法询问：{decision.reason}", True, "permission_denied")
                 if answer == "allow_always":
                     try:
@@ -450,12 +557,35 @@ class _AgentToolsMixin:
                         return Result(f"无法保存永久授权，本次操作未执行；可改选本次允许。{exc}", True, "permission_persist_error")
                 elif answer == "allow_session":
                     self.permission_engine.allow_for_session(call.tool_name, call.arguments)
-                elif answer in {"allow_once", "allow"}:
-                    self.permission_engine.allow_once(call.tool_name, call.arguments)
+                elif answer in {"allow_once", "allow", DECISION_REUSE}:
+                    if answer != DECISION_REUSE:
+                        self.permission_engine.allow_once(call.tool_name, call.arguments)
                 else:
                     return Result(f"用户拒绝了权限请求：{decision.reason}", True, "permission_denied")
+            if deferred_pre_hook:
+                post_approval_hook = await self._dispatch_hook(
+                    HookEvent.PRE_TOOL_USE,
+                    before_approval=False,
+                    tool_name=call.tool_name,
+                    tool_input=call.arguments,
+                )
+                if pre_hook_state is not None:
+                    pre_hook_state[0] = True
+                if post_approval_hook.blocked:
+                    return Result(post_approval_hook.blocked_result(), True, "hook_blocked")
             with call_grants(self._outside_grants(call.tool_name, call.arguments)), mutation_history(self.file_history):
                 return await self._execute_with_project_rules(call)
+        if deferred_pre_hook:
+            post_approval_hook = await self._dispatch_hook(
+                HookEvent.PRE_TOOL_USE,
+                before_approval=False,
+                tool_name=call.tool_name,
+                tool_input=call.arguments,
+            )
+            if pre_hook_state is not None:
+                pre_hook_state[0] = True
+            if post_approval_hook.blocked:
+                return Result(post_approval_hook.blocked_result(), True, "hook_blocked")
         with mutation_history(self.file_history):
             return await self._execute_with_project_rules(call)
 
@@ -486,8 +616,18 @@ class _AgentToolsMixin:
         if fingerprint in self._uncertain_calls and not idempotent:
             return Result('此前相同操作的结果尚未确认，未再次提交；请先核对实际状态。', True, 'recovery_required')
         if journal is not None and self.execution_id:
-            await asyncio.to_thread(journal.intent, self.execution_id, call,
-                                    self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__'))
+            claimed = await asyncio.to_thread(
+                journal.intent,
+                self.execution_id,
+                call,
+                self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__'),
+            )
+            if not claimed and not idempotent and self._recovered_results.get(fingerprint) is None:
+                return Result(
+                    '此前相同步骤已记录执行结果或状态待核对，未重复执行；请先核对实际状态。',
+                    True,
+                    'already_executed',
+                )
         # Preview URLs belong to this process; after restart the old port may
         # be gone. Starting this idempotent local service must probe again.
         cached = (None if idempotent
@@ -628,6 +768,11 @@ class _AgentToolsMixin:
                     self._uncertain_calls.difference_update(self._nonzero_exit_runs)
                     self._nonzero_exit_runs.clear()
                     self._workspace_mutated = True
+                    if self.permission_engine is not None:
+                        from ..permission.task_trust import exec_config_reason
+
+                        if exec_config_reason(verification.get('path') or call.arguments.get('path', '')):
+                            self.permission_engine.mark_exec_config_dirty()
             except (OSError, ValueError, UnicodeError, KeyError, RuntimeError) as exc:
                 result = Result(f'写入后的文件核验失败：{exc}', True, 'verification_failed')
         if journal is not None and self.execution_id:
@@ -648,27 +793,132 @@ class _AgentToolsMixin:
             self._browser_was_closed = True
         return result
 
-    async def _resolve_ask(self, call: ToolCallComplete, decision: PermissionDecision, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[[ToolCallComplete, str], None] | None = None) -> str:
+    @staticmethod
+    def _emit_approval_state(
+        on_state: Callable[..., None] | None,
+        call: ToolCallComplete,
+        status: str,
+        *,
+        decision: str = "",
+        code: str = "",
+    ) -> None:
+        if on_state is None:
+            return
+        try:
+            on_state(call, status, decision=decision, code=code)
+        except TypeError:
+            on_state(call, status)
+
+    async def _resolve_ask(self, call: ToolCallComplete, decision: PermissionDecision, approval_lock: asyncio.Lock | None = None, *, on_state: Callable[..., None] | None = None) -> str:
         """把 Ask 决策变成具体答复。
 
         ``approval_lock`` 由只读并发批次传入：一次 gather 里可能有多个调用同时
         需要确认，不串行化就会同时弹好几个框，用户的答复落到哪一个上完全看运气。
         """
         request = self.permission_engine.request(call.tool_name, call.arguments, decision)
+        hook_rules = getattr(getattr(self, "hook_engine", None), "rules", ()) or ()
+        from ..hook.matcher import eval_condition
+        hook_payload = {"tool_name": call.tool_name, "tool_input": call.arguments}
+        before_count = sum(
+            1 for rule in hook_rules
+            if getattr(rule, "event", None) is HookEvent.PRE_TOOL_USE
+            and getattr(rule, "before_approval", True)
+            and eval_condition(getattr(rule, "condition", None), hook_payload)
+        )
+        if before_count > 0:
+            request = replace(
+                request,
+                reason=request.reason + f"（本次调用会先执行 {before_count} 条 Hook，Hook 为本机脚本）",
+            )
+        ttl = getattr(self, 'approval_ttl_seconds', APPROVAL_TTL_SECONDS)
+
         async def ask() -> str:
-            if on_state is not None:
-                on_state(call, 'awaiting_approval')
-            answer = await self._ask(request, call.tool_name)
-            if on_state is not None:
-                on_state(call, 'approved' if answer in ('allow_once', 'allow_session', 'allow_always') else 'denied')
+            self._emit_approval_state(on_state, call, 'awaiting_approval', code=decision.code)
+            loop = asyncio.get_running_loop()
+            budget = getattr(self, 'budget', None)
+            t0 = loop.time()
+            pause_state: tuple[float, float] | None = None
+            used_begin_pause = False
+            capped_by_pause_budget = False
+            wait_ttl = ttl if (ttl and ttl > 0) else None
+            if budget is not None and hasattr(budget, 'begin_pause'):
+                used_begin_pause = True
+                cap = getattr(budget, 'pause_cap', 0)
+                if cap and cap > 0:
+                    remaining_cap = max(0.0, float(cap) - float(getattr(budget, 'paused', 0.0)))
+                    if wait_ttl is None or remaining_cap <= wait_ttl:
+                        capped_by_pause_budget = True
+                pause_state = budget.begin_pause(wait_ttl)
+                if cap and cap > 0:
+                    granted = pause_state[1]
+                    if wait_ttl is None or granted < wait_ttl:
+                        wait_ttl = max(0.0, granted)
+            try:
+                if wait_ttl is not None and wait_ttl > 0:
+                    answer = await asyncio.wait_for(self._ask(request, call.tool_name), wait_ttl)
+                elif wait_ttl == 0.0 and pause_state is not None and budget is not None and getattr(budget, 'pause_cap', 0) > 0:
+                    budget.exhausted = True
+                    budget.reason = "approval_budget_exhausted"
+                    self._emit_approval_state(on_state, call, DECISION_EXPIRED, decision=DECISION_EXPIRED, code="approval_budget_exhausted")
+                    return DECISION_EXPIRED
+                else:
+                    answer = await self._ask(request, call.tool_name)
+            except TimeoutError:
+                elapsed_timeout = loop.time() - t0
+                if (
+                    budget is not None
+                    and getattr(budget, 'pause_cap', 0) > 0
+                    and (
+                        capped_by_pause_budget
+                        or (getattr(budget, 'paused', 0.0) + elapsed_timeout) >= getattr(budget, 'pause_cap', 0)
+                    )
+                ):
+                    if pause_state is not None:
+                        credited = max(elapsed_timeout, pause_state[1]) if capped_by_pause_budget else elapsed_timeout
+                        budget.end_pause(pause_state[0], credited)
+                        pause_state = None
+                    budget.exhausted = True
+                    budget.reason = "approval_budget_exhausted"
+                    self._emit_approval_state(on_state, call, DECISION_EXPIRED, decision=DECISION_EXPIRED, code="approval_budget_exhausted")
+                    return DECISION_EXPIRED
+                self._emit_approval_state(on_state, call, DECISION_EXPIRED, decision=DECISION_EXPIRED, code=decision.code)
+                return DECISION_EXPIRED
+            finally:
+                if budget is not None:
+                    elapsed_wait = loop.time() - t0
+                    if pause_state is not None and hasattr(budget, 'end_pause'):
+                        budget.end_pause(pause_state[0], elapsed_wait)
+                    elif not used_begin_pause:
+                        budget.pause(elapsed_wait)
+            if budget is not None and getattr(budget, 'reason', '') == 'approval_budget_exhausted':
+                self._emit_approval_state(on_state, call, DECISION_EXPIRED, decision=DECISION_EXPIRED, code="approval_budget_exhausted")
+                return DECISION_EXPIRED
+            if answer == "allow_session":
+                # Grant inside approval_lock so queued sibling calls immediately reuse it.
+                self.permission_engine.allow_for_session(call.tool_name, call.arguments)
+            if answer in ('allow_once', 'allow_session', 'allow_always'):
+                status = answer
+            elif answer == 'allow':
+                status = 'allow_once'
+            elif answer == DECISION_EXPIRED:
+                status = DECISION_EXPIRED
+            elif answer == DECISION_UNAVAILABLE:
+                status = DECISION_UNAVAILABLE
+            else:
+                status = 'denied'
+            self._emit_approval_state(on_state, call, status, decision=answer, code=decision.code)
             return answer
+
         if approval_lock is None:
             return await ask()
         async with approval_lock:
             # A preceding approval in this batch may have granted the session.
             current = self.permission_engine.check(call.tool_name, call.arguments)
             if current.effect != "ask":
-                return "allow_once" if current.effect == "allow" else "deny"
+                if current.effect == "allow":
+                    self._emit_approval_state(on_state, call, DECISION_REUSE, decision="allow_session", code="lock_reuse")
+                    return DECISION_REUSE
+                return "deny"
             return await ask()
 
     async def _ask(self, request: PermissionRequest, tool_name: str) -> str:
@@ -682,7 +932,10 @@ class _AgentToolsMixin:
             if handled:
                 return answer
         if self.permission_prompt is None:
-            return "unavailable"
+            unavailable = getattr(self, 'permission_unavailable', None)
+            if isinstance(unavailable, list):
+                unavailable.append((request.tool_name, request.reason))
+            return DECISION_UNAVAILABLE
         await self._dispatch_hook(HookEvent.NOTIFICATION, kind="approval", detail=tool_name)
         return await self.permission_prompt(request)
 
@@ -737,11 +990,16 @@ class _AgentToolsMixin:
             queued_at = time.perf_counter()
             dispatched_ids: set[str] = set()
 
-            def state(call: ToolCallComplete, status: str) -> None:
+            def state(call: ToolCallComplete, status: str, *, decision: str = "", code: str = "") -> None:
                 queue.put_nowait((call, ToolEvent(call.tool_id, call.tool_name, call.arguments,
                                                   ToolPhase.REQUESTED, approval_status=status)))
                 if audit is not None:
-                    audit('tool_approval', tool_id=call.tool_id, tool_name=call.tool_name, status=status)
+                    extra: dict[str, str] = {}
+                    if decision:
+                        extra['decision'] = decision
+                    if code:
+                        extra['code'] = code
+                    audit('tool_approval', tool_id=call.tool_id, tool_name=call.tool_name, status=status, **extra)
 
             async def worker() -> None:
                 for call in pending:
@@ -837,6 +1095,18 @@ class _AgentToolsMixin:
                 consumer = asyncio.current_task()
                 if consumer is not None and consumer.cancelling():
                     raise asyncio.CancelledError()
+            except asyncio.CancelledError:
+                # A step abandoned mid-flight may already have reached its target:
+                # record it as unverified now, or it keeps looking like it is still
+                # running and resume cannot tell a stop from a live process.
+                import sqlite3
+                journal = self.execution_journal
+                if journal is not None and self.execution_id:
+                    try:
+                        await asyncio.shield(asyncio.to_thread(journal.interrupt, self.execution_id))
+                    except (sqlite3.Error, OSError):
+                        logging.getLogger(__name__).warning('中断状态未能落库', exc_info=True)
+                raise
             finally:
                 self.steering.unsubscribe_waiter(loop, steer_event)
                 for task in workers:

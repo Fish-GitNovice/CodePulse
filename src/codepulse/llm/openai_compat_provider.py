@@ -253,12 +253,6 @@ class OpenAICompatProvider:
                             existing_call = calls.get(mapped_index)
                             incoming_name = (delta.function.name if delta.function else "") or ""
                             incoming_args = (delta.function.arguments if delta.function else "") or ""
-                            existing_complete = False
-                            if existing_call is not None and existing_call["args"]:
-                                try:
-                                    existing_complete = isinstance(json.loads("".join(existing_call["args"])), dict)
-                                except (ValueError, TypeError, RecursionError):
-                                    existing_complete = False
                             deferred_id_same_call = bool(
                                 existing_call is not None
                                 and not existing_call["id"]
@@ -266,13 +260,22 @@ class OpenAICompatProvider:
                                 and incoming_name == existing_call["name"]
                                 and not incoming_args
                             )
-                            new_after_unnamed = (
+                            new_after_unnamed = False
+                            if (
                                 existing_call is not None
                                 and not existing_call["id"]
                                 and not deferred_id_same_call
-                                and bool(existing_call["name"] and existing_call["args"] and incoming_name)
-                                and (incoming_name != existing_call["name"] or existing_complete)
-                            )
+                                and existing_call["name"]
+                                and existing_call["args"]
+                                and incoming_name
+                            ):
+                                if incoming_name != existing_call["name"]:
+                                    new_after_unnamed = True
+                                else:
+                                    try:
+                                        new_after_unnamed = isinstance(json.loads("".join(existing_call["args"])), dict)
+                                    except (ValueError, TypeError, RecursionError):
+                                        new_after_unnamed = False
                             if existing_call is not None and (
                                 new_after_unnamed
                                 or (delta.id and existing_call["id"] and delta.id != existing_call["id"])

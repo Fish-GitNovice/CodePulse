@@ -31,7 +31,7 @@ _DEFAULT_ESTIMATE_REQUEST = estimate_request
 from ..hook import DispatchResult, Engine as HookEngine, Event as HookEvent, ExecutionResult, SubagentAction, is_blocking, parse_subagent_decision
 from ..llm import ImageBlock, Message, Provider, Request, ToolCallComplete, ToolResultBlock
 from ..llm.output import OutputContract, infer_output_contract
-from ..permission.models import PermissionMode
+from ..permission.models import APPROVAL_TTL_SECONDS, PermissionMode
 from ..prompt import build_system_prompt, compose_role_prompt, plan_reminder, reply_reminder, system_reminder
 from ..prompt.scoped import ScopedInstructions
 from ..tool import Registry
@@ -150,6 +150,9 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._untrusted_directive_seen = False
         self._spec_baseline: frozenset[Path] | None = None
         self.turn_limits = turn_limits or TurnLimits()
+        self.approval_ttl_seconds = options.approval_ttl_seconds if options is not None else APPROVAL_TTL_SECONDS
+        self.budget: TurnBudget | None = None
+        self.permission_unavailable: list[tuple[str, str]] = []
         self.stall_policy = stall_policy
         self.reply_review_provider = reply_review_provider if origin == 'main' else None
         self.reply_review_status = 'disabled'
@@ -203,6 +206,9 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             else:
                 self.execution_journal = ExecutionJournal(self.cwd)
                 self._owns_execution_journal = True
+        if self.execution_journal is not None:
+            from ..execution import reconcile_on_startup
+            reconcile_on_startup(self.execution_journal)
         self.execution_id = ''
         self.resume_execution_id = ''
         self.completion_report: dict[str, object] = {}
@@ -239,6 +245,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._nonzero_exit_runs: set[str] = set()
         self._workspace_mutated: bool = False
         self._browser_was_closed = False
+        self._deferred_replace_version: int | None = None
         self.file_history = file_history
         # 本轮任务范围契约（文档任务才激活）；每轮 _run 开头重设。
         self.turn_scope: TaskScope | None = None
@@ -280,6 +287,15 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
     @property
     def is_subagent(self) -> bool:
         return self.origin != "main"
+
+    def permission_note(self) -> str:
+        if not self.permission_unavailable:
+            return ""
+        first_tool = self.permission_unavailable[0][0]
+        count = len(self.permission_unavailable)
+        if count == 1:
+            return f"1 个操作因需要授权未执行：{first_tool}"
+        return f"{count} 个操作因需要授权未执行：{first_tool} 等"
 
     def steer(self, text: str, *, images: Sequence[ImageBlock] = (), attachment_context: str = '') -> SteerResult:
         """Accept trusted UI input for the next safe boundary, never tool text.
@@ -439,7 +455,13 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             is_subagent=self.is_subagent or payload.get("is_subagent") is True,
         )
 
-    async def _dispatch_hook(self, event: HookEvent, **extra: Any) -> DispatchResult:
+    async def _dispatch_hook(
+        self,
+        event: HookEvent,
+        *,
+        before_approval: bool | None = None,
+        **extra: Any,
+    ) -> DispatchResult:
         """派发一个生命周期事件；prompt 动作的文本进入下一轮 reminder 队列。
 
         Hook 是辅助机制：任何意外都在这里被吞掉并记日志，绝不中断 Agent 主流程
@@ -451,7 +473,11 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         if engine is None:
             return DispatchResult()
         try:
-            result = await engine.dispatch(event, self._hook_payload(event, **extra))
+            payload = self._hook_payload(event, **extra)
+            if before_approval is not None:
+                result: DispatchResult = await engine.dispatch(event, payload, before_approval=before_approval)
+            else:
+                result = await engine.dispatch(event, payload)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -596,26 +622,31 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
 
     async def run(self, conv: Conversation, mode: PlanMode = PlanMode.NORMAL) -> AsyncGenerator[Event, None]:
         budget = TurnBudget(self.turn_limits)
+        self.budget = budget
         # Never leave a timeout active across yield: it would cancel UI work in
         # the consumer's task. Cancellation still drains tools and repairs history.
-        async with aclosing(self._run(conv, mode, budget)) as events:
-            while True:
-                try:
-                    if budget.exhausted:
-                        event = await anext(events)
-                    else:
-                        async with asyncio.timeout_at(budget.deadline) as scope:
-                            budget.scope = scope
+        try:
+            async with aclosing(self._run(conv, mode, budget)) as events:
+                while True:
+                    try:
+                        if budget.exhausted:
                             event = await anext(events)
-                except StopAsyncIteration:
-                    return
-                if event.done or event.err is not None:
-                    # The result is terminal. Let durable checkpoints settle
-                    # without converting a finished answer into a timeout.
-                    budget.exhausted = True
-                yield event
+                        else:
+                            async with asyncio.timeout_at(budget.deadline) as scope:
+                                budget.scope = scope
+                                event = await anext(events)
+                    except StopAsyncIteration:
+                        return
+                    if event.done or event.err is not None:
+                        # The result is terminal. Let durable checkpoints settle
+                        # without converting a finished answer into a timeout.
+                        budget.exhausted = True
+                    yield event
+        finally:
+            self.budget = None
 
     def _reset_turn_state(self, conv: Conversation) -> None:
+        self.permission_unavailable.clear()
         self.steering.open()
         self._tool_loading = ToolLoading() if self.tool_loading != 'full' else None
         if self._tool_loading is not None:
@@ -980,6 +1011,17 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 state.response_saved = False
                 state.pending_calls = []
                 state.completed_results = []
+                if budget.reason == 'approval_budget_exhausted':
+                    state.outcome = 'blocked'
+                    state.termination_reason = 'approval_budget_exhausted'
+                    yield Event(
+                        notice='审批等待累计时间已超过上限，本轮已结束；未执行的操作尚未提交。',
+                        notice_kind='execution_limit',
+                        done=True,
+                        outcome='blocked',
+                        stop_reason='approval_budget_exhausted',
+                    )
+                    return
                 deadline_closing = budget.closing
                 if deadline_closing:
                     yield Event(notice='本轮接近时间上限，正在依据已有结果收尾。', notice_kind='execution_limit')
@@ -1014,8 +1056,12 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                     for ev in flushed:
                         yield ev
                     continue
-                verified_final = (not state.stalled and not state.active_response.calls
-                                  and state.completion.assessment()['status'] == 'completed')
+                final_status = state.completion.assessment()['status']
+                verified_final = (
+                    not state.stalled
+                    and not state.active_response.calls
+                    and (final_status == 'completed' or (iteration == 1 and final_status == 'answered'))
+                )
                 if final_round and not verified_final:
                     assert state.request is not None
                     if (state.active_response is not None
@@ -1045,6 +1091,17 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 async with aclosing(self._run_tool_round_tail(state, iteration)) as tail_events:
                     async for ev in tail_events:
                         yield ev
+                if budget.reason == 'approval_budget_exhausted':
+                    state.outcome = 'blocked'
+                    state.termination_reason = 'approval_budget_exhausted'
+                    yield Event(
+                        notice='审批等待累计时间已超过上限，本轮已结束；未执行的操作尚未提交。',
+                        notice_kind='execution_limit',
+                        done=True,
+                        outcome='blocked',
+                        stop_reason='approval_budget_exhausted',
+                    )
+                    return
                 if state.finished:
                     return
         except asyncio.CancelledError:

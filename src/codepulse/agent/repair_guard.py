@@ -625,7 +625,9 @@ class RepairGuard:
             parser = _CaseSensitiveConfig(interpolation=None)
             parser.read_string(source)
             return {section: dict(parser[section]) for section in parser}
-        return yaml.safe_load(source)
+        from .. import bounded_yaml
+
+        return bounded_yaml.loads(source)
 
     @staticmethod
     def _has_key(data: Any, name: str) -> bool:

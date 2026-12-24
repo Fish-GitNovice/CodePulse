@@ -136,15 +136,21 @@ class SteeringInbox:
             return SteerResult(True, owner_execution_id=owner, steering_id=identity)
 
     def withdraw(self, identity: str, reject: Callable[[str], object] | None = None) -> bool:
-        """Withdraw only while still queued; draining and retraction are atomic."""
+        """Withdraw only while still queued; avoid holding queue lock during disk I/O."""
         with self._lock:
             entry = next((item for item in self._items if item.identity == identity), None)
             if entry is None:
                 return False
-            if reject is not None:
-                reject(identity)
+            idx = self._items.index(entry)
             self._items.remove(entry)
-            return True
+        if reject is not None:
+            try:
+                reject(identity)
+            except BaseException:
+                with self._lock:
+                    self._items.insert(min(idx, len(self._items)), entry)
+                raise
+        return True
 
     @property
     def pending(self) -> bool:

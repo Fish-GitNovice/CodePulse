@@ -11,6 +11,9 @@ from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+if TYPE_CHECKING:
+    from .budget import TurnBudget
+
 from ..capability import grow_output_budget
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request
@@ -57,6 +60,7 @@ from .types import (
     RetryStatus,
     _Response,
     _retries_exhausted,
+    _retry_budget_exhausted,
     _retry_reason,
     _retry_too_long,
     _truncation_exhausted,
@@ -134,6 +138,15 @@ def _remaining_backoff(delay: float, elapsed: float, error: Exception, emitted: 
     return min(delay, max(0.1, delay / 8, delay - elapsed))
 
 
+def _budget_allows(budget: TurnBudget | None, delay: float) -> bool:
+    """Whether this turn still has room to sit out one more retry interval."""
+    if budget is None:
+        return True
+    if getattr(budget, 'exhausted', False):
+        return False
+    return bool(budget.deadline - asyncio.get_running_loop().time() > delay)
+
+
 def _compute_retry_delay(
     attempt: int,
     *,
@@ -152,6 +165,8 @@ def _compute_retry_delay(
 
 class _AgentStreamMixin:
     """Streaming transport, retry/truncation recovery, and steering interruption."""
+
+    budget: TurnBudget | None = None
 
     if TYPE_CHECKING:  # pragma: no cover
         from .steering import SteeringInbox
@@ -201,20 +216,58 @@ class _AgentStreamMixin:
         stream_tokens = 0
         last_tool_progress_emit = 0.0
 
-        def _unique_tool_id(raw_id: str) -> str:
+        open_raws: set[str] = set()
+        finished_raws: set[str] = set()
+        seen_assigned: set[str] = set()
+        assigned_seq: dict[str, list[str]] = {}
+
+        def _fresh_tool_id(raw_id: str, marker: str) -> str:
+            suffix = max(1, self._trace_iteration) if marker == 'r' else 2
+            candidate = f"{raw_id}__{marker}{suffix}"
+            while candidate in prior_ids or candidate in seen_assigned or candidate in names:
+                suffix += 1
+                candidate = f"{raw_id}__{marker}{suffix}"
+            return candidate
+
+        def _record_slot(raw_id: str, assigned_id: str) -> str:
+            remapped_ids[raw_id] = assigned_id
+            seen_assigned.add(assigned_id)
+            assigned_seq.setdefault(raw_id, []).append(assigned_id)
+            return assigned_id
+
+        def _unique_tool_id(raw_id: str, kind: str = 'delta') -> str:
+            # One raw id can be reused by a second slot inside the same response,
+            # so a mapping is reused only while its call is still open. Chunks of
+            # the same call must never be split into different ids.
             if not raw_id:
                 return ""
+            if kind == 'complete' and raw_id in open_raws:
+                open_raws.discard(raw_id)
+                finished_raws.add(raw_id)
+                return remapped_ids.get(raw_id, raw_id)
+            if kind == 'start':
+                open_raws.add(raw_id)
+                if raw_id in remapped_ids and raw_id not in finished_raws:
+                    return remapped_ids[raw_id]
+                if raw_id in prior_ids or raw_id in remapped_ids or raw_id in seen_assigned:
+                    candidate = _fresh_tool_id(raw_id, 'r' if raw_id in prior_ids else 'd')
+                else:
+                    candidate = raw_id
+                return _record_slot(raw_id, candidate)
+            if kind == 'complete':
+                # A complete without a start: the first one owns the raw id and
+                # any later complete for the same id is a different call.
+                finished_raws.add(raw_id)
+                if raw_id in remapped_ids or raw_id in prior_ids or raw_id in seen_assigned:
+                    candidate = _fresh_tool_id(raw_id, 'd' if raw_id in remapped_ids else 'r')
+                    return _record_slot(raw_id, candidate)
+                return _record_slot(raw_id, raw_id)
             if raw_id in remapped_ids:
                 return remapped_ids[raw_id]
-            if raw_id not in prior_ids:
-                return raw_id
-            suffix = max(1, self._trace_iteration)
-            candidate = f"{raw_id}__r{suffix}"
-            while candidate in prior_ids or candidate in remapped_ids.values():
-                suffix += 1
-                candidate = f"{raw_id}__r{suffix}"
-            remapped_ids[raw_id] = candidate
-            return candidate
+            if raw_id not in prior_ids and raw_id not in seen_assigned:
+                return _record_slot(raw_id, raw_id)
+            candidate = _fresh_tool_id(raw_id, 'r')
+            return _record_slot(raw_id, candidate)
 
         text_parts: list[str] = []
         stream_text = response.text
@@ -292,7 +345,7 @@ class _AgentStreamMixin:
                 elif isinstance(event, ThinkingComplete):
                     response.thinking.append(ThinkingBlock(event.thinking, event.signature))
                 elif isinstance(event, ToolCallStart):
-                    mapped_id = _unique_tool_id(event.tool_id)
+                    mapped_id = _unique_tool_id(event.tool_id, 'start')
                     names[mapped_id] = event.tool_name
                     yield Event(
                         tool=ToolEvent(mapped_id, event.tool_name, {}, ToolPhase.REQUESTED),
@@ -359,7 +412,7 @@ class _AgentStreamMixin:
                             ttft_ms=ttft_ms,
                         )
                 elif isinstance(event, ToolCallComplete):
-                    mapped_id = _unique_tool_id(event.tool_id)
+                    mapped_id = _unique_tool_id(event.tool_id, 'complete')
                     if mapped_id != event.tool_id:
                         event = replace(event, tool_id=mapped_id)
                     response.calls.append(event)
@@ -374,16 +427,21 @@ class _AgentStreamMixin:
             text_synced = True
             if response.end is None:
                 raise UpstreamError("模型响应异常结束，工具未执行")
-            if remapped_ids and response.end.response_items:
-                response.end = replace(
-                    response.end,
-                    response_items=[
-                        {**item, 'call_id': remapped_ids[item['call_id']]}
-                        if item.get('type') == 'function_call' and item.get('call_id') in remapped_ids
-                        else item
-                        for item in response.end.response_items
-                    ],
-                )
+            if assigned_seq and response.end.response_items:
+                item_cursors: dict[str, int] = {}
+                rewritten_items = []
+                for item in response.end.response_items:
+                    if item.get('type') == 'function_call':
+                        raw_cid = item.get('call_id')
+                        if isinstance(raw_cid, str):
+                            seq = assigned_seq.get(raw_cid)
+                            if seq:
+                                pos = item_cursors.get(raw_cid, 0)
+                                item_cursors[raw_cid] = pos + 1
+                                if pos < len(seq) and seq[pos] != raw_cid:
+                                    item = {**item, 'call_id': seq[pos]}
+                    rewritten_items.append(item)
+                response.end = replace(response.end, response_items=rewritten_items)
             if review_tail and response.calls:
                 chunk = response.text[response.visible_chars:]
                 response.visible_chars = len(response.text)
@@ -443,13 +501,18 @@ class _AgentStreamMixin:
                         reminder=request.reminder + '\n格式校验失败。依据已有材料重新给出最终 JSON，不调用工具，不添加解释。',
                     )
                     budget = int(retry_request.max_output_tokens or getattr(self.provider, '_max_output_tokens', 0) or 0)
-                    if pkg_symbol('estimate_request', estimate_request)(retry_request, conv) + budget + safety_margin(self.context_manager.context_window) >= self.context_manager.context_window:
+                    cw = self.context_manager.context_window
+                    if cw > 0 and pkg_symbol('estimate_request', estimate_request)(retry_request, conv) + budget + safety_margin(cw) >= cw:
                         raise OutputFormatError('格式校验失败，剩余上下文不足以安全修正') from None
                     record('output_format', action='retry')
                     response.text = ''
                     response.calls.clear()
                     response.thinking.clear()
                     response.end = None
+                    response.visible_chars = 0
+                    response.thinking_units = 0
+                    response.text_units = 0
+                    response.tool_arg_units = 0
                     yield Event(notice='回复格式未通过校验，正在进行一次格式修正。', notice_kind='output_format')
                     async for retry_event in self._stream_once(conv, response, retry_request, format_retry=False):
                         yield retry_event
@@ -877,9 +940,28 @@ class _AgentStreamMixin:
                 if request.audit is not None:
                     request.audit('retry_scheduled', attempt=consecutive_retries,
                                   attempt_ms=round(attempt_seconds * 1000, 3),
+                                  attempt_seconds=round(attempt_seconds, 3),
                                   failed_ms=round(failed_seconds * 1000, 3),
                                   backoff_ms=round(delay * 1000, 3),
+                                  upstream=isinstance(exc, UpstreamError),
                                   rate_limits=rate_limits, partial_replays=partial_replays)
+                if not _budget_allows(self.budget, delay):
+                    remaining_budget = (
+                        self.budget.deadline - asyncio.get_running_loop().time()
+                        if self.budget is not None
+                        else 0.0
+                    )
+                    # Explicit server Retry-After (or >1s remaining) retires immediately;
+                    # short computed backoffs (<=1s left) emit RetryStatus so the active
+                    # turn deadline interrupts the sleep with stop_reason='turn_deadline'.
+                    if server_delay is not None or remaining_budget > 1.0 or remaining_budget <= 0.0:
+                        for tool_id, (name, arguments) in state.pending_tools.items():
+                            yield Event(tool=ToolEvent(
+                                tool_id, name, arguments, ToolPhase.END,
+                                Result('连接中断，此步骤未执行。', True, 'stream_interrupted'),
+                                'not_applied'))
+                        state.pending_tools.clear()
+                        raise _retry_budget_exhausted(exc, delay) from exc
                 if emitted:
                     for tool_id, (name, arguments) in state.pending_tools.items():
                         yield Event(tool=ToolEvent(

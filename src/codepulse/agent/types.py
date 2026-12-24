@@ -10,7 +10,7 @@ from ..compact.manager import CompactEvent
 from ..llm import Provider, Request, StreamEnd, ThinkingBlock, ToolCallComplete
 from ..llm.errors import NetworkError, RateLimitError, ResponseIncompleteError, UpstreamError
 from ..llm.output import OutputContract
-from ..permission.models import PermissionMode, PermissionRequest
+from ..permission.models import APPROVAL_TTL_SECONDS, PermissionMode, PermissionRequest
 from ..runtime_policy import MAX_AGENT_ITERATIONS as _MAX_AGENT_ITERATIONS
 from .budget import TurnLimits
 from .events import ToolEvent
@@ -159,6 +159,21 @@ def _retries_exhausted(exc: Exception, retries: int) -> Exception:
     else:
         terminal = NetworkError(message)
     terminal.retries = retries
+    return terminal
+
+
+def _retry_budget_exhausted(exc: Exception, delay: float) -> Exception:
+    """还有重试额度，但本轮剩余时间不够再等一次退避；不缩短间隔也不越界等待。"""
+    message = (f"{exc}（本轮剩余时间不足，无法等待 {max(1, round(delay))} 秒后重试，"
+               "已停止自动重试，请稍后再试）")
+    terminal: RateLimitError | UpstreamError | NetworkError
+    if isinstance(exc, RateLimitError):
+        terminal = RateLimitError(message, retry_after=exc.retry_after)
+    elif isinstance(exc, UpstreamError):
+        terminal = UpstreamError(message)
+    else:
+        terminal = NetworkError(message)
+    terminal.retries = 0
     return terminal
 
 
@@ -344,6 +359,7 @@ class AgentOptions:
     turn_limits: TurnLimits | None = None
     stall_policy: StallPolicy | None = None
     tool_loading: str | None = None
+    approval_ttl_seconds: float = APPROVAL_TTL_SECONDS
 
 
 @dataclass

@@ -19,7 +19,7 @@ from .pending_question import pending_choice
 from .plan import PlanDoc, PlanStore
 from .protocol import CoreAgentProtocol, HostStatusSink, TurnEventSink
 from .runner import make_hook_subagent_runner, run_hook_subagent
-from .tool_loading import ToolLoading
+from .tool_loading import ToolLoading, guided_tools, select_tool_loading_mode
 from .types import (
     CANCELLED_NOTICE,
     ERROR_NOTICE,
@@ -49,8 +49,10 @@ __all__ = [
     "ToolPhase",
     "TurnEventSink",
     "event_to_dict",
+    "guided_tools",
     "make_hook_subagent_runner",
     "pending_choice",
     "run_hook_subagent",
+    "select_tool_loading_mode",
     "truncation_retry_guidance",
 ]

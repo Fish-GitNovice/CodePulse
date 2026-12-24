@@ -210,10 +210,12 @@ class TeamRuntime:
         member.provider_name = host.provider.name
         member.provider_model = str(getattr(host.provider, "model", "") or "")
         member.permission_mode = host.permission_engine.mode if host.permission_engine else "default"
+        created_worktree_name = ""
         if isolation == "worktree" or definition.isolation == "worktree":
             if self.agent_tool.worktree_mgr is None:
                 raise ValueError("当前目录不支持 Worktree 隔离（仅在打开 Git 仓库根目录作为项目时可用）；请省略 isolation 参数，改为给各队员分配互不冲突的文件或子目录")
-            worktree = await self.agent_tool.worktree_mgr.create("agent-" + member.agent_id.removeprefix("member_"), "HEAD", manual=True)
+            created_worktree_name = "agent-" + member.agent_id.removeprefix("member_")
+            worktree = await self.agent_tool.worktree_mgr.create(created_worktree_name, "HEAD", manual=True)
             member.worktree_path, member.branch = worktree.path, worktree.branch
         self.manager.set_member(group, name, member)
         agent = None
@@ -268,7 +270,16 @@ class TeamRuntime:
             writer = self.writers.pop(member.agent_id, None)
             if writer:
                 writer.close()
-            if member.worktree_path and isinstance(exc, Exception):
+            if created_worktree_name and self.agent_tool.worktree_mgr is not None:
+                cleaned = False
+                try:
+                    await self.agent_tool.worktree_mgr.remove(created_worktree_name)
+                    cleaned = True
+                except Exception:
+                    _LOG.warning("团队成员 %s 启动回滚清理 Worktree %s 失败", name, created_worktree_name, exc_info=True)
+                if not cleaned and member.worktree_path and isinstance(exc, Exception):
+                    raise ValueError(f"{exc}；已创建的 Worktree 保留供检查：{member.worktree_path}（{member.branch}）") from exc
+            elif member.worktree_path and isinstance(exc, Exception):
                 raise ValueError(f"{exc}；已创建的 Worktree 保留供检查：{member.worktree_path}（{member.branch}）") from exc
             raise
 

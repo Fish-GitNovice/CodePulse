@@ -261,22 +261,24 @@ async def run_headless_async(
     provider_cfg = _select_provider(cfg.providers, options.model)
     build_provider = provider_factory or new_provider
     provider = build_provider(provider_cfg)
-    summary_provider = (summary_factory or summary_provider_for)(provider_cfg)
-
-    hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
-    active_skills = ActiveSkills()
-    skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
-
-    registry = new_default_registry(cwd)
-    registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
-    try:
-        worktree_mgr: WorktreeManager | None = WorktreeManager(str(cwd))
-    except (ValueError, OSError):
-        worktree_mgr = None
-    backend = ProjectBackend(cwd, worktree_manager=worktree_mgr)
+    summary_provider = None
+    backend = None
     mcp_manager = None
     controller: SessionController | None = None
     try:
+        summary_provider = (summary_factory or summary_provider_for)(provider_cfg)
+
+        hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
+        active_skills = ActiveSkills()
+        skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
+
+        registry = new_default_registry(cwd)
+        registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
+        try:
+            worktree_mgr: WorktreeManager | None = WorktreeManager(str(cwd))
+        except (ValueError, OSError):
+            worktree_mgr = None
+        backend = ProjectBackend(cwd, worktree_manager=worktree_mgr)
         for tool in backend.agent_tools:
             try:
                 registry.register(tool)
@@ -581,7 +583,8 @@ async def run_headless_async(
             _emit_jsonl({"type": "done", **res.to_dict()})
         return res
     finally:
-        await backend.close()
+        if backend is not None:
+            await backend.close()
         if mcp_manager is not None:
             await mcp_manager.close()
         await close_provider(summary_provider)

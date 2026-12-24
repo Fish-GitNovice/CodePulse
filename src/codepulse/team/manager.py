@@ -224,14 +224,16 @@ class TeamManager:
                     mtime = path.stat().st_mtime_ns
                 except OSError:
                     continue
-                if stamps.get(member.agent_id) == mtime:
-                    continue
+                with self._lock:
+                    if stamps.get(member.agent_id) == mtime:
+                        continue
                 try:
                     value = json.loads(path.read_text(encoding="utf-8"))
-                    for key in ("status", "last_message", "plan_mode_required", "tool_count", "tokens", "last_activity"):
-                        if key in value:
-                            setattr(member, key, value[key])
-                    stamps[member.agent_id] = mtime
+                    with self._lock:
+                        for key in ("status", "last_message", "plan_mode_required", "tool_count", "tokens", "last_activity"):
+                            if key in value:
+                                setattr(member, key, value[key])
+                        stamps[member.agent_id] = mtime
                 except (ValueError, KeyError, OSError):
                     pass
 
@@ -258,19 +260,23 @@ class TeamManager:
         with self._lock:
             team = self.require(name)
             members = list(team.members.values())
-        if any(m.active for m in members if m.name != "lead") and not force:
-            raise ValueError("团队还有活跃成员，请先 shutdown 或使用 force")
-        if self.runtime:
-            await self.runtime.stop_team(team)
-        # Config directories are direct children of this manager's storage root.
-        target = team.directory.resolve()
-        if target.parent != self.root.resolve():
-            raise ValueError("团队目录超出存储范围")
-        shutil.rmtree(target)
-        with self._lock:
+            if any(m.active for m in members if m.name != "lead") and not force:
+                raise ValueError("团队还有活跃成员，请先 shutdown 或使用 force")
+            target = team.directory.resolve()
+            if target.parent != self.root.resolve():
+                raise ValueError("团队目录超出存储范围")
             self.teams.pop(name, None)
             if self.active_team == name:
                 self.active_team = next(iter(self.teams), "")
+        try:
+            if self.runtime:
+                await self.runtime.stop_team(team)
+            shutil.rmtree(target)
+        except BaseException:
+            if target.exists():
+                with self._lock:
+                    self.teams[name] = team
+            raise
 
     async def send(self, team_name: str, sender: str, to: str, text: str, *, summary: str = "", type: str = "text", payload: dict | None = None) -> list[str]:
         team = self.require(team_name)

@@ -397,15 +397,15 @@ def test_recreate_task_preloads_web_tools_and_flags_black_letterbox_reference(tm
     assert {'web_search', 'web_fetch'} <= tool_names
     assert '原版/复刻视觉参考' in provider.requests[0].reminder
 
-    # 2. ReadImage flags heavily black-bordered thumbnails (like dark lightbox screenshots).
+    # 2. ReadImage flags near-completely black images (>=98% dark pixels).
     bad_ref = tmp_path / 'orig-pvz.png'
     img = Image.new('RGB', (400, 300), (0, 0, 0))
-    for x in range(170, 230):
-        for y in range(120, 180):
+    for x in range(195, 205):
+        for y in range(145, 155):
             img.putpixel((x, y), (90, 200, 70))
     img.save(bad_ref)
     res = asyncio.run(new_default_registry(tmp_path).execute('read_image', {'path': 'orig-pvz.png'}))
-    assert not res.is_error and '400x300' in res.content and '纯黑/极暗区域' in res.content
+    assert not res.is_error and '400x300' in res.content and '纯黑/极暗像素' in res.content
 
 
 def test_game_2d_defaults_to_unified_procedural_art_without_auto_mixing_image_gen(tmp_path):

@@ -728,7 +728,7 @@ def _elide_stale_tool_images(messages: list[Message]) -> list[Message]:
     last_user_index = -1
     for idx in range(len(messages) - 1, -1, -1):
         msg = messages[idx]
-        if msg.role == 'user' and not msg.tool_results:
+        if msg.role == 'user' and not msg.tool_results and not getattr(msg, 'team_notification', False):
             last_user_index = idx
             break
     by_id = {call.tool_use_id: call for message in messages for call in message.tool_uses}

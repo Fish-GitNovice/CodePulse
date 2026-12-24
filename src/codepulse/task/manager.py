@@ -112,6 +112,7 @@ class SubagentSnapshot:
     result: str
     error: str
     cancellable: bool
+    note: str = ""
 
     @property
     def running(self) -> bool:
@@ -174,6 +175,7 @@ def _snapshot_of(bt: "BackgroundTask") -> SubagentSnapshot:
         result=bt.result,
         error=f"{type(bt.err).__name__}: {bt.err}" if bt.err is not None else "",
         cancellable=bool(not bt.terminated and bt.work is not None),
+        note=bt.note,
     )
 
 
@@ -206,7 +208,9 @@ class BackgroundTask:
     session_id: str = ""
     is_inline: bool = False
     cancel_requested: bool = False
+    note: str = ""
     _inline_aggregator: asyncio.Task | None = field(default=None, repr=False)
+    _inline_slot_held: bool = field(default=False, repr=False)
 
     @property
     def terminated(self) -> bool:
@@ -232,7 +236,8 @@ class Manager:
         # 完成通知队列不设上限：有界队列在积压时 put_nowait 丢帧，主 Agent 会
         # 永远错过"任务已完成"这件事。消费循环只取 id、开销极低，无界安全。
         self._done: asyncio.Queue[str] = asyncio.Queue()
-        self._slots = asyncio.Semaphore(max(1, max_running))
+        self._bg_slots = asyncio.Semaphore(max(1, max_running - 1))
+        self._inline_slots = asyncio.Semaphore(2)
         self.max_pending = max(1, max_pending)
         self.max_retained = max(1, max_retained)
         self.task_timeout = task_timeout
@@ -400,6 +405,7 @@ class Manager:
         status: Status,
         result: str = "",
         err: BaseException | None = None,
+        note: str = "",
     ) -> None:
         """结束一个前台内联子 Agent 的观测，保留只读快照供本会话概览回看。"""
         bt = self._inline_tasks.get(task_id)
@@ -408,6 +414,7 @@ class Manager:
         bt.status = status
         bt.result = result
         bt.err = err
+        bt.note = note or bt.note
         bt.end_time = time.monotonic()
         bt.finalized = True
         agg = bt._inline_aggregator
@@ -510,6 +517,9 @@ class Manager:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
             raise
+        if inline_bt is not None and inline_bt._inline_slot_held:
+            inline_bt._inline_slot_held = False
+            self._inline_slots.release()
         self._sync_snapshot(bt)
         self._watch(bt)
         return bt.id
@@ -588,6 +598,18 @@ class Manager:
                 return
             await asyncio.gather(*handles, return_exceptions=True)
 
+    def cancel_session(self, session_id: str) -> int:
+        """仅取消属于指定会话的活跃后台/内联子 Agent，绝不误伤其他并发会话。"""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return 0
+        cancelled = 0
+        for bt in list(self._tasks.values()) + list(self._inline_tasks.values()):
+            if bt.session_id == sid and not bt.terminated:
+                if self._request_cancel(bt):
+                    cancelled += 1
+        return cancelled
+
     def cancel_all(self) -> None:
         """退出时取消所有还在跑的任务。"""
         for bt in list(self._tasks.values()) + list(self._inline_tasks.values()):
@@ -614,7 +636,7 @@ class Manager:
     async def _run(self, bt, task):
         if bt.cancel_requested:
             raise asyncio.CancelledError
-        async with self._slots:
+        async with self._bg_slots:
             bt.status = Status.RUNNING
             self._sync_snapshot(bt)
             await self._persist(bt)
@@ -630,13 +652,29 @@ class Manager:
         *,
         inline_bt: BackgroundTask | None = None,
     ):
-        """Foreground children share the same execution budget as background ones."""
-        async with self._slots:
+        """Foreground children use reserved slots so slow background tasks cannot starve them."""
+        await self._inline_slots.acquire()
+        held_inline_slot = True
+        if inline_bt is not None:
+            if not inline_bt.is_inline:
+                # Already promoted to background while waiting for an inline slot.
+                self._inline_slots.release()
+                held_inline_slot = False
+            else:
+                inline_bt._inline_slot_held = True
+        try:
             if inline_bt is not None and inline_bt.status is Status.QUEUED:
                 inline_bt.status = Status.RUNNING
                 self._sync_snapshot(inline_bt)
             work = agent.run_to_completion(conv, task, events)
             return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
+        finally:
+            if inline_bt is not None:
+                if inline_bt._inline_slot_held:
+                    inline_bt._inline_slot_held = False
+                    self._inline_slots.release()
+            elif held_inline_slot:
+                self._inline_slots.release()
 
     def _prune(self):
         old = sorted((t for t in self._tasks.values() if t.terminated and t.finalized), key=lambda t: t.end_time)
@@ -668,6 +706,7 @@ class Manager:
                  "subagent_type": bt.subagent_type, "description": bt.description,
                  "model_name": bt.model_name, "context_window": bt.context_window,
                  "context_used": bt.context_used, "session_id": bt.session_id,
+                 "note": bt.note,
                  "messages": [_message_to_dict(m) for m in bt.conv.messages()]}
         await asyncio.to_thread(atomic_write, self.storage_dir / (bt.id + ".json"),
                                 json.dumps(value, ensure_ascii=False))
@@ -701,7 +740,8 @@ class Manager:
                                     model_name=str(value.get("model_name", "") or ""),
                                     context_window=int(value.get("context_window", 0) or 0),
                                     context_used=int(value.get("context_used", 0) or 0),
-                                    session_id=str(value.get("session_id", "") or ""))
+                                    session_id=str(value.get("session_id", "") or ""),
+                                    note=str(value.get("note", "") or ""))
                 if value.get("error"):
                     bt.err = RuntimeError(value["error"])
                 self._tasks[bt.id] = bt
@@ -749,6 +789,10 @@ class Manager:
         await asyncio.gather(aggregator, return_exceptions=True)
         if bt.handle is not current_handle:
             return
+        if not bt.note:
+            note_fn = getattr(bt.sub_agent, "permission_note", None)
+            if callable(note_fn):
+                bt.note = str(note_fn() or "")
         if bt.status in (Status.FAILED, Status.CANCELLED) and getattr(bt.sub_agent, "_owns_provider", False):
             from ..runtime_services import close_provider
             await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
@@ -836,6 +880,7 @@ def task_detail(bt: BackgroundTask) -> dict[str, Any]:
             "output_tokens": bt.usage.output,
             "cache_read": bt.usage.cache_read,
             "cache_write": bt.usage.cache_write,
+            "note": bt.note,
         }
     )
     return detail

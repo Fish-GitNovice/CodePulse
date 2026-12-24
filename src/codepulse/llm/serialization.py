@@ -418,6 +418,65 @@ def _assistant_has_wire_payload(message: Message) -> bool:
     )
 
 
+def _dedupe_tool_use_ids(message: Message) -> tuple[Message, bool]:
+    """Give repeats of one tool_use id a distinct id inside a single assistant turn.
+
+    Two calls that reused one id in a response would otherwise reach providers as
+    duplicate tool_use ids, which invalidates the whole request. The renamed call
+    has no result yet, so ``sanitize_request_messages`` fills that gap right after.
+    """
+    seen: set[str] = set()
+    taken = {call.tool_use_id for call in message.tool_uses if call.tool_use_id}
+    taken.update(item["call_id"] for item in (message.response_items or [])
+                 if isinstance(item, dict) and item.get("type") == "function_call"
+                 and isinstance(item.get("call_id"), str) and item["call_id"])
+    renames: dict[int, str] = {}
+    changed = False
+
+    def fresh(call_id: str) -> str:
+        suffix = 2
+        candidate = f"{call_id}__dup{suffix}"
+        while candidate in taken:
+            suffix += 1
+            candidate = f"{call_id}__dup{suffix}"
+        taken.add(candidate)
+        return candidate
+
+    uses = []
+    for index, call in enumerate(message.tool_uses):
+        if not call.tool_use_id:
+            uses.append(call)
+            continue
+        if call.tool_use_id in seen:
+            renames[index] = fresh(call.tool_use_id)
+            seen.add(renames[index])
+            uses.append(replace(call, tool_use_id=renames[index]))
+            changed = True
+            continue
+        seen.add(call.tool_use_id)
+        uses.append(call)
+
+    items = message.response_items
+    if renames and items:
+        position = 0
+        projected = []
+        for item in items:
+            if (isinstance(item, dict) and item.get("type") == "function_call"
+                    and position in renames and position < len(message.tool_uses)
+                    and item.get("call_id") == message.tool_uses[position].tool_use_id):
+                item = {**item, "call_id": renames[position]}
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                position += 1
+            projected.append(item)
+        items = projected
+
+    if not changed:
+        return message, False
+    if items is not message.response_items:
+        return replace(message, tool_uses=uses, response_items=items), True
+    return replace(message, tool_uses=uses), True
+
+
 def sanitize_request_messages(messages: list[Message]) -> list[Message]:
     """Project ``messages`` into a protocol-valid sequence without mutating inputs.
 
@@ -457,6 +516,9 @@ def sanitize_request_messages(messages: list[Message]) -> list[Message]:
                 changed = True
                 continue
             flush_missing()
+            m, deduped = _dedupe_tool_use_ids(m)
+            if deduped:
+                changed = True
             cleaned.append(m)
             call_ids = [call.tool_use_id for call in m.tool_uses if call.tool_use_id]
             call_ids.extend(item["call_id"] for item in (m.response_items or [])

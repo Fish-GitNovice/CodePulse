@@ -9,7 +9,9 @@ import argparse
 import asyncio
 from collections import deque
 import json
+import os
 import queue
+import secrets
 import subprocess
 import sys
 import threading
@@ -86,12 +88,26 @@ def event_to_dict(event: Event) -> dict[str, Any]:
     if event.reset_text:
         payload["reset_text"] = True
     if event.compact is not None:
+        raw_before = getattr(event.compact, "before", None)
+        if raw_before is None:
+            raw_before = getattr(event.compact, "before_tokens", 0)
+        raw_after = getattr(event.compact, "after", None)
+        if raw_after is None:
+            raw_after = getattr(event.compact, "after_tokens", 0)
+        reason = str(getattr(event.compact, "reason", None) or getattr(event.compact, "kind", "") or "")
+        phase = str(getattr(event.compact, "phase", None) or getattr(event.compact, "stage", "") or "")
+        before = int(raw_before or 0)
+        after = int(raw_after or 0)
         payload["compact"] = {
-            "kind": getattr(event.compact, "kind", ""),
-            "stage": getattr(event.compact, "stage", ""),
-            "before_tokens": getattr(event.compact, "before_tokens", 0),
-            "after_tokens": getattr(event.compact, "after_tokens", 0),
-            "error": getattr(event.compact, "error", ""),
+            "reason": reason,
+            "phase": phase,
+            "before": before,
+            "after": after,
+            "kind": reason,
+            "stage": phase,
+            "before_tokens": before,
+            "after_tokens": after,
+            "error": str(getattr(event.compact, "error", "") or ""),
         }
     if event.notice:
         payload["notice"] = event.notice
@@ -118,7 +134,32 @@ def event_to_dict(event: Event) -> dict[str, Any]:
         if event.steering_id:
             payload["steering_id"] = event.steering_id
     if event.plan is not None:
-        payload["plan_steps"] = len(getattr(event.plan, "steps", ()))
+        steps_attr = getattr(event.plan, "steps", ())
+        payload["plan_steps"] = len(steps_attr)
+        payload_fn = getattr(event.plan, "payload", None)
+        if callable(payload_fn):
+            payload["plan"] = payload_fn()
+        else:
+            payload["plan"] = {
+                "steps": [
+                    {"title": str(getattr(s, "title", "")), "status": str(getattr(s, "status", "pending"))}
+                    for s in steps_attr
+                ],
+                "revision": int(getattr(event.plan, "revision", 1) or 1),
+                "explanation": str(getattr(event.plan, "explanation", "") or ""),
+            }
+    if event.usage_purpose:
+        payload["usage_purpose"] = str(event.usage_purpose)
+    if event.elapsed_ms:
+        payload["elapsed_ms"] = float(event.elapsed_ms)
+    if event.ttft_ms:
+        payload["ttft_ms"] = float(event.ttft_ms)
+    if event.response_model:
+        payload["response_model"] = str(event.response_model)
+    if event.stream_output_tokens:
+        payload["stream_output_tokens"] = int(event.stream_output_tokens)
+    if event.stream_elapsed_ms:
+        payload["stream_elapsed_ms"] = float(event.stream_elapsed_ms)
     if event.usage_by_category is not None:
         payload["usage_by_category"] = dict(event.usage_by_category)
     if event.context_used or event.context_size:
@@ -226,8 +267,7 @@ class HeadlessProtocolServer:
 
     async def request_permission(self, req: Any) -> str:
         """Emit a bidirectional permission_request frame and wait for ``permission_reply``."""
-        self._perm_seq += 1
-        perm_id = f"perm-{self._perm_seq}"
+        perm_id = f"perm-{secrets.token_urlsafe(12)}"
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[str] = loop.create_future()
         self._pending_permissions[perm_id] = fut
@@ -235,17 +275,19 @@ class HeadlessProtocolServer:
         args_dict = raw_args if isinstance(raw_args, dict) else {}
         command = str(getattr(req, "command", "") or args_dict.get("command") or "")
         path_val = str(getattr(req, "path", "") or args_dict.get("path") or args_dict.get("file_path") or "")
-        default_options = ("allow_once", "allow_session", "allow_always", "deny")
+        from ..permission.models import APPROVAL_DECISIONS
         self._write({
             "type": "permission_request",
             "id": self._active_req_id,
             "permission_id": perm_id,
             "tool": str(getattr(req, "tool_name", getattr(req, "name", ""))),
             "reason": str(getattr(req, "reason", "")),
+            "detail": str(getattr(req, "detail", "") or ""),
+            "scope_hint": str(getattr(req, "scope_hint", "") or ""),
             "command": command,
             "path": path_val,
             "arguments": dict(args_dict),
-            "options": list(getattr(req, "options", default_options)),
+            "options": list(getattr(req, "options", APPROVAL_DECISIONS)),
         })
         try:
             return await fut
@@ -429,6 +471,16 @@ class HeadlessSubprocessClient:
             env=filtered_environment(),
             bufsize=1,
         )
+        self._run_job = None
+        if os.name == "nt":
+            from ..permission.os_sandbox import create_run_job
+
+            job = create_run_job(kill_on_close=True)
+            if job is not None:
+                if job.assign_pid(self._proc.pid):
+                    self._run_job = job
+                else:
+                    job.close()
         self._next_id = 0
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -628,18 +680,29 @@ class HeadlessSubprocessClient:
         return self.request("ping")
 
     def close(self) -> int:
+        from ..process_runtime import kill_process_tree_sync
+
         try:
             if self._proc.poll() is None:
                 try:
                     self.request("shutdown", timeout=3.0)
                 except Exception:
-                    self._proc.terminate()
-            return int(self._proc.wait(timeout=5.0))
+                    kill_process_tree_sync(self._proc, timeout=5.0)
+            try:
+                return int(self._proc.wait(timeout=5.0))
+            except subprocess.TimeoutExpired:
+                kill_process_tree_sync(self._proc, timeout=5.0)
+                return int(self._proc.wait(timeout=2.0))
         except Exception:
             if self._proc.poll() is None:
-                self._proc.kill()
+                kill_process_tree_sync(self._proc, timeout=2.0)
             return int(self._proc.wait(timeout=2.0))
         finally:
+            if self._run_job is not None:
+                try:
+                    self._run_job.close()
+                finally:
+                    self._run_job = None
             for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                 if pipe is not None:
                     try:
@@ -697,67 +760,85 @@ def _build_daemon_service(
     else:
         selected = providers[0]
     provider = new_provider(selected)
-    summary_provider = summary_provider_for(selected)
-    registry = new_default_registry(cwd)
-    active_skills = ActiveSkills()
-    skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
-    registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
-    hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
-    normalized_mode: PermissionMode = (
-        cast(PermissionMode, permission_mode)
-        if permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions"}
-        else "default"
-    )
-    engine = PermissionEngine(cwd, mode=normalized_mode, sandbox=registry.sandbox)
-    system = build_system_prompt(
-        instructions=prompt_instructions(cwd),
-        memory=MemoryManager(cwd).build_system_reminder(),
-        skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
-    )
-    if hook_engine is not None and hasattr(hook_engine, "set_subagent_runner"):
-        hook_engine.set_subagent_runner(make_hook_subagent_runner(
-            cwd=cwd,
-            provider=provider,
-            registry=registry,
-            system_prompt=system,
+    summary_provider = None
+    controller: SessionController | None = None
+    try:
+        summary_provider = summary_provider_for(selected)
+        registry = new_default_registry(cwd)
+        active_skills = ActiveSkills()
+        skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
+        registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
+        hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
+        normalized_mode: PermissionMode = (
+            cast(PermissionMode, permission_mode)
+            if permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions"}
+            else "default"
+        )
+        engine = PermissionEngine(cwd, mode=normalized_mode, sandbox=registry.sandbox)
+        system = build_system_prompt(
+            instructions=prompt_instructions(cwd),
+            memory=MemoryManager(cwd).build_system_reminder(),
+            skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
+        )
+        if hook_engine is not None and hasattr(hook_engine, "set_subagent_runner"):
+            hook_engine.set_subagent_runner(make_hook_subagent_runner(
+                cwd=cwd,
+                provider=provider,
+                registry=registry,
+                system_prompt=system,
+                permission_engine=engine,
+                summary_provider=summary_provider,
+            ))
+        controller = SessionController(cwd)
+        conv = conversation if conversation is not None else Conversation()
+        controller.bind(
+            cwd,
+            conv,
+            session_id=session_id,
+            active_skills=active_skills,
+            hook_engine=hook_engine,
+            synced=synced,
+        )
+
+        async def _deny_prompt(_request: Any) -> str:
+            return "deny"
+
+        agent_options = AgentOptions(
+            cwd=str(cwd),
+            max_iterations=max_turns if max_turns is not None and max_turns > 0 else MAX_ITERATIONS,
+            allowed_tools=allowed_tools,
+            denied_tools=["ask_user"],
+        )
+        agent_runtime = AgentRuntime(
             permission_engine=engine,
+            permission_prompt=permission_prompt or _deny_prompt,
+            active_skills=active_skills,
+            hook_engine=hook_engine,
             summary_provider=summary_provider,
-        ))
-    controller = SessionController(cwd)
-    conv = conversation if conversation is not None else Conversation()
-    controller.bind(
-        cwd,
-        conv,
-        session_id=session_id,
-        active_skills=active_skills,
-        hook_engine=hook_engine,
-        synced=synced,
-    )
-
-    async def _deny_prompt(_request: Any) -> str:
-        return "deny"
-
-    agent_options = AgentOptions(
-        cwd=str(cwd),
-        max_iterations=max_turns if max_turns is not None and max_turns > 0 else MAX_ITERATIONS,
-        allowed_tools=allowed_tools,
-        denied_tools=["ask_user"],
-    )
-    agent_runtime = AgentRuntime(
-        permission_engine=engine,
-        permission_prompt=permission_prompt or _deny_prompt,
-        active_skills=active_skills,
-        hook_engine=hook_engine,
-        summary_provider=summary_provider,
-    )
-    agent = controller.create_agent(
-        provider,
-        registry,
-        system,
-        options=agent_options,
-        runtime=agent_runtime,
-    )
-    service = CoreSessionService(agent, conv)
+        )
+        agent = controller.create_agent(
+            provider,
+            registry,
+            system,
+            options=agent_options,
+            runtime=agent_runtime,
+        )
+        service = CoreSessionService(agent, conv)
+    except BaseException:
+        if controller is not None:
+            controller.close(close_journals=True)
+        for res in (summary_provider, provider):
+            if res is not None:
+                try:
+                    asyncio.get_running_loop().create_task(close_provider(res))
+                except RuntimeError:
+                    close_sync = getattr(res, "close", None)
+                    if callable(close_sync):
+                        try:
+                            close_sync()
+                        except Exception:
+                            pass
+        raise
 
     async def _cleanup() -> None:
         if controller.writer is not None or controller.persistence_error is not None:
@@ -835,7 +916,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             await serve_jsonl(service, sys.stdin, sys.stdout, on_server=server_holder.append)
         finally:
-            await cleanup()
+            try:
+                await cleanup()
+            finally:
+                from ..background import background_hub
+                await asyncio.to_thread(background_hub().kill_all, budget=2.0)
 
     asyncio.run(_serve())
     return 0

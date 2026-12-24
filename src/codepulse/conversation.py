@@ -505,13 +505,14 @@ class Conversation:
 
     def anchor_matches(self, model: str = "", provider: str = "") -> bool:
         """判断当前会话锚点（含磁盘恢复的会话模型）是否与目标模型一致。"""
-        anchor_model = str(self._anchor_model or "").strip().lower()
+        with self._lock:
+            anchor_model = str(self._anchor_model or "").strip().lower()
+            anchor_provider = str(self._anchor_provider or "").strip().lower()
         target_model = str(model or "").strip().lower()
         if not anchor_model or not target_model:
             return True
         if anchor_model != target_model:
             return False
-        anchor_provider = str(self._anchor_provider or "").strip().lower()
         target_provider = str(provider or "").strip().lower()
         if anchor_provider and target_provider and anchor_provider != target_provider:
             return False
@@ -523,25 +524,31 @@ class Conversation:
         """按真实 usage 锚点和估算单位变化推算当前请求的上下文量。"""
         units = (self.units() if messages is None
                  else self._sum_units(messages, replay_thinking=replay_thinking))
+        with self._lock:
+            anchor_units = self._anchor_units
+            anchor_raw_units = self._anchor_raw_units
+            anchor_replay_thinking = self._anchor_replay_thinking
+            anchor_input_tokens = self._anchor_input_tokens
+            anchor_overhead = self._anchor_overhead_tokens
         # Do not add offloaded payloads back to an idle meter. Actual requests
         # compare projected units and only reuse a matching protocol baseline.
-        baseline = self._anchor_units
-        if messages is None and self._anchor_raw_units is not None:
-            baseline = self._anchor_raw_units
+        baseline = anchor_units
+        if messages is None and anchor_raw_units is not None:
+            baseline = anchor_raw_units
         # Both chat modes count exactly the reasoning they replay. When tools
         # switch, the delta therefore adds/removes reasoning once while keeping
         # the measured correction for shared text. Never borrow it across models.
-        mode_changed = identity is not None and self._anchor_replay_thinking != replay_thinking
+        mode_changed = identity is not None and anchor_replay_thinking != replay_thinking
         incompatible = identity is not None and (
             not self.anchor_matches(*identity)
-            or (mode_changed and (self._anchor_replay_thinking is None or replay_thinking is None))
+            or (mode_changed and (anchor_replay_thinking is None or replay_thinking is None))
         )
-        if self._anchor_input_tokens is None or incompatible:
+        if anchor_input_tokens is None or incompatible:
             estimate = units
             previous_overhead = 0
         else:
-            estimate = self._anchor_input_tokens + (units - baseline)
-            previous_overhead = self._anchor_overhead_tokens
+            estimate = anchor_input_tokens + (units - baseline)
+            previous_overhead = anchor_overhead
             if mode_changed:
                 # A negative residual from a long thinking span must not erase
                 # the much shorter visible conversation on a closing request.
