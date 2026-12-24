@@ -45,6 +45,8 @@ SCHEDULE_SCHEMA = obj({
     'cron': string('五段 crontab：分 时 日 月 周；周一=0、周日=6', maxLength=120),
     'timezone': string('IANA 时区，如 Asia/Shanghai；不传时使用本机 IANA 时区', maxLength=80),
     'timeout_seconds': {'type': 'integer', 'minimum': 30, 'maximum': 1800},
+    'max_tokens': {'type': 'integer', 'minimum': 10000, 'maximum': 5000000, 'description': '单次任务累计 Token 预算上限，默认 500000'},
+    'terminate_running': {'type': 'boolean', 'description': 'delete/pause 时是否同时终止正在运行的任务子进程，默认 true'},
     'end_at': {'type': ['string', 'null'], 'maxLength': 80,
                'description': '重复任务的有效期截止时间，ISO 8601；null 表示长期有效'},
     'notifications': string('系统通知方式：all 每次结果；important 仅异常；none 不通知', enum=['all', 'important', 'none']),

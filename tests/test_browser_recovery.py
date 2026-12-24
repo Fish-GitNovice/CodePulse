@@ -164,7 +164,8 @@ def test_timed_out_browser_action_keeps_worker_busy_until_it_finishes(tmp_path, 
     monkeypatch.setattr(future, 'result', timed_out)
     monkeypatch.setattr(worker.executor, 'submit', lambda *a: future)
     try:
-        with pytest.raises(TimeoutError):
+        from codepulse.automation.errors import AutomationError
+        with pytest.raises(AutomationError, match='超时'):
             worker.call('project', 'browser', {'action': 'close'})
         with pytest.raises(AutomationPreconditionError, match='正在执行'):
             worker.call('project', 'browser', {'action': 'close'})

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 from ..automation.client import AutomationUnavailable, call
 from ..automation.errors import AutomationError
@@ -39,8 +40,14 @@ class AutomationTool(BaseTool):
         try:
             from .ctx import cwd_from_ctx
             from ..agent.context import current_caller
+            from ..background import current_scope
             caller = current_caller()
             project = caller[0].cwd if caller is not None else cwd_from_ctx() or self.cwd
+            if self.name in {'browser', 'browser_snapshot'}:
+                args['_owner'] = 'scheduled' if os.environ.get('CODEPULSE_AUTOMATION_OWNER') == 'scheduled' else 'interactive'
+                sid = current_scope()[1]
+                if sid:
+                    args['_session_id'] = sid
             result = await asyncio.to_thread(call, self.name, project, args)
             verification = ({'status': 'passed', 'scope': 'browser_closed'}
                             if self.name == 'browser' and args.get('action') == 'close'

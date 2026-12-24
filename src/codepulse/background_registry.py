@@ -226,8 +226,10 @@ def _kill_tree(pid: int, *, budget: float = _KILL_TIMEOUT) -> bool:
     wait = min(1.5, max(0.2, budget))
     if os.name == "nt":
         try:
+            from .process_runtime import _taskkill_argv
+
             subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                _taskkill_argv(pid),
                 capture_output=True,
                 timeout=max(0.5, budget),
                 env=runtime_environment(),
@@ -284,7 +286,7 @@ def _read(path: Path) -> dict:
 
 def _write(path: Path, data: dict) -> None:
     from .mutations import atomic_write
-    atomic_write(path, json.dumps(data, ensure_ascii=False, sort_keys=True), durable=False)
+    atomic_write(path, json.dumps(data, ensure_ascii=False, sort_keys=True), mode=0o600, durable=False)
 
 
 # ── 对外接口 ──────────────────────────────────────────────────────

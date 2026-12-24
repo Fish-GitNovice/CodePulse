@@ -33,7 +33,7 @@ from . import background_registry
 from .child_env import runtime_environment
 from .secret_guard import redact
 from .permission.os_sandbox import create_run_job, sandbox_enabled, spawn_restricted_windows
-from .process_runtime import kill_process_tree_sync
+from .process_runtime import _taskkill_argv, kill_process_tree_sync
 
 # 单个任务保留的输出上限（字节）。与 WorkBuddy 的 clampOutputBytes 一致。
 OUTPUT_LIMIT = 2 * 1024 * 1024
@@ -139,12 +139,31 @@ def complete_prefix_length(data: bytes) -> int:
     return len(data)
 
 
+def _decode_text(data: bytes) -> str:
+    """Decode subprocess bytes as UTF-8 with per-line OEM/locale fallback."""
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        import locale
+
+        fallback = "oem" if os.name == "nt" else locale.getpreferredencoding(False)
+        out: list[str] = []
+        for line in data.splitlines(keepends=True):
+            try:
+                out.append(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                out.append(line.decode(fallback, errors="replace"))
+        return "".join(out)
+
+
 def decode_prefix(data: bytes) -> tuple[str, int]:
-    """UTF-8 前缀安全解码，返回 (文本, 已消费字节数)。"""
+    """UTF-8 前缀安全解码（非 UTF-8 字节按行回退 OEM/locale），返回 (文本, 已消费字节数)。"""
     if not data:
         return "", 0
     cut = complete_prefix_length(data)
-    return data[:cut].decode("utf-8", "replace"), cut
+    return _decode_text(data[:cut]), cut
 
 
 def status_of(exit_code: int | None, interrupted: bool) -> str:
@@ -261,7 +280,7 @@ def _signal_tree(process: subprocess.Popen) -> subprocess.Popen | None:
     if os.name == "nt":
         try:
             return subprocess.Popen(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                _taskkill_argv(pid),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env=runtime_environment(),
                 creationflags=subprocess.CREATE_NO_WINDOW,
@@ -538,13 +557,13 @@ class BackgroundTasks:
             final = task.truncated or task.drained.is_set()
         # Offsets refer to original bytes. Mask in full context, including the
         # assignment or credential prefix before a caller-supplied offset.
-        text, consumed = (data.decode("utf-8", "replace"), len(data)) if final else decode_prefix(data)
+        text, consumed = (_decode_text(data), len(data)) if final else decode_prefix(data)
         masked, hits = redact(text)
         if not offset:
             return masked, consumed
         if not hits:
-            return data[offset:consumed].decode("utf-8", "replace"), consumed
-        prefix = redact(data[:offset].decode("utf-8", "replace"))[0]
+            return _decode_text(data[offset:consumed]), consumed
+        prefix = redact(_decode_text(data[:offset]))[0]
         return masked[len(os.path.commonprefix([prefix, masked])):], consumed
 
     def full_output(self, terminal_id: str) -> str:
@@ -555,7 +574,7 @@ class BackgroundTasks:
         with task.lock:
             data = bytes(task.output)
             final = task.truncated or task.drained.is_set()
-        text = data.decode("utf-8", "replace") if final else decode_prefix(data)[0]
+        text = _decode_text(data) if final else decode_prefix(data)[0]
         return redact(text)[0]
 
     # ── 取消与清理 ────────────────────────────────────────────────
@@ -608,27 +627,25 @@ class BackgroundTasks:
     def _terminate_and_wait(self, task: _Task) -> str:
         """``task.interrupted`` 已置位之后的部分：发终止信号、等退出、落账。"""
         process = task.process
-        if process is None or not _terminate(process):
-            with task.lock:
-                job = task.job
-            if job is not None and job.terminate():
-                with task.lock:
-                    if task.job is job:
-                        task.job = None
+        with task.lock:
+            job = task.job
+            task.job = None
+        terminated = False
+        if job is not None:
+            try:
+                terminated = bool(job.terminate())
+            finally:
                 job.close()
-            else:
-                with task.lock:
-                    if task.ended_at is None:
-                        task.interrupted = False
-                        task.signal_name = ""
-                return "cancel_failed"
-        else:
+        if process is not None and not terminated:
+            terminated = _terminate(process)
+        elif process is not None and process.poll() is None:
+            _terminate(process)
+        if not terminated or process is None:
             with task.lock:
-                job = task.job
-                task.job = None
-            if job is not None:
-                job.terminate()
-                job.close()
+                if task.ended_at is None:
+                    task.interrupted = False
+                    task.signal_name = ""
+            return "cancel_failed"
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and process.poll() is None:
             time.sleep(0.02)

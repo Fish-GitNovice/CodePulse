@@ -6,10 +6,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import secrets
 import subprocess  # noqa: F401 (re-exported for tests monkeypatching automation.server.subprocess)
+import sys
 import threading
 import time
 import uuid
@@ -32,6 +34,46 @@ from .triggers import build_trigger, normalize_spec
 _restrict_to_current_user = restrict_to_current_user
 
 
+class _StreamToLogger:
+    def __init__(self, logger: logging.Logger, level: int):
+        self._logger = logger
+        self._level = level
+
+    def write(self, message: str) -> int:
+        if not message:
+            return 0
+        for line in message.splitlines():
+            text = line.strip()
+            if text:
+                self._logger.log(self._level, text)
+        return len(message)
+
+    def flush(self) -> None:
+        pass
+
+
+def _configure_daemon_logging(home: Path) -> RotatingFileHandler:
+    log_path = home / 'service.log'
+    handler = RotatingFileHandler(str(log_path), maxBytes=2 * 1024 * 1024, backupCount=2, encoding='utf-8')
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    daemon_log = logging.getLogger('codepulse.automation.stdio')
+    sys.stdout = _StreamToLogger(daemon_log, logging.INFO)  # type: ignore[assignment]
+    sys.stderr = _StreamToLogger(daemon_log, logging.ERROR)  # type: ignore[assignment]
+    return handler
+
+
+def _annotate_risk(task: dict) -> dict:
+    spec = task.get('spec') if isinstance(task.get('spec'), dict) else {}
+    policy = spec.get('execution') if isinstance(spec.get('execution'), dict) else {}
+    if policy.get('permission_mode') == 'bypassPermissions':
+        task['risk_level'] = 'high'
+        task['risk_warning'] = '高危：该无人值守定时任务以 bypassPermissions 模式运行，会跳过全部交互确认。'
+    return task
+
+
 class AutomationService:
     def __init__(self, home):
         self.home = ensure_home(Path(home))
@@ -39,9 +81,20 @@ class AutomationService:
         self.browser = BrowserWorker(self.home)
         self.lock = threading.RLock()
         self.workers: ServiceWorkers | None = None
+        jobs_db = self.home / 'jobs.sqlite3'
+        jobstore = SQLAlchemyJobStore(
+            url=URL.create('sqlite', database=str(jobs_db)),
+            engine_options={'connect_args': {'timeout': 15.0}},
+        )
+        try:
+            with jobstore.engine.connect() as conn:
+                conn.exec_driver_sql('PRAGMA journal_mode=WAL')
+                conn.exec_driver_sql('PRAGMA busy_timeout=15000')
+        except Exception:
+            logging.getLogger(__name__).debug('配置 jobs.sqlite3 WAL 失败', exc_info=True)
         self.scheduler = BackgroundScheduler(
             executors={'default': ThreadPoolExecutor(10), 'reminders': ThreadPoolExecutor(2)},
-            jobstores={'default': SQLAlchemyJobStore(url=URL.create('sqlite', database=str(self.home / 'jobs.sqlite3')))},
+            jobstores={'default': jobstore},
             job_defaults={'coalesce': True, 'max_instances': 1, 'misfire_grace_time': 300},
             timezone=timezone.utc,
         )
@@ -139,14 +192,22 @@ class AutomationService:
             return {'status': 'ok', 'pid': os.getpid(), 'scheduler_running': self.scheduler.running, 'windowless_spawn': True}
         if method == 'shutdown':
             return {'status': 'ok'}
+        if method == 'browser_close_all':
+            return {'status': 'ok', **self.browser.close_all(interactive_only=bool(arguments.get('interactive_only', True)))}
         if method in {'browser', 'browser_snapshot'}:
+            arguments = dict(arguments)
+            raw_owner = arguments.pop('_owner', 'interactive')
+            owner = 'scheduled' if raw_owner == 'scheduled' else 'interactive'
+            session_id = str(arguments.pop('_session_id', 'default') or 'default')
             validate(method, arguments)
-            return self.browser.call(project, method, arguments)
+            return self.browser.call(project, method, arguments, owner=owner, session_id=session_id)
         if method not in {'schedule', 'schedule_list'}:
             raise ValueError('未知自动化操作')
         arguments = dict(arguments)
         execution = arguments.pop('_execution', None)
         validate(method, arguments)
+        stop_after_lock_task_id: str | None = None
+        delete_response: dict | None = None
         with self.lock:
             if method == 'schedule_list':
                 tasks = self.store.tasks(project)
@@ -154,6 +215,7 @@ class AutomationService:
                     tasks = [self.store.get(arguments['task_id'], project)]
                 for task in tasks:
                     self._expire(task)
+                    _annotate_risk(task)
                     job = self.scheduler.get_job(task['id'])
                     task['next_run_time'] = job.next_run_time.isoformat() if job and job.next_run_time else None
                     if not arguments.get('task_id'):
@@ -184,7 +246,7 @@ class AutomationService:
                     raise
             else:
                 task_id = arguments['task_id']
-                task = self.store.get(task_id, project)
+                task = _annotate_risk(self.store.get(task_id, project))
                 spec = task['spec']
                 if action == 'update':
                     merged = {**spec, **{key: value for key, value in arguments.items() if key not in {'action', 'task_id'}}}
@@ -207,7 +269,15 @@ class AutomationService:
                         if job.id == task_id or job.id.startswith(task_id + ':'):
                             self.scheduler.remove_job(job.id)
                     self.store.delete(task_id)
-                    return {'status': 'ok', 'task_id': task_id, 'deleted': True, 'running_may_continue': True}
+                    if bool(arguments.get('terminate_running', True)):
+                        stop_after_lock_task_id = task_id
+                    delete_response = {
+                        'status': 'ok',
+                        'task_id': task_id,
+                        'deleted': True,
+                        'terminated_runs': 0,
+                        'running_may_continue': False,
+                    }
                 elif action == 'run_now':
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
                                            executor=self._executor(task['spec']),
@@ -219,7 +289,11 @@ class AutomationService:
                     if not previous or previous['status'] not in {'interrupted', 'timeout', 'partial', 'needs_attention', 'failed'}:
                         raise ValueError('没有可以续做的中断执行记录')
                     from ..execution import ExecutionJournal
-                    ExecutionJournal(project).restore(previous['id'])
+                    journal = ExecutionJournal(project)
+                    try:
+                        journal.restore(previous['id'])
+                    finally:
+                        journal.close()
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
                                            kwargs={'resume_from': previous['id']},
                                            id=f'{task_id}:manual:continue:{uuid.uuid4().hex[:8]}',
@@ -228,6 +302,8 @@ class AutomationService:
                     if self.scheduler.get_job(task_id):
                         self.scheduler.pause_job(task_id)
                     self.store.state(task_id, 'paused')
+                    if bool(arguments.get('terminate_running', True)):
+                        stop_after_lock_task_id = task_id
                 elif action == 'resume':
                     end_at = self._parse_utc(spec.get('end_at'))
                     if end_at is not None and end_at <= datetime.now(timezone.utc):
@@ -241,10 +317,27 @@ class AutomationService:
                     else:
                         self._add(task_id, spec)
                     self.store.state(task_id, 'active')
-            task = self.store.get(task_id, project)
-            job = self.scheduler.get_job(task_id)
-            return {'status': 'ok', 'task': task, 'next_run_time': job.next_run_time.isoformat() if job and job.next_run_time else None,
-                    'service_pid': os.getpid(), 'runs_after_app_exit': True}
+            if delete_response is None:
+                task = _annotate_risk(self.store.get(task_id, project))
+                job = self.scheduler.get_job(task_id)
+                result_payload = {
+                    'status': 'ok',
+                    'task': task,
+                    'next_run_time': job.next_run_time.isoformat() if job and job.next_run_time else None,
+                    'service_pid': os.getpid(),
+                    'runs_after_app_exit': True,
+                }
+        terminated = 0
+        if stop_after_lock_task_id is not None and self.workers is not None and hasattr(self.workers, 'stop_task'):
+            terminated = int(self.workers.stop_task(stop_after_lock_task_id) or 0)
+        if delete_response is not None:
+            delete_response['terminated_runs'] = terminated
+            delete_response['running_may_continue'] = bool(
+                self.workers is not None
+                and getattr(self.workers, 'active_by_task', {}).get(stop_after_lock_task_id or delete_response['task_id'])
+            )
+            return delete_response
+        return result_payload
 
     @staticmethod
     def _execution_policy(value):
@@ -299,6 +392,8 @@ def serve(home):
 
 
 def _serve_locked(home):
+    orig_stdout, orig_stderr = sys.stdout, sys.stderr
+    log_handler = _configure_daemon_logging(home)
     service = AutomationService(home)
     token = secrets.token_hex(32)
 
@@ -375,3 +470,6 @@ def _serve_locked(home):
         finally:
             server.server_close()
             service.close()
+            sys.stdout, sys.stderr = orig_stdout, orig_stderr
+            logging.getLogger().removeHandler(log_handler)
+            log_handler.close()

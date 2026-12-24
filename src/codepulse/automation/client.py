@@ -29,9 +29,10 @@ def _loopback_opener():
                 _CACHED_LOOPBACK_OPENER = _DEFAULT_BUILD_OPENER(ProxyHandler({}), HTTPHandler())
     return _CACHED_LOOPBACK_OPENER
 
-# service.log 以追加模式诊断自动化后台；超过这个大小就轮转一代（.log.1），
-# 常驻服务不重定向的话它会无限增长。
+# service.log 由守护进程内 RotatingFileHandler(2 MiB × 2 备份) 独立管理；
+# service.boot.log 仅承载启动期崩溃 stderr，避免子进程继承 service.log 句柄导致 Windows 轮转锁冲突。
 MAX_LOG_BYTES = 2 * 1024 * 1024
+MAX_BOOT_LOG_BYTES = 256 * 1024
 
 
 class AutomationUnavailable(RuntimeError):
@@ -127,13 +128,13 @@ def ensure_service(*, home=None, cancel_event: threading.Event | None = None):
                 return health
         executable = windowless_python()
         kwargs = windows_hidden_process_kwargs(detached=True)
-        log = home / 'service.log'
+        boot_log = home / 'service.boot.log'
         try:
-            if log.exists() and log.stat().st_size > MAX_LOG_BYTES:
-                log.replace(home / 'service.log.1')
+            if boot_log.exists() and boot_log.stat().st_size > MAX_BOOT_LOG_BYTES:
+                boot_log.write_bytes(b'')
         except OSError:
             pass
-        with log.open('ab') as output:
+        with boot_log.open('ab') as output:
             # 守护进程只运行受信任的调度代码，须保留宿主环境变量，以便 runner.py
             # 启动具体定时任务时由 task_environment(config_paths) 按 ${VAR} 声明精准放行；
             # 若在此处用 filtered_environment() 提前清空，所有定时 Agent 任务的密钥都会丢失。

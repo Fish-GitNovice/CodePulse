@@ -664,8 +664,9 @@ def test_real_playwright_pages_inputs_downloads_and_screenshots(tmp_path):
                                'url': f'http://127.0.0.1:{server.server_port}', 'headless': True})
         assert reopened['title'] == 'Automation test' and reopened['page_id'] != page_id
         # Exercise a browser closed outside the tool (the user closing its window).
-        worker.executor.submit(lambda: worker.contexts[project].browser.close()).result(timeout=10)
-        assert not any(project in mapping for mapping in
+        ctx_key = (project, 'interactive', 'default')
+        worker.executor.submit(lambda: worker.contexts[ctx_key].browser.close()).result(timeout=10)
+        assert not any(ctx_key in mapping for mapping in
                        (worker.contexts, worker.pages, worker.current, worker.headless))
         reopened = worker.call(project, 'browser', {'action': 'open',
                                'url': f'http://127.0.0.1:{server.server_port}', 'headless': True})

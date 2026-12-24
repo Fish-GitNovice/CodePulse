@@ -5,19 +5,69 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import ipaddress
 import logging
+import os
+import re
+import shutil
 import threading
+import time
 from pathlib import Path
 import uuid
 from urllib.parse import urlsplit
 
+from ..process_runtime import kill_process_tree_sync
 from .errors import AutomationError, AutomationPreconditionError
+
+MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+MAX_CONTEXTS = 4
+IDLE_TTL_SECONDS = 600.0
+REAP_INTERVAL_SECONDS = 60.0
+PROFILE_MAX_AGE_SECONDS = 30 * 86400
+PROFILE_MAX_BYTES = 1024 * 1024 * 1024
+_NONCANONICAL_PART_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", re.I)
+
+
+def _is_noncanonical_ipv4(hostname: str) -> bool:
+    """Reject decimal, hex, octal, or abbreviated numeric IPv4 forms (e.g. 2852039166, 0xa9fea9fe, 127.1)."""
+    host = (hostname or "").strip("[]").rstrip(".").lower()
+    if not host or ":" in host:
+        return False
+    parts = host.split(".")
+    if not all(_NONCANONICAL_PART_RE.fullmatch(part) for part in parts):
+        return False
+    if len(parts) != 4:
+        return True
+    for part in parts:
+        if part.startswith("0x") or (len(part) > 1 and part.startswith("0")):
+            return True
+    return False
 
 
 def _host_classification(hostname: str, *, resolve: bool = True) -> str:
-    """Classify a hostname/IP into ``metadata``, ``local``, or ``public``."""
+    """Classify a hostname/IP into ``metadata``, ``loopback``, ``private_lan``, or ``public``."""
     from ..public_http import classify_browser_host
 
-    return classify_browser_host(hostname, resolve=resolve, empty_kind="metadata")
+    return classify_browser_host(hostname, resolve=resolve, empty_kind="metadata", split_local=True)
+
+
+def _host_allowed(
+    kind: str,
+    hostname: str,
+    *,
+    owner: str = "interactive",
+    allow_loopback: bool = True,
+    allowed_lan_hosts: tuple[str, ...] | frozenset[str] = (),
+) -> bool:
+    if kind == "metadata":
+        return False
+    if kind == "private_lan":
+        allowed = {h.strip("[]").lower() for h in allowed_lan_hosts if isinstance(h, str) and h.strip()}
+        return (hostname or "").strip("[]").lower() in allowed
+    if kind == "loopback":
+        if owner == "scheduled" and not allow_loopback:
+            return False
+        return True
+    return True
 
 
 def _fixed_browser_host(host: str) -> bool:
@@ -35,12 +85,23 @@ def _local_source(url: str) -> bool:
     try:
         parsed = urlsplit(url)
         host = parsed.hostname or ""
-        return parsed.scheme in {"http", "https"} and _fixed_browser_host(host) and _host_classification(host) == "local"
+        return (
+            parsed.scheme in {"http", "https"}
+            and _fixed_browser_host(host)
+            and _host_classification(host) in {"loopback", "private_lan"}
+        )
     except ValueError:
         return False
 
 
-def _allow_websocket(url: str, pages) -> bool:
+def _allow_websocket(
+    url: str,
+    pages,
+    *,
+    owner: str = "interactive",
+    allow_loopback: bool = True,
+    allowed_lan_hosts: tuple[str, ...] | frozenset[str] = (),
+) -> bool:
     # Playwright's native WS route connects to the original URL. Unlike the HTTP
     # handler it cannot select a validated address independently of the hostname.
     try:
@@ -51,7 +112,7 @@ def _allow_websocket(url: str, pages) -> bool:
         kind = _host_classification(host)
         if kind == "public":
             return True
-        if kind != "local":
+        if not _host_allowed(kind, host, owner=owner, allow_loopback=allow_loopback, allowed_lan_hosts=allowed_lan_hosts):
             return False
         # The route doesn't identify the initiating frame, so check every frame.
         sources = [getattr(frame, "url", "") for page in pages
@@ -97,20 +158,100 @@ def _serve_public_route(route, req) -> None:
         route.fulfill(status=response.status_code, headers=out, body=bytes(body))
 
 
-def http_url(value: str) -> str:
+def _serve_local_route(
+    route,
+    req,
+    *,
+    owner: str,
+    allow_loopback: bool,
+    allowed_lan_hosts: tuple[str, ...] | frozenset[str],
+) -> None:
+    """Proxy loopback/LAN browser routes without auto-following 3xx redirects to forbidden hosts."""
+    import httpx
+    from urllib.parse import urljoin
+
+    limit = 16 * 1024 * 1024
+    headers = {k: v for k, v in req.all_headers().items() if k.lower() not in {
+        "host", "connection", "proxy-authorization", "transfer-encoding", "content-length", "accept-encoding",
+    }}
+    headers["accept-encoding"] = "identity"
+    with httpx.Client(follow_redirects=False, trust_env=False, timeout=20.0) as client:
+        with client.stream(req.method, req.url, headers=headers, content=req.post_data_buffer) as response:
+            if 300 <= response.status_code < 400 and response.headers.get("location"):
+                try:
+                    dest_url = urljoin(req.url, response.headers["location"])
+                    checked = http_url(
+                        dest_url,
+                        owner=owner,
+                        allow_loopback=allow_loopback,
+                        allowed_lan_hosts=allowed_lan_hosts,
+                    )
+                    dest = urlsplit(checked)
+                except ValueError:
+                    route.abort("accessdenied")
+                    return
+                dest_host = dest.hostname or ""
+                dest_kind = _host_classification(dest_host)
+                if not _host_allowed(
+                    dest_kind,
+                    dest_host,
+                    owner=owner,
+                    allow_loopback=allow_loopback,
+                    allowed_lan_hosts=allowed_lan_hosts,
+                ):
+                    route.abort("accessdenied")
+                    return
+                if dest_kind in {"loopback", "private_lan"} and not _fixed_browser_host(dest_host):
+                    route.abort("accessdenied")
+                    return
+            if int(response.headers.get("content-length") or 0) > limit:
+                route.abort("failed")
+                return
+            body = bytearray()
+            for chunk in response.iter_raw(65536):
+                if len(body) + len(chunk) > limit:
+                    route.abort("failed")
+                    return
+                body.extend(chunk)
+            out = {k: v for k, v in response.headers.items() if k.lower() not in {
+                "transfer-encoding", "connection", "content-length", "keep-alive",
+            }}
+            route.fulfill(status=response.status_code, headers=out, body=bytes(body))
+
+
+def http_url(
+    value: str,
+    *,
+    owner: str = "interactive",
+    allow_loopback: bool | None = None,
+    allowed_lan_hosts: tuple[str, ...] | frozenset[str] = (),
+) -> str:
+    effective_loopback = (owner != "scheduled") if allow_loopback is None else bool(allow_loopback)
     try:
         if any(ord(char) < 32 for char in value):
-            raise ValueError
+            raise ValueError('浏览器只接受不含账号密码的安全 HTTP/HTTPS 网址')
         stripped = value.strip()
         parsed = urlsplit(stripped)
         if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
                 or parsed.username or parsed.password or '@' in parsed.netloc):
-            raise ValueError
+            raise ValueError('浏览器只接受不含账号密码的安全 HTTP/HTTPS 网址')
         _ = parsed.port
-        if _host_classification(parsed.hostname, resolve=False) == "metadata":
-            raise ValueError
-    except (ValueError, TypeError):
+        if _is_noncanonical_ipv4(parsed.hostname):
+            raise ValueError('浏览器只接受规范 IP 或域名格式的安全 HTTP/HTTPS 网址')
+        kind = _host_classification(parsed.hostname, resolve=False)
+        if not _host_allowed(kind, parsed.hostname, owner=owner, allow_loopback=effective_loopback, allowed_lan_hosts=allowed_lan_hosts):
+            if kind == "private_lan":
+                raise ValueError('默认禁止访问内网地址，请使用公开地址或显式加入白名单')
+            if kind == "loopback":
+                raise ValueError('无人值守定时任务默认禁止访问本机回环地址')
+            raise ValueError('浏览器只接受不含账号密码的安全 HTTP/HTTPS 网址')
+    except TypeError:
         raise ValueError('浏览器只接受不含账号密码的安全 HTTP/HTTPS 网址') from None
+    except ValueError as exc:
+        msg = str(exc) or '浏览器只接受不含账号密码的安全 HTTP/HTTPS 网址'
+        if 'port' in msg.lower():
+            msg = '浏览器只接受不含账号密码的安全 HTTP/HTTPS 网址'
+        raise ValueError(msg) from None
     return parsed.geturl()
 
 
@@ -187,26 +328,205 @@ class BrowserWorker:
         self.home = Path(home)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codepulse-playwright')
         self.call_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self.playwright = None
+        self._pw_proc = None
+        self._poisoned = False
         self.contexts = {}
         self.pages = {}
         self.current = {}
         self.headless = {}
+        self.last_used = {}
+        self.policies = {}
+        self.profile_dirs = {}
+        self._reaper = threading.Thread(target=self._reap_loop, name='codepulse-browser-reaper', daemon=True)
+        self._reaper.start()
 
-    def call(self, project, tool, args):
-        if not self.call_lock.acquire(blocking=False):
-            raise AutomationPreconditionError('浏览器正在执行其他操作，请完成后先读取页面状态再继续')
-        future = None
+    @staticmethod
+    def _context_key(project: str, owner: str = "interactive", session_id: str = "default") -> tuple[str, str, str]:
+        safe_owner = "scheduled" if owner == "scheduled" else "interactive"
+        safe_session = str(session_id or "default").strip() or "default"
+        return (str(project), safe_owner, safe_session)
+
+    def _capture_pw_proc(self) -> None:
+        proc = None
         try:
-            future = self.executor.submit(self._call, str(project), tool, args)
-            return future.result(timeout=55)
-        finally:
-            # A timed-out running action still owns the worker. Do not queue
-            # another mutation behind it while its outcome remains unknown.
-            if future is None or future.done() or future.cancel():
+            transport = getattr(getattr(getattr(self.playwright, "_impl_obj", None), "_connection", None), "_transport", None)
+            proc = getattr(transport, "_proc", None)
+        except Exception:
+            proc = None
+        with self._state_lock:
+            self._pw_proc = proc
+
+    def _clear_all_state(self) -> None:
+        self.contexts.clear()
+        self.pages.clear()
+        self.current.clear()
+        self.headless.clear()
+        self.last_used.clear()
+        self.policies.clear()
+        self.profile_dirs.clear()
+        self.playwright = None
+        with self._state_lock:
+            self._pw_proc = None
+            self._poisoned = False
+
+    def _reap_loop(self) -> None:
+        while not self._stop_event.wait(REAP_INTERVAL_SECONDS):
+            if not self.call_lock.acquire(blocking=False):
+                continue
+            try:
+                if self._stop_event.is_set():
+                    return
+                future = self.executor.submit(self._reap_idle_and_profiles)
+                future.result(timeout=15)
+            except Exception:
+                logging.getLogger(__name__).debug("浏览器闲置清理失败", exc_info=True)
+            finally:
                 self.call_lock.release()
+
+    def _reap_idle_and_profiles(self) -> None:
+        now = time.monotonic()
+        for key, last in list(self.last_used.items()):
+            if now - last < IDLE_TTL_SECONDS:
+                continue
+            context = self.contexts.get(key)
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    logging.getLogger(__name__).debug("闲置关闭浏览器上下文失败：%s", key, exc_info=True)
+                self._forget(key, context)
+        self._prune_profiles()
+
+    def _prune_profiles(self) -> None:
+        root = self.home / 'browser-profiles'
+        if not root.is_dir():
+            return
+        active_dirs = {str(p.resolve()) for p in self.profile_dirs.values()}
+        now = time.time()
+        candidates: list[tuple[float, int, Path]] = []
+        for entry in root.iterdir():
+            if not entry.is_dir():
+                continue
+            try:
+                resolved = str(entry.resolve())
+                if resolved in active_dirs:
+                    continue
+                mtime = entry.stat().st_mtime
+                if now - mtime > PROFILE_MAX_AGE_SECONDS:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    continue
+                size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
+                candidates.append((mtime, size, entry))
+            except OSError:
+                continue
+        total = sum(size for _, size, _ in candidates)
+        if total > PROFILE_MAX_BYTES:
+            candidates.sort(key=lambda row: row[0])
+            for _, size, entry in candidates:
+                if total <= PROFILE_MAX_BYTES:
+                    break
+                shutil.rmtree(entry, ignore_errors=True)
+                total -= size
+
+    def close_all(self, *, interactive_only: bool = True) -> dict[str, int]:
+        if not self.call_lock.acquire(timeout=1.0):
+            return {"closed": 0, "skipped_busy": 1}
+        try:
+            def _close_selected() -> int:
+                closed = 0
+                for key, context in list(self.contexts.items()):
+                    if interactive_only and key[1] != "interactive":
+                        continue
+                    try:
+                        context.close()
+                    except Exception:
+                        logging.getLogger(__name__).debug("定向关闭浏览器上下文失败：%s", key, exc_info=True)
+                    self._forget(key, context)
+                    closed += 1
+                return closed
+
+            count = self.executor.submit(_close_selected).result(timeout=8)
+            return {"closed": count, "skipped_busy": 0}
+        except Exception:
+            logging.getLogger(__name__).debug("定向关闭浏览器上下文超时或异常", exc_info=True)
+            return {"closed": 0, "skipped_busy": 1}
+        finally:
+            self.call_lock.release()
+
+    def call(
+        self,
+        project,
+        tool,
+        args,
+        *,
+        owner: str = "interactive",
+        session_id: str = "default",
+        allow_loopback: bool | None = None,
+        allowed_lan_hosts: tuple[str, ...] | frozenset[str] = (),
+    ):
+        if not self.call_lock.acquire(timeout=2.0):
+            raise AutomationPreconditionError('浏览器正在执行其他操作，请完成后先读取页面状态再继续')
+        key = self._context_key(str(project), owner, session_id)
+        effective_loopback = (owner != "scheduled") if allow_loopback is None else bool(allow_loopback)
+        policy = (key[1], effective_loopback, tuple(allowed_lan_hosts))
+        future = None
+        lock_transferred = False
+        try:
+            if self._poisoned:
+                self.executor.submit(self._clear_all_state).result(timeout=5)
+            future = self.executor.submit(self._call, key, tool, args, policy)
+            return future.result(timeout=55)
+        except TimeoutError:
+            with self._state_lock:
+                self._poisoned = True
+                proc = self._pw_proc
+            # Never call context.close() across threads; kill the Playwright driver tree
+            # so the owning thread unblocks and tears down cleanly.
+            if proc is not None:
+                try:
+                    kill_process_tree_sync(proc, timeout=2.0)
+                except Exception:
+                    logging.getLogger(__name__).debug("超时强杀 Playwright 进程树失败", exc_info=True)
+            if future is not None and not future.done():
+                lock_transferred = True
+                release_guard = threading.Lock()
+                released = [False]
+                timer_holder: list[threading.Timer | None] = [None]
+
+                def _finish_recovery(*, force_swap: bool) -> None:
+                    with release_guard:
+                        if released[0]:
+                            return
+                        released[0] = True
+                    t = timer_holder[0]
+                    if t is not None:
+                        t.cancel()
+                    try:
+                        if force_swap:
+                            old_exec = self.executor
+                            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='codepulse-playwright')
+                            try:
+                                old_exec.shutdown(wait=False, cancel_futures=True)
+                            except Exception:
+                                pass
+                        self._clear_all_state()
+                    finally:
+                        self.call_lock.release()
+
+                watchdog = threading.Timer(10.0, _finish_recovery, kwargs={'force_swap': True})
+                watchdog.daemon = True
+                timer_holder[0] = watchdog
+                watchdog.start()
+                future.add_done_callback(lambda _done: _finish_recovery(force_swap=False))
             else:
-                future.add_done_callback(lambda _: self.call_lock.release())
+                self._clear_all_state()
+            raise AutomationError('浏览器操作超时，已回收卡住的浏览器进程，请重新打开页面后核对状态。') from None
+        finally:
+            if not lock_transferred:
+                self.call_lock.release()
 
     def _forget(self, project, context):
         if self.contexts.get(project) is context:
@@ -214,6 +534,14 @@ class BrowserWorker:
             self.pages.pop(project, None)
             self.current.pop(project, None)
             self.headless.pop(project, None)
+            self.last_used.pop(project, None)
+            self.policies.pop(project, None)
+            pdir = self.profile_dirs.pop(project, None)
+            if pdir is not None and pdir.exists():
+                try:
+                    os.utime(pdir, None)
+                except OSError:
+                    pass
 
     def _context(self, project):
         context = self.contexts.get(project)
@@ -222,13 +550,14 @@ class BrowserWorker:
             return None
         return context
 
-    def _start(self, project, headless):
+    def _start(self, project, headless, policy=None):
         context = self._context(project)
         if context is not None:
             if headless is not None and headless != self.headless[project]:
                 raise AutomationPreconditionError('当前浏览器的显示模式不同，请先 close 再 open')
+            self.last_used[project] = time.monotonic()
             return context
-        if len(self.contexts) >= 4:
+        if len(self.contexts) >= MAX_CONTEXTS:
             raise AutomationPreconditionError('最多同时打开四个工作区浏览器，请先关闭不再使用的工作区浏览器')
         try:
             from playwright.sync_api import sync_playwright
@@ -236,11 +565,17 @@ class BrowserWorker:
             raise AutomationPreconditionError('需要安装可选依赖 codepulse[browser]（pip install "codepulse[browser]"）以启用浏览器操作') from exc
         if self.playwright is None:
             self.playwright = sync_playwright().start()
+            self._capture_pw_proc()
         if not Path(self.playwright.chromium.executable_path).exists():
             raise AutomationPreconditionError('尚未安装 Chromium。请在项目虚拟环境运行：python -m playwright install chromium')
         effective_headless = True if headless is None else bool(headless)
-        key = hashlib.sha256(project.encode('utf-8')).hexdigest()[:24]
-        profile = self.home / 'browser-profiles' / key
+        if isinstance(project, tuple):
+            raw_key = f"{project[0]}::{project[1]}::{project[2]}"
+        else:
+            raw_key = str(project)
+        key_hash = hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:24]
+        profile = self.home / 'browser-profiles' / key_hash
+        owner, allow_loopback, allowed_lan_hosts = policy if policy is not None else ("interactive", True, ())
         context = self.playwright.chromium.launch_persistent_context(
             str(profile), headless=effective_headless, accept_downloads=True, service_workers='block',
             viewport={'width': 1280, 'height': 800}, timeout=30000,
@@ -261,12 +596,16 @@ class BrowserWorker:
             if scheme not in {'http', 'https'}:
                 route.abort('accessdenied')
                 return
-            target_kind = _host_classification(parsed.hostname or '')
-            if target_kind == 'metadata':
+            host = parsed.hostname or ''
+            if _is_noncanonical_ipv4(host):
                 route.abort('accessdenied')
                 return
-            if target_kind == 'local':
-                if not _fixed_browser_host(parsed.hostname or ""):
+            target_kind = _host_classification(host)
+            if not _host_allowed(target_kind, host, owner=owner, allow_loopback=allow_loopback, allowed_lan_hosts=allowed_lan_hosts):
+                route.abort('accessdenied')
+                return
+            if target_kind in {'loopback', 'private_lan'}:
+                if not _fixed_browser_host(host):
                     route.abort("accessdenied")
                     return
                 frame = getattr(req, 'frame', None)
@@ -284,8 +623,8 @@ class BrowserWorker:
                         sources.append(page_url)
                     cur = getattr(cur, 'parent_frame', None)
                 headers = getattr(req, 'headers', None) or {}
-                for key in ('referer', 'origin'):
-                    val = headers.get(key)
+                for hkey in ('referer', 'origin'):
+                    val = headers.get(hkey)
                     if isinstance(val, str) and val:
                         sources.append(val)
                 for src_url in sources:
@@ -298,10 +637,25 @@ class BrowserWorker:
                 except Exception:
                     route.abort("failed")
                 return
-            route.continue_()
+            try:
+                _serve_local_route(
+                    route,
+                    req,
+                    owner=owner,
+                    allow_loopback=allow_loopback,
+                    allowed_lan_hosts=allowed_lan_hosts,
+                )
+            except Exception:
+                route.abort("failed")
 
         def _guard_ws(ws_route):
-            if not _allow_websocket(ws_route.url, context.pages):
+            if not _allow_websocket(
+                ws_route.url,
+                context.pages,
+                owner=owner,
+                allow_loopback=allow_loopback,
+                allowed_lan_hosts=allowed_lan_hosts,
+            ):
                 ws_route.close(code=1008, reason="blocked")
                 return
             ws_route.connect_to_server()
@@ -315,6 +669,14 @@ class BrowserWorker:
         self.contexts[project] = context
         self.pages[project] = {}
         self.headless[project] = effective_headless
+        self.last_used[project] = time.monotonic()
+        self.policies[project] = (owner, allow_loopback, allowed_lan_hosts)
+        self.profile_dirs[project] = profile
+        try:
+            if profile.exists():
+                os.utime(profile, None)
+        except OSError:
+            pass
         context.on('close', lambda closed: self._forget(project, closed))
         return context
 
@@ -383,8 +745,14 @@ class BrowserWorker:
 
     def _snapshot(self, project, page_id=None, *, locator=None, offset=0, limit=18000, snapshot_id=None):
         key, page = self._page(project, page_id)
-        tabs = [{'page_id': tab_id, 'url': tab.url, 'title': tab.title()[:300]}
-                for tab_id, tab in self._sync_pages(project).items()]
+        tabs = []
+        for tab_id, tab in self._sync_pages(project).items():
+            try:
+                tab_url = tab.url
+                tab_title = (tab.title() or '')[:300]
+            except Exception:
+                continue
+            tabs.append({'page_id': tab_id, 'url': tab_url, 'title': tab_title})
         region = self._locator(page, locator) if locator else page.locator('body')
         text = region.aria_snapshot(timeout=5000)
         identity = hashlib.sha256((key + '\n' + page.url + '\n' + text).encode('utf-8')).hexdigest()
@@ -406,9 +774,10 @@ class BrowserWorker:
             )
         return payload
 
-    def _call(self, project, tool, args):
+    def _call(self, project, tool, args, policy=None):
+        self.last_used[project] = time.monotonic()
         try:
-            return self._dispatch(project, tool, args)
+            return self._dispatch(project, tool, args, policy=policy)
         except Exception as exc:
             # A vanished browser/page surfaces as Playwright's TargetClosedError.
             # Drop the stale context first so the next call is not stuck on it,
@@ -426,7 +795,8 @@ class BrowserWorker:
             raise AutomationError(
                 '浏览器已关闭，本次操作是否已提交无法确认；请重新打开浏览器核对页面结果，不要直接重放。') from exc
 
-    def _dispatch(self, project, tool, args):
+    def _dispatch(self, project, tool, args, *, policy=None):
+        owner, allow_loopback, allowed_lan_hosts = policy if policy is not None else self.policies.get(project, ("interactive", True, ()))
         if tool == 'browser_snapshot':
             return self._snapshot(project, args.get('page_id'), **{name: args[name] for name in
                                   ('locator', 'offset', 'limit', 'snapshot_id') if name in args})
@@ -455,8 +825,8 @@ class BrowserWorker:
                     self._forget(project, context)
             return {'status': 'ok', 'closed': True}
         if action == 'open':
-            url = http_url(args['url'])
-            context = self._start(project, args.get('headless'))
+            url = http_url(args['url'], owner=owner, allow_loopback=allow_loopback, allowed_lan_hosts=allowed_lan_hosts)
+            context = self._start(project, args.get('headless'), policy=(owner, allow_loopback, allowed_lan_hosts))
             page = context.new_page()
             # Give callers a usable page ID even if navigation later times out.
             self._sync_pages(project)
@@ -465,7 +835,10 @@ class BrowserWorker:
             return self._after_action(project)
         key, page = self._page(project, args.get('page_id'))
         if action == 'navigate':
-            page.goto(http_url(args['url']), wait_until='domcontentloaded')
+            page.goto(
+                http_url(args['url'], owner=owner, allow_loopback=allow_loopback, allowed_lan_hosts=allowed_lan_hosts),
+                wait_until='domcontentloaded',
+            )
         elif action == 'back':
             page.go_back(wait_until='domcontentloaded')
         elif action in {'click', 'fill', 'press', 'select', 'download'}:
@@ -488,10 +861,18 @@ class BrowserWorker:
                 data_path = download.path()
                 if data_path is None or download.failure():
                     raise ValueError('下载失败，未生成文件')
-                with open(data_path, 'rb') as source, target.open('xb') as output:
-                    import shutil
-                    shutil.copyfileobj(source, output)
-                return {'status': 'ok', 'page_id': key, 'path': str(target), 'suggested_filename': download.suggested_filename}
+                written = 0
+                try:
+                    with open(data_path, 'rb') as source, target.open('xb') as output:
+                        while chunk := source.read(DOWNLOAD_CHUNK_BYTES):
+                            written += len(chunk)
+                            if written > MAX_DOWNLOAD_BYTES:
+                                raise ValueError('下载文件超过 100 MiB 上限，已中止并删除')
+                            output.write(chunk)
+                except BaseException:
+                    target.unlink(missing_ok=True)
+                    raise
+                return {'status': 'ok', 'page_id': key, 'path': str(target), 'bytes': written, 'suggested_filename': download.suggested_filename}
         elif action == 'screenshot':
             target = self._target(project, args['path'])
             if target.suffix.lower() != '.png':
@@ -533,6 +914,7 @@ class BrowserWorker:
         return target
 
     def close(self):
+        self._stop_event.set()
         def cleanup():
             for project, context in list(self.contexts.items()):
                 try:
@@ -547,6 +929,9 @@ class BrowserWorker:
                 except Exception:
                     logging.getLogger(__name__).debug("停止 Playwright 实例失败", exc_info=True)
                 self.playwright = None
+            with self._state_lock:
+                self._pw_proc = None
+                self._poisoned = False
         try:
             self.executor.submit(cleanup).result(timeout=10)
         except Exception:

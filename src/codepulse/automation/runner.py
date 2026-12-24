@@ -18,6 +18,60 @@ from .store import Store
 from .notifications import notify
 
 
+MAX_RESULT_LOGS = 100
+MAX_RESULT_LOG_BYTES = 10 * 1024 * 1024
+MAX_RESULT_LOGS_TOTAL_BYTES = 100 * 1024 * 1024
+DEFAULT_MAX_TASK_TOKENS = 500_000
+_GLOBAL_AGENT_SEMAPHORE = threading.BoundedSemaphore(2)
+
+
+def _prune_result_logs(folder: Path) -> None:
+    try:
+        items: list[tuple[float, int, Path]] = []
+        for path in folder.glob('*.log'):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            items.append((st.st_mtime, st.st_size, path))
+        items.sort(key=lambda row: row[0])
+        while len(items) > MAX_RESULT_LOGS:
+            _, _, stale = items.pop(0)
+            stale.unlink(missing_ok=True)
+        total = sum(size for _, size, _ in items)
+        while items and total > MAX_RESULT_LOGS_TOTAL_BYTES:
+            _, size, stale = items.pop(0)
+            stale.unlink(missing_ok=True)
+            total -= size
+    except OSError:
+        pass
+
+
+def _pump_bounded_output(stream, logfile: Path, limit: int = MAX_RESULT_LOG_BYTES) -> None:
+    written = 0
+    truncated = False
+    try:
+        with logfile.open('wb') as output:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if written < limit:
+                    keep = chunk[:limit - written]
+                    output.write(keep)
+                    written += len(keep)
+                    if written >= limit and not truncated:
+                        output.write(b'\n[log truncated at 10 MiB]\n')
+                        truncated = True
+    except OSError:
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 class ServiceWorkers:
     """Keep scheduler jobs serializable while tracking local subprocesses by service home."""
 
@@ -28,6 +82,8 @@ class ServiceWorkers:
         self.home = home.resolve()
         self.stopping = False
         self.active: dict[str, subprocess.Popen] = {}
+        self.active_by_task: dict[str, set[str]] = {}
+        self._run_task: dict[str, str] = {}
         if register:
             with self._lock:
                 self._services[self.home] = self
@@ -37,17 +93,37 @@ class ServiceWorkers:
         with cls._lock:
             return cls._services.get(home)
 
-    def start(self, run_id, args, *, env, **kwargs):
+    def start(self, run_id, args, *, env, task_id: str | None = None, **kwargs):
         with self._lock:
             if self.stopping:
                 return None
             process = subprocess.Popen(args, env=env, **kwargs)
             self.active[run_id] = process
+            if task_id:
+                self._run_task[run_id] = task_id
+                self.active_by_task.setdefault(task_id, set()).add(run_id)
             return process
 
     def release(self, run_id):
         with self._lock:
             self.active.pop(run_id, None)
+            task_id = self._run_task.pop(run_id, None)
+            if task_id and task_id in self.active_by_task:
+                self.active_by_task[task_id].discard(run_id)
+                if not self.active_by_task[task_id]:
+                    del self.active_by_task[task_id]
+
+    def stop_task(self, task_id: str, timeout: float = 3.0) -> int:
+        with self._lock:
+            run_ids = list(self.active_by_task.get(task_id, ()))
+            processes = [self.active[rid] for rid in run_ids if rid in self.active]
+        stopped = 0
+        for process in processes:
+            if kill_process_tree_sync(process, timeout=timeout):
+                stopped += 1
+            else:
+                logging.getLogger(__name__).warning("未能确认定时任务进程 %s 已退出", process.pid)
+        return stopped
 
     def close(self):
         with self._lock:
@@ -113,12 +189,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
             else:
                 folder = store.home / 'results'
                 folder.mkdir(exist_ok=True)
-                try:
-                    logs = sorted(folder.glob('*.log'), key=lambda p: p.stat().st_mtime)
-                    for stale in logs[:-100]:
-                        stale.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                _prune_result_logs(folder)
                 logfile = folder / f'{run_id}.log'
                 try:
                     # 无人值守入口没有确认框可问，但配置里写 ${VAR} 就是显式授权：
@@ -145,18 +216,39 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                         )
                     else:
                         exec_spawn_kwargs['start_new_session'] = True
-                    with logfile.open('wb') as output:
+                    child_env = task_environment(config_paths)
+                    child_env['CODEPULSE_AUTOMATION_OWNER'] = 'scheduled'
+                    pump_thread = None
+                    with _GLOBAL_AGENT_SEMAPHORE:
+                        try:
+                            latest_task = store.get(task_id)
+                        except ValueError:
+                            store.finish(run_id, 'interrupted', '任务在排队等待期间已被删除，未启动。')
+                            return
+                        if latest_task['state'] == 'paused' or (scheduled and latest_task['state'] != 'active'):
+                            store.finish(run_id, 'interrupted', '任务在排队等待期间已被暂停或停用，未启动。')
+                            return
                         process = workers.start(
                             run_id,
                             [windowless_python(), '-m', 'codepulse.automation', 'execute', '--home', str(store.home),
                              '--task-id', task_id, '--run-id', run_id] + (['--resume-from', resume_from] if resume_from else []),
-                            cwd=task['project'], stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                            env=task_environment(config_paths),
+                            cwd=task['project'], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=child_env,
+                            task_id=task_id,
                             **exec_spawn_kwargs,
                         )
                         if process is None:
                             store.finish(run_id, 'interrupted', '后台服务正在停止，本次任务未启动。')
                             return
+                        if getattr(process, 'stdout', None) is not None:
+                            pump_thread = threading.Thread(
+                                target=_pump_bounded_output,
+                                args=(process.stdout, logfile),
+                                name=f'auto-log-{run_id[:8]}',
+                                daemon=True,
+                            )
+                            pump_thread.start()
                         try:
                             process.wait(timeout=spec.get('timeout_seconds', 300))
                         except subprocess.TimeoutExpired:
@@ -165,6 +257,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                             raise
                         finally:
                             workers.release(run_id)
+                            if pump_thread is not None:
+                                pump_thread.join(timeout=2.0)
                     if workers.stopping:
                         with store.connect() as db:
                             db.execute("UPDATE runs SET status='interrupted',finished=?,result=? "
@@ -341,16 +435,43 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             conversation = Conversation()
             conversation.add_user('这是用户授权的定时任务。只完成下述目标；无人值守，需要人工确认时说明阻碍，不能扩大授权或创建新的定时任务。\n\n' + spec['prompt'])
         turn_start_index = len(conversation.history)
+        os.environ['CODEPULSE_AUTOMATION_OWNER'] = 'scheduled'
+        max_tokens = int(spec.get('max_tokens') or DEFAULT_MAX_TASK_TOKENS)
+        max_tokens = max(10_000, min(5_000_000, max_tokens))
+        spent_tokens = 0
+        budget_exceeded = False
+        orig_update_usage = getattr(conversation, 'update_usage', None)
+        if callable(orig_update_usage):
+            def _tracked_update_usage(*args, **kwargs):
+                nonlocal spent_tokens, budget_exceeded
+                in_tok = int(args[0] if len(args) > 0 else kwargs.get('input_tokens', 0) or 0)
+                out_tok = int(args[1] if len(args) > 1 else kwargs.get('output_tokens', 0) or 0)
+                cache_read = int(args[2] if len(args) > 2 else kwargs.get('cache_read', 0) or 0)
+                cache_creation = int(args[3] if len(args) > 3 else kwargs.get('cache_creation', 0) or 0)
+                input_includes_cache = bool(kwargs.get('input_includes_cache', False))
+                cache_extra = 0 if input_includes_cache else max(0, cache_read) + max(0, cache_creation)
+                spent_tokens += max(0, in_tok) + max(0, out_tok) + cache_extra
+                if spent_tokens > max_tokens and not budget_exceeded:
+                    budget_exceeded = True
+                    cancel_fn = getattr(agent, 'cancel', None)
+                    if callable(cancel_fn):
+                        cancel_fn()
+                return orig_update_usage(*args, **kwargs)
+            conversation.update_usage = _tracked_update_usage
         error = None
         outcome = 'failed'
-        async for event in agent.run(conversation):
-            if event.err:
-                error = event.err
-            if event.outcome:
-                outcome = event.outcome
-            if (event.tool and event.tool.result and event.tool.result.is_error
-                    and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable', 'path_outside_project'}):
-                blocked.append(event.tool.name)
+        from contextlib import aclosing
+        async with aclosing(agent.run(conversation)) as stream:
+            async for event in stream:
+                if event.err:
+                    error = event.err
+                if event.outcome:
+                    outcome = event.outcome
+                if (event.tool and event.tool.result and event.tool.result.is_error
+                        and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable', 'path_outside_project'}):
+                    blocked.append(event.tool.name)
+                if budget_exceeded:
+                    break
         from ..agent.runner_helpers import is_synthetic_text
 
         answers = [
@@ -363,9 +484,13 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         status = task_status(report, blocked=bool(blocked))
         if error:
             status = 'failed'
+        elif budget_exceeded:
+            status = 'needs_attention'
         elif outcome != 'answered' or status == 'blocked' or mcp_problems:
             status = 'needs_attention'
         text += '\n\n执行记录：' + run_id + '\n验收状态：' + status
+        if budget_exceeded:
+            text += f'\n已超出单次任务 Token 预算（累计 {spent_tokens} / 上限 {max_tokens}），任务已中止。'
         if report.get('unverified_operations'):
             text += '\n仍有步骤未经成果验收。'
         if blocked:
