@@ -6,7 +6,6 @@ import logging
 import sys
 import time
 from datetime import datetime, timedelta
-from pathlib import Path
 
 from textual.widgets import Static
 
@@ -21,7 +20,7 @@ from ..llm import Provider, new_provider
 from ..session.hooks import HookBinding
 from ..skills import ActiveSkills, load_catalog_with_pending
 from ..skills.executor import Executor
-from ..skills.trust import remember_trust as remember_skill_trust, skill_fingerprint, warn_pending as warn_pending_skills
+from ..skills.trust import remember_trust as remember_skill_trust, skill_fingerprint, trust_key_for, warn_pending as warn_pending_skills
 from ..task import SendMessageTool, TaskGetTool, TaskListTool, TaskStopTool, task_detail
 from ..team import tools as team_tools
 from ..team.coordinator import COORDINATOR_TOOLS
@@ -389,7 +388,7 @@ class _TuiExtensionsMixin:
         # 信任键与 loader 口径一致：loader 内部对 project_root 做 resolve()。
         remember_skill_trust(
             self.skill_trust_path,
-            str(Path(self.cwd).resolve()),
+            trust_key_for(skill, self.cwd),
             skill.meta.name,
             skill_fingerprint(skill),
         )

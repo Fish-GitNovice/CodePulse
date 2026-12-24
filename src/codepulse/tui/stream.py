@@ -16,7 +16,9 @@ import time
 
 from ..agent import Agent, AgentOptions, AgentRuntime, ToolPhase
 from ..background import background_scope
+from ..permission.sandbox import scoped_worktree_sandbox
 from ..tool import with_cwd
+from ..verification import display_outcome
 from .transcript import Transcript
 from .view import assistant_block
 
@@ -70,7 +72,11 @@ async def consume_stream(app) -> None:
         # 进入 Worktree 后，本轮所有工具调用都以副本目录为工作目录（explicit cwd，
         # 不改进程 cwd）；没进 Worktree 时 with_cwd("") 是空操作。后台任务按会话
         # 归属记账，退出时按会话终止，和桌面端共用同一层。
-        with with_cwd(app.active_cwd), background_scope(app.cwd, getattr(app, "session_id", "")):
+        with (
+            scoped_worktree_sandbox(app.registry, app.permission_engine, app.active_cwd),
+            with_cwd(app.active_cwd),
+            background_scope(app.cwd, getattr(app, "session_id", "")),
+        ):
             async with aclosing(app.session_controller.run(agent, mode=app.turn_mode)) as stream:
                 async for event in stream:
                     if getattr(event, 'user_message', ''):
@@ -88,6 +94,12 @@ async def consume_stream(app) -> None:
                         app.first_output_at = time.monotonic()
                     if event.notice:
                         app.show_notice(event.notice, event.notice_kind)
+                    elif getattr(event, "retry", None) is not None:
+                        retry = event.retry
+                        app.show_notice(
+                            f"请求失败（{retry.reason}），正在自动重试（第 {retry.attempt}/{retry.limit} 次）…",
+                            "retry",
+                        )
                     if getattr(event, 'plan', None) is not None:
                         app.show_notice('计划进度：\n' + '\n'.join(
                             {'pending': '○', 'in_progress': '◉', 'completed': '✓'}.get(step.status, '○') + ' ' + step.title
@@ -140,7 +152,7 @@ async def consume_stream(app) -> None:
                     # exits normally instead of hitting GeneratorExit on aclose().
                     if event.err:
                         terminal = event
-                    elif event.done:
+                    elif event.done and (terminal is None or not terminal.err):
                         terminal = event
         # Closing the stream persists the execution journal and releases its
         # lease. Keep the UI busy until that asynchronous cleanup finishes;
@@ -148,22 +160,26 @@ async def consume_stream(app) -> None:
         if terminal is not None and not app._session_closing:
             if terminal.err:
                 app.finish_with_error(terminal.err)
+            elif terminal.stop_reason == "cancelled":
+                app.finish_with_cancelled()
             else:
-                waiting = getattr(terminal, 'outcome', '') == 'needs_input'
+                outcome = display_outcome(terminal)
+                waiting = outcome == 'needs_input'
                 # finish_with_success 提交并清空 cur_reply，必须在它之前判断是否需要补显。
                 if waiting and agent.pending_clarification is not None and not app.cur_reply:
                     app.append_reply(agent.pending_clarification.render())
-                app.finish_with_success(animate=terminal.stop_reason != "cancelled")
-                if getattr(terminal, 'task_status', '') in {'partial', 'blocked'}:
-                    app.show_notice('任务部分完成，请核对验收结果。' if terminal.task_status == 'partial'
-                                    else '任务受阻，请查看回复中的原因。')
+                app.finish_with_success(animate=True)
+                if outcome == 'partial':
+                    app.show_notice('任务部分完成，请核对验收结果。')
+                elif outcome == 'blocked':
+                    app.show_notice('任务受阻，请查看回复中的原因。')
                 if waiting:
                     app.show_notice('等待补充信息，请直接输入答复继续。')
     except asyncio.CancelledError:
         # Agent.run normally converts cancellation into a balanced terminal event.
         # This branch covers cancellation between two event deliveries.
         if not app._session_closing:
-            app.finish_with_success(animate=False)
+            app.finish_with_cancelled()
     except Exception as err:  # 分类异常统一在此展示：显示错误但不退出
         if not app._session_closing:
             app.finish_with_error(err)

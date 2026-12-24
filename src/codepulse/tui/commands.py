@@ -165,7 +165,9 @@ class CommandUI:
         self.app.active_skills.clear()
 
     def recent_messages(self, count: int) -> list:
-        return self.app.conversation.messages()[-count:]
+        from ..skills.executor import align_recent_messages
+
+        return align_recent_messages(self.app.conversation.messages(), count)
 
     def add_usage(self, input_tokens: int, output_tokens: int) -> None:
         """fork 子 Agent 的用量计入状态栏累计值（/status 可见）。"""

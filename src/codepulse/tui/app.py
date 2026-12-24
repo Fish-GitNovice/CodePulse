@@ -911,6 +911,14 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         self._apply_settings(values)
 
     def _apply_settings(self, values: SettingsResult, clear_history: bool = False) -> None:
+        if values.permission_mode == "bypassPermissions" and self.permission_engine.mode != "bypassPermissions":
+            non_bypass = replace(values, permission_mode=self.permission_engine.mode)
+            self._apply_settings_now(non_bypass, clear_history=clear_history)
+            self._confirm_bypass_permissions(lambda: self._set_permission_mode("bypassPermissions"))
+            return
+        self._apply_settings_now(values, clear_history=clear_history)
+
+    def _apply_settings_now(self, values: SettingsResult, clear_history: bool = False) -> None:
         if clear_history:
             self._clear_and_new_session()
         provider_changed = values.provider_index != self.current_provider_index
@@ -1327,14 +1335,34 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         else:
             self.query_one("#log", Transcript).finish_typing()
 
+    def _confirm_bypass_permissions(self, on_confirm) -> None:
+        def _after(confirmed: bool | None) -> None:
+            if confirmed:
+                on_confirm()
+
+        self.push_screen(
+            ConfirmScreen(
+                "切换到「完全访问（bypassPermissions）」后，除硬拒绝规则外所有命令和文件改动都将免确认执行，"
+                "且会保存为默认权限模式。\n确定要开启吗？"
+            ),
+            _after,
+        )
+
     def action_cycle_permission_mode(self) -> None:
         if self.stream_task is not None or len(self.screen_stack) > 1:
             return
         # 模型面板开着时 Shift+Tab 不该在背后改权限档。
         if self.model_menu.active:
             return
-        mode = self.permission_engine.cycle_mode()
-        self._set_permission_mode(mode)
+        from ..permission.settings import PERMISSION_MODES
+
+        cur = self.permission_engine.mode
+        idx = PERMISSION_MODES.index(cur) if cur in PERMISSION_MODES else 0
+        next_mode = PERMISSION_MODES[(idx + 1) % len(PERMISSION_MODES)]
+        if next_mode == "bypassPermissions" and cur != "bypassPermissions":
+            self._confirm_bypass_permissions(lambda: self._set_permission_mode("bypassPermissions"))
+            return
+        self._set_permission_mode(next_mode)
 
     def _set_permission_mode(self, mode: str) -> None:
         self.permission_engine.set_mode(mode)

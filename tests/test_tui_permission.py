@@ -65,10 +65,12 @@ def test_keyboard_permission_answers(monkeypatch, tmp_path, key, exists):
             await pilot.press("enter")
             assert await settle(pilot, lambda: prompt_ready(app)), "权限确认条未出现"
             prompt = active_prompt(app)
-            assert "写入文件 file" in prompt.render().plain
+            assert "路径：file" in prompt.render().plain
             await pilot.press(key)
             if key == "down":
                 assert prompt.highlighted == 1
+                await pilot.press("down")
+                assert prompt.highlighted == 2
                 await pilot.press("enter")
             assert await settle(pilot, lambda: app.stream_task is None), "确认后这一轮没有收尾"
             assert not app.query(InlinePermission), "确认条答完应从对话中移除"
@@ -120,7 +122,19 @@ def test_mode_shortcuts_settings_and_plan_commands_stay_in_sync(monkeypatch, tmp
             assert app.permission_engine.mode == app.preferences.permission_mode == "acceptEdits"
             await pilot.press("shift+tab")
             assert app.plan_mode and app.permission_engine.mode == "plan"
+            # Switching into bypassPermissions now requires explicit confirmation.
             await pilot.press("shift+tab")
+            await pilot.pause()
+            assert len(app.screen_stack) == 2
+            assert app.permission_engine.mode == "plan"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert len(app.screen_stack) == 1
+            assert app.permission_engine.mode == "plan"
+            await pilot.press("shift+tab")
+            await pilot.pause()
+            await pilot.click("#confirm")
+            await pilot.pause()
             assert not app.plan_mode and app.permission_engine.mode == "bypassPermissions"
             input_area = app.query_one("#input", InputArea)
             input_area.load_text("/permission mode default")
@@ -178,7 +192,7 @@ def test_outside_path_prompt_marks_and_denies_without_trace(monkeypatch, tmp_pat
             assert await settle(pilot, lambda: prompt_ready(app)), "权限确认条未出现"
             prompt = active_prompt(app)
             assert "工作目录之外" in prompt.render().plain
-            await pilot.press("3")
+            await pilot.press("4")
             assert await settle(pilot, lambda: app.stream_task is None), "拒绝后这一轮没有收尾"
             assert not app.query(InlinePermission)
             assert app.query_one("#log", Transcript).query(".transcript-block")

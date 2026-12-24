@@ -29,6 +29,7 @@ from .view import (
     elapsed_block,
     error_block,
     failure_context_block,
+    hint_block,
     notice_block,
     stream_meta,
     streaming_view,
@@ -122,7 +123,12 @@ class _TuiTranscriptMixin:
             started = self._tool_started_at.get(tool_id)
             elapsed = (now - started) if started is not None else None
             bucket = round(elapsed, 1) if elapsed is not None else None
-            status = {'awaiting_approval': 'waiting', 'denied': 'denied'}.get(tool.approval_status, 'running')
+            status = {
+                'awaiting_approval': 'waiting',
+                'denied': 'denied',
+                'expired': 'denied',
+                'unavailable': 'denied',
+            }.get(tool.approval_status, 'running')
             sig = (tool.name, status, frame, bucket, width)
             if sigs.get(tool_id) == sig:
                 continue
@@ -141,7 +147,18 @@ class _TuiTranscriptMixin:
     def show_tool(self, tool: ToolEvent) -> None:
         should_refresh = True
         if tool.phase == ToolPhase.REQUESTED:
-            status = {'awaiting_approval': 'waiting', 'approved': 'running', 'denied': 'denied'}.get(tool.approval_status, 'pending')
+            status = {
+                'awaiting_approval': 'waiting',
+                'approved': 'running',
+                'allow_once': 'running',
+                'allow_session': 'running',
+                'allow_always': 'running',
+                'reuse': 'running',
+                'legacy_broad_rule': 'running',
+                'denied': 'denied',
+                'expired': 'denied',
+                'unavailable': 'denied',
+            }.get(tool.approval_status, 'pending')
             if tool.approval_status:
                 self.current_tools[tool.tool_id] = tool
             # 模型刚请求工具、参数还在流式解析：先占一行 pending，参数分片到达
@@ -253,6 +270,15 @@ class _TuiTranscriptMixin:
             self.turn_iteration,
             time.monotonic() - self.turn_start,
         ))
+        self._end_turn()
+
+    def finish_with_cancelled(self) -> None:
+        """收尾被取消的回合：保留已输出内容，不写成功耗时页脚。"""
+        log = self.query_one("#log", Transcript)
+        self.commit_thinking()
+        self.commit_reply(animate=False)
+        log.finish_typing()
+        log.write(hint_block("⊘ 已取消本轮回复，当前对话已保留。"))
         self._end_turn()
 
     def _end_turn(self) -> None:

@@ -11,6 +11,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
+from ..permission.detail import plain_text
+from ..permission.models import APPROVAL_DECISIONS
 from ..permission.settings import MODE_DESCRIPTIONS, MODE_LABELS, PERMISSION_MODES
 from ..terminal_text import strip_terminal_escapes
 from ..tool_catalog import BUILTIN_TOOLS, tool_label
@@ -364,7 +366,14 @@ class InlinePermission(Static):
     """
 
     can_focus = True
-    OPTIONS = (("allow_once", "仅允许这一次"), ("allow_always", "始终允许"), ("deny", "拒绝"))
+    OPTIONS = (
+        ("allow_once", "仅允许这一次"),
+        ("allow_session", "本会话内允许"),
+        ("allow_always", "始终允许"),
+        ("deny", "拒绝"),
+    )
+    LABELS = dict(OPTIONS)
+    MAX_EXPANDED_CHARS = 4000
     AMBER = "#f8ca34"
 
     CSS = """
@@ -376,6 +385,9 @@ class InlinePermission(Static):
         self.request = request
         self._engine = engine
         self.future = future
+        raw_options = tuple(getattr(request, "options", ()) or APPROVAL_DECISIONS)
+        self._options = [(opt, self.LABELS.get(opt, opt)) for opt in raw_options]
+        self._expanded = False
         self.highlighted = 0
 
     def on_mount(self) -> None:
@@ -390,16 +402,21 @@ class InlinePermission(Static):
     def on_key(self, event: events.Key) -> None:
         if event.key in {"up", "down"}:
             step = 1 if event.key == "down" else -1
-            self.highlighted = (self.highlighted + step) % len(self.OPTIONS)
+            self.highlighted = (self.highlighted + step) % len(self._options)
+            self._sync_content()
+            event.stop()
+            event.prevent_default()
+        elif event.key in {"tab", "f"}:
+            self._expanded = not self._expanded
             self._sync_content()
             event.stop()
             event.prevent_default()
         elif event.key == "enter":
-            self.resolve(self.OPTIONS[self.highlighted][0])
+            self.resolve(self._options[self.highlighted][0])
             event.stop()
             event.prevent_default()
-        elif event.key in {"1", "2", "3"}:
-            self.resolve(self.OPTIONS[int(event.key) - 1][0])
+        elif event.key.isascii() and event.key.isdigit() and 1 <= int(event.key) <= len(self._options):
+            self.resolve(self._options[int(event.key) - 1][0])
             event.stop()
             event.prevent_default()
 
@@ -410,38 +427,41 @@ class InlinePermission(Static):
     def answer_deny(self) -> None:
         self.resolve("deny")
 
+    def _detail_text(self) -> str:
+        raw = getattr(self.request, "detail", "") or self.request.content or self.request.tool_name
+        return plain_text(strip_terminal_escapes(str(raw)))
+
     def _build_view(self) -> Text:
         view = Text()
         view.append("⚠ ", style=self.AMBER)
-        view.append(self._summary())
+        if self._expanded:
+            body = self._detail_text()
+            omitted = max(0, len(body) - self.MAX_EXPANDED_CHARS)
+            if omitted:
+                body = body[:self.MAX_EXPANDED_CHARS] + f"\n✂ 已省略 {omitted} 字符"
+            view.append(body)
+        else:
+            view.append(self._summary())
         if self._summary_outside():
             view.append(" · 工作目录之外", style=self.AMBER)
-        for index, (_, label) in enumerate(self.OPTIONS):
+        scope_hint = str(getattr(self.request, "scope_hint", "") or "")
+        if self._expanded and scope_hint:
+            view.append(f"\n范围：{plain_text(scope_hint)}", style=DIM)
+        for index, (_, label) in enumerate(self._options):
             view.append("\n")
             if index == self.highlighted:
                 view.append(f"● {index + 1}. {label}", style=f"bold {ACCENT}")
             else:
                 view.append(f"○ {index + 1}. {label}", style=DIM)
         view.append("\n", style=DIM)
-        view.append("↑/↓ 选择 · Enter 确认 · 数字直接选 · Esc 拒绝", style=DIM)
+        toggle_hint = "收起" if self._expanded else "展开"
+        view.append(f"↑/↓ 选择 · Enter 确认 · 数字直接选 · Tab/f {toggle_hint} · Esc 拒绝", style=DIM)
         return view
 
     def _summary(self) -> str:
-        args = self.request.arguments
-        tool = self.request.tool_name
-        if tool == "run":
-            text = "执行命令 " + " ".join(str(args.get("command", "")).split())
-        elif tool in {"find", "search"}:
-            label = "查找文件" if tool == "find" else "搜索内容"
-            text = f"{label} {args.get('pattern', '')}"
-            if args.get("path"):
-                text += f"（范围 {args['path']}）"
-        elif tool in {"web_search", "web_fetch", "get_weather"}:
-            text = f"{tool_label(tool)} {args.get('query') or args.get('url') or args.get('city', '')}"
-        else:
-            verb = {"read": "读取文件", "read_image": "读取图片", "write": "写入文件", "edit": "编辑文件"}.get(tool, tool)
-            text = f"{verb} {args.get('path', '')}"
-        text = strip_terminal_escapes(text)
+        lines = self._detail_text().splitlines()
+        text = lines[0] if lines else str(self.request.tool_name)
+        text = plain_text(strip_terminal_escapes(text))
         if len(text) > 110:
             text = text[:110] + "…"
         return text
