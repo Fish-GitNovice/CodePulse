@@ -419,7 +419,7 @@ def _select_effective_tools(
     """按 Agent 同款 adaptive/guided/full 策略筛出实际会随请求发送的工具定义。"""
     if not all_defs:
         return [], ""
-    from codepulse.agent.tool_loading import ToolLoading, guided_tools, select_tool_loading_mode
+    from codepulse.agent.contracts import ToolLoading, guided_tools, select_tool_loading_mode
 
     loading = select_tool_loading_mode(all_defs, context_window, os.getenv("CODEPULSE_TOOL_LOADING"))
     if loading == "full":

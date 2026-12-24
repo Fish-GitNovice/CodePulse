@@ -141,7 +141,9 @@ class DesktopCommandUI:
         return not self.window.busy
 
     def recent_messages(self, count: int):
-        return list(self.window.conversation.history)[-count:]
+        from codepulse.skills.executor import align_recent_messages
+
+        return align_recent_messages(self.window.conversation.messages(), count)
 
     # ── 变更（只投递意图，由 GUI 线程执行）────────────────────
     def set_mode(self, mode: str) -> None:

@@ -314,7 +314,7 @@ class ComposerMenuController:
         self.open_add_panel(build, anchor or host.add_button)
 
     def toggle_connector(self, row) -> None:
-        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary, mcp_config_layer
+        from codepulse.desktop.settings.desktop_mcp import mcp_config_layer, refresh_window_mcp
 
         host = self.host
         wanted = not row.enabled
@@ -329,7 +329,7 @@ class ComposerMenuController:
                 timeout_ms=8000,
             )
             return
-        clear_mcp_summary(host, row.name)
+        refresh_window_mcp(host, (row.name,))
         panel = self.add_panel
         if panel is not None and hasattr(panel, "set_enabled"):
             panel.set_enabled(
@@ -341,7 +341,7 @@ class ComposerMenuController:
     def add_connector(self) -> None:
         from codepulse.config import mcp_server_names
         from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
-        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
+        from codepulse.desktop.settings.desktop_mcp import refresh_window_mcp
 
         host = self.host
         user_cfg = host.user_config_path
@@ -355,7 +355,7 @@ class ComposerMenuController:
             except (ValueError, OSError) as exc:
                 return f"保存失败：{exc}"
             self.remember_connector_trust(name, layer="user")
-            clear_mcp_summary(host, name)
+            refresh_window_mcp(host, (name,))
             host._set_status(f"已添加全局连接器 {name}，所有项目空间下一条消息生效", timeout_ms=6000)
             return None
 
@@ -364,7 +364,7 @@ class ComposerMenuController:
 
     def edit_connector(self, row) -> None:
         from codepulse.desktop.chat.desktop_connectors import ConnectorEditorDialog
-        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary, mcp_config_layer
+        from codepulse.desktop.settings.desktop_mcp import mcp_config_layer, refresh_window_mcp
 
         host = self.host
         entry = row.entry
@@ -379,7 +379,7 @@ class ComposerMenuController:
             except (ValueError, OSError) as exc:
                 return f"保存失败：{exc}"
             self.remember_connector_trust(name, layer=layer)
-            clear_mcp_summary(host, name)
+            refresh_window_mcp(host, (name,))
             host._set_status(f"已保存连接器 {name}，下一条消息生效", timeout_ms=6000)
             return None
 
@@ -389,7 +389,7 @@ class ComposerMenuController:
                 user_config=host.user_config_path, layer=layer,
             ):
                 return "移除失败：配置文件可能已被外部改动"
-            clear_mcp_summary(host, name)
+            refresh_window_mcp(host, (name,))
             host._set_status(f"已移除连接器 {name}，下一条消息生效", timeout_ms=6000)
             return None
 

@@ -140,12 +140,24 @@ class StreamAdapter:
                     except (ValueError, TypeError, KeyError):
                         pass  # A malformed historical receipt is not a plan.
         if event.approval_status:
-            prefix = {'awaiting_approval': '等待你的授权 · ', 'approved': '已授权 · ', 'denied': '已拒绝 · '}.get(event.approval_status, '')
+            prefix = {
+                'awaiting_approval': '等待你的授权 · ',
+                'approved': '已授权 · ',
+                'allow_once': '已授权（本次） · ',
+                'allow_session': '已授权（本会话） · ',
+                'allow_always': '已授权（永久） · ',
+                'reuse': '会话授权复用 · ',
+                'legacy_broad_rule': '宽规则放行 · ',
+                'denied': '已拒绝 · ',
+                'expired': '审批超时 · ',
+                'unavailable': '无法授权 · ',
+            }.get(event.approval_status, '')
             title = prefix + event.name
             # A denial describes the approval decision. Only the END receipt
             # can seal the block, or the reducer will discard its error text.
+            approved_states = {'approved', 'allow_once', 'allow_session', 'allow_always', 'reuse', 'legacy_broad_rule'}
             events.append({'t': 'tool.update', 'id': key, 'title': title,
-                           'status': 'in_progress' if event.approval_status == 'approved' else 'pending'})
+                           'status': 'in_progress' if event.approval_status in approved_states else 'pending'})
         return events
 
     def notice(self, text, name='meta'):

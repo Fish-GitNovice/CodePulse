@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import inspect
 from pathlib import Path
 import threading
@@ -20,11 +21,11 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.config import (mcp_server_names, remove_mcp_server,
                               set_mcp_server_enabled, upsert_mcp_server)
 from codepulse.desktop.settings.desktop_mcp import (
-    MCP_ORIGIN_LABELS, clear_mcp_summary, mcp_config_layer,
+    MCP_ORIGIN_LABELS, mcp_config_layer,
     mcp_definition_from_form as _definition_from_form,
     mcp_server_rows, mcp_transport_summary as _transport_summary,
     parse_kv_lines as _parse_kv,  # noqa: F401 - 测试通过该历史别名复用解析逻辑
-    probe_mcp_server)
+    probe_mcp_server, refresh_window_mcp)
 from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, SettingsSwitch, StatusBadge
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, ui_font
 from codepulse.desktop.theme.desktop_typography import ui_px
@@ -450,7 +451,7 @@ class McpAddForm(QFrame):
             return self._fail(str(exc))
         self.clear()
         self.section._clear_probe_state(name)
-        clear_mcp_summary(self.section.app_window, name)
+        refresh_window_mcp(self.section.app_window, (name,))
         self.section.refresh()
         self.section.notify("保存成功 · 已添加到全局配置，所有项目下一条消息生效")
 
@@ -499,10 +500,19 @@ class McpToolsSection:
         self._probing: set[str] = set()
         self._probe_generations: dict[str, int] = {}
         self._probe_results: dict[str, tuple[bool, str, str]] = {}
+        self._probe_cancel = threading.Event()
+        self._probe_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-probe")
         self._probe_bridge = _ProbeBridge(page_layout)
         self._probe_bridge.finished.connect(self._on_probe_finished)
         self._probe_bridge.finished_gen.connect(self._on_probe_finished_gen)
+        page_layout.destroyed.connect(self._shutdown_probes)
         self.add_form: McpAddForm | None = None
+
+    def _shutdown_probes(self, *_args) -> None:
+        self._probe_cancel.set()
+        executor = getattr(self, "_probe_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def set_search_active(self, active: bool) -> None:
         active = bool(active)
@@ -796,7 +806,7 @@ class McpToolsSection:
             self.notify(f"保存失败 · 无法移除 {row['name']}（配置文件可能已被外部改动）")
             return
         self._clear_probe_state(row["name"])
-        clear_mcp_summary(self.app_window, row["name"])
+        refresh_window_mcp(self.app_window, (row["name"],))
         self.refresh()
         self.notify(f"保存成功 · 已移除 {row['name']}，下一条消息生效")
 
@@ -809,7 +819,7 @@ class McpToolsSection:
                         "（配置文件可能已被外部改动）")
             return
         self._clear_probe_state(row["name"])
-        clear_mcp_summary(self.app_window, row["name"])
+        refresh_window_mcp(self.app_window, (row["name"],))
         self.refresh()
         self.notify(f"保存成功 · 已{'启用' if enabled else '停用'} {row['name']}，下一条消息生效")
 
@@ -851,10 +861,25 @@ class McpToolsSection:
         project = self.app_window.project
         trust_path = getattr(self.app_window, "mcp_trust_path", None)
         bridge = self._probe_bridge
+        cancel_event = self._probe_cancel
+
+        async def _run_cancellable(coro):
+            task = asyncio.create_task(coro)
+            while not task.done():
+                if cancel_event.is_set():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        return False, "已取消", f"{name} 连接测试已取消"
+                await asyncio.sleep(0.05)
+            return await task
 
         def worker():
             from shiboken6 import isValid
 
+            if cancel_event.is_set():
+                return
             try:
                 try:
                     params = inspect.signature(probe_mcp_server).parameters.values()
@@ -869,17 +894,23 @@ class McpToolsSection:
                     if supports_trust_path
                     else probe_mcp_server(config, project)
                 )
-                ok, badge_summary, detail = asyncio.run(coro)
+                ok, badge_summary, detail = asyncio.run(_run_cancellable(coro))
             except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}"
                 ok, badge_summary, detail = False, f"连接失败 · {reason}", f"{name} 验证失败：{reason}"
+            if cancel_event.is_set():
+                return
             try:
                 if isValid(bridge):
                     bridge.finished_gen.emit(name, gen, ok, badge_summary, detail)
             except RuntimeError:
                 pass  # 设置窗口在后台探测期间被关闭销毁
 
-        threading.Thread(target=worker, name=f"mcp-test-{name}", daemon=True).start()
+        if not cancel_event.is_set():
+            try:
+                self._probe_executor.submit(worker)
+            except RuntimeError:
+                self._probing.discard(name)
 
     def _on_probe_finished_gen(self, name: str, gen: int, ok: bool, badge_summary: str, detail: str) -> None:
         if gen != self._probe_generations.get(name):

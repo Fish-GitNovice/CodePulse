@@ -192,3 +192,11 @@ def list_visual_theme_plugins() -> tuple[VisualThemePlugin, ...]:
     """Return all registered plugins implementing VisualThemePlugin."""
     ensure_discovered()
     return tuple(plugin for plugin in _all_plugins_map().values() if is_visual_theme_plugin(plugin))
+
+
+try:
+    from codepulse.desktop.theme import desktop_theme as _desktop_theme
+
+    _desktop_theme.register_overlay_loader(ensure_discovered)
+except Exception:  # noqa: BLE001
+    pass

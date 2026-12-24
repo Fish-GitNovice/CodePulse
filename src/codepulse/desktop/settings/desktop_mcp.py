@@ -20,7 +20,7 @@ from codepulse.mcp.trust import (
     remember_trust,
     server_fingerprint,
 )
-from codepulse.permission.models import PermissionRequest
+from codepulse.permission.models import APPROVAL_DECISIONS, PermissionRequest
 from codepulse.request_trace import digest
 
 from codepulse.doctor import (
@@ -270,12 +270,16 @@ class DesktopMCP:
             if requires_prompt:
                 target = (subprocess.list2cmdline([config.command, *config.args])
                           if config.type == "stdio" else config.url)
+                content = f"项目：{self.project}\n服务：{config.name}\n类型：{config.type}\n{describe_config(config)}"
                 request = PermissionRequest(
                     tool_name=config.name,
                     arguments={"type": config.type, "target": target},
-                    content=f"项目：{self.project}\n服务：{config.name}\n类型：{config.type}\n{describe_config(config)}",
+                    content=content,
                     reason="连接项目配置中的工具服务。允许本次仅用于本次连接；允许本会话会在当前会话内记住完整配置，配置变化时重新确认。工具调用仍遵循所选权限模式。",
                     category="mcp_server",
+                    detail=content,
+                    options=APPROVAL_DECISIONS,
+                    scope_hint="永久信任该服务的当前配置",
                 )
                 decision = await self.ask_permission(request)
                 if decision not in {"allow_once", "allow_session", "allow_always"}:
@@ -315,6 +319,43 @@ def clear_mcp_summary(host, name: str) -> None:
     updated = [(key, value) for key, value in summary if key != name]
     if len(updated) != len(summary):
         host.mcp_summary = updated
+
+
+def _resolve_worker_loop(host):
+    loop = getattr(host, "_worker_loop", None)
+    if loop is None:
+        worker = getattr(host, "worker_loop", None)
+        if worker is not None:
+            if callable(worker):
+                if getattr(worker, "__module__", "") != "codepulse.desktop.shell.desktop_loop":
+                    try:
+                        loop = worker()
+                    except Exception:  # noqa: BLE001
+                        loop = None
+            else:
+                loop = worker
+    if loop is None:
+        return None
+    if getattr(loop, "is_running", None) is not None:
+        return loop
+    return getattr(loop, "loop", None) or getattr(loop, "_loop", None)
+
+
+def refresh_window_mcp(host, names) -> None:
+    """Clear stale MCP status badges and evict idle pooled MCP connections."""
+    for name in names:
+        clear_mcp_summary(host, name)
+    backend = getattr(host, "project_backend", None)
+    pool = getattr(backend, "connections", None)
+    if pool is not None and hasattr(pool, "evict"):
+        loop = _resolve_worker_loop(host)
+        if loop is not None and getattr(loop, "is_running", lambda: False)():
+            try:
+                import asyncio
+
+                asyncio.run_coroutine_threadsafe(pool.evict("mcp"), loop)
+            except Exception:  # noqa: BLE001
+                _LOG.debug("异步驱逐空闲 MCP 连接池失败", exc_info=True)
 
 
 def trusted_mcp_config(config, cwd, *, trust_path=None) -> bool:

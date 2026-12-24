@@ -32,7 +32,6 @@ import asyncio
 import concurrent.futures
 from dataclasses import dataclass
 import inspect
-import json
 import logging
 import os
 from pathlib import Path
@@ -66,26 +65,18 @@ from codepulse.tool import new_default_registry, with_cwd
 _LOG = logging.getLogger(__name__)
 _REAL_AGENT = Agent
 _DEFAULT_SUMMARY_PROVIDER_FOR = summary_provider_for
-_FULL_TOOL_SCHEMA_LIMIT_CHARS = 48_000
-_FULL_TOOL_MIN_WINDOW = 64_000
 
 
 def _desktop_tool_loading(registry: Any, provider: Any) -> str:
     """大窗口的协作工具集可按任务预载，其他注册表保留原策略。"""
-    explicit = os.getenv("CODEPULSE_TOOL_LOADING")
-    if explicit in {"full", "adaptive", "guided"}:
-        return explicit
+    from codepulse.agent.tool_loading import select_tool_loading_mode
+
     window = int(getattr(provider, "context_window", 0) or 0)
-    if window and window < _FULL_TOOL_MIN_WINDOW:
-        return "adaptive"
-    if not window:
-        return "adaptive"
-    defs = registry.definitions()
-    schema_chars = sum(len(json.dumps(defn, ensure_ascii=False)) for defn in defs)
-    if schema_chars > _FULL_TOOL_SCHEMA_LIMIT_CHARS:
-        return "adaptive"
-    names = {item['name'] for item in defs}
-    return "guided" if {"Agent", "TeamCreate"} <= names else "full"
+    return select_tool_loading_mode(
+        registry.definitions(),
+        window,
+        os.getenv("CODEPULSE_TOOL_LOADING"),
+    )
 
 
 def _accepts_kwarg(target: Any, name: str) -> bool:
@@ -563,7 +554,10 @@ class TurnRunner:
                     await controller.flush_checkpoints()
                 if cancel_requested is not None and cancel_requested.is_set():
                     raise asyncio.CancelledError
-                registry = await asyncio.to_thread(new_default_registry, self.project)
+                sandbox_root = opts.active_cwd or self.project
+                registry = await asyncio.to_thread(new_default_registry, sandbox_root)
+                if opts.active_cwd:
+                    registry.sandbox.root_only = True
                 reviewer = registry.get('review_ui')
                 reviewer.config_path = opts.model_config_path
                 reviewer.user_config = opts.user_config_path

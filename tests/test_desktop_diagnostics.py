@@ -65,6 +65,9 @@ def test_stdio_close_cancels_stderr_task_even_when_wait_is_cancelled():
             stdin = None
             stdout = None
 
+            def kill(self):
+                pass
+
             async def wait(self):
                 await asyncio.sleep(60)
 

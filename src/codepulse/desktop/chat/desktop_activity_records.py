@@ -393,6 +393,8 @@ class ToolRecord(QFrame):
             if self.result is not None and self.result.code == 'timeout':
                 title += ' · 可缩小目录继续查找'
             # Preserve diagnostics in expandable details, not a red error banner.
+        if getattr(self, '_broad_grant', False) and '宽规则放行' not in title:
+            title += ' · 宽规则放行'
         self.toggle.set_row_state(title, summary, self.toggle.isChecked(),
                                   file_path=file_path, hover_path=hover_path)
         self.toggle.setAccessibleName(title+(" · "+summary if summary else ""))
@@ -467,8 +469,20 @@ class ToolRecord(QFrame):
         self.result = result
         self.execution_status = event.execution_status
         if event.approval_status:
-            self.state = {'awaiting_approval': 'waiting', 'approved': 'start', 'denied': 'notice'}.get(
-                event.approval_status, self.state)
+            if event.approval_status == 'legacy_broad_rule':
+                self._broad_grant = True
+            self.state = {
+                'awaiting_approval': 'waiting',
+                'approved': 'start',
+                'allow_once': 'start',
+                'allow_session': 'start',
+                'allow_always': 'start',
+                'reuse': 'start',
+                'legacy_broad_rule': 'start',
+                'denied': 'notice',
+                'expired': 'notice',
+                'unavailable': 'notice',
+            }.get(event.approval_status, self.state)
         self.failed = result is not None and result.is_error
         self.quiet_failure = False
         if result is not None:

@@ -493,9 +493,9 @@ class DesktopCommandHandlers:
             return
         name = rest[0]
         if remove_mcp_server(w.project, name):
-            from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
+            from codepulse.desktop.settings.desktop_mcp import refresh_window_mcp
 
-            clear_mcp_summary(w, name)
+            refresh_window_mcp(w, (name,))
             w._command_output(f"已从 {Path(w.project) / '.codepulse.yaml'} 移除 {name}；下一条消息起不再连接。")
         else:
             w._command_output(f"项目配置里没有 {name}。")

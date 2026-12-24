@@ -13,25 +13,11 @@ log = logging.getLogger(__name__)
 def _refresh_window_mcp(window: Any, affected_mcp_names: tuple[str, ...] = ()) -> None:
     """Clear stale MCP status badges and evict idle pooled MCP connections."""
     try:
-        from codepulse.desktop.settings.desktop_mcp import clear_mcp_summary
+        from codepulse.desktop.settings.desktop_mcp import refresh_window_mcp
 
-        for name in affected_mcp_names:
-            clear_mcp_summary(window, name)
+        refresh_window_mcp(window, affected_mcp_names)
     except Exception:  # noqa: BLE001
-        log.debug("清理插件变更后的 MCP 摘要失败", exc_info=True)
-
-    backend = getattr(window, "project_backend", None)
-    pool = getattr(backend, "connections", None)
-    if pool is not None and hasattr(pool, "evict"):
-        worker = getattr(window, "worker_loop", None) or getattr(window, "_worker_loop", None)
-        loop = getattr(worker, "loop", None) or getattr(worker, "_loop", None)
-        if loop is not None and getattr(loop, "is_running", lambda: False)():
-            try:
-                import asyncio
-
-                asyncio.run_coroutine_threadsafe(pool.evict("mcp"), loop)
-            except Exception:  # noqa: BLE001
-                log.debug("异步驱逐空闲 MCP 连接池失败", exc_info=True)
+        log.debug("清理插件变更后的 MCP 连接池失败", exc_info=True)
 
 
 def reload_window_runtime(window: Any, *, affected_mcp_names: tuple[str, ...] = ()) -> None:
@@ -312,7 +298,7 @@ def _build_manifest_plugin_page(builder: Any, plugin: ManifestDesktopPlugin):
             from codepulse.desktop.plugins.registry import reload_manifest_plugins
 
             reload_manifest_plugins()
-            reload_window_runtime(w)
+            reload_window_runtime(w, affected_mcp_names=inspection.mcp_names)
             root.reject()
 
     uninstall_btn = button("卸载此插件", _uninstall, f"pluginUninstallDetail_{plugin.key}")

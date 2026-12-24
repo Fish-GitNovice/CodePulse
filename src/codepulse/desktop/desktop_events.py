@@ -109,6 +109,7 @@ class AssistantMessage(UiEvent):
 class TaskNotice(UiEvent):
     task_id: str
     name: str = ""
+    note: str = ""
 
 
 @dataclass(frozen=True)

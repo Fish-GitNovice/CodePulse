@@ -7,6 +7,8 @@ each frame. The worker receives the decision after the closing animation.
 from __future__ import annotations
 
 import json
+import time
+import weakref
 from collections import deque
 
 from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPoint, Qt, QTimer, QVariantAnimation
@@ -18,6 +20,7 @@ from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, pop
 from codepulse.desktop.desktop_tools import tool_label
 from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px, ui_scale
 from codepulse.glass.controls import GlassSessionPopup
+from codepulse.permission.models import APPROVAL_DECISIONS
 
 
 REVEAL_MS = 300
@@ -81,10 +84,8 @@ class ApprovalCard(QWidget):
         self.title.setFont(title_font)
         theme.style_widget(self.title, f'color:@ink; background:transparent; border:none; font-size:{TITLE_SIZE}px; font-weight:700;')
         layout.addWidget(self.title)
-        content = request.content or json.dumps(request.arguments, ensure_ascii=False, indent=2)
-        if content.startswith('sha256:'):
-            content = json.dumps(request.arguments, ensure_ascii=False, indent=2)
-        text = '\n'.join(part for part in (request.reason, content) if part)
+        body_text = getattr(request, 'detail', '') or request.content or json.dumps(request.arguments, ensure_ascii=False, indent=2)
+        text = '\n'.join(part for part in (request.reason, body_text) if part)
         self.details = QPlainTextEdit()
         self.details.setPlainText(text)
         self.details.setReadOnly(True)
@@ -261,11 +262,30 @@ class ApprovalCard(QWidget):
         if self.decision is not None or popup_open(self.popup):
             self.close_popup()
             return
-        menu = GlassSessionPopup(self.scope_button, [
-            ('允许本次', self.accept),
-            ('允许本会话', lambda: self.answer('allow_session')),
-        ], width=136, compact=True)
-        menu.rows[1].setToolTip('仅当前会话有效')
+        labels = {
+            'allow_once': '允许本次',
+            'allow_session': '允许本会话',
+            'allow_always': '始终允许',
+        }
+        callbacks = {
+            'allow_once': self.accept,
+            'allow_session': lambda: self.answer('allow_session'),
+            'allow_always': lambda: self.answer('allow_always'),
+        }
+        connecting = getattr(self.request, 'category', '') == 'mcp_server'
+        tooltips = {
+            'allow_once': '仅本次执行',
+            'allow_session': '仅当前会话有效',
+            'allow_always': '永久信任该服务的当前配置' if connecting else '永久，仅限此次参数',
+        }
+        raw_options = tuple(getattr(self.request, 'options', APPROVAL_DECISIONS))
+        allow_options = [opt for opt in raw_options if opt in labels]
+        if not allow_options:
+            allow_options = ['allow_once']
+        entries = [(labels[opt], callbacks[opt]) for opt in allow_options]
+        menu = GlassSessionPopup(self.scope_button, entries, width=136, compact=True)
+        for index, opt in enumerate(allow_options):
+            menu.rows[index].setToolTip(tooltips[opt])
         self.popup = menu
         def cleared():
             if self.popup is menu:
@@ -336,6 +356,7 @@ class ApprovalQueue(QObject):
         self.owner = owner
         self.pending = deque()
         self.current = None
+        self.suspended_at = weakref.WeakKeyDictionary()
         self.timer = QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self._check)
@@ -356,6 +377,7 @@ class ApprovalQueue(QObject):
             return
         while self.pending:
             request, future, loop, identity = self.pending.popleft()
+            self.suspended_at.pop(future, None)
             if future.done() or loop.is_closed():
                 continue
             if identity != self._identity():
@@ -368,6 +390,7 @@ class ApprovalQueue(QObject):
         self.timer.stop()
 
     def _finished(self, card):
+        self.suspended_at.pop(card.future, None)
         self.owner._permission_dialogs.discard(card)
         self.current = None
         if not card.cancelled:
@@ -382,6 +405,7 @@ class ApprovalQueue(QObject):
         card = self.current
         if card is not None and (card.future.done() or card.loop.is_closed()
                                  or self.identity != self._identity()):
+            self.suspended_at.pop(card.future, None)
             card.dispose(cancel=True)
 
     def cancel_all(self):
@@ -389,18 +413,39 @@ class ApprovalQueue(QObject):
         for _request, future, loop, _identity in self.pending:
             _resolve(future, loop, 'deny')
         self.pending.clear()
+        self.suspended_at.clear()
         if self.current is not None:
             self.current.dispose(cancel=True)
+
+    def drop(self, identity):
+        """Reject and remove all queued or active requests belonging to ``identity``."""
+        kept = deque()
+        for request, future, loop, item_identity in self.pending:
+            if item_identity == identity:
+                _resolve(future, loop, 'deny')
+                self.suspended_at.pop(future, None)
+            else:
+                kept.append((request, future, loop, item_identity))
+        self.pending = kept
+        if self.current is not None and self.current.identity == identity:
+            self.suspended_at.pop(self.current.future, None)
+            self.current.dispose(cancel=True)
+        if self.current is None and not self.pending:
+            self.timer.stop()
 
     def suspend(self):
         """Hide this session's requests without making an authorization decision."""
         self.timer.stop()
+        now = time.monotonic()
         requests = []
         card = self.current
         if card is not None:
             if card.decision is None:
+                self.suspended_at[card.future] = now
                 requests.append((card.request, card.future, card.loop))
             card.dispose(suspend=True)
-        requests.extend((request, future, loop) for request, future, loop, _identity in self.pending)
+        for request, future, loop, _identity in self.pending:
+            self.suspended_at[future] = now
+            requests.append((request, future, loop))
         self.pending.clear()
         return requests

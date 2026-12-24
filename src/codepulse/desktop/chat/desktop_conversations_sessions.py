@@ -683,9 +683,9 @@ class _ConversationSessionsMixin:
             session_dir = get_session_file_path(project, session_id).parent
         except (OSError, ValueError):
             session_dir = None
+        from codepulse.tool.static_preview import previews
+        previews.close_scope(project, session_id)
         if session_dir is not None:
-            from codepulse.tool.static_preview import previews
-            previews.close_project(session_dir)
             workspace = getattr(w, "file_workspace", None)
             if workspace is not None and hasattr(workspace, "close_session_paths"):
                 workspace.close_session_paths(session_dir)
@@ -714,9 +714,11 @@ class _ConversationSessionsMixin:
             w.new_chat()
             if was_running:
                 self._reset_ui_after_stopped_current_run()
-        # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留下孤儿进程。
+        # 会话没了，它名下的后台命令与子 Agent 也失去查看入口：顺手终止，别留下孤儿进程。
         from codepulse.background import background_hub, scope_key
+        from codepulse.desktop.chat.desktop_runs import cancel_session_subagents
         background_hub().kill_scope(scope_key(project, session_id))
+        cancel_session_subagents(w, project, session_id)
         self._forget_view_state(project, session_id)
         # 会话没了，它留在页缓存里的那页（含 transcript 控件）也没有再显示的机会。
         cached = self.session_cache.take(project, session_id)
@@ -781,9 +783,9 @@ class _ConversationSessionsMixin:
                 session_dir = get_session_file_path(str(project), session_id).parent
             except (OSError, ValueError):
                 session_dir = None
+            from codepulse.tool.static_preview import previews
+            previews.close_scope(project, session_id)
             if session_dir is not None:
-                from codepulse.tool.static_preview import previews
-                previews.close_project(session_dir)
                 workspace = getattr(w, "file_workspace", None)
                 if workspace is not None and hasattr(workspace, "close_session_paths"):
                     workspace.close_session_paths(session_dir)
@@ -795,9 +797,11 @@ class _ConversationSessionsMixin:
             except (OSError, ValueError):
                 failed += 1
                 continue
-            # 会话没了，它名下的后台命令也失去查看入口：顺手终止，别留孤儿进程。
+            # 会话没了，它名下的后台命令与子 Agent 也失去查看入口：顺手终止，别留孤儿进程。
             from codepulse.background import background_hub, scope_key
+            from codepulse.desktop.chat.desktop_runs import cancel_session_subagents
             background_hub().kill_scope(scope_key(project, session_id))
+            cancel_session_subagents(w, project, session_id)
             self._forget_view_state(project, session_id)
             cached = self.session_cache.take(project, session_id)
             if cached is not None:

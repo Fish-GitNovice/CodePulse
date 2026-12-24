@@ -86,7 +86,6 @@ from codepulse.desktop.chat.desktop_activity_records import (
     format_read_summary as format_read_summary,
     read_scope_label as read_scope_label,
 )
-tool_display = tool_display
 
 
 class ReadGroupRow(QFrame):

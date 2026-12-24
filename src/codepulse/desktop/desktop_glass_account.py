@@ -616,11 +616,23 @@ class _GlassAccountMixin:
         if hasattr(self, "_status_timer") and review(self.memory_manager).pending:
             self._set_status(NOTICE, timeout_ms=12000)
         self.hook_engine, self.pending_hook_rules = self._load_session_hooks()
+        notices: list[str] = []
         if self.pending_hook_rules and hasattr(self, "_status_timer"):
             names = "、".join(f"{rule.name}({rule.action.type})" for rule in self.pending_hook_rules)
-            self._set_status(
+            notices.append(
                 f"项目带 {len(self.pending_hook_rules)} 条未确认的 hooks，已停用：{names}；"
-                "输入 /hooks 查看详情，/hooks allow <名称> 确认", timeout_ms=10000)
+                "输入 /hooks 查看详情，/hooks allow <名称> 确认"
+            )
+        if hasattr(self, "_status_timer"):
+            try:
+                from codepulse.permission.rule import RuleSet
+                broad = RuleSet(self.project).broad_grants
+            except Exception:
+                broad = []
+            if broad:
+                notices.append(f"项目带 {len(broad)} 条宽授权规则（放行任意参数），输入 /permission policies 查看")
+        if notices:
+            self._set_status("；".join(notices), timeout_ms=10000)
         menu = getattr(self, "permission_menu", None)
         if menu is not None:
             QTimer.singleShot(0, menu, lambda: menu.review_pending(automatic=True))

@@ -72,7 +72,7 @@ def test_click_choices_and_dropdown_return_actual_decision(window, approval_loop
     if answer == 'allow_session':
         QTest.mouseClick(card.scope_button, Qt.MouseButton.LeftButton)
         assert card.popup.isVisible()
-        assert [row.text() for row in card.popup.rows] == ['允许本次', '允许本会话']
+        assert [row.text() for row in card.popup.rows] == ['允许本次', '允许本会话', '始终允许']
         QTest.mouseClick(card.popup.rows[1], Qt.MouseButton.LeftButton)
     else:
         QTest.mouseClick(card.allow_button if answer == 'allow_once' else card.deny_button,

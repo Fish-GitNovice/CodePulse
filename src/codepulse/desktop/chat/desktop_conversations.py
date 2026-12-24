@@ -877,7 +877,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             self._handle_assistant_message_item(item)
         elif isinstance(item, events.TaskNotice):
             label = f"（{item.name}）" if item.name else ""
-            w._notice(f"后台任务 {item.task_id}{label} 已完成，结果会在下一轮请求中带给你。")
+            note = f" {item.note}" if getattr(item, "note", "") else ""
+            w._notice(f"后台任务 {item.task_id}{label} 已完成，结果会在下一轮请求中带给你。{note}")
         elif isinstance(item, events.TeamReport):
             w._queue_team_message(item.text)
         elif isinstance(item, events.Stage):
@@ -1241,8 +1242,18 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.file_workspace.present_tool_output(event.tool)
             w._stage("正在准备工具调用" if event.tool.phase == ToolPhase.REQUESTED else "正在执行工具" if event.tool.phase == ToolPhase.START else "正在处理工具结果")
             if event.tool.approval_status:
-                stage = {'awaiting_approval': '等待你的授权', 'approved': '正在执行工具',
-                         'denied': '授权已拒绝'}.get(event.tool.approval_status)
+                stage = {
+                    'awaiting_approval': '等待你的授权',
+                    'approved': '正在执行工具',
+                    'allow_once': '正在执行工具',
+                    'allow_session': '正在执行工具',
+                    'allow_always': '正在执行工具',
+                    'reuse': '会话授权复用',
+                    'legacy_broad_rule': '宽规则放行',
+                    'denied': '授权已拒绝',
+                    'expired': '审批超时',
+                    'unavailable': '无法发起授权',
+                }.get(event.tool.approval_status)
                 if stage:
                     w._stage(stage)
             if event.tool.phase == ToolPhase.END:

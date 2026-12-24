@@ -662,6 +662,9 @@ class _GlassTurnsMixin:
         self._resume_turn_for_team(text)
 
     def _resume_turn_for_team(self, text):
+        if self.busy:
+            self._pending_team_messages.append(text)
+            return
         if not self._require_configured_provider():
             return
         self.session_id = self.session_id or self.context_runtime.session_id
@@ -836,6 +839,8 @@ class _GlassTurnsMixin:
         approvals = self._approvals
         if approvals is not None:
             approvals.cancel_all()
+        from codepulse.desktop.chat.desktop_runs import cancel_session_subagents
+        cancel_session_subagents(self, getattr(self, "project", None), getattr(self, "session_id", ""))
 
     def _end_session_hooks_for_switch(self) -> None:
         if self.session_runs.current() is not None or not self._session_hooks_started:

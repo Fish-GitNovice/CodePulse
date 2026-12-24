@@ -208,6 +208,8 @@ class DeferredImageBlock(ImageBlock):
             return (self.media_type, self.data, self.name) == (other.media_type, other.data, other.name)
         return NotImplemented
 
+    __hash__ = None  # type: ignore[assignment]
+
     def __repr__(self) -> str:
         state = "ready" if self.is_ready() else "encoding"
         return f"DeferredImageBlock(name={self.name!r}, state={state})"

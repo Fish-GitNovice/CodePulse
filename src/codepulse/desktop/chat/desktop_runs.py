@@ -7,12 +7,14 @@ All page/registry operations run on the GUI thread.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, is_dataclass, replace
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 from PySide6.QtCore import QSignalBlocker, QTimer
@@ -22,10 +24,18 @@ from codepulse.desktop import desktop_events as events
 from codepulse.desktop.shell.desktop_loop import TurnRunner
 from codepulse.desktop.chat.desktop_session_cache import history_version, session_key
 from codepulse.session.controller import SessionController, SessionHost
+from codepulse.session.lease import SessionLease, SessionLeaseBusy
 
 
 # Bound the amount of previous output copied per delta during a background run.
 _COALESCE_CHARS = 8192
+_COALESCE_CHARS_SOFT = 32768
+PENDING_SOFT_BYTES = 8 * 1024 * 1024
+PENDING_HARD_BYTES = 16 * 1024 * 1024
+_TOOL_RESULT_PREVIEW_LIMIT = 4096
+_TOOL_ARG_PREVIEW_LIMIT = 4096
+_PREVIEW_HEAD_CHARS = 2048
+_PREVIEW_TAIL_CHARS = 1024
 
 _MODEL_EVENT_OTHER_FIELDS = (
     "commit", "done", "err", "iteration", "input_tokens", "output_tokens",
@@ -33,6 +43,124 @@ _MODEL_EVENT_OTHER_FIELDS = (
     "notice", "notice_kind", "retry", "outcome", "text_done", "user_message",
     "steering_id", "plan", "usage_by_category", "context_used", "context_size",
 )
+
+_CONTROL_MODEL_EVENT_FIELDS = (
+    "done", "err", "outcome", "stop_reason", "input_tokens", "output_tokens",
+    "cache_read", "cache_write", "compact", "plan", "reset_text",
+    "user_message", "steering_id", "usage_by_category", "context_used",
+    "context_size", "task_status",
+)
+
+
+def _is_control_model_event(ev) -> bool:
+    if any(getattr(ev, name, None) for name in _CONTROL_MODEL_EVENT_FIELDS):
+        return True
+    tool = getattr(ev, "tool", None)
+    if tool is not None and getattr(tool, "approval_status", "") == "awaiting_approval":
+        return True
+    return False
+
+
+def _estimate_str_bytes(value) -> int:
+    if not value:
+        return 0
+    if isinstance(value, str):
+        return len(value.encode("utf-8", errors="ignore"))
+    if isinstance(value, dict):
+        return sum(64 + _estimate_str_bytes(k) + _estimate_str_bytes(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return sum(16 + _estimate_str_bytes(v) for v in value)
+    return 32
+
+
+def _estimate_item_bytes(item) -> int:
+    if isinstance(item, events.ModelEvent):
+        ev = item.event
+        size = 128
+        size += _estimate_str_bytes(getattr(ev, "text", ""))
+        size += _estimate_str_bytes(getattr(ev, "thinking", ""))
+        size += _estimate_str_bytes(getattr(ev, "notice", ""))
+        size += _estimate_str_bytes(getattr(ev, "user_message", ""))
+        tool = getattr(ev, "tool", None)
+        if tool is not None:
+            size += 128 + _estimate_str_bytes(getattr(tool, "arguments", None))
+            result = getattr(tool, "result", None)
+            if result is not None:
+                size += 64 + _estimate_str_bytes(getattr(result, "content", ""))
+        return size
+    size = 128
+    for attr in ("text", "note", "name"):
+        val = getattr(item, attr, None)
+        if isinstance(val, str):
+            size += _estimate_str_bytes(val)
+    return size
+
+
+def _truncate_preview_text(text: str, limit: int = _TOOL_RESULT_PREVIEW_LIMIT) -> tuple[str, bool]:
+    if not isinstance(text, str) or len(text) <= limit:
+        return text, False
+    head = text[:_PREVIEW_HEAD_CHARS]
+    tail = text[-_PREVIEW_TAIL_CHARS:]
+    omitted = len(text) - len(head) - len(tail)
+    if omitted <= 0:
+        return text, False
+    return f"{head}\n…（回放预览已省略 {omitted:,} 字符，完整内容保留在会话记录）…\n{tail}", True
+
+
+def _trim_args_copy(value, limit: int = _TOOL_ARG_PREVIEW_LIMIT):
+    if isinstance(value, str):
+        return _truncate_preview_text(value, limit)
+    if isinstance(value, dict):
+        changed = False
+        out = {}
+        for k, v in value.items():
+            nv, c = _trim_args_copy(v, limit)
+            out[k] = nv
+            changed = changed or c
+        return (out if changed else value), changed
+    if isinstance(value, list):
+        changed = False
+        out = []
+        for v in value:
+            nv, c = _trim_args_copy(v, limit)
+            out.append(nv)
+            changed = changed or c
+        return (out if changed else value), changed
+    return value, False
+
+
+def _trim_replay_tool_event(item: events.ModelEvent):
+    """Trim oversized tool arguments/result previews on replay copies only."""
+    ev = item.event
+    tool = getattr(ev, "tool", None)
+    if tool is None or getattr(tool, "approval_status", "") == "awaiting_approval":
+        return item, False
+    changed = False
+    new_args = tool.arguments
+    if tool.phase in (ToolPhase.START, ToolPhase.END) and tool.arguments:
+        trimmed_args, args_changed = _trim_args_copy(tool.arguments, _TOOL_ARG_PREVIEW_LIMIT)
+        if args_changed:
+            new_args = trimmed_args
+            changed = True
+    new_result = tool.result
+    if tool.phase == ToolPhase.END and tool.result is not None:
+        content = getattr(tool.result, "content", None)
+        trimmed_content, res_changed = _truncate_preview_text(content, _TOOL_RESULT_PREVIEW_LIMIT)
+        if res_changed:
+            if is_dataclass(tool.result):
+                new_result = replace(tool.result, content=trimmed_content)
+            else:
+                new_result = copy.copy(tool.result)
+                new_result.content = trimmed_content
+            try:
+                setattr(new_result, "truncated", True)
+            except (AttributeError, TypeError):
+                pass
+            changed = True
+    if not changed:
+        return item, False
+    new_tool = replace(tool, arguments=new_args, result=new_result)
+    return events.ModelEvent(replace(ev, tool=new_tool), scope=item.scope), True
 
 
 def _is_plain_model_event(ev, active_field: str) -> bool:
@@ -181,11 +309,94 @@ class SessionRun:
     partial: bool = False
     finalized_status: tuple[str, bool, str] | None = None
     model_selection: tuple[str, str] = ("", "")
+    lease: SessionLease | None = None
+    _pending_bytes: int = 0
+    pending_overflowed: bool = False
+    _usage_persisted: bool = False
+    _base_assistant_count: int | None = None
     _released_controller: SessionController | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        if self._base_assistant_count is None:
+            hist = getattr(getattr(self.controller, "conversation", None), "history", ()) or ()
+            self._base_assistant_count = sum(1 for m in hist if getattr(m, "role", "") == "assistant")
 
     @property
     def controller(self):
         return self.runner.session_controller if self.runner is not None else self._released_controller
+
+
+def _resolve_worker_loop(window):
+    loop = getattr(window, "_worker_loop", None)
+    if loop is None:
+        worker = getattr(window, "worker_loop", None)
+        if worker is not None:
+            if callable(worker):
+                if getattr(worker, "__module__", "") != "codepulse.desktop.shell.desktop_loop":
+                    try:
+                        loop = worker()
+                    except Exception:  # noqa: BLE001
+                        loop = None
+            else:
+                loop = worker
+    if loop is None:
+        return None
+    if getattr(loop, "is_running", None) is not None:
+        return loop
+    return getattr(loop, "loop", None) or getattr(loop, "_loop", None)
+
+
+def _dispatch_cancel_session(window, mgr, sid: str) -> int:
+    loop = _resolve_worker_loop(window)
+    if loop is not None and getattr(loop, "is_running", lambda: False)():
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not loop:
+            try:
+                loop.call_soon_threadsafe(mgr.cancel_session, sid)
+                return 1
+            except RuntimeError:
+                return 0
+    return int(mgr.cancel_session(sid) or 0)
+
+
+def cancel_session_subagents(window, project, session_id) -> int:
+    """仅级联取消指定项目与会话名下的后台/内联子 Agent，绝不调用 cancel_all()。"""
+    sid = str(session_id or "").strip()
+    if window is None or not sid:
+        return 0
+    cancelled = 0
+    seen: set[int] = set()
+    backends = getattr(window, "_project_backends", None) or getattr(window, "project_backends", None)
+    if isinstance(backends, dict) and project is not None:
+        try:
+            target = str(Path(project).resolve())
+        except (OSError, ValueError):
+            target = str(project)
+        for key, backend in list(backends.items()):
+            try:
+                key_norm = str(Path(key).resolve())
+            except (OSError, ValueError):
+                key_norm = str(key)
+            if key_norm != target:
+                continue
+            mgr = getattr(backend, "tasks", None)
+            if mgr is not None and id(mgr) not in seen and hasattr(mgr, "cancel_session"):
+                seen.add(id(mgr))
+                cancelled += _dispatch_cancel_session(window, mgr, sid)
+    direct_backend = getattr(window, "project_backend", None)
+    if direct_backend is not None:
+        mgr = getattr(direct_backend, "tasks", None)
+        if mgr is not None and id(mgr) not in seen and hasattr(mgr, "cancel_session"):
+            seen.add(id(mgr))
+            cancelled += _dispatch_cancel_session(window, mgr, sid)
+    mgr = getattr(window, "task_manager", None)
+    if mgr is not None and id(mgr) not in seen and hasattr(mgr, "cancel_session"):
+        seen.add(id(mgr))
+        cancelled += _dispatch_cancel_session(window, mgr, sid)
+    return cancelled
 
 
 class DesktopRuns:
@@ -193,6 +404,9 @@ class DesktopRuns:
     # 但「切回去时原样秒开」靠的那几样重东西只给最近这几份保留。更早的回收掉，
     # 切回去时照常从档案恢复（与任何没在跑的历史会话走同一条路）。
     FINISHED_RETAINED = 4
+    FINISHED_INBOX_LIMIT = 32
+    PENDING_SOFT_BYTES = PENDING_SOFT_BYTES
+    PENDING_HARD_BYTES = PENDING_HARD_BYTES
 
     def __init__(self, window):
         self.window = window
@@ -219,6 +433,12 @@ class DesktopRuns:
         return run
 
     def _trim_finished_runs(self):
+        for run in self.runs.values():
+            if isinstance(run, SessionRun) and run.waiting:
+                run.waiting = any(
+                    isinstance(item, events.PermissionNeeded) and not item.future.done()
+                    for item in run.pending
+                )
         finished = sorted(
             (run for run in self.runs.values()
              if isinstance(run, SessionRun) and not run.running and not run.waiting and not run.released),
@@ -227,14 +447,48 @@ class DesktopRuns:
         )
         for run in finished[self.FINISHED_RETAINED:]:
             self._release_run(run)
+        released_entries = sorted(
+            ((key, run) for key, run in self.runs.items()
+             if isinstance(run, SessionRun) and getattr(run, "released", False)),
+            key=lambda pair: pair[1].finished_at or 0.0,
+            reverse=True,
+        )
+        for key, _run in released_entries[self.FINISHED_INBOX_LIMIT:]:
+            self.runs.pop(key, None)
+
+    @staticmethod
+    def _release_lease(run: SessionRun | None) -> None:
+        if run is None:
+            return
+        lease = getattr(run, "lease", None)
+        if lease is not None:
+            run.lease = None
+            lease.release()
+
+    def _acquire_lease(self, project, session_id, run_id: str) -> SessionLease | None:
+        if not session_id or not project:
+            return None
+        try:
+            if not Path(project).is_dir():
+                return None
+        except OSError:
+            return None
+        return SessionLease.acquire(
+            project,
+            session_id,
+            client="desktop-qt",
+            run_id=run_id,
+        )
 
     def _release_run(self, run: SessionRun):
         """回收一个已结束后台轮的常驻资源，只留收件箱记录。"""
+        self._release_lease(run)
         self._persist_finished_usage(run)
         if run.page is not None:
             run.page.transcript.deleteLater()
             run.page = None
         run.pending.clear()
+        run._pending_bytes = 0
         controller = run.controller
         controller.release_finished()
         run._released_controller = controller
@@ -260,6 +514,7 @@ class DesktopRuns:
         if run.running and not force:
             return False
         self.runs.pop(key, None)
+        self._release_lease(run)
         controller = run.controller
         if run.running:
             runner = getattr(run, "runner", None)
@@ -275,6 +530,11 @@ class DesktopRuns:
                 approvals = getattr(w, "_approvals", None)
                 if approvals is not None:
                     approvals.cancel_all()
+            else:
+                approvals = getattr(w, "_approvals", None)
+                ident = getattr(controller, "identity", None) if controller is not None else None
+                if approvals is not None and ident is not None and hasattr(approvals, "drop"):
+                    approvals.drop(ident)
             for item in list(getattr(run, "pending", ()) or ()):
                 reject = getattr(item, "reject", None)
                 if callable(reject):
@@ -286,6 +546,7 @@ class DesktopRuns:
                 controller.close()
             from codepulse.background import background_hub, scope_key
             background_hub().kill_scope(scope_key(project, session_id))
+            cancel_session_subagents(w, project, session_id)
             thread = getattr(run, "thread", None)
             is_alive = getattr(thread, "is_alive", None)
             join = getattr(thread, "join", None)
@@ -307,6 +568,7 @@ class DesktopRuns:
         pending = getattr(run, "pending", None)
         if pending is not None:
             pending.clear()
+        run._pending_bytes = 0
         return True
 
     def steer(self, text, **payload):
@@ -370,20 +632,43 @@ class DesktopRuns:
 
     def start(self, target="_run_turn", args=()):
         w = self.window
+        key = session_key(w.project, w.session_id)
+        existing = self.runs.get(key)
+        if existing is not None and getattr(existing, "running", False) and not getattr(existing, "released", False):
+            logging.getLogger(__name__).warning("refusing re-entrant start for active session %s", key)
+            return None
         view = w.conversation_view
         if view._view_conversation is not w.conversation:
             view._view_conversation = w.conversation
-            view._view_key = session_key(w.project, w.session_id)
+            view._view_key = key
             view._view_metadata = None
             view._view_archive_version = None
             view._view_history_version = history_version(w.conversation)
         runner = SessionTurn(w)
         selected = self._capture_active_model(w)
-        run = SessionRun(runner, w._current_session_title(), model_selection=selected)
+        controller = w.session_controller
+        lease = None
+        if getattr(w, "session_id", None):
+            try:
+                lease = self._acquire_lease(
+                    w.project,
+                    w.session_id,
+                    str(getattr(controller, "turn_id", "") or id(runner)),
+                )
+            except SessionLeaseBusy as exc:
+                w.busy = False
+                if hasattr(w, "transcript") and w.transcript is not None:
+                    w.transcript.set_busy(False)
+                if hasattr(w, "_set_status"):
+                    w._set_status(str(exc), timeout_ms=4500)
+                if hasattr(w, "_input_changed"):
+                    w._input_changed()
+                return None
+        run = SessionRun(runner, w._current_session_title(), model_selection=selected, lease=lease)
         writer = getattr(w.session_controller, "writer", None)
         if writer is not None and not writer.local_write_busy():
             self._record_writer_model(writer, *selected)
-        self.runs[session_key(w.project, w.session_id)] = run
+        self.runs[key] = run
         w._cancel_requested = runner._cancel_requested
         # Preserve explicit embedder/test overrides without binding production
         # worker methods back to a mutable QWidget.
@@ -432,6 +717,29 @@ class DesktopRuns:
             return None
         if w.session_id is None:
             w.session_id = w.context_runtime.session_id
+        key = session_key(w.project, w.session_id)
+        existing = self.runs.get(key)
+        if existing is not None and getattr(existing, "running", False) and not getattr(existing, "released", False):
+            logging.getLogger(__name__).warning("refusing re-entrant start_gate for active session %s", key)
+            return None
+        lease = None
+        if getattr(w, "session_id", None):
+            try:
+                lease = self._acquire_lease(
+                    w.project,
+                    w.session_id,
+                    str(getattr(w.session_controller, "turn_id", "") or f"gate-{time.monotonic_ns()}"),
+                )
+            except SessionLeaseBusy as exc:
+                w.busy = False
+                w._pending_prompt = None
+                if hasattr(w, "transcript") and w.transcript is not None:
+                    w.transcript.set_busy(False)
+                if hasattr(w, "_set_status"):
+                    w._set_status(str(exc), timeout_ms=4500)
+                if hasattr(w, "_input_changed"):
+                    w._input_changed()
+                return None
         writer = w.session_controller.ensure_writer()
         wait_for_writer = writer.local_write_busy()
         if not wait_for_writer and hook_events:
@@ -446,7 +754,7 @@ class DesktopRuns:
         if view._view_conversation is not w.conversation:
             view._view_metadata = None
         view._view_conversation = w.conversation
-        view._view_key = session_key(w.project, w.session_id)
+        view._view_key = key
         view._view_history_version = history_version(w.conversation)
         view._view_archive_version = None
         pending = w._pending_prompt
@@ -463,8 +771,8 @@ class DesktopRuns:
             "images": list(held_images.values()) if include_attachments else [],
             "goal": w.goal_text,
             "edit": w._editing_message.history_index if w._editing_message is not None else None,
-        }, model_selection=selected)
-        self.runs[session_key(w.project, w.session_id)] = run
+        }, model_selection=selected, lease=lease)
+        self.runs[key] = run
         w._cancel_requested = runner._cancel_requested
         runtime_setup = getattr(w, "_runtime_setup", None)
         if runtime_setup is not None and hasattr(runtime_setup, "bind_hook_subagent_runner"):
@@ -534,10 +842,23 @@ class DesktopRuns:
                       active_skills=runner.active_skills, hook_engine=runner.hook_engine)
             fork.session_id = fork.runtime.session_id
             fork.prepare_turn()
+            self._release_lease(run)
             self.runs.pop(session_key(controller.project, controller.session_id))
             controller.close()
             runner.session_controller = controller = fork
             self.runs[session_key(controller.project, controller.session_id)] = run
+            run._base_assistant_count = sum(
+                1 for m in getattr(controller.conversation, "history", ())
+                if getattr(m, "role", "") == "assistant"
+            )
+            try:
+                run.lease = self._acquire_lease(
+                    controller.project,
+                    controller.session_id,
+                    str(getattr(controller, "turn_id", "") or id(runner)),
+                )
+            except SessionLeaseBusy:
+                run.lease = None
             run.state = None
             if page is not None:
                 page.key = session_key(controller.project, controller.session_id)
@@ -679,7 +1000,7 @@ class DesktopRuns:
         approvals = getattr(w, "_approvals", None)
         if approvals is not None:
             for request, future, loop in approvals.suspend():
-                run.pending.append(events.PermissionNeeded(
+                self._append_pending(run, events.PermissionNeeded(
                     request, future, loop, scope=events.EventScope.session(run.controller.identity)))
                 run.waiting = True
         # The old controller and writer remain owned by the run. Never rebind
@@ -723,15 +1044,85 @@ class DesktopRuns:
     def owns_page(self, transcript):
         return any(run.page is not None and run.page.transcript is transcript for run in self.runs.values())
 
+    def _trim_pending_over_budget(self, run: SessionRun) -> None:
+        if run._pending_bytes <= self.PENDING_SOFT_BYTES:
+            return
+        # Tier 2: trim oversized tool argument / result replay copies only.
+        new_items = []
+        total = run._pending_bytes
+        any_trimmed = False
+        for entry in run.pending:
+            if isinstance(entry, events.ModelEvent):
+                old_sz = _estimate_item_bytes(entry)
+                trimmed, changed = _trim_replay_tool_event(entry)
+                if changed:
+                    new_sz = _estimate_item_bytes(trimmed)
+                    total = max(0, total - old_sz + new_sz)
+                    new_items.append(trimmed)
+                    any_trimmed = True
+                    continue
+            new_items.append(entry)
+        if any_trimmed:
+            run.pending = deque(new_items)
+            run._pending_bytes = total
+        if run._pending_bytes <= self.PENDING_HARD_BYTES:
+            return
+        # Tier 3: evict pure display ModelEvents strictly from already-committed earlier iterations.
+        # Never drop uncommitted current-turn live tail or control events.
+        history = getattr(getattr(run.controller, "conversation", None), "history", ()) or ()
+        if not run.running:
+            committed_cap = None
+        else:
+            total_iters = sum(
+                1 for entry in run.pending
+                if isinstance(entry, events.ModelEvent) and getattr(entry.event, "iteration", 0)
+            )
+            assistant_now = sum(1 for m in history if getattr(m, "role", "") == "assistant")
+            base_count = run._base_assistant_count or 0
+            committed_in_history = max(0, assistant_now - base_count)
+            committed_cap = min(max(0, total_iters - 1), committed_in_history)
+            if committed_cap <= 0:
+                return
+        kept = deque()
+        seen_iters = 0
+        total = run._pending_bytes
+        evicted_any = False
+        for entry in run.pending:
+            if isinstance(entry, events.ModelEvent):
+                ev = entry.event
+                if getattr(ev, "iteration", 0):
+                    seen_iters += 1
+                    kept.append(entry)
+                    continue
+                can_evict = (
+                    total > self.PENDING_HARD_BYTES
+                    and not _is_control_model_event(ev)
+                    and (committed_cap is None or (0 < seen_iters <= committed_cap))
+                )
+                if can_evict:
+                    total = max(0, total - _estimate_item_bytes(entry))
+                    evicted_any = True
+                    continue
+            kept.append(entry)
+        if evicted_any:
+            run.pending = kept
+            run._pending_bytes = total
+            run.pending_overflowed = True
+
     def _append_pending(self, run, item):
-        """Coalesce high-frequency background deltas so restoring a long run stays fast."""
+        """Coalesce high-frequency background deltas and enforce byte budgets."""
+        coalesce_limit = (
+            _COALESCE_CHARS_SOFT
+            if getattr(run, "_pending_bytes", 0) > self.PENDING_SOFT_BYTES
+            else _COALESCE_CHARS
+        )
         if isinstance(item, events.ModelEvent) and run.pending:
             last = run.pending[-1]
             if isinstance(last, events.ModelEvent):
                 prev_ev, curr_ev = last.event, item.event
                 if (_is_plain_text_event(prev_ev) and _is_plain_text_event(curr_ev)
-                        and len(prev_ev.text) + len(curr_ev.text) <= _COALESCE_CHARS):
-                    run.pending[-1] = events.ModelEvent(
+                        and len(prev_ev.text) + len(curr_ev.text) <= coalesce_limit):
+                    merged = events.ModelEvent(
                         replace(
                             prev_ev,
                             text=prev_ev.text + curr_ev.text,
@@ -741,10 +1132,15 @@ class DesktopRuns:
                         ),
                         scope=item.scope,
                     )
+                    run._pending_bytes = max(
+                        0, run._pending_bytes - _estimate_item_bytes(last) + _estimate_item_bytes(merged)
+                    )
+                    run.pending[-1] = merged
+                    self._trim_pending_over_budget(run)
                     return
                 if (_is_plain_thinking_event(prev_ev) and _is_plain_thinking_event(curr_ev)
-                        and len(prev_ev.thinking) + len(curr_ev.thinking) <= _COALESCE_CHARS):
-                    run.pending[-1] = events.ModelEvent(
+                        and len(prev_ev.thinking) + len(curr_ev.thinking) <= coalesce_limit):
+                    merged = events.ModelEvent(
                         replace(
                             prev_ev,
                             thinking=prev_ev.thinking + curr_ev.thinking,
@@ -754,6 +1150,11 @@ class DesktopRuns:
                         ),
                         scope=item.scope,
                     )
+                    run._pending_bytes = max(
+                        0, run._pending_bytes - _estimate_item_bytes(last) + _estimate_item_bytes(merged)
+                    )
+                    run.pending[-1] = merged
+                    self._trim_pending_over_budget(run)
                     return
                 if (
                     not getattr(prev_ev, "text", "") and not getattr(curr_ev, "text", "")
@@ -763,7 +1164,7 @@ class DesktopRuns:
                     and _is_plain_model_event(prev_ev, "text")
                     and _is_plain_model_event(curr_ev, "text")
                 ):
-                    run.pending[-1] = events.ModelEvent(
+                    merged = events.ModelEvent(
                         replace(
                             prev_ev,
                             stream_output_tokens=max(prev_ev.stream_output_tokens, curr_ev.stream_output_tokens),
@@ -772,13 +1173,24 @@ class DesktopRuns:
                         ),
                         scope=item.scope,
                     )
+                    run._pending_bytes = max(
+                        0, run._pending_bytes - _estimate_item_bytes(last) + _estimate_item_bytes(merged)
+                    )
+                    run.pending[-1] = merged
+                    self._trim_pending_over_budget(run)
                     return
                 if _is_plain_requested_tool_event(prev_ev) and _is_plain_requested_tool_event(curr_ev):
                     if (prev_ev.tool.tool_id == curr_ev.tool.tool_id
                             and prev_ev.tool.approval_status == curr_ev.tool.approval_status):
+                        run._pending_bytes = max(
+                            0, run._pending_bytes - _estimate_item_bytes(last) + _estimate_item_bytes(item)
+                        )
                         run.pending[-1] = item
+                        self._trim_pending_over_budget(run)
                         return
         run.pending.append(item)
+        run._pending_bytes += _estimate_item_bytes(item)
+        self._trim_pending_over_budget(run)
 
     def route(self, item):
         """Buffer only events whose complete immutable identity is still owned."""
@@ -796,14 +1208,20 @@ class DesktopRuns:
             if item.decision is None:
                 self._accept_background_prompt(run)
                 return True
+            self._release_lease(run)
             run.running = False
+            run.waiting = False
             run.was_cancelled = True
+            if getattr(run, "finished_at", None) is None:
+                run.finished_at = time.monotonic()
             view = getattr(self.window, "conversation_view", None)
             if view is not None:
                 view._sync_running_rows()
             reason = (item.decision.blocked_result() if isinstance(item.decision, events.ArchiveWaitStopped)
                       else "会话的提示词被策略拦截")
             self.window._set_status(f"{reason}：{run.title}", timeout_ms=5000)
+            self._trim_finished_runs()
+            return True
         if isinstance(item, events.Failure):
             run.had_error = True
         elif isinstance(item, events.Cancelled):
@@ -827,10 +1245,12 @@ class DesktopRuns:
             run.waiting = True
             self.window._set_status(f"会话需要授权：{run.title}", timeout_ms=5000)
         if isinstance(item, events.Finished):
+            self._release_lease(run)
             run.running = False
             run.waiting = False
             if getattr(run, "finished_at", None) is None:
                 run.finished_at = time.monotonic()
+            self._schedule_persist_finished_usage(run)
             # 「最近」按轮次结束时间排：后台会话跑完这一刻盖时间戳，随后的刷新
             # 把它的行搬到最前——谁先跑完谁置顶，与前台会话同一套规则。
             if run.controller.session_id is not None:
@@ -882,6 +1302,12 @@ class DesktopRuns:
             None if not run.running
             else max(0, total_iters - (1 if has_live_tail else 0))
         )
+        resolved_tool_ids = {
+            getattr(res, "tool_use_id", "")
+            for msg in history
+            for res in (getattr(msg, "tool_results", None) or ())
+            if getattr(res, "tool_use_id", "")
+        }
         filtered = []
         seen_iterations = 0
         for item in run.pending:
@@ -889,11 +1315,24 @@ class DesktopRuns:
                 ev = item.event
                 if getattr(ev, "iteration", 0):
                     seen_iterations += 1
+                tool = getattr(ev, "tool", None)
+                is_unresolved_live_tool = bool(
+                    run.running
+                    and tool is not None
+                    and (
+                        getattr(tool, "phase", None) in (ToolPhase.REQUESTED, ToolPhase.START)
+                        or getattr(tool, "approval_status", "") == "awaiting_approval"
+                    )
+                    and getattr(tool, "tool_id", "") not in resolved_tool_ids
+                )
                 already_committed = (
                     True if committed_iters is None
                     else (seen_iterations <= committed_iters if total_iters > 0 else not has_live_tail)
                 )
                 if already_committed:
+                    if is_unresolved_live_tool:
+                        filtered.append(item)
+                        continue
                     # Keep accounting/outcome/error/done state without duplicating text/tool widgets.
                     if (getattr(ev, "input_tokens", 0) or getattr(ev, "output_tokens", 0)
                             or getattr(ev, "cache_read", 0) or getattr(ev, "cache_write", 0)
@@ -930,6 +1369,9 @@ class DesktopRuns:
                 return False
         w._cancel_message_edit()
         page = run.page
+        if getattr(run, "pending_overflowed", False) and not run.running and page is not None:
+            page.transcript.deleteLater()
+            run.page = page = None
         view._activate_page(run.controller.conversation,
                             session_key(project, run.controller.session_id), page)
         # _activate_page has detached the previous controller, if necessary.
@@ -1016,9 +1458,14 @@ class DesktopRuns:
         if page is not None:
             view._restore_cached_scroll(page)
         w._turn_finished = getattr(run, "finished_at", None)
-        pending_items = self._filter_pending_after_history_render(run) if page is None else run.pending
+        pending_items = list(self._filter_pending_after_history_render(run) if page is None else run.pending)
+        pending_items = [
+            item for item in pending_items
+            if not (isinstance(item, events.PermissionNeeded) and item.future.done())
+        ]
         self.replay.extend(pending_items)
         run.pending.clear()
+        run._pending_bytes = 0
         run.page = None
         run.waiting = False
         w._keep_animating()
@@ -1035,6 +1482,7 @@ class DesktopRuns:
     def finished(self):
         run = self.current()
         if run is not None:
+            self._release_lease(run)
             self.runs.pop(session_key(run.controller.project, run.controller.session_id), None)
 
     def cancel_all(self):
@@ -1047,7 +1495,11 @@ class DesktopRuns:
                     item.reject()
 
     def close(self):
+        flush = getattr(self.window, "_flush_persistence", None)
+        if callable(flush) and any(getattr(r, "_usage_persisted", False) for r in self.runs.values()):
+            flush(timeout=3.0)
         for run in self.runs.values():
+            self._release_lease(run)
             if getattr(run, "released", False):
                 continue  # 常驻资源与用量在回收时已经落定
             if not run.running and run.controller.session_id is not None:
@@ -1058,12 +1510,8 @@ class DesktopRuns:
         self.runs.clear()
         self.replay.clear()
 
-    def _persist_finished_usage(self, run):
-        """把后台轮攒下的用量写进档案。
-
-        前台轮收尾时就落盘了；在后台跑完的轮没有那一刻，只有这里（回收时）与
-        ``close()`` 两个机会。总量 = 切走时会话已有的用量 + 后台这一轮各条事件带来的增量。
-        """
+    def _compute_finished_usage(self, run):
+        """Calculate accumulated ``(usage_tuple, last_input)`` for a background run."""
         state = getattr(run, "state", None)
         fields = getattr(run, "fields", None) or {}
         if state is not None and getattr(state, "usage", None) is not None:
@@ -1103,9 +1551,40 @@ class DesktopRuns:
                     )
                     cache_read = step_cr
                     cache_write = step_cw
-        usage = (total_in, total_out, cache_read, cache_write)
+        return (total_in, total_out, cache_read, cache_write), last_input
+
+    def _schedule_persist_finished_usage(self, run):
+        if getattr(run, "_usage_persisted", False):
+            return
+        controller = run.controller
+        if controller is None or getattr(controller, "session_id", None) is None:
+            return
+        usage, last_input = self._compute_finished_usage(run)
+        if not any(usage):
+            return
+        enqueue = getattr(self.window, "_enqueue_persist", None)
+        if callable(enqueue) and not getattr(self.window, "_closing", False):
+            run._usage_persisted = True
+            enqueue(controller.save_stats, usage=usage, last_input=last_input)
+        else:
+            run._usage_persisted = True
+            controller.save_stats(usage=usage, last_input=last_input)
+
+    def _persist_finished_usage(self, run):
+        """把后台轮攒下的用量写进档案。
+
+        正常在 ``Finished`` 到达时即异步落盘；此处与 ``close()`` 作为兜底，
+        通过 ``_usage_persisted`` 防止重复写入。
+        """
+        if getattr(run, "_usage_persisted", False):
+            return
+        controller = run.controller
+        if controller is None:
+            return
+        usage, last_input = self._compute_finished_usage(run)
         if any(usage):
-            run.controller.save_stats(
+            run._usage_persisted = True
+            controller.save_stats(
                 usage=usage,
                 last_input=last_input,
             )

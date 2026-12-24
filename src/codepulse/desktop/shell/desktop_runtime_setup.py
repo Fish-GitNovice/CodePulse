@@ -5,7 +5,6 @@ import asyncio
 import json
 import logging
 import os
-from pathlib import Path
 import threading
 
 TEAM_POLL_SECONDS = 0.5
@@ -20,7 +19,7 @@ from codepulse.session.backends import ProjectBackend
 from codepulse.session.hooks import HookBinding
 from codepulse.skills.active import ActiveSkills
 from codepulse.skills.catalog import load_catalog_with_pending
-from codepulse.skills.trust import remember_trust as remember_skill_trust, skill_fingerprint
+from codepulse.skills.trust import remember_trust as remember_skill_trust, skill_fingerprint, trust_key_for
 
 
 class RuntimeSetupController:
@@ -126,7 +125,7 @@ class RuntimeSetupController:
             # 意图排队期间清单可能已随项目切换消失：只提示不落地。
             self._app._command_output(f"没有待确认的 Skill「{name}」。", True)
             return
-        remember_skill_trust(self._app.skill_trust_path, str(Path(self._app.project).resolve()),
+        remember_skill_trust(self._app.skill_trust_path, trust_key_for(skill, self._app.project),
                              skill.meta.name, skill_fingerprint(skill))
         self._setup_skills()
         remaining = getattr(self._app, "pending_skills", [])
@@ -159,7 +158,7 @@ class RuntimeSetupController:
         if self._app.pending_skills and hasattr(self._app, "_status_timer"):
             names = "、".join(skill.meta.name for skill in self._app.pending_skills)
             self._app._set_status(
-                f"项目带 {len(self._app.pending_skills)} 个未确认的 Skills，已停用：{names}；"
+                f"发现 {len(self._app.pending_skills)} 个未确认的 Skills（项目或远端安装），已停用：{names}；"
                 "输入 /skill 查看详情，/skill allow <名称> 确认", timeout_ms=10000)
         # 安装技能与工具注册表只在初始化技能/首次装配时加载，避免拖慢模块导入。
         from codepulse.skills.executor import Executor
@@ -274,6 +273,7 @@ class RuntimeSetupController:
             # 自己的改动落在主仓库上，而实际上它们一直写在副本目录。
             if session is not None and session.worktree_path:
                 self._app.active_cwd = session.worktree_path
+            self._schedule_stale_worktree_sweep(self._app.worktree_manager)
             return
         self._app.worktree_manager = None
         if not (os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE")):
@@ -312,9 +312,35 @@ class RuntimeSetupController:
             session = manager.current_session()
             if session is not None and session.worktree_path:
                 self._app.active_cwd = session.worktree_path
+            self._schedule_stale_worktree_sweep(manager)
         backend = getattr(self._app, "project_backend", None)
         if backend is not None and getattr(backend, "agent_tool", None) is not None:
             backend.agent_tool.worktree_mgr = manager
+
+    def _schedule_stale_worktree_sweep(self, manager) -> None:
+        if manager is None:
+            return
+        swept = getattr(self._app, "_worktree_swept_roots", None)
+        if not isinstance(swept, set):
+            swept = set()
+            self._app._worktree_swept_roots = swept
+        key = os.path.normcase(str(getattr(manager, "repo_root", "")))
+        if not key or key in swept:
+            return
+        swept.add(key)
+
+        def _sweep() -> None:
+            import asyncio
+            from datetime import datetime, timedelta
+            from codepulse.worktree.manager import DEFAULT_STALE_HOURS
+
+            try:
+                cutoff = datetime.now() - timedelta(hours=DEFAULT_STALE_HOURS)
+                asyncio.run(manager.sweep_stale(cutoff))
+            except Exception:
+                pass
+
+        threading.Thread(target=_sweep, name="codepulse-worktree-sweep", daemon=True).start()
 
     def effective_cwd(self) -> str:
         """本轮的工作目录：进入 Worktree 后是副本路径，否则是项目根。"""
@@ -624,12 +650,14 @@ class RuntimeSetupController:
             same_session = not task_sid or task_sid == getattr(self._app, "session_id", None)
             if runtime is not None and self._app.project == project and same_session:
                 runtime.append_reminders([self._task_notification(task)])
-            sink.put(events.TaskNotice(str(task.id), str(task.name)))
+            sink.put(events.TaskNotice(str(task.id), str(task.name), note=str(getattr(task, "note", "") or "")))
 
     @staticmethod
     def _task_notification(task):
         from codepulse.task import Status
+        from codepulse.tool.base import truncate
 
+        max_chars = 24 * 1024
         if task.status is Status.COMPLETED:
             body = task.result or "（子 Agent 没有返回文本）"
         elif task.err is not None:
@@ -638,8 +666,12 @@ class RuntimeSetupController:
             body = "（任务已取消）"
         else:
             body = task.result or "（没有结果）"
+        if len(body) > max_chars:
+            body = truncate(body, limit=max_chars) + "\n[通知正文已截断，完整结果请调用 TaskGet 或查看任务记录]"
         name = f' (name="{task.name}")' if task.name else ""
-        return f"<task-notification>\nTask {task.id}{name}: {task.status}\nResult: {body}\n</task-notification>"
+        note = str(getattr(task, "note", "") or "").strip()
+        extra = f"\nNote: {note}" if note else ""
+        return f"<task-notification>\nTask {task.id}{name}: {task.status}\nResult: {body}{extra}\n</task-notification>"
 
     def _skill_summaries(self):
         from codepulse.command import SkillSummary

@@ -70,7 +70,7 @@ def test_assets_are_located_through_the_package_anchor() -> None:
 
 def test_theme_layer_has_no_reverse_imports() -> None:
     theme_dir = DESKTOP / "theme"
-    forbidden = ("shell", "chat", "workspace", "settings", "automation", "desktop_glass")
+    forbidden = ("shell", "chat", "workspace", "settings", "automation", "plugins", "desktop_glass")
     offenders = []
     for path in sorted(theme_dir.glob("*.py")):
         if path.name == "__init__.py":

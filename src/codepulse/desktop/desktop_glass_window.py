@@ -774,6 +774,19 @@ class _GlassWindowMixin:
             return
         self._runtime_shut_down = True
         self._stop_active_work()
+        try:
+            from codepulse.tool.static_preview import previews
+            previews.close()
+        except Exception:
+            logging.getLogger(__name__).debug("关闭静态预览服务失败", exc_info=True)
+        try:
+            from codepulse.automation.client import request as automation_request
+            from codepulse.automation.paths import automation_home
+            auto_home = Path(automation_home())
+            if (auto_home / "endpoint.json").is_file():
+                automation_request("browser_close_all", auto_home, {"interactive_only": True}, home=auto_home, timeout=1.0)
+        except Exception:
+            logging.getLogger(__name__).debug("退出时关闭交互浏览器上下文失败", exc_info=True)
         self._closing = True
         self._flush_persistence(shutdown=True)
         controller = getattr(self, "session_controller", None)

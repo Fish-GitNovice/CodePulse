@@ -74,11 +74,11 @@ from codepulse.desktop.chat.desktop_model_selection import (
 )
 from codepulse.desktop.desktop_tools import BUILTIN_TOOLS, tool_label
 from codepulse.desktop.settings.desktop_mcp import (
-    clear_mcp_summary,
     mcp_config_layer,
     mcp_definition_from_form,
     mcp_server_rows,
     probe_mcp_server,
+    refresh_window_mcp,
 )
 from codepulse.secret_guard import redact
 from codepulse.desktop.settings.desktop_model_icons import provider_icon_name
@@ -1272,9 +1272,22 @@ class SettingsWebBridge(QObject):
         rules_file = str(user_permissions_path(self._user_data_dir()))
         try:
             from codepulse.permission.rule import RuleSet
-            policies = list(RuleSet(self._window.project, user_dir=self._user_data_dir()).policies)
+            ruleset = RuleSet(self._window.project, user_dir=self._user_data_dir())
+            policies = list(ruleset.policies)
+            scope_by_path = {path: scope for scope, path in zip(("user", "project", "local"), ruleset.paths)}
+            broad_grants = [
+                {
+                    "scope": scope_by_path.get(rule.source, "local"),
+                    "tool": rule.tool,
+                    "pattern": rule.pattern,
+                    "rule": rule.tool if (rule.matcher is None and rule.pattern == "*") else f"{rule.tool}({rule.pattern})",
+                    "effect": rule.effect,
+                }
+                for rule in ruleset.broad_grants
+            ]
         except Exception:
             policies = []
+            broad_grants = []
         if not policies:
             return {
                 "path": ".codepulse/permissions.yaml",
@@ -1282,6 +1295,7 @@ class SettingsWebBridge(QObject):
                 "summary": "# 当前工作区未配置项目级权限规则",
                 "hasPending": False,
                 "count": 0,
+                "broadGrants": broad_grants,
             }
         paths = " · ".join(str(p.path) for p in policies)
         summaries = "\n\n".join(
@@ -1296,6 +1310,7 @@ class SettingsWebBridge(QObject):
             "summary": summaries,
             "hasPending": has_pending,
             "count": len(policies),
+            "broadGrants": broad_grants,
         }
 
     def _build_config_trust(self) -> bool:
@@ -3318,7 +3333,7 @@ class SettingsWebBridge(QObject):
             )
             if not changed:
                 return json.dumps({"ok": False, "error": "配置文件中未找到该服务，可能已被外部修改"}, ensure_ascii=False)
-            clear_mcp_summary(w, name)
+            refresh_window_mcp(w, (name,))
         except (OSError, ValueError, ConfigError) as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
         return json.dumps({"ok": True, "mcp": self._build_mcp_state()}, ensure_ascii=False)
@@ -3338,7 +3353,7 @@ class SettingsWebBridge(QObject):
             )
             if not changed:
                 return json.dumps({"ok": False, "error": "配置文件中未找到该 MCP 服务，无法保存工具开关"}, ensure_ascii=False)
-            clear_mcp_summary(w, name)
+            refresh_window_mcp(w, (name,))
         except (OSError, ValueError, ConfigError) as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
         return json.dumps({"ok": True, "mcp": self._build_mcp_state()}, ensure_ascii=False)
@@ -3358,7 +3373,7 @@ class SettingsWebBridge(QObject):
             if not self._confirm_mcp_access("信任", name, "project", cfg.type, endpoint):
                 return json.dumps({"ok": False, "error": "未确认信任 MCP 服务"}, ensure_ascii=False)
             remember_trust(trust_path, str(project_root), name, row["fingerprint"])
-            clear_mcp_summary(w, name)
+            refresh_window_mcp(w, (name,))
         except OSError as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
         return json.dumps({"ok": True, "mcp": self._build_mcp_state()}, ensure_ascii=False)
@@ -3396,8 +3411,9 @@ class SettingsWebBridge(QObject):
                     user_config=getattr(w, "user_config_path", None),
                     layer=layer,
                 )
-                clear_mcp_summary(w, old_name)
-            clear_mcp_summary(w, name)
+                refresh_window_mcp(w, (old_name, name))
+            else:
+                refresh_window_mcp(w, (name,))
             # Project changes require the separate trust action. An unchanged
             # definition keeps its existing fingerprint and approval.
         except (OSError, ValueError, ConfigError, TypeError) as exc:
@@ -3417,7 +3433,7 @@ class SettingsWebBridge(QObject):
             )
             if not removed:
                 return json.dumps({"ok": False, "error": "未能在配置中移除该服务"}, ensure_ascii=False)
-            clear_mcp_summary(w, name)
+            refresh_window_mcp(w, (name,))
         except (OSError, ValueError, ConfigError) as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
         return json.dumps({"ok": True, "mcp": self._build_mcp_state()}, ensure_ascii=False)
@@ -3506,6 +3522,32 @@ class SettingsWebBridge(QObject):
             removed = remove_user_rule(self._user_data_dir(), rule_expr, effect)
             if not removed:
                 return json.dumps({"ok": False, "error": "未找到对应的权限规则"}, ensure_ascii=False)
+            self._reload_live_permission()
+        except Exception as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({
+            "ok": True,
+            "policyRules": self._build_permission_rules(),
+            "projectPolicy": self._build_project_policy(),
+        }, ensure_ascii=False)
+
+    @Slot(str, str, str, result=str)
+    def removeBroadPolicyRule(self, scope: str, rule_expr: str, effect: str) -> str:
+        try:
+            from codepulse.permission.persist import remove_scoped_rule
+            from codepulse.permission.trust import PolicyTrust
+
+            trust = PolicyTrust(self._window.project, self._user_data_dir()) if scope == "local" else None
+            removed = remove_scoped_rule(
+                self._window.project,
+                scope,
+                rule_expr,
+                effect,
+                user_dir=self._user_data_dir(),
+                trust=trust,
+            )
+            if not removed:
+                return json.dumps({"ok": False, "error": "未找到对应的宽授权规则"}, ensure_ascii=False)
             self._reload_live_permission()
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
@@ -3941,7 +3983,7 @@ class SettingsWebBridge(QObject):
                             user_config=getattr(w, "user_config_path", None),
                             layer=layer,
                         )
-                    clear_mcp_summary(w, name)
+                    refresh_window_mcp(w, (name,))
                 except Exception as exc:
                     warnings.append(f"MCP 服务「{name}」导入失败：{exc}")
 
