@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import time
@@ -68,7 +67,9 @@ def ensure_local_service(config: AuthConfig, account_dir: Path, *, wait_seconds:
         "--db",
         str(db_path),
     ]
-    env = dict(os.environ)
+    from ..child_env import filtered_environment
+
+    env = filtered_environment()
     env.setdefault("PYTHONUTF8", "1")
     kwargs: dict[str, object] = {
         "stdin": subprocess.DEVNULL,

@@ -238,7 +238,7 @@ def _bwrap_available() -> str | None:
     if _BWRAP_OK is None:
         try:
             probe = subprocess.run(
-                [bwrap, "--ro-bind", "/", "/", "--", "true"],
+                [bwrap, "--unshare-pid", "--unshare-net", "--unshare-ipc", "--ro-bind", "/", "/", "--", "true"],
                 capture_output=True,
                 timeout=3,
                 check=False,
@@ -647,7 +647,8 @@ def spawn_restricted_windows(
         )
         app_name: str | None = comspec if os.path.isabs(comspec) else None
         cmd_prefix = f'"{comspec}"' if (" " in comspec and not comspec.startswith('"')) else comspec
-        cmd_line = f'{cmd_prefix} /c "{command}"'
+        is_cmd_exe = os.path.basename(comspec.strip('"')).lower() == "cmd.exe"
+        cmd_line = f'{cmd_prefix} /d /v:off /c "{command}"' if is_cmd_exe else f'{cmd_prefix} /c "{command}"'
     else:
         assert argv is not None
         app_name = executable
@@ -783,11 +784,18 @@ def spawn_restricted_windows(
         def _pump_pipe(fd_num: int, raw_handle: Any) -> None:
             os_fd = msvcrt.open_osfhandle(int(raw_handle.value), os.O_RDONLY)
             err_seen: BaseException | None = None
+            should_drop = getattr(protocol, "should_drop", None)
+            dropping = False
             try:
                 while True:
                     chunk = os.read(os_fd, 65536)
                     if not chunk:
                         break
+                    if dropping:
+                        continue
+                    if callable(should_drop) and should_drop(fd_num):
+                        dropping = True
+                        continue
                     _call_loop(protocol.pipe_data_received, fd_num, chunk)
             except OSError as exc:
                 err_seen = exc

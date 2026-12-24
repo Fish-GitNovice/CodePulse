@@ -72,14 +72,14 @@ def test_parallel_requests_recheck_a_prior_session_approval(tmp_path):
     prompts = []
     async def approve(request):
         prompts.append(request)
-        engine.allow_for_session(request.tool_name, {})
+        engine.allow_for_session(request.tool_name, {'query': 'same'})
         return 'allow_session'
     agent = Agent(Provider([]), new_default_registry(tmp_path), permission_engine=engine, permission_prompt=approve)
-    calls = [ToolCallComplete(str(index), 'mcp__test__read', {'query': str(index)}) for index in range(3)]
+    calls = [ToolCallComplete(str(index), 'mcp__test__read', {'query': 'same'}) for index in range(3)]
     decisions = [engine.check(call.tool_name, call.arguments) for call in calls]
     async def check():
         lock = asyncio.Lock()
         return await asyncio.gather(*(agent._resolve_ask(call, decision, lock)
                                       for call, decision in zip(calls, decisions)))
-    assert asyncio.run(check()) == ['allow_session', 'allow_once', 'allow_once']
+    assert asyncio.run(check()) == ['allow_session', 'reuse', 'reuse']
     assert len(prompts) == 1

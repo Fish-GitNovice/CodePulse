@@ -330,8 +330,11 @@ def test_no_implicit_cookie_parent_for_unrecognized_hosts(host):
 def test_child_environment_proxy_and_inline_comments(tmp_path):
     names = {"NPM_CONFIG_PROXY": "https://test:sample@localhost:8080",
              "NPM_CONFIG_//example.org/:_authToken": "demo", "YARN_NPM_AUTH_IDENT": "demo"}
+    expected = {"NPM_CONFIG_PROXY": "https://localhost:8080"}
+    if os.name == "nt":
+        expected["NoDefaultCurrentDirectoryInExePath"] = "1"
     for clean in (child_env.runtime_environment, child_env.filtered_environment):
-        assert clean(names) == {"NPM_CONFIG_PROXY": "https://localhost:8080"}
+        assert clean(names) == expected
     path = tmp_path / "example.yaml"
     path.write_text("key: $" + "{OK}  # $" + "{IGNORED}\n", encoding="utf-8")
     assert child_env.referenced_env_names(path) == {"OK"}

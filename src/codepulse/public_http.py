@@ -71,13 +71,18 @@ def classify_browser_host(
     resolve: bool = True,
     empty_kind: str = "metadata",
     allow_fake_ip_domain: bool = False,
+    split_local: bool = False,
 ) -> str:
-    """Classify a browser target hostname/IP into ``metadata``, ``local``, or ``public``."""
+    """Classify a browser target hostname/IP.
+
+    Default (``split_local=False``) returns ``metadata``, ``local``, or ``public``.
+    With ``split_local=True``, ``local`` is split into ``loopback`` and ``private_lan``.
+    """
     host = (hostname or "").strip("[]").lower()
     if not host:
         return empty_kind
     if host == "localhost" or host.endswith(".localhost"):
-        return "local"
+        return "loopback" if split_local else "local"
     ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     try:
         ips.append(ipaddress.ip_address(host))
@@ -105,12 +110,20 @@ def classify_browser_host(
                 or any(check in net for net in _SHARED_NETWORKS)
                 or check.is_multicast or is_fake_ip):
             return "metadata"
+    has_loopback = False
+    has_private_lan = False
     for check in normalized:
         # 198.18.0.0/15 is treated as is_private=True by stdlib ipaddress.
         if skip_fake_ip and any(check in net for net in _FAKE_IP_NETWORKS):
             continue
-        if check.is_loopback or check.is_private or check.is_unspecified or check.is_reserved:
-            return "local"
+        if check.is_loopback:
+            has_loopback = True
+        elif check.is_private or check.is_unspecified or check.is_reserved:
+            has_private_lan = True
+    if has_private_lan:
+        return "private_lan" if split_local else "local"
+    if has_loopback:
+        return "loopback" if split_local else "local"
     return "public"
 
 

@@ -125,6 +125,24 @@ def is_credential(name: str) -> bool:
     return upper.endswith(CREDENTIAL_SUFFIXES)
 
 
+def _sanitize_path(value: str) -> str:
+    """Drop empty, ``.``, and relative entries so cmd.exe cannot hijack bare names from cwd."""
+    cleaned = [entry for entry in value.split(os.pathsep) if entry and entry != "." and os.path.isabs(entry)]
+    return os.pathsep.join(cleaned)
+
+
+def _harden_windows_env(env: dict[str, str]) -> dict[str, str]:
+    for key in list(env):
+        if key.upper() == "PATH":
+            env[key] = _sanitize_path(env[key])
+    if os.name == "nt":
+        for key in list(env):
+            if key.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH":
+                env.pop(key)
+        env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    return env
+
+
 def runtime_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """白名单环境：给不可信的第三方代码（MCP server / Hook / Skill 脚本）。"""
     source = os.environ if base is None else base
@@ -138,7 +156,7 @@ def runtime_environment(base: Mapping[str, str] | None = None) -> dict[str, str]
         if key.upper() in _PROXY_KEYS:
             value = _strip_proxy_userinfo(value)
         env[key] = value
-    return env
+    return _harden_windows_env(env)
 
 
 def filtered_environment(base: Mapping[str, str] | None = None, *, internal_worker: bool = False) -> dict[str, str]:
@@ -153,7 +171,7 @@ def filtered_environment(base: Mapping[str, str] | None = None, *, internal_work
         if key.upper() in _PROXY_KEYS:
             value = _strip_proxy_userinfo(value)
         env[key] = value
-    return env
+    return _harden_windows_env(env)
 
 
 def config_search_paths(project_root: str | Path) -> tuple[Path, Path]:
@@ -190,7 +208,9 @@ def referenced_env_names(*config_paths: str | Path) -> frozenset[str]:
             continue
         import yaml
         try:
-            data = yaml.safe_load(text)
+            from . import bounded_yaml
+
+            data = bounded_yaml.loads(text)
             names.update(ENV_REF_PATTERN.findall(yaml.safe_dump(data, allow_unicode=True)))
         except (yaml.YAMLError, RecursionError, ValueError):
             continue
@@ -200,14 +220,14 @@ def referenced_env_names(*config_paths: str | Path) -> frozenset[str]:
 def _trusted_project_env_names(config_path: Path, project_root: Path | None = None) -> set[str]:
     """Extract ``${VAR}`` only from trusted routing sections of a project config."""
     import yaml
-    from . import config_trust
+    from . import bounded_yaml, config_trust
 
     root = (project_root if project_root is not None else config_path.parent.parent).resolve()
     try:
         resolved = config_path.resolve()
         if not resolved.is_relative_to(root):
             return set()
-        data = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+        data = bounded_yaml.load(resolved)
     except (OSError, UnicodeError, yaml.YAMLError):
         return set()
     if not isinstance(data, dict):

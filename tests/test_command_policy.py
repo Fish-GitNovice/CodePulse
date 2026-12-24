@@ -32,10 +32,19 @@ def test_routine_checks_need_no_approval(tmp_path, command):
     'ruff check src', 'git status && npm run build',
 ])
 def test_project_tasks_use_explicit_trust_mode(tmp_path, command):
-    engine = PermissionEngine(tmp_path, user_dir=tmp_path / 'user')
+    from codepulse.permission.task_trust import trust_tasks
+
+    user_dir = tmp_path / 'user'
+    engine = PermissionEngine(tmp_path, user_dir=user_dir)
     assert engine.check('run', {'command': command}).effect == 'ask'
     engine.set_mode('acceptEdits')
+    # Untrusted repositories must never auto-run repo-controlled tasks.
+    assert engine.check('run', {'command': command}).code == 'untrusted_project_task'
+    trust_tasks(tmp_path, user_dir)
     assert engine.check('run', {'command': command}).code == 'project_command'
+    # Modifying an execution config invalidates trust and forces confirmation.
+    (tmp_path / 'pyproject.toml').write_text('[tool.pytest.ini_options]\n', encoding='utf-8')
+    assert engine.check('run', {'command': command}).code == 'untrusted_project_task'
 
 
 @pytest.mark.parametrize('command', [

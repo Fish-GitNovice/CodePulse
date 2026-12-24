@@ -305,7 +305,7 @@ def test_denied_path_never_starts_a_worker(tmp_path, pool):
 
 def test_missing_directory_returns_next_step_without_starting_a_worker(tmp_path, pool):
     result = asyncio.run(search.Grep(tmp_path).execute({'path': str(tmp_path / 'missing'), 'pattern': 'x'}))
-    assert not result.is_error and '继续' in result.content and not pool.workers
+    assert result.is_error and result.code == 'file_not_found' and '继续' in result.content and not pool.workers
 
 
 def test_subdirectory_search_reuses_fresh_ancestor_cache(tmp_path, cached_search):

@@ -39,11 +39,11 @@ def test_concurrent_edits_across_registries_keep_both_changes(tmp_path, monkeypa
     ready, release = threading.Event(), threading.Event()
     original = mutations.Operation.publish
 
-    def held(self, target, data, expected):
+    def held(self, target, data, expected, **kwargs):
         if b"ALPHA" in data and b"BETA" not in data:
             ready.set()
             assert release.wait(5)
-        return original(self, target, data, expected)
+        return original(self, target, data, expected, **kwargs)
 
     monkeypatch.setattr(mutations.Operation, "publish", held)
 
@@ -70,10 +70,10 @@ def test_timeout_or_cancel_waits_for_worker_and_prevents_late_write(tmp_path, mo
     ready, release = threading.Event(), threading.Event()
     original = mutations.Operation.publish
 
-    def held(self, *args):
+    def held(self, *args, **kwargs):
         ready.set()
         assert release.wait(5)
-        return original(self, *args)
+        return original(self, *args, **kwargs)
 
     monkeypatch.setattr(mutations.Operation, "publish", held)
 
@@ -174,9 +174,9 @@ def test_external_editor_change_is_not_overwritten(tmp_path, monkeypatch):
     path.write_text("before", encoding="utf-8")
     original = mutations.Operation.publish
 
-    def changed(self, *args):
+    def changed(self, *args, **kwargs):
         path.write_text("external", encoding="utf-8")
-        return original(self, *args)
+        return original(self, *args, **kwargs)
 
     monkeypatch.setattr(mutations.Operation, "publish", changed)
     result = asyncio.run(new_default_registry(tmp_path).execute("write", {"path": "a.txt", "content": "after"}))
@@ -542,7 +542,8 @@ class HeldAgent:
 def test_task_concurrency_backpressure_queued_cancel_and_retention(tmp_path):
     async def check():
         release, counters = asyncio.Event(), [0, 0]
-        manager = Manager(max_running=2, max_pending=4, max_retained=2, storage_dir=tmp_path)
+        # max_running=3 reserves 1 foreground inline slot and gives 2 background slots.
+        manager = Manager(max_running=3, max_pending=4, max_retained=2, storage_dir=tmp_path)
         agent = HeldAgent(release, counters)
         ids = [await manager.launch(agent, Conversation(), f"n{i}", "work") for i in range(4)]
         for _ in range(50):
@@ -587,11 +588,12 @@ def test_inline_children_share_background_concurrency_limit():
         await manager.launch(agent, Conversation(), "background", "work")
         foreground = asyncio.create_task(manager.run_inline(agent, Conversation(), "work", asyncio.Queue()))
         await asyncio.sleep(.02)
-        assert counters[0] == counters[1] == 1
+        # Round 4 reserves dedicated inline slots so slow background tasks cannot starve foreground children.
+        assert counters[0] == counters[1] == 2
         release.set()
         await foreground
         await manager.wait_all()
-        assert counters[1] == 1
+        assert counters[1] == 2
     asyncio.run(check())
 
 

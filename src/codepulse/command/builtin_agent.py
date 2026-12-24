@@ -58,14 +58,19 @@ async def handle_agents(ui: UI, arguments: str = "") -> None:
                 ui.println(f"  {'':<{NAME_WIDTH}} 不可用工具：{', '.join(agent.disallowed)}")
         ui.println("用 Agent 工具指定 subagent_type 调用；留空则 Fork 当前上下文。")
     if pending:
+        from ..secret_guard import redact
+        from ..terminal_text import strip_terminal_escapes
+
         ui.println(f"\n未确认（来自 .codepulse/agents，已停用）：{len(pending)} 个")
         for definition in pending:
-            ui.println(f"  {definition.name:<{NAME_WIDTH}} {definition.description}")
+            safe_name = strip_terminal_escapes(redact(definition.name)[0])
+            safe_desc = strip_terminal_escapes(redact(definition.description)[0])
+            ui.println(f"  {safe_name:<{NAME_WIDTH}} {safe_desc}")
             rules = []
             if definition.permission_mode != "default":
-                rules.append(f"permissionMode={definition.permission_mode}")
+                rules.append(f"permissionMode={strip_terminal_escapes(str(definition.permission_mode))}")
             if definition.tools:
-                rules.append(f"tools={','.join(definition.tools)}")
+                rules.append(f"tools={strip_terminal_escapes(','.join(definition.tools))}")
             ui.println(f"  {'':<{NAME_WIDTH}} 将注入的 system prompt：{len(definition.system_prompt)} 字符"
                        + (f"；{'；'.join(rules)}" if rules else ""))
         ui.println("确认执行：/agents allow <名称>")

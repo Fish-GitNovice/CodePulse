@@ -92,6 +92,9 @@ class VerifyTask(BaseTool):
                     else:
                         path = self.path(check['path'])
                     def inspect_file(cancelled: Event) -> Any:
+                        from ..safe_paths import open_verified_read
+                        with open_verified_read(path, self.sandbox, tool='read', check_secret=True):
+                            pass
                         if kind == 'presentation':
                             from ..documents.presentation_validation import check_presentation
                             return check_presentation(path, check.get('rules'), check.get('slide'), cancelled)
@@ -106,14 +109,19 @@ class VerifyTask(BaseTool):
                             if not check.get('contains'):
                                 raise ValueError('需要非空的预期文字')
                             from ..documents.document_text import DOCUMENT_SUFFIXES, read_document
-                            text = (read_document(path, cancelled).text if path.suffix.lower() in DOCUMENT_SUFFIXES
-                                    else path.read_text(encoding='utf-8-sig'))
+                            if path.suffix.lower() in DOCUMENT_SUFFIXES:
+                                text = read_document(path, cancelled).text
+                            else:
+                                with open_verified_read(path, self.sandbox, tool='read', check_secret=True) as fh:
+                                    text = fh.read(32_000_001).decode('utf-8-sig')
                             return check['contains'] in text, {'path': str(path), 'contains': check['contains']}
                         if 'expected' not in check or not check.get('key'):
                             raise ValueError('需要 key 和 expected')
                         def reject_constant(token: str) -> None:
                             raise ValueError(f'JSON 包含非标准数值常量：{token}')
-                        value = json.loads(path.read_text(encoding='utf-8-sig'), parse_constant=reject_constant)
+                        with open_verified_read(path, self.sandbox, tool='read', check_secret=True) as fh:
+                            raw_json = fh.read(32_000_001).decode('utf-8-sig')
+                        value = json.loads(raw_json, parse_constant=reject_constant)
                         for part in check['key'].split('.'):
                             value = value[int(part)] if isinstance(value, list) else value[part]
                         passed = json.dumps(value, sort_keys=True, allow_nan=False) == json.dumps(

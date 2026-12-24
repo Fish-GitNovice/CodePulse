@@ -8,9 +8,21 @@ from __future__ import annotations
 
 import contextvars
 import os
+import re
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+
+_WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
+_WIN_EXTENDED_DRIVE_RE = re.compile(r"^\\\\\?\\([A-Za-z]:\\.*)$")
+
+
+def strip_win_extended_drive(text: str) -> str:
+    """Strip ``\\\\?\\`` only for ordinary drive-letter paths (never UNC or device paths)."""
+    if os.name != "nt":
+        return text
+    match = _WIN_EXTENDED_DRIVE_RE.match(text)
+    return match.group(1) if match else text
 
 class SandboxViolation(PermissionError):
     """沙箱/权限边界的哨兵异常。
@@ -24,6 +36,17 @@ class SandboxViolation(PermissionError):
 
 
 _call_grants: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("codepulse_call_grants", default=frozenset())
+_worktree_sandbox_overrides: contextvars.ContextVar[dict[int, PathSandbox] | None] = contextvars.ContextVar(
+    "codepulse_worktree_sandbox_overrides", default=None
+)
+
+
+def resolve_scoped_sandbox(base: PathSandbox) -> PathSandbox:
+    """Return the active ContextVar worktree sandbox override for *base*, if any."""
+    overrides = _worktree_sandbox_overrides.get()
+    if overrides is None:
+        return base
+    return overrides.get(id(base), base)
 
 
 @contextmanager
@@ -54,7 +77,7 @@ class PathSandbox:
     def worktree_execution_error(self, tool: str, *, extension: bool = False) -> str:
         if not self.root_only:
             return ""
-        if extension or tool == "terminal_screenshot":
+        if extension or tool in {"terminal_screenshot", "schedule", "install_skill"} or tool.startswith("browser_"):
             return "隔离 Worktree 不允许启动无法限定文件访问范围的外部工具。"
         if tool.startswith("git_"):
             from ..git_specs import GIT_READ_TOOLS, GIT_TOOL_NAMES
@@ -77,13 +100,27 @@ class PathSandbox:
         return self._cached_extra_norms
 
     def resolve(self, value: str | Path) -> Path:
-        candidate = Path(value).expanduser()
+        raw_text = str(value)
+        if os.name == "nt":
+            if _WIN_DRIVE_RELATIVE_RE.match(raw_text):
+                raise ValueError(f"不支持盘符相对路径：{value}")
+            raw_text = strip_win_extended_drive(raw_text)
+        candidate = Path(raw_text).expanduser()
         if not candidate.is_absolute():
             candidate = self.root / candidate
         # Resolve links before collapsing '..', including non-existent children.
-        return candidate.resolve(strict=False)
+        resolved = candidate.resolve(strict=False)
+        if os.name == "nt":
+            stripped = strip_win_extended_drive(str(resolved))
+            if stripped != str(resolved):
+                resolved = Path(stripped)
+        return resolved
 
     def contains_resolved(self, candidate: Path) -> bool:
+        if os.name == "nt":
+            stripped = strip_win_extended_drive(str(candidate))
+            if stripped != str(candidate):
+                candidate = Path(stripped)
         if self.root_only:
             if not candidate.is_relative_to(self.root):
                 return False
@@ -111,3 +148,42 @@ class PathSandbox:
         if self.contains(value):
             return None
         return f"路径超出工作目录与受信任目录（additionalDirectories），已拒绝：{value}"
+
+
+@contextmanager
+def scoped_worktree_sandbox(registry: object | None, permission_engine: object | None, active_cwd: str | Path | None) -> Iterator[None]:
+    """Temporarily lock registry, tools, and permission engine to an active Worktree root via ContextVar."""
+    if not active_cwd:
+        yield
+        return
+    wt_sandbox = PathSandbox(active_cwd)
+    wt_sandbox.root_only = True
+    prev = _worktree_sandbox_overrides.get()
+    overrides: dict[int, PathSandbox] = dict(prev) if prev else {}
+
+    def _bind(obj: object | None) -> None:
+        if obj is None:
+            return
+        base = getattr(obj, "_sandbox", None)
+        if base is None:
+            base = getattr(obj, "sandbox", None)
+        if base is not None:
+            overrides[id(base)] = wt_sandbox
+
+    _bind(registry)
+    _bind(permission_engine)
+    tools_map = getattr(registry, "_tools", None) if registry is not None else None
+    lock = getattr(registry, "_skill_lock", None) if registry is not None else None
+    if isinstance(tools_map, dict):
+        if lock is not None:
+            with lock:
+                tools = list(tools_map.values())
+        else:
+            tools = list(tools_map.values())
+        for tool in tools:
+            _bind(tool)
+    token = _worktree_sandbox_overrides.set(overrides)
+    try:
+        yield
+    finally:
+        _worktree_sandbox_overrides.reset(token)

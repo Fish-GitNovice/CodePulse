@@ -27,8 +27,11 @@ class ReadDocumentImage(BaseTool):
                                         'description': '默认 page：PDF/Word 页面；embedded：Office 内嵌图片'}
 
     async def _execute(self, args: dict[str, Any]) -> Result:
+        from ..safe_paths import open_verified_read
         path = self.path(args['path'])
         def read(cancelled: Event) -> Result:
+            with open_verified_read(path, self.sandbox, tool=self.name, check_secret=True):
+                pass
             from ..documents.document_images import document_image
             try:
                 image, label = document_image(path, args.get('index', 1), cancelled, args.get('mode', 'page'))
@@ -56,9 +59,14 @@ class ValidateFile(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..documents.document_validation import validate_file
+        from ..safe_paths import open_verified_read
         path = self.path(args['path'])
+        def _validate(cancelled: Event) -> Any:
+            with open_verified_read(path, self.sandbox, tool=self.name, check_secret=True):
+                pass
+            return validate_file(path, cancelled)
         try:
-            report = await _background(lambda cancelled: validate_file(path, cancelled))
+            report = await _background(_validate)
         except ValueError as exc:
             return Result(str(exc), True, 'validation_error')
         from ..verification import file_verification

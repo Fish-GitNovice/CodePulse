@@ -157,6 +157,9 @@ class _Capture(asyncio.SubprocessProtocol):
                 pipe.write(self.stdin)
             pipe.close()
 
+    def should_drop(self, fd: int) -> bool:
+        return fd in self.buffers and self.truncated[fd]
+
     def pipe_data_received(self, fd, data):
         if fd not in self.buffers:
             return

@@ -58,6 +58,21 @@ def remember_many(path: str | Path, project_root: str, fingerprints: dict[str, s
         atomic_write(trust_path, bounded_yaml.dump(trust), mode=0o600)
 
 
+def revoke(path: str | Path, project_root: str, name: str) -> bool:
+    """撤回单条资产信任记录（如插件卸载后不再保留旧指纹信任）。"""
+    trust_path = Path(path)
+    with file_lock(trust_path):
+        trust = load(trust_path, strict=False)
+        scope = trust.get(project_root)
+        if not isinstance(scope, dict) or name not in scope:
+            return False
+        scope.pop(name, None)
+        if not scope:
+            trust.pop(project_root, None)
+        atomic_write(trust_path, bounded_yaml.dump(trust), mode=0o600)
+        return True
+
+
 def forget(path: str | Path, project_root: str) -> None:
     """项目被删除/迁移时可以调用；未提供调用方时保留（记录体积可忽略）。"""
     trust_path = Path(path)

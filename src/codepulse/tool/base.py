@@ -31,6 +31,13 @@ MAX_RESULTS = 100
 
 
 def truncate(text: str, limit: int = MAX_CONTENT) -> str:
+    """Hard-cut text with a marker: only for short fields that are not a tool body.
+
+    It archives nothing and leaves no way to read the rest, so a tool result
+    body must go through ``limit_result`` instead: that path writes the full
+    text to disk and returns a bounded preview carrying ``archive_path``. Use
+    this only where re-reading the source is enough (grepping again, a UI note).
+    """
     return text if len(text) <= limit else text[:limit] + "\n[truncated]"
 
 
@@ -52,6 +59,8 @@ class Result:
     ui_probe: tuple[bool, bool] | None = field(default=None, repr=False, compare=False)
     # Computed from the intended edit, independently of the Agent's disk read.
     expected_edit_sha256: str = field(default='', repr=False, compare=False)
+    # Optional model-facing text when UI/journal diagnostics differ from what the model needs.
+    model_content: str | None = field(default=None, repr=False)
 
     def to_content(self) -> str:
         """发给模型的统一结果；失败标记在三个协议下均不会丢失。
@@ -61,10 +70,11 @@ class Result:
         chat-completions 没有 is_error 字段，code（如 unknown_tool、timeout）
         要靠它跨协议辨认。
         """
+        body = self.model_content if self.model_content is not None else self.content
         if not self.is_error and self.code == "ok":
-            return self.content
+            return body
         return json.dumps(
-            {"is_error": self.is_error, "code": self.code, "content": self.content},
+            {"is_error": self.is_error, "code": self.code, "content": body},
             ensure_ascii=False,
         )
 
@@ -135,6 +145,40 @@ def _validate_value(name: str, value: Any, spec: dict[str, Any]) -> None:
             _validate_value(f"{name}.{key}", child, properties.get(key, {}))
 
 
+TOOL_RESULTS_MAX_AGE_SECONDS = 14 * 86400
+TOOL_RESULTS_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _prune_tool_results(directory: Path) -> None:
+    """Keep archived tool-results bounded by age (14d) and total bytes (50 MiB)."""
+    import time
+
+    try:
+        entries: list[tuple[float, int, Path]] = []
+        now = time.time()
+        for item in directory.glob("raw-*"):
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            if not item.is_file():
+                continue
+            if now - st.st_mtime > TOOL_RESULTS_MAX_AGE_SECONDS:
+                item.unlink(missing_ok=True)
+                continue
+            entries.append((st.st_mtime, st.st_size, item))
+        total = sum(size for _, size, _ in entries)
+        if total > TOOL_RESULTS_MAX_BYTES:
+            entries.sort(key=lambda row: row[0])
+            for _, size, item in entries:
+                if total <= TOOL_RESULTS_MAX_BYTES:
+                    break
+                item.unlink(missing_ok=True)
+                total -= size
+    except OSError:
+        pass
+
+
 def archive_redacted_text(text: str) -> str:
     """Persist a masked result in the active session only, verifying its bytes before advertising it."""
     from ..agent.context import current_caller
@@ -156,6 +200,7 @@ def archive_redacted_text(text: str) -> str:
         target = win_long_path(path)
         if not target.exists():
             atomic_write(path, text, mode=0o600)
+            _prune_tool_results(path.parent)
         if target.is_file() and target.stat().st_size == len(encoded) and target.read_bytes() == encoded:
             return str(path)
     except (OSError, ValueError, RuntimeError, AttributeError, TypeError):
@@ -198,6 +243,7 @@ def _limit_large_result(result: Result) -> None:
         if result.archive_path:
             suffix += f"\n[完整原文已保存至：{result.archive_path}]"
         result.content = text[:max(0, MAX_CONTENT - len(suffix))] + suffix
+    result.model_content = None
 
 
 async def limit_result(result: Result) -> Result:
@@ -223,7 +269,17 @@ class BaseTool:
         else:
             self.cwd = Path(cwd).resolve()
         # 与 PermissionEngine 共享实例时，additionalDirectories 在工具层同样生效。
-        self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
+        self._sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
+
+    @property
+    def sandbox(self) -> PathSandbox:
+        from ..permission.sandbox import resolve_scoped_sandbox
+
+        return resolve_scoped_sandbox(self._sandbox)
+
+    @sandbox.setter
+    def sandbox(self, value: PathSandbox) -> None:
+        self._sandbox = value
 
     def path(self, value: str) -> Path:
         # ctx cwd（Worktree 隔离副本）优先；没有时原样交给沙箱按项目根解析。

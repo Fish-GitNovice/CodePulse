@@ -121,14 +121,26 @@ def _env_timeout() -> float | None:
 
 
 def _decode(buffer: bytes, *, truncated: bool = False) -> str:
-    # Python subprocess 常见为 UTF-8，cmd 内置命令可能使用 OEM 编码。
+    # Python subprocess 常见为 UTF-8，cmd 内置命令可能使用 OEM 编码；
+    # 混合输出时按行回退，避免整段退化成 OEM 导致 UTF-8 中文乱码。
     raw = bytes(buffer)
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         if truncated and exc.end == len(raw) and exc.reason == "unexpected end of data":
             return raw[:exc.start].decode("utf-8")
-        return raw.decode("oem" if os.name == "nt" else locale.getpreferredencoding(False), errors="replace")
+    fallback = "oem" if os.name == "nt" else locale.getpreferredencoding(False)
+    lines = raw.splitlines(keepends=True)
+    out: list[str] = []
+    for idx, line in enumerate(lines):
+        try:
+            out.append(line.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            if truncated and idx == len(lines) - 1 and exc.end == len(line) and exc.reason == "unexpected end of data":
+                out.append(line[:exc.start].decode("utf-8"))
+            else:
+                out.append(line.decode(fallback, errors="replace"))
+    return "".join(out)
 
 
 def _shell_output(raw: bytes, shell: str, *, truncated: bool = False) -> str:
@@ -286,7 +298,9 @@ class Bash(BaseTool):
             self.sandbox if self.sandbox is not None and Path(work_dir).resolve(strict=False) == self.sandbox.root
             else PathSandbox(work_dir, extra_roots=tuple(self.sandbox.extra_roots) if self.sandbox is not None else ())
         )
-        is_read_only = not args.get('env') and command_kind(args['command'], eval_sandbox) == 'read_only'
+        cmd_kind = None if args.get('env') else command_kind(args['command'], eval_sandbox)
+        is_read_only = cmd_kind == 'read_only'
+        is_project_task = cmd_kind == 'project_task'
         if is_read_only:
             try:
                 if "git" in args["command"].casefold():
@@ -304,23 +318,30 @@ class Bash(BaseTool):
             child_env = {key: value for key, value in child_env.items() if key.upper() not in python_keys}
         child_env.update({'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'})
         # Never prepend untrusted workspace .venv/venv directories to PATH on
-        # auto-allowed read_only commands (e.g. git status / ls / python --version).
-        if not is_read_only:
+        # auto-allowed read_only commands (e.g. git status / ls / python --version)
+        # or untrusted project_task commands.
+        from ..agent.context import current_caller
+        caller = current_caller()
+        caller_engine = getattr(caller[0], "permission_engine", None) if caller else None
+        task_user_dir = getattr(getattr(caller_engine, "rules", None), "user_dir", None)
+        allow_repo_venv = not is_read_only
+        if is_project_task:
+            from ..permission.task_trust import is_tasks_trusted
+            allow_repo_venv = is_tasks_trusted(work_dir, task_user_dir)
+        if allow_repo_venv:
             child_env = command_environment(work_dir, child_env)
         if args.get('env'):
             if os.name == 'nt':
                 overridden = {key.upper() for key in args['env']}
                 child_env = {key: value for key, value in child_env.items() if key.upper() not in overridden}
             child_env.update(args['env'])
-        if os.name != 'nt' and shell != 'cmd':
+        if os.name != 'nt':
             try:
                 argv = wrap_posix_command(argv, sandbox=self.sandbox, cwd=work_dir, read_only=is_read_only)
             except PermissionError as exc:
                 return Result(str(exc), True, "sandbox_unavailable")
         if args.get('run_in_background') is True:
             return self._start_background(args, shell, argv, work_dir, child_env)
-        from ..agent.context import current_caller
-        caller = current_caller()
         runtime = getattr(getattr(caller[0], "context_manager", None), "runtime", None) if caller else None
         can_archive = bool(getattr(runtime, "session_id", "")) and not getattr(runtime, "preview_only", False)
         guarded_deliverables: dict[Path, tuple[int, int, str, bytes]] = {}

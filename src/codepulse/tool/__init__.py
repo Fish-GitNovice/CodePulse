@@ -88,11 +88,21 @@ def _clone_json(value: Any) -> Any:
 class Registry:
     def __init__(self, cwd: Path | str | None = None, sandbox: PathSandbox | None = None) -> None:
         self.cwd = Path(cwd or Path.cwd()).resolve()
-        self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
+        self._sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
         self._tools: dict[str, Tool] = {}
         self._skill_lock = threading.RLock()
         self._disabled: set[str] = set()
         self._validators: dict[str, tuple[str, Any, dict[str, Any]]] = {}
+
+    @property
+    def sandbox(self) -> PathSandbox:
+        from ..permission.sandbox import resolve_scoped_sandbox
+
+        return resolve_scoped_sandbox(self._sandbox)
+
+    @sandbox.setter
+    def sandbox(self, value: PathSandbox) -> None:
+        self._sandbox = value
 
     def register(self, tool: Tool) -> None:
         with self._skill_lock:
@@ -133,7 +143,8 @@ class Registry:
                 raise ValueError(f"工具名称已被其他工具占用：{tool.name}")
 
     def get(self, name: str) -> Tool | None:
-        return None if name in self._disabled else self._tools.get(name)
+        with self._skill_lock:
+            return None if name in self._disabled else self._tools.get(name)
 
     def unregister_skill_tool(self, name: str) -> bool:
         """Withdraw a Skill's tool when that Skill is deactivated.
@@ -172,21 +183,24 @@ class Registry:
 
     def external_permission_tools(self) -> dict[str, bool]:
         """Return metadata for tools whose permission policy is external."""
-        return {
-            name: bool(getattr(tool, "read_only", False))
-            for name, tool in self._tools.items()
-            if name.startswith("mcp__")
-        }
+        with self._skill_lock:
+            return {
+                name: bool(getattr(tool, "read_only", False))
+                for name, tool in self._tools.items()
+                if name.startswith("mcp__")
+            }
 
     def enable(self, name: str) -> None:
-        if name not in self._tools:
-            raise KeyError(name)
-        self._disabled.discard(name)
+        with self._skill_lock:
+            if name not in self._tools:
+                raise KeyError(name)
+            self._disabled.discard(name)
 
     def disable(self, name: str) -> None:
-        if name not in self._tools:
-            raise KeyError(name)
-        self._disabled.add(name)
+        with self._skill_lock:
+            if name not in self._tools:
+                raise KeyError(name)
+            self._disabled.add(name)
 
     def _worktree_error(self, tool: Tool) -> str:
         return self.sandbox.worktree_execution_error(
@@ -198,32 +212,39 @@ class Registry:
     def definitions(self, *, read_only_only: bool = False) -> list[dict[str, Any]]:
         # 返回的 schema 是独立深拷贝：调用方（compact 估算、strict 清理、测试）允许
         # 原地修改而不回写——这是有测试守护的既有契约，不能换成共享快照。
+        with self._skill_lock:
+            tools = [tool for tool in self._tools.values()
+                     if self._visible(tool) and (not read_only_only or getattr(tool, "read_only", False))]
         return [
             {"name": tool.name, "description": tool.description, "input_schema": _clone_json(tool.parameters)}
-            for tool in self._tools.values()
-            if self._visible(tool)
-            and (not read_only_only or getattr(tool, "read_only", False))
+            for tool in tools
         ]
 
     def names(self) -> list[str]:
         """Enabled names in registration order, without copying any schema."""
-        return [tool.name for tool in self._tools.values() if self._visible(tool)]
+        with self._skill_lock:
+            return [tool.name for tool in self._tools.values() if self._visible(tool)]
 
     def definitions_filtered(self, allowed: list[str], *, read_only_only: bool = False) -> list[dict[str, Any]]:
         """按 allowedTools 白名单过滤；系统工具（如 load_skill）永远可见，
         这是 Skill 嵌套调用的通道。空白名单只保留系统工具。"""
         allow = set(allowed)
+        with self._skill_lock:
+            tools = [
+                tool for tool in self._tools.values()
+                if self._visible(tool)
+                and (not read_only_only or getattr(tool, "read_only", False))
+                and (tool.name in allow or getattr(tool, "is_system", False))
+            ]
         return [
             {"name": tool.name, "description": tool.description, "input_schema": _clone_json(tool.parameters)}
-            for tool in self._tools.values()
-            if self._visible(tool)
-            and (not read_only_only or getattr(tool, "read_only", False))
-            and (tool.name in allow or getattr(tool, "is_system", False))
+            for tool in tools
         ]
 
     def is_system_tool(self, name: str) -> bool:
-        tool = self._tools.get(name)
-        return bool(tool is not None and getattr(tool, "is_system", False))
+        with self._skill_lock:
+            tool = self._tools.get(name)
+            return bool(tool is not None and getattr(tool, "is_system", False))
 
     def validate_arguments(self, name: str, args: dict[str, Any]) -> Result | None:
         if not isinstance(args, dict):
@@ -234,7 +255,8 @@ class Registry:
         schema = tool.parameters
         validators, SchemaError, SchemaRegistry = _validation()
         try:
-            cached = self._validators.get(name)
+            with self._skill_lock:
+                cached = self._validators.get(name)
             if cached is None or cached[2] is not schema:
                 encoded = json.dumps(schema, sort_keys=True)
                 if cached is None or cached[0] != encoded:
@@ -243,7 +265,8 @@ class Registry:
                     cached = (encoded, validator_type(schema, registry=SchemaRegistry()), schema)
                 else:
                     cached = (cached[0], cached[1], schema)
-                self._validators[name] = cached
+                with self._skill_lock:
+                    self._validators[name] = cached
             error = next(cached[1].iter_errors(args), None)
             if error is not None:
                 path = '.'.join(str(part) for part in error.absolute_path) or '<arguments>'

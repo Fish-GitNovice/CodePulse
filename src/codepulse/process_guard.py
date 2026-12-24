@@ -83,6 +83,10 @@ _TERMINATE = re.compile(
     r'(?:^|[;&|{}(\r\n])\s*(?:&\s*)?["\']?(?:(?:[A-Za-z]:|\\\\\?\\[A-Za-z]:|/)[^\r\n;|"\']*?[\\/])?'
     r'(taskkill(?:\.exe)?|stop-process|spps|kill|pkill|killall|tskill(?:\.exe)?)(?![\w-])', re.I)
 _DOT_KILL = re.compile(r'\.\s*kill\s*\(', re.I)
+_WMIC_TERMINATE = re.compile(
+    r'\bwmic(?:\.exe)?\b[^\r\n;&|]*\bprocess\b[^\r\n;&|]*(?:\bdelete\b|\bcall\s+terminate\b)', re.I)
+_CIM_TERMINATE = re.compile(
+    r'\b(?:invoke-cimmethod|invoke-wmimethod|icim|iwmi)\b[^\r\n;&|]*\bterminate\b', re.I)
 _MESSAGE = ('已拦截可能结束 CodePulse 的进程终止命令。禁止按进程名批量结束 Python/pythonw 等进程，'
             '也禁止使用管道、变量或通配符终止进程。请先查询并核实项目服务的 PID、命令行和端口，'
             '再用 taskkill /PID <明确PID> /F 或 Stop-Process -Id <明确PID> -Force 仅结束该服务；'
@@ -90,6 +94,11 @@ _MESSAGE = ('已拦截可能结束 CodePulse 的进程终止命令。禁止按�
 
 
 _ENC_FLAG = r'-(?:en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?|ec)\b'
+_ENC_VALUE_RE = re.compile(rf'''{_ENC_FLAG}(?:\s+|:\s*)["']?([A-Za-z0-9+/=]+)(?=$|[\s"'&|;\r\n)}}])''', re.I)
+_NESTED_SHELL_RE = re.compile(
+    r'\b(?:powershell|pwsh|cmd|sh|bash)(?:\.exe)?\s+[^\r\n]*?(?:(?:-command\b|-c\b)(?:\s+|:\s*)|/c\b\s*)["\']?',
+    re.I,
+)
 
 
 def check_process_command(command: str) -> None:
@@ -98,9 +107,9 @@ def check_process_command(command: str) -> None:
     from .permission.blacklist import _mask_text_sink_variants, _normalize_obfuscation
 
     normalized_cmd = _normalize_obfuscation(command)
-    if (not re.search(rf'taskkill|stop-process|spps|kill|tskill|{_ENC_FLAG}', command, re.I)
-            and not re.search(rf'taskkill|stop-process|spps|kill|tskill|{_ENC_FLAG}',
-                              normalized_cmd.replace('"', "").replace("'", ""), re.I)):
+    trigger = rf'taskkill|stop-process|spps|kill|tskill|wmic|invoke-cimmethod|invoke-wmimethod|icim|iwmi|{_ENC_FLAG}'
+    if (not re.search(trigger, command, re.I)
+            and not re.search(trigger, normalized_cmd.replace('"', "").replace("'", ""), re.I)):
         return
     for masked in _mask_text_sink_variants(command):
         norm = _normalize_obfuscation(masked)
@@ -112,16 +121,17 @@ def _piped_sink_payloads(source: str) -> list[str]:
     from .permission.blacklist import _TEXT_SINKS, _piped_to_executor, _segment_head, _split_unquoted
 
     payloads: list[str] = []
-    parts = _split_unquoted(source)
-    for idx, part in enumerate(parts):
-        if _segment_head(part) in _TEXT_SINKS and _piped_to_executor(parts, idx):
-            for match in re.finditer(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'', part):
-                inner = match.group(1) if match.group(1) is not None else match.group(2)
-                if inner:
-                    payloads.append(inner)
-            body = re.sub(r'^\s*(?:[;|&]+\s*)?\S+\s*', '', part, count=1)
-            if body:
-                payloads.append(body)
+    for allow_sq, allow_bs in ((True, True), (True, False), (False, False)):
+        parts = _split_unquoted(source, allow_single_quote=allow_sq, allow_backslash_escape=allow_bs)
+        for idx, part in enumerate(parts):
+            if _segment_head(part) in _TEXT_SINKS and _piped_to_executor(parts, idx):
+                for match in re.finditer(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'', part):
+                    inner = match.group(1) if match.group(1) is not None else match.group(2)
+                    if inner and inner not in payloads:
+                        payloads.append(inner)
+                body = re.sub(r'^\s*(?:[;|&]+\s*)?\S+\s*', '', part, count=1)
+                if body and body not in payloads:
+                    payloads.append(body)
     return payloads
 
 
@@ -131,7 +141,7 @@ def _check_process_command_source(command: str) -> None:
     # Inspect nested PowerShell encoded commands and command substitutions too
     # (the normal run wrapper is checked before encoding). Bound nesting/size.
     sources = [command]
-    for match in re.finditer(r'\b(?:powershell|pwsh|cmd|sh|bash)(?:\.exe)?\s+[^\r\n]*?(?:-command\b|-c\b|/c\b)\s*["\']?', command, re.I):
+    for match in _NESTED_SHELL_RE.finditer(command):
         sources.append(command[match.end():])
     for _ in range(4):
         extra = []
@@ -146,7 +156,7 @@ def _check_process_command_source(command: str) -> None:
                     raise ProcessProtectionError("嵌套命令超过安全检查上限")
                 if inner not in sources and inner not in extra:
                     extra.append(inner)
-            for match in re.finditer(rf'''{_ENC_FLAG}\s+["']?([A-Za-z0-9+/=]+)(?=$|[\s"'&|;\r\n)}}])''', source, re.I):
+            for match in _ENC_VALUE_RE.finditer(source):
                 try:
                     if len(match[1]) > 266_668:
                         raise ProcessProtectionError("编码命令超过安全检查上限")
@@ -166,7 +176,7 @@ def _check_process_command_source(command: str) -> None:
         sources.extend(extra)
     protected = None
     for source in sources:
-        if _DOT_KILL.search(source):
+        if _DOT_KILL.search(source) or _WMIC_TERMINATE.search(source) or _CIM_TERMINATE.search(source):
             raise ProcessProtectionError(_MESSAGE)
         for match in _TERMINATE.finditer(source):
             if match[0].lstrip().startswith('|'):

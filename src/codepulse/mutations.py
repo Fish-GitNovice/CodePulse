@@ -107,9 +107,12 @@ def restrict_windows_acl(path: Path) -> None:
 
     resolved = win_long_path(Path(path).resolve())
     key = os.path.normcase(str(resolved))
+    sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    icacls_exe = sys_root / "System32" / "icacls.exe"
+    icacls_cmd = str(icacls_exe) if icacls_exe.is_file() else "icacls"
     try:
         result = subprocess.run(
-            ["icacls", str(resolved), "/inheritance:r", "/grant:r", f"{principal}:F"],
+            [icacls_cmd, str(resolved), "/inheritance:r", "/grant:r", f"{principal}:F"],
             capture_output=True, timeout=10, check=False,
             env=filtered_environment(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -156,13 +159,13 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None, dura
                 os.chmod(temporary, mode)
             except OSError:
                 pass
+            if os.name == "nt" and (mode & 0o077) == 0:
+                restrict_windows_acl(Path(temporary))
         last: OSError | None = None
         for attempt in range(_WRITE_RETRIES):
             try:
                 os.replace(temporary, target)
                 published = True
-                if mode is not None and os.name == "nt" and (mode & 0o077) == 0:
-                    restrict_windows_acl(path)
                 return
             except OSError as exc:
                 last = exc
@@ -223,11 +226,22 @@ def file_lock(path, operation=None, *, timeout: float = 30.0):
         if key in held:
             yield
             return
-        directory = Path(tempfile.gettempdir()) / "codepulse-file-locks"
-        if not directory.is_dir():
+        uid_suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+        directory = Path(tempfile.gettempdir()) / f"codepulse-file-locks{uid_suffix}"
+        if os.name != "nt":
+            if directory.is_symlink():
+                raise PermissionError(f"锁目录为符号链接，已拒绝：{directory}")
+            directory.mkdir(mode=0o700, exist_ok=True)
+            st = directory.lstat()
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise PermissionError(f"锁目录属主异常，已拒绝：{directory}")
+        elif not directory.is_dir():
             directory.mkdir(exist_ok=True)
         deadline = time.monotonic() + timeout
-        with (directory / key).open("a+b") as handle:
+        lock_file = directory / key
+        if os.name != "nt" and lock_file.is_symlink():
+            raise PermissionError(f"锁文件为符号链接，已拒绝：{lock_file}")
+        with lock_file.open("a+b") as handle:
             handle.seek(0, os.SEEK_END)
             if handle.tell() == 0:
                 handle.write(b"\0")
@@ -271,10 +285,16 @@ class Operation:
         if self.cancelled.is_set() and not self.committed:
             raise MutationCancelled()
 
-    def publish(self, path: Path, data: bytes, expected: bytes | None, *, exclusive=False):
+    def publish(self, path: Path, data: bytes, expected: bytes | None, *, exclusive=False, sandbox: Any = None):
         self.check()
         target = win_long_path(path)
+        if sandbox is not None:
+            from .safe_paths import assert_no_reparse_chain
+            assert_no_reparse_chain(path, sandbox)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if sandbox is not None:
+            from .safe_paths import assert_no_reparse_chain
+            assert_no_reparse_chain(path, sandbox)
         fd, temporary = tempfile.mkstemp(prefix=".codepulse-write-", dir=target.parent)
         temporary = Path(temporary)
         try:
@@ -291,12 +311,18 @@ class Operation:
             current = None
             if target.exists():
                 with target.open("rb") as stream:
+                    if sandbox is not None:
+                        from .safe_paths import verify_opened_handle
+                        verify_opened_handle(stream, sandbox, tool="write", check_secret=False)
                     current = stream.read(len(expected) + 1 if expected is not None else 1)
             if current != expected:
                 if exclusive:
                     raise FileExistsError(path)
                 raise FileConflict("文件在读取后已被其他程序修改，请重新读取后再编辑。")
             self.check()
+            if sandbox is not None:
+                from .safe_paths import assert_no_reparse_chain
+                assert_no_reparse_chain(path, sandbox)
             # Once replace begins, cancellation waits for its actual result.
             if exclusive:
                 os.link(temporary, target)

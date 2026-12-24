@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 from typing import Sequence
 
 SHELL_NAMES = ("cmd", "powershell", "pwsh", "sh", "bash")
@@ -94,10 +95,42 @@ def which_without_cwd(command: str, path: str | None = None) -> str | None:
     return None
 
 
+_CROSS_PLATFORM_VENV_PYTHONS = frozenset({
+    ".venv/Scripts/python.exe",
+    ".venv/bin/python",
+    ".venv/bin/python3",
+})
+_APP_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resolve_cross_platform_venv_python(command: str, base_dir: Path) -> str:
+    """Map bundled ``.venv`` Python paths transparently across Windows and POSIX."""
+    normalized = command.replace("\\", "/")
+    if normalized not in _CROSS_PLATFORM_VENV_PYTHONS:
+        return command
+    if (base_dir / normalized).is_file():
+        return command
+    fallbacks = (
+        (".venv/Scripts/python.exe",)
+        if os.name == "nt"
+        else (".venv/bin/python", ".venv/bin/python3")
+    )
+    for rel in fallbacks:
+        if (base_dir / rel).is_file():
+            return rel
+    try:
+        if base_dir.resolve() == _APP_ROOT and sys.executable and Path(sys.executable).is_file():
+            return sys.executable
+    except OSError:
+        pass
+    return command
+
+
 def extension_argv(command: str, args: Sequence[str], *, base_dir: Path, path: str | None = None) -> list[str]:
     """Resolve a trusted extension's declared executable before handing it to the OS."""
     if not command or any("\0" in value for value in (command, *args)):
         raise ValueError("扩展命令为空或含有空字符")
+    command = _resolve_cross_platform_venv_python(command, base_dir)
     if os.path.dirname(command) or Path(command).drive:
         command = str((base_dir / command).absolute())
     search = os.environ.get("PATH", "") if path is None else path

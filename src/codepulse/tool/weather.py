@@ -401,7 +401,7 @@ class GetWeather(BaseTool):
                 payload['sources'].append(air['source'])
             return Result(json.dumps(payload, ensure_ascii=False))
         except (TimeoutError, httpx.TimeoutException):
-            return Result("天气服务请求超时，已尝试直连与环境代理；可重试或搜索可靠天气来源。", True, "network_timeout")
+            return Result("天气服务请求超时；可重试或搜索可靠天气来源。", True, "network_timeout")
         except httpx.HTTPError:
             return Result("无法连接天气服务，或服务拒绝请求；可重试或搜索可靠天气来源。", True, "network_error")
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):

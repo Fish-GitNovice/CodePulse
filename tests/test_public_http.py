@@ -106,6 +106,64 @@ def test_the_short_row_reason_keeps_the_whole_sentence(tmp_path, monkeypatch):
     assert failure_presentation("web_fetch", result.code) == "aggregate"
 
 
+def test_web_fetch_separates_fake_ip_ui_diagnostic_from_model_content(tmp_path, monkeypatch):
+    import json
+    from codepulse.execution import ExecutionJournal
+    from codepulse.llm import Message, ToolCallComplete
+    from codepulse.tool.base import Result, _limit_large_result
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.187", 443))],
+    )
+    fake_res = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://example.com/article"}))
+    assert fake_res.is_error and fake_res.code == "web_fetch_error"
+    assert "198.18.0.187" in fake_res.content and "关掉代理" in fake_res.content
+    wire = json.loads(fake_res.to_content())
+    assert wire["is_error"] is True and wire["code"] == "web_fetch_error"
+    assert "198.18.0.187" not in wire["content"]
+    assert "fake-ip" not in wire["content"]
+    assert "关掉代理" not in wire["content"]
+
+    # Non-fake-ip security rejections still pass straight through to the model.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))],
+    )
+    meta_res = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://example.com/meta"}))
+    assert meta_res.model_content is None
+    assert "元数据" in json.loads(meta_res.to_content())["content"]
+
+    # ExecutionJournal persists model_content only when set, keeping legacy payloads intact.
+    journal = ExecutionJournal(tmp_path)
+    try:
+        rid = journal.begin([Message("user", "test")], {})
+        call_fake = ToolCallComplete("c-fake", "web_fetch", {"url": "https://example.com/article"})
+        call_meta = ToolCallComplete("c-meta", "web_fetch", {"url": "https://example.com/meta"})
+        journal.intent(rid, call_fake, True)
+        journal.complete(rid, call_fake, fake_res)
+        journal.intent(rid, call_meta, True)
+        journal.complete(rid, call_meta, meta_res)
+        with journal.connect() as db:
+            rows = {
+                row["tool_id"]: json.loads(row["result"])
+                for row in db.execute("SELECT tool_id, result FROM steps WHERE run_id=?", (rid,))
+            }
+        assert rows["c-fake"]["model_content"] == fake_res.model_content
+        assert "model_content" not in rows["c-meta"]
+        rebuilt = Result(**rows["c-fake"])
+        assert json.loads(rebuilt.to_content())["content"] == wire["content"]
+    finally:
+        journal.close()
+
+    # Large-result truncation must clear stale model_content so the bounded preview wins.
+    oversized = Result("x" * 1000, True, "web_fetch_error", model_content="stale")
+    _limit_large_result(oversized)
+    assert oversized.model_content is None
+
+
 def test_proxy_url_for_normalizes_and_skips_private_or_bypassed_hosts(monkeypatch):
     import urllib.request
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -32,10 +33,106 @@ class RecoveryBlocked(ValueError):
     pass
 
 
+# One marker lock per live process, so a crash leaves evidence that the process
+# that owned a run is gone instead of guessing from timestamps.
+_OWNER_LOCK_DIR = '.journal-owners'
+_owner_tokens: dict[str, tuple[str, object]] = {}
+_owner_refs: dict[str, int] = {}
+_owner_tokens_lock = threading.Lock()
+_reconciled_paths: set[str] = set()
+_reconcile_lock = threading.Lock()
+
+
+def _owner_dir(db_path: Path) -> Path:
+    return db_path.parent / _OWNER_LOCK_DIR
+
+
+def owner_token(db_path: Path) -> str:
+    """The token this process uses to advertise that it is alive."""
+    key = str(Path(db_path).resolve()).lower()
+    with _owner_tokens_lock:
+        held = _owner_tokens.get(key)
+        if held is not None:
+            return held[0]
+        from filelock import FileLock
+        token = f'{os.getpid()}-{uuid4().hex[:12]}'
+        marker = _owner_dir(Path(db_path))
+        marker.mkdir(parents=True, exist_ok=True)
+        lock = FileLock(str(marker / f'{token}.lock'), thread_local=False)
+        lock.acquire(timeout=5)
+        _owner_tokens[key] = (token, lock)
+        return token
+
+
+def _retain_owner(db_path: Path) -> str:
+    key = str(Path(db_path).resolve()).lower()
+    with _owner_tokens_lock:
+        _owner_refs[key] = _owner_refs.get(key, 0) + 1
+    return key
+
+
+def _release_owner(db_path: Path, key: str) -> None:
+    with _owner_tokens_lock:
+        remaining = _owner_refs.get(key, 0) - 1
+        if remaining > 0:
+            _owner_refs[key] = remaining
+            return
+        _owner_refs.pop(key, None)
+        held = _owner_tokens.pop(key, None)
+    if held is not None:
+        token, lock = held
+        try:
+            lock.release()
+        except Exception:
+            pass
+        _discard_owner_marker(db_path, token)
+
+
+def _discard_owner_marker(db_path: Path, token: str) -> None:
+    try:
+        (_owner_dir(Path(db_path)) / f'{token}.lock').unlink()
+    except OSError:
+        pass
+
+
+def reconcile_on_startup(journal: 'ExecutionJournal') -> int:
+    """Reconcile abandoned runs once per process, never on every journal build."""
+    key = str(Path(journal.path).resolve()).lower()
+    with _reconcile_lock:
+        if key in _reconciled_paths:
+            return 0
+        _reconciled_paths.add(key)
+    try:
+        return journal.reconcile_stale_runs()
+    except (sqlite3.Error, OSError):
+        with _reconcile_lock:
+            _reconciled_paths.discard(key)
+        return 0
+
+
+def owner_alive(db_path: Path, token: str) -> bool:
+    """Whether the process that wrote ``token`` still holds its marker lock."""
+    from filelock import FileLock, Timeout
+    path = _owner_dir(Path(db_path)) / f'{token}.lock'
+    if not token or not path.exists():
+        return False
+    probe = FileLock(str(path), thread_local=False)
+    try:
+        probe.acquire(timeout=0)
+    except Timeout:
+        return True
+    except OSError:
+        return False
+    else:
+        probe.release()
+        return False
+
+
 def mutation_uncertain(result, read_only=False):
     # Only errors known to precede execution are safely retryable. A shell
     # nonzero exit, MCP error, or media error may follow a successful commit.
     safe = {'invalid_arguments', 'invalid_tool_schema', 'unknown_tool', 'permission_denied', 'rule',
+            'approval_expired', 'approval_budget_exhausted',
             'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
             'file_exists', 'shell_unavailable', 'shell_start_error', 'process_protected', 'video_generation_not_configured',
             'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required',
@@ -96,53 +193,92 @@ class ExecutionJournal:
         self._active: dict[sqlite3.Connection, int] = {}
         self._closing: set[sqlite3.Connection] = set()
         self._conn_lock = threading.Lock()
+        self._owner_key = _retain_owner(self.path)
+        self._owner_state = [False]
+        self._owner_lock = threading.Lock()
         self._finalizer = weakref.finalize(
             self,
-            self._close_connections,
+            self._finalize_resources,
             self._connections,
             self._conn_lock,
             self._live_dbs,
             self._active,
             self._closing,
+            self._owner_state,
+            self._owner_lock,
+            self.path,
+            self._owner_key,
         )
         new_store = not self.path.exists() and not self.messages.directory.exists()
-        with self.connect() as db:
-            db.executescript('''
-                PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS executions (
-                    id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL,
-                    messages TEXT NOT NULL, policy TEXT NOT NULL, report TEXT NOT NULL,
-                    updated TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS steps (
-                    run_id TEXT NOT NULL, tool_id TEXT NOT NULL, name TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL, read_only INTEGER NOT NULL,
-                    status TEXT NOT NULL, result TEXT, updated TEXT NOT NULL,
-                    PRIMARY KEY(run_id, tool_id)
-                );
-                CREATE INDEX IF NOT EXISTS execution_step_run ON steps(run_id);
-                CREATE TABLE IF NOT EXISTS steering_inputs (
-                    id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
-                    content TEXT NOT NULL, status TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS steering_input_run ON steering_inputs(run_id);
-                CREATE TABLE IF NOT EXISTS journal_maintenance (
-                    name TEXT PRIMARY KEY, completed_at REAL NOT NULL, generation INTEGER NOT NULL
-                );
-            ''')
-            db.execute('BEGIN IMMEDIATE')
-            if 'generation' not in {column['name'] for column in db.execute('PRAGMA table_info(journal_maintenance)')}:
-                db.execute('ALTER TABLE journal_maintenance ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
-            # A newly created store cannot yet have any day-old orphans.
-            db.execute(
-                "INSERT OR IGNORE INTO journal_maintenance (name, completed_at, generation) "
-                "VALUES ('messages', ?, 0)",
-                (time.time() if new_store else 0.,),
-            )
-            if 'arguments' not in {column['name'] for column in db.execute('PRAGMA table_info(steps)')}:
-                db.execute("ALTER TABLE steps ADD COLUMN arguments TEXT NOT NULL DEFAULT '{}'")
-            if 'payload' not in {column['name'] for column in db.execute('PRAGMA table_info(steering_inputs)')}:
-                db.execute("ALTER TABLE steering_inputs ADD COLUMN payload TEXT NOT NULL DEFAULT '{}'")
+        try:
+            with self.connect() as db:
+                db.executescript('''
+                    PRAGMA journal_mode=WAL;
+                    CREATE TABLE IF NOT EXISTS executions (
+                        id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL,
+                        messages TEXT NOT NULL, policy TEXT NOT NULL, report TEXT NOT NULL,
+                        updated TEXT NOT NULL, owner TEXT
+                    );
+                    CREATE TABLE IF NOT EXISTS steps (
+                        run_id TEXT NOT NULL, tool_id TEXT NOT NULL, name TEXT NOT NULL,
+                        fingerprint TEXT NOT NULL, read_only INTEGER NOT NULL,
+                        status TEXT NOT NULL, result TEXT, updated TEXT NOT NULL,
+                        PRIMARY KEY(run_id, tool_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS execution_step_run ON steps(run_id);
+                    CREATE TABLE IF NOT EXISTS steering_inputs (
+                        id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+                        content TEXT NOT NULL, status TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS steering_input_run ON steering_inputs(run_id);
+                    CREATE TABLE IF NOT EXISTS journal_maintenance (
+                        name TEXT PRIMARY KEY, completed_at REAL NOT NULL, generation INTEGER NOT NULL
+                    );
+                ''')
+                db.execute('BEGIN IMMEDIATE')
+                if 'generation' not in {column['name'] for column in db.execute('PRAGMA table_info(journal_maintenance)')}:
+                    db.execute('ALTER TABLE journal_maintenance ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
+                # A newly created store cannot yet have any day-old orphans.
+                db.execute(
+                    "INSERT OR IGNORE INTO journal_maintenance (name, completed_at, generation) "
+                    "VALUES ('messages', ?, 0)",
+                    (time.time() if new_store else 0.,),
+                )
+                if 'owner' not in {column['name'] for column in db.execute('PRAGMA table_info(executions)')}:
+                    db.execute('ALTER TABLE executions ADD COLUMN owner TEXT')
+                step_columns = {column['name'] for column in db.execute('PRAGMA table_info(steps)')}
+                if 'arguments' not in step_columns:
+                    db.execute("ALTER TABLE steps ADD COLUMN arguments TEXT NOT NULL DEFAULT '{}'")
+                if 'approval' not in step_columns:
+                    db.execute("ALTER TABLE steps ADD COLUMN approval TEXT")
+                if 'approval_code' not in step_columns:
+                    db.execute("ALTER TABLE steps ADD COLUMN approval_code TEXT")
+                if 'approved_at' not in step_columns:
+                    db.execute("ALTER TABLE steps ADD COLUMN approved_at REAL")
+                if 'payload' not in {column['name'] for column in db.execute('PRAGMA table_info(steering_inputs)')}:
+                    db.execute("ALTER TABLE steering_inputs ADD COLUMN payload TEXT NOT NULL DEFAULT '{}'")
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _finalize_resources(
+        connections: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]],
+        lock: threading.Lock,
+        live_dbs: set[sqlite3.Connection],
+        active: dict[sqlite3.Connection, int],
+        closing: set[sqlite3.Connection],
+        owner_state: list[bool],
+        owner_lock: threading.Lock,
+        path: Path,
+        owner_key: object,
+    ) -> None:
+        ExecutionJournal._close_connections(connections, lock, live_dbs, active, closing)
+        with owner_lock:
+            if owner_state[0]:
+                return
+            owner_state[0] = True
+        _release_owner(path, owner_key)
 
     @staticmethod
     def _close_connections(
@@ -169,12 +305,16 @@ class ExecutionJournal:
                 pass
 
     def close(self) -> None:
-        self._close_connections(
+        self._finalize_resources(
             self._connections,
             self._conn_lock,
             self._live_dbs,
             self._active,
             self._closing,
+            self._owner_state,
+            self._owner_lock,
+            self.path,
+            self._owner_key,
         )
 
     def _borrow_db(self, timeout: float) -> sqlite3.Connection:
@@ -268,8 +408,10 @@ class ExecutionJournal:
         run_id = run_id or uuid4().hex
         with self._gc_lock():
             with self.connect() as db:
-                db.execute('INSERT INTO executions VALUES (?,?,?,?,?,?,?)',
-                           (run_id, self.project, 'running', self._messages(db, run_id, messages), encoded(policy), '{}', stamp()))
+                db.execute('INSERT INTO executions (id,project,status,messages,policy,report,updated,owner) '
+                           'VALUES (?,?,?,?,?,?,?,?)',
+                           (run_id, self.project, 'running', self._messages(db, run_id, messages), encoded(policy), '{}',
+                            stamp(), owner_token(self.path)))
                 if policy.get('resumed_from'):
                     db.execute("UPDATE executions SET status='continued',report=?,updated=? WHERE id=? AND project=?",
                                (encoded({'resumed_by': run_id}), stamp(), policy['resumed_from'], self.project))
@@ -350,15 +492,25 @@ class ExecutionJournal:
         survivors = db.execute(
             'SELECT id,policy FROM executions WHERE project=?', (self.project,),
         ).fetchall()
-        protected: set[str] = set()
-        policies = {row['policy'] for row in survivors if row['id'] not in cand_set}
-        for policy in policies:
+        parent_by_id: dict[str, str] = {}
+        for row in survivors:
             try:
-                parent = json.loads(policy).get('resumed_from')
+                parent = json.loads(row['policy']).get('resumed_from')
             except (TypeError, ValueError, AttributeError):
                 parent = None
             if isinstance(parent, str) and parent:
+                parent_by_id[row['id']] = parent
+        protected: set[str] = set()
+        queue = [row['id'] for row in survivors if row['id'] not in cand_set]
+        seen_closure: set[str] = set(queue)
+        while queue:
+            cur_id = queue.pop()
+            parent = parent_by_id.get(cur_id)
+            if parent:
                 protected.add(parent)
+                if parent not in seen_closure:
+                    seen_closure.add(parent)
+                    queue.append(parent)
         stale = [rid for rid in candidates if rid not in protected]
         if not stale:
             return 0, None
@@ -429,8 +581,10 @@ class ExecutionJournal:
         nested = getattr(self._local, 'db', None) is not None
         with self._gc_lock():
             with self.connect() as db:
-                db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=? WHERE id=? AND project=?',
-                           (self._messages(db, run_id, messages), status, encoded(report or {}), stamp(), run_id, self.project))
+                db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=?,owner=? '
+                           'WHERE id=? AND project=?',
+                           (self._messages(db, run_id, messages), status, encoded(report or {}), stamp(),
+                            owner_token(self.path), run_id, self.project))
                 for message in messages:
                     sid = message.steering_id
                     if sid and message.turn_status != 'steering_pending' and sid not in self._processed_steering:
@@ -488,6 +642,71 @@ class ExecutionJournal:
         with self.connect(timeout=0.25) as db:
             db.execute("UPDATE steering_inputs SET status='blocked' WHERE id=?", (identity,))
 
+    def interrupt(self, run_id: str) -> int:
+        """Record a stopped run: a mutation that was in flight stays unverified.
+
+        Called from the cancellation path, so it is deliberately a synchronous,
+        small transaction: it must not be torn by the cancellation it records.
+        Read-only steps had no external effect and only need to stop looking busy.
+        """
+        with self.connect(timeout=5) as db:
+            changed = db.execute(
+                "UPDATE steps SET status='uncertain',updated=? WHERE run_id=? AND status='running' AND read_only=0",
+                (stamp(), run_id),
+            ).rowcount
+            db.execute("UPDATE steps SET status='not_applied',updated=? "
+                       "WHERE run_id=? AND status='running' AND read_only=1", (stamp(), run_id))
+            db.execute("UPDATE executions SET status='interrupted',updated=? "
+                       "WHERE id=? AND project=? AND status='running'", (stamp(), run_id, self.project))
+        with self._messages_lock:
+            self._prefixes.pop(run_id, None)
+        return changed
+
+    def reconcile_stale_runs(self) -> int:
+        """Close runs whose owning process is gone; leave live ones untouched.
+
+        A process advertises itself with a marker lock it holds until exit, so a
+        run is only judged abandoned when that lock is actually free. Timestamps
+        are never evidence here: a long task in another window is not stale.
+        """
+        token = owner_token(self.path)
+        with self.connect(timeout=1) as db:
+            rows = db.execute("SELECT id,owner FROM executions WHERE project=? AND status='running'",
+                              (self.project,)).fetchall()
+        stale = [row['owner'] for row in rows
+                 if row['owner'] and row['owner'] != token and not owner_alive(self.path, row['owner'])]
+        abandoned = [row['id'] for row in rows if row['owner'] in set(stale)]
+        if not abandoned:
+            return 0
+        with self.connect(timeout=5) as db:
+            for run_id in abandoned:
+                # The mutation may have landed before the process died, so it
+                # stays pending human verification instead of being replayed.
+                db.execute("UPDATE steps SET status='uncertain',updated=? "
+                           "WHERE run_id=? AND status='running' AND read_only=0", (stamp(), run_id))
+                db.execute("UPDATE steps SET status='not_applied',updated=? "
+                           "WHERE run_id=? AND status='running' AND read_only=1", (stamp(), run_id))
+                db.execute("UPDATE executions SET status='interrupted',updated=? "
+                           "WHERE id=? AND project=? AND status='running'", (stamp(), run_id, self.project))
+        for owner in set(stale):
+            _discard_owner_marker(self.path, owner)
+        return len(abandoned)
+
+    def _blocked_notice(self, run_id: str) -> str:
+        try:
+            with self.connect(timeout=0.5) as db:
+                row = db.execute('SELECT owner,status FROM executions WHERE id=? AND project=?',
+                                 (run_id, self.project)).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is None or row['status'] != 'running':
+            return '任务仍在运行或正在续做，请先停止或等待结束'
+        if not row['owner']:
+            return '任务仍在运行或正在续做，请先停止或等待结束（若确认没有其他窗口在运行，请重启应用完成对账）'
+        if owner_alive(self.path, row['owner']):
+            return '任务仍在运行或正在续做，请先停止或等待结束'
+        return '上次运行的进程已退出，该执行已标记为中断；稍后重试即可续做，未核对的步骤不会被重放。'
+
     @contextmanager
     def claim(self, run_id):
         from filelock import FileLock, Timeout
@@ -497,7 +716,7 @@ class ExecutionJournal:
         try:
             lock.acquire(timeout=0)
         except Timeout:
-            raise RecoveryBlocked('任务仍在运行或正在续做，请先停止或等待结束') from None
+            raise RecoveryBlocked(self._blocked_notice(run_id)) from None
         try:
             yield
         finally:
@@ -589,22 +808,58 @@ class ExecutionJournal:
         if request.error is not None:
             raise request.error
 
+    def record_approval(self, run_id, call, decision, code, *, read_only=False):
+        now = time.time()
+        status = 'denied' if decision in {'deny', 'expired', 'unavailable'} else 'awaiting'
+
+        def write(db):
+            db.execute(
+                'INSERT OR IGNORE INTO steps (run_id,tool_id,name,fingerprint,read_only,status,result,updated,arguments,approval,approval_code,approved_at) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                (run_id, call.tool_id, call.tool_name, '', bool(read_only), status,
+                 None, stamp(), encoded(call.arguments), decision, code, now),
+            )
+            db.execute(
+                'UPDATE steps SET approval=?, approval_code=?, approved_at=? WHERE run_id=? AND tool_id=?',
+                (decision, code, now, run_id, call.tool_id),
+            )
+
+        self._write_step(write, small=True)
+
     def intent(self, run_id, call, read_only):
         fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
         arguments = encoded(call.arguments)
 
+        claimed: list[bool] = []
+
         def write(db):
-            db.execute('INSERT INTO steps (run_id,tool_id,name,fingerprint,read_only,status,result,updated,arguments) '
-                       'VALUES (?,?,?,?,?,?,?,?,?)',
-                       (run_id, call.tool_id, call.tool_name, fingerprint, bool(read_only), 'running', None, stamp(),
-                        arguments))
+            # A duplicate tool_id inside one response must not kill the turn with a
+            # raw unique-key error, and a step that already reached a final state
+            # must keep it: resume reads those statuses to refuse replays.
+            db.execute(
+                'INSERT INTO steps (run_id,tool_id,name,fingerprint,read_only,status,result,updated,arguments) '
+                'VALUES (?,?,?,?,?,?,?,?,?) '
+                'ON CONFLICT(run_id,tool_id) DO UPDATE SET '
+                'fingerprint=excluded.fingerprint, read_only=excluded.read_only, '
+                "arguments=excluded.arguments, status='running', updated=excluded.updated "
+                "WHERE steps.status NOT IN ('completed','uncertain','running')",
+                (run_id, call.tool_id, call.tool_name, fingerprint, bool(read_only), 'running', None, stamp(),
+                 arguments),
+            )
+            row = db.execute('SELECT status FROM steps WHERE run_id=? AND tool_id=?',
+                             (run_id, call.tool_id)).fetchone()
+            claimed.append(row is not None and row[0] == 'running')
 
         self._write_step(write, small=read_only and len(arguments) <= 8192)
+        return claimed[0] if claimed else False
 
     def complete(self, run_id, call, result):
         # A timeout or arbitrary execution failure may follow a remote commit.
         value = {'content': result.content, 'is_error': result.is_error, 'code': result.code,
                  'verification': result.verification}
+        model_content = getattr(result, 'model_content', None)
+        if model_content is not None:
+            value['model_content'] = model_content
         payload = encoded(value)
 
         simple = not result.is_error and not result.verification

@@ -10,7 +10,6 @@ import threading
 from typing import Any
 
 from ..llm import ImageBlock
-from ..mutations import win_long_path
 from .base import BaseTool, Result, schema
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -113,8 +112,9 @@ class ReadImage(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             from PIL import Image, ImageFile
+            from ..safe_paths import open_verified_read
             path = self.path(args["path"])
-            with win_long_path(path).open("rb") as handle:
+            with open_verified_read(path, self.sandbox, tool="read_image", check_secret=True) as handle:
                 data = handle.read(MAX_IMAGE_BYTES + 1)
             if len(data) > MAX_IMAGE_BYTES:
                 return Result("图片超过 5 MiB 上限", True, "size_limit")

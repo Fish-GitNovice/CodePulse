@@ -46,15 +46,19 @@ def test_local_allow_persistence_upgrades_legacy_and_deduplicates(tmp_path):
     # Legacy bare-list format upgrades cleanly without losing existing rules.
     local.write_text(yaml.safe_dump([{"rule": "read(README.md)", "effect": "allow"}]), encoding="utf-8")
 
-    persist.persist_local_allow(tmp_path, "mcp__srv__tool", '{"ignored": 1}')
-    persist.persist_local_allow(tmp_path, "mcp__srv__tool", '{"ignored": 2}')
+    persist.persist_local_allow(tmp_path, "mcp__srv__tool", "sha256:aaa")
+    persist.persist_local_allow(tmp_path, "mcp__srv__tool", "sha256:aaa")
+    persist.persist_local_allow(tmp_path, "mcp__srv__tool", "sha256:bbb")
     persist.persist_local_allow(tmp_path, "run", "git status")
     persist.persist_local_allow(tmp_path, "run", "git status")
 
     saved = yaml.safe_load(local.read_text(encoding="utf-8"))
     assert {"rule": "read(README.md)", "effect": "allow"} in saved["rules"]
-    mcp_rules = [r for r in saved["rules"] if r.get("rule") == "mcp__srv__tool"]
-    assert mcp_rules == [{"rule": "mcp__srv__tool", "effect": "allow"}]
+    mcp_rules = [r for r in saved["rules"] if str(r.get("rule", "")).startswith("mcp__srv__tool")]
+    assert mcp_rules == [
+        {"rule": "mcp__srv__tool(sha256:aaa)", "effect": "allow", "match": "exact"},
+        {"rule": "mcp__srv__tool(sha256:bbb)", "effect": "allow", "match": "exact"},
+    ]
     run_rules = [r for r in saved["rules"] if r.get("rule") == "run(git status)"]
     assert run_rules == [{"rule": "run(git status)", "effect": "allow", "match": "exact"}]
 

@@ -90,10 +90,11 @@ def _geocode(city: str, province: str, location_id: str = '') -> dict | list[dic
 async def get_weather(city: str, province: str = "", location_id: str = '') -> str:
     """多来源综合查询中国城市天气，返回具体日期、来源链接与分歧。仅 needs_confirmation 时核对同名候选；缺失字段不编造，US AQI 不套中国等级。"""
     import asyncio
+    import os
     from pathlib import Path
     from codepulse.tool.weather import GetWeather
 
-    tool = GetWeather(Path.cwd())
+    tool = GetWeather(Path(os.environ.get("CODEPULSE_PROJECT_DIR") or Path.cwd()))
     try:
         result = await asyncio.wait_for(tool.execute({'city': city, 'province': province, 'location_id': location_id}), tool.timeout)
     except TimeoutError:

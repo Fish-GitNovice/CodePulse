@@ -147,7 +147,9 @@ def describe_yaml_file(path: Path, *, check_model_config: bool = False) -> str:
     if not path.is_file():
         return "不存在"
     try:
-        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        from . import bounded_yaml
+
+        parsed = bounded_yaml.load(path)
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         return f"读取或 YAML 语法错误：{redact(str(exc))[0]}"
     if parsed is not None and not isinstance(parsed, dict):

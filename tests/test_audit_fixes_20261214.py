@@ -184,13 +184,18 @@ def test_task_manager_adopt_running_promotes_inline_object_in_place(tmp_path):
         inline_bt = mgr.begin_inline(agent, conv, "worker", "task", events)
         assert inline_bt.status is Status.QUEUED
 
-        # Acquire slot first so inline_bt stays QUEUED when adopted.
-        async with mgr._slots:
+        # Acquire inline slots first so inline_bt stays QUEUED when adopted.
+        await mgr._inline_slots.acquire()
+        await mgr._inline_slots.acquire()
+        try:
             work = asyncio.create_task(mgr.run_inline(agent, conv, "task", events, inline_bt=inline_bt))
             await asyncio.sleep(0)
             task_id = await mgr.adopt_running(agent, conv, "worker", events, work, inline_id=inline_bt.id)
             assert mgr.get(task_id) is inline_bt
             assert inline_bt.is_inline is False
+        finally:
+            mgr._inline_slots.release()
+            mgr._inline_slots.release()
 
         # Slot released -> run_inline updates the SAME object to RUNNING.
         await asyncio.sleep(0.02)

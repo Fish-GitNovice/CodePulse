@@ -144,10 +144,20 @@ def artifact_snapshot(content: Any) -> ArtifactSnapshot | None:
     return ArtifactSnapshot(path=snap_path, sha256=digest.lower(), size=size)
 
 
-def _is_valid_snapshot_path(snap_path: Path) -> bool:
-    """Verify snapshot path resides inside ``.codepulse/sessions[/<client>]/<id>/artifacts/`` and is not a secret file."""
+def _is_valid_snapshot_path(snap_path: Path, *, workspace_root: Path | None = None) -> bool:
+    """Verify snapshot path resides inside ``.codepulse/sessions[/<client>]/<id>/artifacts/`` and is not a secret or symlink."""
+    from .safe_paths import is_link
+
     if secret_file_name(str(snap_path)) is not None:
         return False
+    if is_link(win_long_path(snap_path)):
+        return False
+    if workspace_root is not None:
+        try:
+            if not snap_path.resolve().is_relative_to(workspace_root.resolve()):
+                return False
+        except (OSError, ValueError):
+            return False
     parts = [p.lower() for p in snap_path.parts]
     if '..' in parts:
         return False
@@ -174,7 +184,12 @@ def _is_valid_snapshot_path(snap_path: Path) -> bool:
     )
 
 
-def resolve_artifact_source(path: Path, snapshot: ArtifactSnapshot | None) -> tuple[Path, bool]:
+def resolve_artifact_source(
+    path: Path,
+    snapshot: ArtifactSnapshot | None,
+    *,
+    workspace_root: Path | None = None,
+) -> tuple[Path, bool]:
     """Return ``(effective_path, is_snapshot)``.
 
     Uses the original live path when its content still matches the delivered
@@ -194,7 +209,23 @@ def resolve_artifact_source(path: Path, snapshot: ArtifactSnapshot | None) -> tu
         pass
     try:
         resolved_snap = snapshot.path.resolve()
-        if _is_valid_snapshot_path(resolved_snap) and win_long_path(resolved_snap).is_file():
+        # Derive workspace root from the snapshot's own `.codepulse` anchor and verify live path sits under it when possible.
+        effective_root = workspace_root
+        if effective_root is None:
+            low_parts = [p.lower() for p in resolved_snap.parts]
+            if '.codepulse' in low_parts:
+                cp_idx = len(low_parts) - 1 - low_parts[::-1].index('.codepulse')
+                if cp_idx > 0:
+                    snap_ws = Path(*resolved_snap.parts[:cp_idx]).resolve()
+                    try:
+                        if path.resolve(strict=False).is_relative_to(snap_ws):
+                            effective_root = snap_ws
+                    except (OSError, ValueError):
+                        pass
+        if (
+            _is_valid_snapshot_path(resolved_snap, workspace_root=effective_root)
+            and win_long_path(resolved_snap).is_file()
+        ):
             return resolved_snap, True
     except OSError:
         pass
@@ -627,11 +658,25 @@ def restore_violated_deliverables(guarded: dict[Path, tuple[int, int, str, bytes
     """Verify guarded deliverables after a shell command; restore any modified or deleted file."""
     if not guarded:
         return []
+    from .safe_paths import is_link
 
     violated: list[str] = []
     for path, (orig_mtime_ns, orig_size, orig_sha256, orig_bytes) in guarded.items():
         try:
             io_path = win_long_path(path)
+            if is_link(io_path):
+                continue
+            parent_chain_unsafe = False
+            cur = path.parent
+            for _ in range(4):
+                if is_link(win_long_path(cur)):
+                    parent_chain_unsafe = True
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+            if parent_chain_unsafe:
+                continue
             if io_path.is_file():
                 st = io_path.stat()
                 if st.st_mtime_ns == orig_mtime_ns and st.st_size == orig_size:
@@ -640,6 +685,8 @@ def restore_violated_deliverables(guarded: dict[Path, tuple[int, int, str, bytes
                 if current is not None and current[0] == orig_sha256:
                     continue
             with file_lock(path):
+                if is_link(win_long_path(path)):
+                    continue
                 atomic_write_bytes(path, orig_bytes, durable=False)
             violated.append(path.name)
         except OSError:

@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 import threading
@@ -147,8 +146,9 @@ def test_simultaneous_step_writes_are_durable_and_independent_of_reads(tmp_path)
             list(pool.map(run, range(6)))
             with first._step_lock:
                 assert pool.submit(second.get, rid).result(timeout=3)["status"] == "running"
-        with pytest.raises(sqlite3.IntegrityError):
-            first.intent(rid, ToolCallComplete("1", "read", {}), True)
+        # 重复 tool_id 不再抛裸唯一键错误，也不能把已完成的步骤改回 running（审计 P1-1）。
+        assert first.intent(rid, ToolCallComplete("1", "read", {}), True) is False
+        assert {s["tool_id"]: s["status"] for s in first.get(rid)["steps"]}["1"] == "completed"
         second.intent(rid, ToolCallComplete("mut", "write", {"path": "x"}), False)
         steps = first.get(rid)["steps"]
         assert len(steps) == 7 and all(s["status"] == "completed" for s in steps[:6])

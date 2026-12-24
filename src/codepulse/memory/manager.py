@@ -69,7 +69,9 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
     match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)(.*)\Z", text, re.DOTALL)
     if not match:
         return {}, text
-    header = yaml.safe_load(match.group(1))
+    from .. import bounded_yaml
+
+    header = bounded_yaml.loads(match.group(1))
     return (header if isinstance(header, dict) else {}), match.group(2)
 
 

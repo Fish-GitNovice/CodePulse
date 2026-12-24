@@ -98,11 +98,11 @@ def test_group_savepoint_isolates_duplicate_and_partial_browser_receipt(ledger):
             (journal.complete, rid, browser, receipt),
             (journal.intent, rid, other, True),
         ])
-        with pytest.raises(sqlite3.IntegrityError):
-            duplicate.result(timeout=5)
+        # 同批次并发重复 intent 现在幂等成功：既不抛唯一键错误，也不撤销同批次的写入（审计 P1-1）。
+        assert duplicate.result(timeout=5) is True
         with pytest.raises(json.JSONDecodeError):
             invalid.result(timeout=5)
-        valid.result(timeout=5)
+        assert valid.result(timeout=5) is True
     steps = journal.get(rid)['steps']
     assert [s['tool_id'] for s in steps] == ['b', 'other']
     assert all(s['status'] == 'running' and s['result'] is None for s in steps)

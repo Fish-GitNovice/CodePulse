@@ -273,7 +273,7 @@ def test_web_parsers_provider_requests_and_proxy_fallbacks(tmp_path, monkeypatch
 def test_web_fetch_image_decoding_dark_warning_and_no_dns_fallback(tmp_path, monkeypatch):
     from codepulse import public_http
 
-    # Real image decode + >65% dark thumbnail warning + _PageText metadata/og:image
+    # Real image decode + >=98% dark thumbnail note + _PageText metadata/og:image
     dark_buf = BytesIO()
     Image.new("RGB", (64, 64), (2, 2, 2)).save(dark_buf, format="PNG")
     dark_png = dark_buf.getvalue()
@@ -300,7 +300,7 @@ def test_web_fetch_image_decoding_dark_warning_and_no_dns_fallback(tmp_path, mon
     res_img = asyncio.run(web.WebFetch(tmp_path).execute({"url": "https://example.com/pic.png"}))
     assert not res_img.is_error and res_img.image is not None
     meta = json.loads(res_img.content)
-    assert meta["width"] == 64 and "warning" in meta
+    assert meta["width"] == 64 and "note" in meta
 
     # HTML extraction via _PageText: og:description, og:image, filtering tiny icons & script tags
     html = (

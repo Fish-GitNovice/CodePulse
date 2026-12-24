@@ -171,7 +171,9 @@ def load_preferences(path: str | Path, provider_count: int, *, default_permissio
     if not target.exists():
         return Preferences(permission_mode=default_permission_mode)
     try:
-        data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+        from . import bounded_yaml
+
+        data = bounded_yaml.load(target) or {}
     except (OSError, ValueError, UnicodeError, yaml.YAMLError):
         return Preferences(permission_mode=default_permission_mode)
     if isinstance(data, dict):

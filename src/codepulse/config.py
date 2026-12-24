@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Literal, Any
 from .plugin_approval import PluginApproval
 from urllib.parse import urlsplit
@@ -480,8 +481,8 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
 
     写入前做与 load_mcp_servers 一致的基础校验，避免把明显非法的定义落盘。
     """
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name):
-        raise ValueError("服务器名只能包含字母、数字、下划线或短横线（1~100 位）")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name) or "__" in name:
+        raise ValueError("服务器名只能包含字母、数字、下划线或短横线（1~100 位），且不能包含双下划线 '__'")
     kind = str(definition.get("type", ""))
     if kind not in {"stdio", "http"}:
         raise ValueError("type 必须是 stdio 或 http")
@@ -1803,6 +1804,7 @@ def _expand_mcp_value(value: str, server: str, field: str) -> str:
     return _MCP_VAR_PATTERN.sub(replace, value)
 
 
+_MCP_CACHE_LOCK = threading.Lock()
 _MCP_LAYER_CACHE: dict[Path, tuple[bytes, dict[str, Any]]] = {}
 _LEGACY_MCP_MIGRATED_MARKER = ".legacy_account_mcp_migrated"
 _LEGACY_MCP_MIGRATION_DONE: set[Path] = set()
@@ -1884,7 +1886,8 @@ def migrate_legacy_account_mcp_servers(user_config: str | Path | None = None) ->
             if migrated:
                 _guard_secret_write(target, data)
                 _atomic_write_text(target, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
-                _MCP_LAYER_CACHE.pop(target, None)
+                with _MCP_CACHE_LOCK:
+                    _MCP_LAYER_CACHE.pop(target, None)
         try:
             marker_body = "\n".join(migrated) + ("\n" if migrated else "")
             atomic_write(marker, marker_body, mode=0o600)
@@ -1895,8 +1898,9 @@ def migrate_legacy_account_mcp_servers(user_config: str | Path | None = None) ->
 
 def _maybe_migrate_legacy_account_mcp(user_path: Path) -> None:
     home = user_path.parent
-    if home in _LEGACY_MCP_MIGRATION_DONE:
-        return
+    with _MCP_CACHE_LOCK:
+        if home in _LEGACY_MCP_MIGRATION_DONE:
+            return
     if not (home / "users").is_dir():
         return
     marker = home / _LEGACY_MCP_MIGRATED_MARKER
@@ -1906,21 +1910,24 @@ def _maybe_migrate_legacy_account_mcp(user_path: Path) -> None:
         except (OSError, ConfigError):
             return
     if marker.exists():
-        if len(_LEGACY_MCP_MIGRATION_DONE) >= 64:
-            _LEGACY_MCP_MIGRATION_DONE.clear()
-        _LEGACY_MCP_MIGRATION_DONE.add(home)
+        with _MCP_CACHE_LOCK:
+            if len(_LEGACY_MCP_MIGRATION_DONE) >= 64:
+                _LEGACY_MCP_MIGRATION_DONE.clear()
+            _LEGACY_MCP_MIGRATION_DONE.add(home)
 
 
 def _read_mcp_layer(path: Path) -> dict[str, Any]:
     try:
         raw = path.read_bytes()
     except OSError:
-        _MCP_LAYER_CACHE.pop(path, None)
+        with _MCP_CACHE_LOCK:
+            _MCP_LAYER_CACHE.pop(path, None)
         return {}
     stamp = hashlib.sha256(raw).digest()
-    cached = _MCP_LAYER_CACHE.get(path)
-    if cached is not None and cached[0] == stamp:
-        return dict(cached[1])
+    with _MCP_CACHE_LOCK:
+        cached = _MCP_LAYER_CACHE.get(path)
+        if cached is not None and cached[0] == stamp:
+            return dict(cached[1])
     try:
         value = bounded_yaml.loads(raw.decode("utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
@@ -1929,9 +1936,10 @@ def _read_mcp_layer(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict) or not isinstance(value.get("mcp_servers", {}), dict):
         return {}
     servers = dict(value.get("mcp_servers", {}))
-    if len(_MCP_LAYER_CACHE) >= 32:
-        _MCP_LAYER_CACHE.clear()
-    _MCP_LAYER_CACHE[path] = (stamp, servers)
+    with _MCP_CACHE_LOCK:
+        if len(_MCP_LAYER_CACHE) >= 32:
+            _MCP_LAYER_CACHE.clear()
+        _MCP_LAYER_CACHE[path] = (stamp, servers)
     return dict(servers)
 
 
@@ -2007,6 +2015,9 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
             merged[str(name)] = definition, None
     servers: list[MCPServerConfig] = []
     for name, (raw, approval) in merged.items():
+        if "__" in name or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name):
+            print(f"[mcp] warning: skip server {name}: invalid server name (must not contain '__')", file=sys.stderr)
+            continue
         if not isinstance(raw, dict):
             print(f"[mcp] warning: skip server {name}: definition must be a map", file=sys.stderr)
             continue

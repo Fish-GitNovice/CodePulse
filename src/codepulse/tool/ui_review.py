@@ -83,9 +83,15 @@ class ReviewUI(BaseTool):
             return Result('reference_path 需要为有效图片路径。', True, 'invalid_arguments')
         if 'previous_path' in args and not args['previous_path'].strip():
             return Result('previous_path 需要为有效图片路径。', True, 'invalid_arguments')
+        from ..safe_paths import verify_safe_target
         path = self.path(args['path'])
+        verify_safe_target(path, self.sandbox, tool='review_ui')
         reference = self.path(args['reference_path']) if 'reference_path' in args else None
+        if reference is not None:
+            verify_safe_target(reference, self.sandbox, tool='review_ui')
         previous = self.path(args['previous_path']) if 'previous_path' in args else None
+        if previous is not None:
+            verify_safe_target(previous, self.sandbox, tool='review_ui')
         try:
             cfg = self._select(args.get('model', '').strip())
         except ConfigError as exc:

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, cast
 
 from ..skills import Catalog
-from .base import Result, schema
+from .base import Result
 
 # skills.install 顶层拉 httpx（连着 public_http 的整套传输栈）——TUI 与桌面端的启动链
 # 都会构造 InstallSkillTool，而 install_skill 多数会话一次都不会执行。导入压到
@@ -38,7 +38,15 @@ class InstallSkillTool:
         "从 URL 安装一个 zip 形态的 Skill 到 ~/.codepulse/skills/，"
         "安装后自动重载，无需重启。URL 必须直接指向 zip 文件。"
     )
-    parameters = schema(["source"], source="指向 Skill zip 文件的 http(s) URL")
+    parameters = {
+        "type": "object",
+        "properties": {
+            "source": {"type": "string", "description": "指向 Skill zip 文件的 http(s) URL"},
+            "overwrite": {"type": "boolean", "description": "是否覆盖已存在的同名 Skill（默认 false）"},
+        },
+        "required": ["source"],
+        "additionalProperties": False,
+    }
     requires_permission = False
     read_only = False
     is_system = False
@@ -58,11 +66,19 @@ class InstallSkillTool:
             source = args.get("source")
             if not isinstance(source, str) or not source.strip():
                 raise ValueError("参数 source 必须为非空字符串")
+            overwrite = args.get("overwrite", False)
+            if not isinstance(overwrite, bool):
+                raise ValueError("参数 overwrite 必须为布尔值")
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             return Result(str(exc), True, "invalid_arguments")
         try:
             skill_name = await _install_from_url(
-                source.strip(), self.catalog, self.work_dir, user_dir=self.user_dir, on_reload=self.on_reload
+                source.strip(),
+                self.catalog,
+                self.work_dir,
+                user_dir=self.user_dir,
+                on_reload=self.on_reload,
+                overwrite=overwrite,
             )
         except (ValueError, OSError) as exc:
             return Result(f"安装失败：{exc}", True, "install_skill_error")

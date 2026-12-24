@@ -208,7 +208,7 @@ class AuthDatabase:
     def _prune_locked(self, now: float) -> None:
         self._conn.execute("DELETE FROM browser_sessions WHERE expires_at <= ?", (now,))
         self._conn.execute("DELETE FROM tickets WHERE expires_at <= ?", (now,))
-        self._conn.execute("DELETE FROM grants WHERE refresh_expires_at <= ? OR revoked = 1", (now,))
+        self._conn.execute("DELETE FROM grants WHERE refresh_expires_at <= ?", (now,))
         self._conn.execute("DELETE FROM rate_limits WHERE resets_at <= ?", (now,))
         expired = [tid for tid, item in self._deliveries.items() if item.expires_at <= now]
         for tid in expired:
@@ -749,6 +749,8 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                     except (ValueError, LookupError) as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
+                    if sid:
+                        db.delete_browser_session(sid)
                     new_sid, new_csrf = db.create_browser_session(account["uid"])
                     self._send_json(
                         200,
@@ -758,7 +760,10 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                     return
 
                 if action == "login":
-                    if not db.check_rate_limit(f"login:{ip}", limit=25, window_seconds=60):
+                    uname_raw = str(data.get("username") or "").strip().lower()
+                    if not db.check_rate_limit(f"login:{ip}", limit=25, window_seconds=60) or (
+                        uname_raw and not db.check_rate_limit(f"login_user:{uname_raw}", limit=25, window_seconds=60)
+                    ):
                         self._send_json(429, {"error": "登录尝试过于频繁，请稍后再试"})
                         return
                     account = db.authenticate_user(
@@ -773,6 +778,8 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                     except (ValueError, LookupError) as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
+                    if sid:
+                        db.delete_browser_session(sid)
                     new_sid, new_csrf = db.create_browser_session(account["uid"])
                     self._send_json(
                         200,

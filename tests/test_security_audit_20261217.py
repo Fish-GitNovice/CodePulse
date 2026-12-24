@@ -526,7 +526,7 @@ def test_m4_and_m6_unresolvable_sensitive_path_and_atomic_write_acl(tmp_path, mo
 
     mutations.atomic_write(tmp_path / "secret.yaml", "key: 1\n", mode=0o600)
     assert len(calls) == 1
-    assert calls[0][0] == "icacls"
+    assert Path(calls[0][0]).stem.lower() == "icacls"
     assert "/inheritance:r" in calls[0]
     assert any(part.startswith("HOST\\tester:") for part in calls[0])
 

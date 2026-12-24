@@ -1032,6 +1032,8 @@ def _quota_json(url: str, headers: Mapping[str, str], *, timeout: float, data: b
                         return 401, None, resp_headers, "HTTP 401 (redirected to login)"
                     if status in {301, 302, 303}:
                         data = None
+                        for hname in [k for k in req_headers if str(k).lower() == "content-type"]:
+                            req_headers.pop(hname, None)
                     continue
                 if not 200 <= status < 300:
                     return status, None, resp_headers, f"HTTP {status}"

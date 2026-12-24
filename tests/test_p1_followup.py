@@ -482,9 +482,13 @@ def test_worker_launch_uses_isolated_runtime_and_bundled_dispatch(monkeypatch, t
     from codepulse.worker_launch import worker_argv
     from codepulse.child_env import filtered_environment
 
+    import os
     child = filtered_environment({"PATH": str(tmp_path), "PyThOnPaTh": "unwanted", "PYTHONHOME": "unused"},
                                  internal_worker=True)
-    assert child == {"PATH": str(tmp_path)}
+    expected = {"PATH": str(tmp_path)}
+    if os.name == "nt":
+        expected["NoDefaultCurrentDirectoryInExePath"] = "1"
+    assert child == expected
     for module in ("codepulse.pdf_worker", "codepulse.formula_worker", "codepulse.tool._grep_worker"):
         argv = worker_argv(module)
         assert "-I" in argv and Path(argv[-2]).is_absolute() and argv[-1] == module

@@ -21,6 +21,7 @@ from time import monotonic
 from pathlib import Path
 
 from ..secret_guard import redact_with_notice
+from ..safe_paths import assert_no_reparse_chain, check_hardlink_safety, verify_opened_handle
 from ..permission.rule import secret_file_name
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
 from .search_cache import file_lists
@@ -185,6 +186,8 @@ def _clean_relative_str(root_str: str, root_prefix: str, candidate_str: str, *, 
             return None
         if require_file and not stat.S_ISREG(st.st_mode):
             return None
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            return None
         return rel_os
     except OSError:
         return None
@@ -201,6 +204,7 @@ def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path
         resolved_root_str: str | None = str(root.resolve(strict=False))
     except (OSError, RuntimeError):
         resolved_root_str = None
+    link_sandbox = PathSandbox(root if root.is_dir() else root.parent)
     for candidate, rel_os in _iter_paths_checked(root, budget=budget):
         cand_str = str(candidate)
         if secret_file_name(cand_str) is not None:
@@ -213,6 +217,8 @@ def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path
             except (OSError, RuntimeError):
                 continue
         if secret_file_name(resolved_str) is None:
+            if check_hardlink_safety(Path(resolved_str), link_sandbox, tool="search") is not None:
+                continue
             yield candidate
 
 
@@ -620,13 +626,15 @@ def _grep_with_rg(
     if files is None:
         files = [str(p) for p in iter_files(root, budget=budget)
                  if not glob_pattern or matches(p.relative_to(root).as_posix(), str(glob_pattern))]
-    # rg silently omits oversized files. The isolated worker can search their
-    # bounded prefixes and accurately report partial coverage.
+    # rg silently omits oversized files and follows explicit file symlinks.
+    # The isolated worker safely checks link/hardlink chains and handles bounded prefixes.
+    import stat as _stat
     try:
         for filename in files:
             if not budget.available():
                 return Result("未找到匹配内容", truncated=True)
-            if os.stat(filename, follow_symlinks=False).st_size > MAX_CONTENT:
+            st = os.stat(filename, follow_symlinks=False)
+            if _stat.S_ISLNK(st.st_mode) or st.st_size > MAX_CONTENT:
                 return None
     except OSError:
         return None
@@ -905,9 +913,10 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
             from .symbols import symbol_definition_lines
         if references_mode:
             from .repo_map import classify_reference_line
-        for count, (file_str, rel_posix) in enumerate(islice(candidates_str, MAX_SCAN_FILES), 1):
-            if count >= MAX_SCAN_FILES:
+        for count, (file_str, rel_posix) in enumerate(islice(candidates_str, MAX_SCAN_FILES + 1), 1):
+            if count > MAX_SCAN_FILES:
                 clipped = True
+                break
             if match_all:
                 matched_glob = True
             elif basename is not None and rel_posix is not None and "\\" not in rel_posix:
@@ -920,6 +929,11 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                 matched_glob = matches(rel_posix, str(glob_pattern))
             if matched_glob:
                 try:
+                    file_path_obj = Path(file_str)
+                    guard_sandbox = sandbox if files is not None else PathSandbox(root if root_is_dir else root.parent)
+                    if check_hardlink_safety(file_path_obj, guard_sandbox, tool="search") is not None:
+                        continue
+                    assert_no_reparse_chain(file_path_obj, guard_sandbox)
                     if os.name != "nt" and hasattr(os, "O_NOFOLLOW"):
                         fd = os.open(file_str, os.O_RDONLY | os.O_NOFOLLOW)
                         try:
@@ -930,6 +944,7 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                     else:
                         handle_ctx = open(file_str, "rb")
                     with handle_ctx as handle:
+                        verify_opened_handle(handle, guard_sandbox, tool="search", check_secret=True)
                         data = handle.read(MAX_CONTENT + 1)
                     if b"\x00" not in data:
                         content_clipped = len(data) > MAX_CONTENT

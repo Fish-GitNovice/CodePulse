@@ -80,7 +80,7 @@ def _project_task(command: str, sandbox: PathSandbox) -> bool:
     if not words:
         return False
     executable = words.pop(0).replace("\\", "/")
-    name = executable.rsplit("/", 1)[-1].lower().removesuffix(".exe").removesuffix(".cmd")
+    name = executable.rsplit("/", 1)[-1].lower().removesuffix(".exe")
     # Only known project-local wrappers/interpreters, not an arbitrary path
     # ending in the name of a trusted program.
     if "/" in executable:

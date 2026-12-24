@@ -183,7 +183,9 @@ def test_permission_skill_tool_allow_always_and_search_secret_block(tmp_path):
     engine.register_skill_tool("custom_deploy", read_only=False)
     assert engine.check("custom_deploy", {"env": "prod"}).effect == "ask"
     engine.allow_always("custom_deploy", {"env": "prod"})
-    assert engine.check("custom_deploy", {"env": "staging"}).effect == "allow"
+    # Audit P0-1: allow_always binds registered tool grants by parameter sha256 fingerprint.
+    assert engine.check("custom_deploy", {"env": "prod"}).effect == "allow"
+    assert engine.check("custom_deploy", {"env": "staging"}).effect == "ask"
 
     engine2 = PermissionEngine(tmp_path, user_dir=tmp_path / "user", mode="default")
     engine2.register_skill_tool("custom_deploy", read_only=False)

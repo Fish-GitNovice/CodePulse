@@ -156,7 +156,7 @@ def test_mcp_validates_the_exposed_name_across_pages(monkeypatch, capsys):
     name = 'a' * (64 - len('mcp__svc__'))
     client = MCPClient(MCPServerConfig('svc', 'http', url='https://mcp.invalid'))
 
-    async def request(method, params):
+    async def request(method, params, timeout=None):
         if method == 'initialize':
             return {'result': {}}
         if params:

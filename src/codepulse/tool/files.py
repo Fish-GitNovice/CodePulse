@@ -22,6 +22,7 @@ from ..mutations import (
     BackupError, FileConflict, commit_backup, prepare_backup, run_mutation, win_long_path,
 )
 from ..documents.document_text import DOCUMENT_SUFFIXES, read_document
+from ..safe_paths import assert_no_reparse_chain, check_hardlink_safety, verify_opened_handle
 from ..secret_guard import redact, redact_with_notice
 
 
@@ -85,18 +86,23 @@ class ReadFile(BaseTool):
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
             path = self.path(args["path"])
+            assert_no_reparse_chain(path, self.sandbox)
+            hl = check_hardlink_safety(path, self.sandbox, tool="read")
+            if hl is not None and hl[0] == "deny":
+                raise SandboxViolation(hl[1])
             io_path = win_long_path(path)
             if io_path.is_dir():
                 return Result('目标是目录而非文件，请改用 find/search 列出目录或查找内容：' + str(args['path']),
                               True, 'is_a_directory')
             if args.get('count_rows') or 'stat' in args or 'column' in args:
-                return self._count_rows(path, args.get('stat'), args.get('column'))
+                return self._count_rows(path, args.get('stat'), args.get('column'), self.sandbox)
             if args.get('outline'):
-                return self._read_outline(path)
+                return self._read_outline(path, self.sandbox)
             from ..agent.context import current_caller
             caller = current_caller()
-            archived = (caller is not None and
-                        path.is_relative_to(caller[0].context_manager.runtime.tool_results_dir.resolve()))
+            ctx_mgr = getattr(caller[0], "context_manager", None) if caller is not None else None
+            archived = (ctx_mgr is not None and
+                        path.is_relative_to(ctx_mgr.runtime.tool_results_dir.resolve()))
             table = path.suffix.lower() in {'.csv', '.tsv'}
             offset = args.get('offset', 1)
             limit = args.get('limit', TABLE_PREVIEW_LINES if table else DEFAULT_READ_LINES)
@@ -142,7 +148,8 @@ class ReadFile(BaseTool):
                     data_version=f"{stamp[0]}:{stamp[1]}",
                 )
             skipped = 0
-            with io_path.open("rb") as handle:
+            from ..safe_paths import open_verified_read
+            with open_verified_read(path, self.sandbox, tool="read", check_secret=True) as handle:
                 for _ in range(offset - 1):
                     part = handle.readline(MAX_READ_BYTES + 1)
                     while part and not part.endswith(b"\n"):
@@ -238,12 +245,16 @@ class ReadFile(BaseTool):
             return Result(f'无法读取文件：{exc}', True, 'read_error')
 
     @staticmethod
-    def _read_outline(path: Path) -> Result:
+    def _read_outline(path: Path, sandbox: PathSandbox | None = None) -> Result:
         from .symbols import format_file_outline
 
         if path.suffix.lower() in DOCUMENT_SUFFIXES:
             return Result('outline 仅适用于代码或文本源码文件，文档请用普通 read。', True, 'unsupported_format')
+        if sandbox is not None:
+            assert_no_reparse_chain(path, sandbox)
         with win_long_path(path).open('rb') as stream:
+            if sandbox is not None:
+                verify_opened_handle(stream, sandbox, tool='read', check_secret=True)
             raw = stream.read(MAX_EDIT_BYTES + 1)
         if len(raw) > MAX_EDIT_BYTES:
             return Result('文件超过 16 MiB 大纲解析上限，请改用 search 定位。', True, 'size_limit')
@@ -256,13 +267,18 @@ class ReadFile(BaseTool):
         return Result(_redact_output(format_file_outline(path, text)))
 
     @staticmethod
-    def _count_rows(path: Path, operation: str | None = None, column: str | None = None) -> Result:
+    def _count_rows(path: Path, operation: str | None = None, column: str | None = None,
+                    sandbox: PathSandbox | None = None) -> Result:
         if path.suffix.lower() not in {'.csv', '.tsv'}:
             return Result('表格统计仅支持 CSV/TSV 文件。', True, 'unsupported_format')
         if (operation is not None or column is not None) and (
                 operation not in {'max', 'min'} or not isinstance(column, str) or not column.strip()):
             return Result('极值统计须同时指定 stat=max/min 和非空 column 列名。', True, 'invalid_arguments')
+        if sandbox is not None:
+            assert_no_reparse_chain(path, sandbox)
         with win_long_path(path).open('rb') as stream:
+            if sandbox is not None:
+                verify_opened_handle(stream, sandbox, tool='read', check_secret=True)
             data = stream.read(MAX_EDIT_BYTES + 1)
         if len(data) > MAX_EDIT_BYTES:
             return Result('文件超过 16 MiB 统计上限，未返回部分计数。', True, 'size_limit')
@@ -385,6 +401,10 @@ class WriteFile(BaseTool):
         allow_overwrite_deliverable = bool(args.get("overwrite"))
 
         def write(operation: Any, history: Any) -> Result:
+            assert_no_reparse_chain(path, self.sandbox)
+            hl = check_hardlink_safety(path, self.sandbox, tool="write")
+            if hl is not None and hl[0] == "deny":
+                raise SandboxViolation(hl[1])
             io_path = win_long_path(path)
             if io_path.is_dir():
                 return Result('目标是目录而非文件，不能覆盖写入：' + str(args['path']), True, 'is_a_directory')
@@ -425,11 +445,12 @@ class WriteFile(BaseTool):
             original = None
             if io_path.exists():
                 with io_path.open("rb") as handle:
+                    verify_opened_handle(handle, self.sandbox, tool="write", check_secret=False)
                     original = handle.read(MAX_EDIT_BYTES + 1)
             if original is not None and len(original) > MAX_EDIT_BYTES:
                 return Result("目标文件超过 16 MiB 修改上限", True, "size_limit")
             staged = prepare_backup(history, path)
-            operation.publish(path, data, original)
+            operation.publish(path, data, original, sandbox=self.sandbox)
             commit_backup(history, staged)
             from ..ui_quality import probe_ui_content
             return Result(f"已写入 {path}（{len(data)} 字节）", ui_probe=probe_ui_content(path, data))
@@ -574,6 +595,10 @@ class EditFile(BaseTool):
             conversation = caller[1]
 
         def edit(operation: Any, history: Any) -> Result:
+            assert_no_reparse_chain(path, self.sandbox)
+            hl = check_hardlink_safety(path, self.sandbox, tool="edit")
+            if hl is not None and hl[0] == "deny":
+                raise SandboxViolation(hl[1])
             io_path = win_long_path(path)
             if io_path.is_dir():
                 return Result('目标是目录而非文件，不能编辑：' + str(args['path']), True, 'is_a_directory')
@@ -596,7 +621,8 @@ class EditFile(BaseTool):
                         True,
                         "deliverable_conflict",
                     )
-            with io_path.open("rb") as handle:
+            from ..safe_paths import open_verified_read
+            with open_verified_read(path, self.sandbox, tool="edit", check_secret=True) as handle:
                 raw = handle.read(MAX_EDIT_BYTES + 1)
             if len(raw) > MAX_EDIT_BYTES:
                 return Result("文件超过 16 MiB 编辑上限", True, "size_limit")
@@ -607,7 +633,7 @@ class EditFile(BaseTool):
             except UnicodeDecodeError:
                 return Result("文件不是合法 UTF-8 文本，无法编辑；请确认源文件编码。", True, "decode_error")
             spans: list[tuple[int, int, str]] = []
-            allow_preview = secret_file_name(str(path)) is None
+            allow_preview = secret_file_name(str(path)) is None and hl is None
             for raw_old, raw_new in hunks:
                 located = _locate_unique_span(text, raw_old, raw_new, allow_preview=allow_preview)
                 if isinstance(located, Result):
@@ -621,7 +647,7 @@ class EditFile(BaseTool):
             if len(data) > MAX_EDIT_BYTES:
                 return Result("编辑结果超过 16 MiB 上限", True, "size_limit")
             staged = prepare_backup(history, path)
-            operation.publish(path, data, raw)
+            operation.publish(path, data, raw, sandbox=self.sandbox)
             commit_backup(history, staged)
             from ..ui_quality import probe_ui_content
             return Result(f"已编辑 {path}（唯一匹配替换 {len(spans)} 处）",

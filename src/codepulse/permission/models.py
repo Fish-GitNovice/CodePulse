@@ -6,6 +6,13 @@ from typing import Literal
 PermissionEffect = Literal["allow", "deny", "ask"]
 PermissionMode = Literal["default", "acceptEdits", "plan", "bypassPermissions"]
 
+APPROVAL_DECISIONS = ("allow_once", "allow_session", "allow_always", "deny")
+APPROVAL_TTL_SECONDS = 1800.0
+APPROVAL_BUDGET_PAUSE_CAP = 4 * 2700
+DECISION_EXPIRED = "expired"
+DECISION_UNAVAILABLE = "unavailable"
+DECISION_REUSE = "reuse"
+
 
 @dataclass(frozen=True)
 class PermissionDecision:
@@ -25,3 +32,7 @@ class PermissionRequest:
     content: str
     reason: str
     category: str
+    detail: str = ""
+    options: tuple[str, ...] = APPROVAL_DECISIONS
+    scope_hint: str = ""
+    created_at: float = 0.0

@@ -18,14 +18,15 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bdd\b[^;&|\n]*\bof\s*=\s*/dev/(?:sd|nvme|vd|xvd|mmcblk|disk)", re.I), "拒绝向块设备写入数据"),
     (re.compile(r"\bchmod\b(?=[^;&|\n]*(?:-[\w]*R|--recursive))[^;&|\n]*\s0?777\s+(?:--\s+)?/(?:\s|$)", re.I), "拒绝将根目录权限改为 777"),
     (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", re.I), "拒绝 fork bomb"),
-    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|&?\s*(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*(?!\s+-m\s+json\.tool\b))\b", re.I), "拒绝下载后直接执行脚本"),
+    (re.compile(r"\b(?:curl|wget)\b[^\n|]*\|&?\s*(?:&\s*)?(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|cmd|pwsh|powershell|node|ruby|perl|php|mshta|cscript|wscript|python[0-9.]*(?!\s+-m\s+json\.tool\b))(?:\.exe)?\b", re.I), "拒绝下载后直接执行脚本"),
     (re.compile(r"(?:>|>>|1>|2>)\s*/dev/(?:sd|nvme|vd|xvd|mmcblk|disk)", re.I), "拒绝重定向到块设备"),
     (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*push\b[^;&|\n]*\s(?:-[\w]*f[\w]*|--force(?:=\S*)?|\+\S+)(?:\s|$)", re.I), "拒绝强制推送 Git 分支"),
     (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*reset\b[^;&|\n]*--hard\b", re.I), "拒绝丢弃工作区修改"),
     (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*(?:[a-z]:[/\\](?:\*|\*\.\*)?|%USERPROFILE%[/\\]?)(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 根目录或主目录"),
     (re.compile(r"\bgit(?:\.exe)?\s+(?:(?:-[Cc]\s+\S+|--[\w-]+(?:=\S+)?|-[Cc]\S+)\s+)*clean\b[^;&|\n]*\s(?:-[\w]*f[\w]*|--force)(?:\s|$)", re.I), "拒绝强制删除未跟踪文件"),
-    (re.compile(r"\b(?:Remove-Item|ri)\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:(?:USERPROFILE|HOME)[/\\]?|~(?:/[^\s]*)?|\$HOME(?:/[^\s]*)?|\$\{HOME\}(?:/[^\s]*)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除根目录或主目录"),
-    (re.compile(r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n|]*\|&?\s*(?:Invoke-Expression|iex)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
+    (re.compile(r"\b(?:Remove-Item|ri)\b(?=[^\n;&|]*-(?:r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?|fo(?:r(?:c(?:e)?)?)?)\b)[^\n;&|]*\s(?:[A-Za-z]:[/\\](?:\*|\*\.\*)?|\$env:(?:USERPROFILE|HOME)[/\\]?|~(?:/[^\s]*)?|\$HOME(?:/[^\s]*)?|\$\{HOME\}(?:/[^\s]*)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除根目录或主目录"),
+    (re.compile(r"\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n|]*\|&?\s*(?:&\s*)?(?:Invoke-Expression|iex)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
+    (re.compile(r"\b(?:Invoke-Expression|iex)\b\s+(?:&\s*)?(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b", re.I), "拒绝下载后直接执行 PowerShell 脚本"),
     # --- 补充覆盖：系统目录递归删除 / 当前目录删除 / 解码执行变形 ---
     # 递归删除 Unix 系统目录（/etc、/usr 等）：原有规则只护根目录与家目录。
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s/+(?:etc|usr|bin|sbin|lib|lib64|opt|boot|sys|proc|dev|srv|run|system|library|var|root)(?:/|\s|$|[;&|])", re.I), "拒绝递归删除系统目录"),
@@ -37,12 +38,12 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 放行 C:\Users\<user>\<project>\... 深层工作区子目录（仍受权限审批与沙箱约束）。
     (re.compile(r"\brm\b(?=[^;&|\n]*(?:-[\w]*r|--recursive))[^;&|\n]*\s[a-z]:[/\\](?:(?:windows|program files(?: \(x86\))?|programdata)(?:[/\\][^\s;&|]*)?|users(?:[/\\](?:[^/\\\s;&|]+(?:[/\\](?:\*)?)?)?)?)(?:\s|$|[;&|])", re.I), "拒绝递归删除 Windows 系统目录"),
     (re.compile(r"\b(?:rd|rmdir|del|erase)\b[^\n;&|]*[a-z]:[/\\](?:(?:windows|program files(?: \(x86\))?|programdata)(?:[/\\][^\s;&|]*)?|users(?:[/\\](?:[^/\\\s;&|]+(?:[/\\](?:\*)?)?)?)?)(?:\s|$|[;&|])", re.I), "拒绝删除 Windows 系统目录"),
-    (re.compile(r"\b(?:Remove-Item|ri)\b(?=[^\n;&|]*-(?:Recurse|Force)\b)[^\n;&|]*\s[A-Za-z]:[/\\](?:(?:windows|program files(?: \(x86\))?|programdata)(?:[/\\][^\s;&|]*)?|users(?:[/\\](?:[^/\\\s;&|]+(?:[/\\](?:\*)?)?)?)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除 Windows 系统目录"),
+    (re.compile(r"\b(?:Remove-Item|ri)\b(?=[^\n;&|]*-(?:r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?|fo(?:r(?:c(?:e)?)?)?)\b)[^\n;&|]*\s[A-Za-z]:[/\\](?:(?:windows|program files(?: \(x86\))?|programdata)(?:[/\\][^\s;&|]*)?|users(?:[/\\](?:[^/\\\s;&|]+(?:[/\\](?:\*)?)?)?)?)(?:\s|$|[;&|])", re.I), "拒绝 PowerShell 删除 Windows 系统目录"),
     # base64 解码结果直接管道给 shell/解释器。
-    (re.compile(r"\bbase64\b[^\n|]*(?:-[a-z]*d|-[a-z]*-decode|--decode)[^\n|]*\|&?\s*(?:sudo\s+|env\s+)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*)\b", re.I), "拒绝解码后直接执行脚本"),
+    (re.compile(r"\bbase64\b[^\n|]*(?:-[a-z]*d|-[a-z]*-decode|--decode)[^\n|]*\|&?\s*(?:&\s*)?(?:sudo\s+|env\s+)?(?:sh|bash|zsh|fish|cmd|pwsh|powershell|node|ruby|perl|php|mshta|cscript|wscript|python[0-9.]*)(?:\.exe)?\b", re.I), "拒绝解码后直接执行脚本"),
     # curl/wget 之后用 && 或 ; 接 shell/解释器执行（无管道的下载执行变形）；
     # 放行常见的 python -m pytest/unittest/mypy/ruff/json.tool 测试与格式化命令。
-    (re.compile(r"\b(?:curl|wget)\b[^\n;&|]*(?:&&|;)\s*(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|pwsh|powershell|python[0-9.]*(?!\s+-m\s+(?:pytest|unittest|mypy|ruff|json\.tool)\b))\b", re.I), "拒绝下载后执行脚本"),
+    (re.compile(r"\b(?:curl|wget)\b[^\n;&|]*(?:&&|;)\s*(?:&\s*)?(?:sudo\s+|env\s+)?(?:[\w./\\-]+/)?(?:sh|bash|zsh|fish|cmd|pwsh|powershell|node|ruby|perl|php|mshta|cscript|wscript|python[0-9.]*(?!\s+-m\s+(?:pytest|unittest|mypy|ruff|json\.tool)\b))(?:\.exe)?\b", re.I), "拒绝下载后执行脚本"),
     (re.compile(r"\bchmod\b(?=[^;&|\n]*(?:-[\w]*R|--recursive))[^;&|\n]*\s0?777\s+(?:--\s+)?/+(?:etc|usr|bin|sbin|var|lib|opt|boot|sys|proc|dev)(?:/|\s|$)", re.I), "拒绝将系统目录权限改为 777"),
 )
 
@@ -301,6 +302,7 @@ _PIPE_EXEC_HEADS = frozenset({
     "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
     "iex", "invoke-expression", "eval", "source", ".", "xargs",
     "python", "python3", "py", "node", "ruby", "perl", "php",
+    "mshta", "mshta.exe", "cscript", "cscript.exe", "wscript", "wscript.exe",
     "awk", "gawk", "mawk", "sed", "wsl", "wsl.exe",
 })
 _VERSIONED_PYTHON_HEAD = re.compile(r"^python\d+(?:\.\d+)*(?:\.exe)?$")
@@ -313,15 +315,26 @@ def _is_pipe_exec_head(word: str) -> bool:
 def _piped_to_executor(parts: list[str], index: int) -> bool:
     for j in range(index + 1, len(parts)):
         seg = parts[j]
-        if not seg.startswith("|") or seg == "|":
+        if seg.startswith("|"):
+            if seg == "|" or not seg[1:].strip():
+                continue
+        elif (
+            seg.startswith("&")
+            and not seg.startswith("&&")
+            and j > index + 1
+            and parts[j - 1].startswith("|")
+            and not parts[j - 1][1:].strip()
+        ):
+            # PowerShell `| & "iex"` is split into `| ` and `& "iex"` by _split_unquoted.
+            pass
+        else:
             break
-        if _is_pipe_exec_head(_segment_head(seg)):
+        cleaned_seg = seg.lstrip(";&|\n \t").lstrip("&").lstrip()
+        if _is_pipe_exec_head(_segment_head(cleaned_seg)):
             return True
         # 即使包装器使用了未列举的带参选项，只要下游段包含 xargs 或常见解释器词也保守不抹除。
-        for raw in re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', seg.lstrip(";&|\n \t")):
-            if raw[:1] in {'"', "'"}:
-                continue
-            word = raw.replace('\\', '/').rsplit('/', 1)[-1].lower()
+        for raw in re.findall(r'''"[^"]*"|'[^']*'|[^\s]+''', cleaned_seg):
+            word = raw.strip('"\'').replace('\\', '/').rsplit('/', 1)[-1].lower()
             if _is_pipe_exec_head(word):
                 return True
     return False
@@ -399,8 +412,122 @@ def _disk_invocation(command: str, depth: int = 0) -> bool:
 _DASHES = str.maketrans({"\u2013": "-", "\u2014": "-", "\u2015": "-"})
 
 
+_GIT_VALUE_OPTS = frozenset({
+    "-c", "--git-dir", "--work-tree", "--exec-path", "--namespace",
+    "--super-prefix", "--config-env", "--list-cmds",
+})
+_GIT_BOOL_OPTS = frozenset({
+    "-p", "--paginate", "--no-pager", "--bare", "--no-replace-objects",
+    "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+    "--icase-pathspecs", "--no-optional-locks", "--no-lazy-fetch",
+})
+
+
+def _git_dangerous_reason(text: str) -> str | None:
+    """Token-level Git subcommand check that skips global options with separate args."""
+    for allow_sq, allow_bs in ((True, True), (False, False)):
+        for part in _split_unquoted(text, allow_single_quote=allow_sq, allow_backslash_escape=allow_bs):
+            cleaned = part.lstrip(";&|\n \t").lstrip("&").strip()
+            raw_tokens = re.findall(r'''"(?:\\.|[^"\\])*"|'[^']*'|[^\s]+''', cleaned)
+            if not raw_tokens:
+                continue
+            tokens = [tok.strip('"\'') for tok in raw_tokens]
+            # Skip leading VAR= assignments and wrappers.
+            idx = 0
+            wrapper = ""
+            skip_next = False
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if skip_next:
+                    skip_next = False
+                    idx += 1
+                    continue
+                if _ASSIGNMENT.match(tok):
+                    idx += 1
+                    continue
+                low = tok.lower()
+                if not wrapper and low in _WRAPPERS:
+                    wrapper = low
+                    idx += 1
+                    continue
+                if wrapper:
+                    if tok == "--":
+                        wrapper = ""
+                        idx += 1
+                        continue
+                    if tok.startswith("-"):
+                        if "=" not in tok and tok in _WRAPPER_VALUE_FLAGS.get(wrapper, ()):
+                            skip_next = True
+                        idx += 1
+                        continue
+                    if low in _WRAPPERS:
+                        wrapper = low
+                        idx += 1
+                        continue
+                    wrapper = ""
+                break
+            if idx >= len(tokens):
+                continue
+            head = tokens[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if head not in {"git", "git.exe"}:
+                continue
+            idx += 1
+            while idx < len(tokens):
+                tok = tokens[idx]
+                low = tok.lower()
+                if tok == "--":
+                    idx += 1
+                    break
+                if low in _GIT_VALUE_OPTS:
+                    idx += 2
+                    continue
+                if low.startswith(("-c", "--git-dir=", "--work-tree=", "--exec-path=",
+                                   "--namespace=", "--super-prefix=", "--config-env=")):
+                    idx += 1
+                    continue
+                if low in _GIT_BOOL_OPTS:
+                    idx += 1
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            if idx >= len(tokens):
+                continue
+            subcmd = tokens[idx].lower()
+            rest = tokens[idx + 1:]
+            if subcmd == "push":
+                after_dd = False
+                for arg in rest:
+                    if not after_dd and arg == "--":
+                        after_dd = True
+                        continue
+                    low_arg = arg.lower()
+                    if not after_dd and (low_arg == "--force" or low_arg.startswith("--force=")):
+                        return "拒绝强制推送 Git 分支"
+                    if not after_dd and re.fullmatch(r"-[A-Za-z]*f[A-Za-z]*", arg):
+                        return "拒绝强制推送 Git 分支"
+                    if arg.startswith("+") and len(arg) > 1:
+                        return "拒绝强制推送 Git 分支"
+            elif subcmd == "reset":
+                for arg in rest:
+                    if arg == "--":
+                        break
+                    if arg.lower() == "--hard":
+                        return "拒绝丢弃工作区修改"
+            elif subcmd == "clean":
+                for arg in rest:
+                    if arg == "--":
+                        break
+                    low_arg = arg.lower()
+                    if low_arg == "--force" or re.fullmatch(r"-[A-Za-z]*f[A-Za-z]*", arg):
+                        return "拒绝强制删除未跟踪文件"
+    return None
+
+
 def _normalize_obfuscation(text: str) -> str:
-    return re.sub(r"[\x60^\\](?=[A-Za-z0-9\-+/=\"'])", "", text.translate(_DASHES))
+    folded = re.sub(r"[\x60^]\r?\n", "", text.translate(_DASHES))
+    return re.sub(r"[\x60^\\](?=[A-Za-z0-9\-+/=\"'])", "", folded)
 
 
 def dangerous_command_reason(command: str) -> str | None:
@@ -408,7 +535,7 @@ def dangerous_command_reason(command: str) -> str | None:
 
 
 def _inspect_command(command: str, depth: int) -> str | None:
-    from ..process_guard import _ENC_FLAG
+    from ..process_guard import _ENC_VALUE_RE
 
     if depth > 4:
         return "嵌套命令超过安全检查层数"
@@ -421,7 +548,7 @@ def _inspect_command(command: str, depth: int) -> str | None:
         candidate = masked.replace("\"", "").replace("'", "")
         enc_sources = (masked,) if candidate == masked else (masked, candidate)
         for enc_src in enc_sources:
-            for match in re.finditer(rf"""{_ENC_FLAG}\s+["']?([A-Za-z0-9+/=]+)(?=$|[\s"'&|;\r\n)}}])""", enc_src, re.I):
+            for match in _ENC_VALUE_RE.finditer(enc_src):
                 if len(match[1]) > 266_668:
                     return "编码命令超过安全检查上限"
                 try:
@@ -436,6 +563,11 @@ def _inspect_command(command: str, depth: int) -> str | None:
         if _disk_invocation(masked) or _disk_invocation(candidate):
             return '拒绝破坏性磁盘操作'
         revealed = _reveal_substitutions(candidate)
+        revealed_masked = _reveal_substitutions(masked)
+        for text in (revealed_masked, revealed, re.sub(r'[()]', ' ', revealed)):
+            git_reason = _git_dangerous_reason(text)
+            if git_reason:
+                return git_reason
         for text in (revealed, re.sub(r'[()]', ' ', revealed)):
             for pattern, reason in _PATTERNS:
                 if pattern.search(text):

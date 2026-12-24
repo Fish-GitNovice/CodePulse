@@ -67,10 +67,22 @@ def _write(target: Path, data: dict[str, Any]) -> bytes:
 
 
 def _target_lock(target: Path) -> FileLock:
-    lock_dir = Path(tempfile.gettempdir()) / "codepulse-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
+    uid_suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    lock_dir = Path(tempfile.gettempdir()) / f"codepulse-locks{uid_suffix}"
+    if os.name != "nt":
+        if lock_dir.is_symlink():
+            raise PermissionError(f"权限锁目录为符号链接，已拒绝：{lock_dir}")
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = lock_dir.lstat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(f"权限锁目录属主异常，已拒绝：{lock_dir}")
+    else:
+        lock_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(os.path.normcase(str(target.resolve(strict=False))).encode("utf-8")).hexdigest()[:24]
-    return FileLock(str(lock_dir / f"perm-{digest}.lock"), thread_local=False)
+    lock_path = lock_dir / f"perm-{digest}.lock"
+    if os.name != "nt" and lock_path.is_symlink():
+        raise PermissionError(f"权限锁文件为符号链接，已拒绝：{lock_path}")
+    return FileLock(str(lock_path), thread_local=False)
 
 
 def persist_local_allow(cwd: str | Path, tool_name: str, content: str,
@@ -89,13 +101,7 @@ def persist_local_allow(cwd: str | Path, tool_name: str, content: str,
         if not isinstance(rules, list):
             raise ValueError("现有 rules 必须为列表，已保留原文件")
         normalized_tool = normalize_tool(tool_name)
-        # MCP calls are authorized by their stable names rather than an argument
-        # payload. A bare rule also avoids writing the misleading empty pattern
-        # ``mcp__server__tool()``.
-        if normalized_tool.startswith("mcp__"):
-            entry = {"rule": normalized_tool, "effect": "allow"}
-        else:
-            entry = {"rule": f"{normalized_tool}({content})", "effect": "allow", "match": "exact"}
+        entry = {"rule": f"{normalized_tool}({content})", "effect": "allow", "match": "exact"}
         if entry not in rules:
             rules.append(entry)
         after = _write(target, data)
@@ -366,15 +372,20 @@ def persist_user_rule(
     return target
 
 
-def remove_user_rule(user_dir: str | Path | None, rule_expr: str, effect: str) -> bool:
-    """从用户级权限文件移除指定的 Allow / Deny 规则。"""
-    target = user_permissions_path(user_dir)
+def _remove_rule_from_file(
+    target: Path,
+    rule_expr: str,
+    effect: str,
+    *,
+    trust: PolicyTrust | None = None,
+) -> bool:
     if not target.exists():
         return False
     with _target_lock(target):
         if not target.exists():
             return False
-        data = _load(target)
+        before = _read_raw(target)
+        data = _parse(before)
         rules = data.get("rules")
         if not isinstance(rules, list):
             return False
@@ -391,5 +402,37 @@ def remove_user_rule(user_dir: str | Path | None, rule_expr: str, effect: str) -
         if len(kept) == len(rules):
             return False
         data["rules"] = kept
-        _write(target, data)
+        after = _write(target, data)
+        if trust is not None:
+            trust.advance_local(target, before, after)
     return True
+
+
+def remove_user_rule(user_dir: str | Path | None, rule_expr: str, effect: str) -> bool:
+    """从用户级权限文件移除指定的 Allow / Deny 规则。"""
+    return _remove_rule_from_file(user_permissions_path(user_dir), rule_expr, effect)
+
+
+def remove_scoped_rule(
+    cwd: str | Path,
+    scope: str,
+    rule_expr: str,
+    effect: str,
+    *,
+    user_dir: str | Path | None = None,
+    trust: PolicyTrust | None = None,
+) -> bool:
+    """Remove a matching rule from user, project, or local permissions.yaml."""
+    clean_scope = str(scope or "").strip().lower()
+    if clean_scope == "user":
+        return remove_user_rule(user_dir, rule_expr, effect)
+    root = Path(cwd).resolve()
+    if clean_scope == "project":
+        target = root / ".codepulse" / "permissions.yaml"
+    elif clean_scope == "local":
+        target = _local_path(root)
+    else:
+        raise ValueError("规则范围必须为 user、project 或 local")
+    if not PathSandbox(root).contains(target):
+        raise ValueError("权限配置路径超出项目，无法修改规则")
+    return _remove_rule_from_file(target, rule_expr, effect, trust=trust if clean_scope == "local" else None)

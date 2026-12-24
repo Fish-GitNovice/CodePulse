@@ -29,7 +29,7 @@ def test_idle_journal_follows_workers_but_active_transactions_are_exclusive(tmp_
             with pytest.raises(RuntimeError, match="rollback"):
                 with journal.connect() as db:
                     assert db is shared
-                    db.execute("INSERT INTO executions VALUES ('pending', '', '', '', '', '', '')")
+                    db.execute("INSERT INTO executions VALUES ('pending', '', '', '', '', '', '', NULL)")
                     with journal.connect() as nested:
                         assert nested is db and nested.in_transaction
                     assert first.submit(read, 0.25).result(timeout=5) is not db

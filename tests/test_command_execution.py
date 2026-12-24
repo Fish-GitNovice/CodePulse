@@ -49,7 +49,9 @@ def test_large_command_masked_archive_and_truthful_completeness(tmp_path, monkey
     assert result.is_error and result.code == "nonzero_exit"
     assert result.truncated and "demo_private_value" not in result.content
     data = json.loads(result.content)
-    assert data["exit_code"] == 7 and data["output_truncated"] and "tail-stdout" not in data["stdout"]
+    assert data["exit_code"] == 7 and data["output_truncated"]
+    assert ("tail-stdout" in data["stdout"]) == (case != "clipped")
+    assert "中间已省略" in data["stdout"] and "证" * 40000 not in data["stdout"]
     assert data["archive_complete"] == (case == "complete")
     if case == "unwritable":
         assert not result.archive_path and "archive_path" not in data and "partial_archive_path" not in data
@@ -79,7 +81,16 @@ def test_output_budget_counts_characters_in_both_native_streams(tmp_path, charac
     result = execute(tmp_path, {'command': command, 'shell': 'cmd' if os.name == 'nt' else 'bash'})
     assert not result.is_error, result.content
     payload = json.loads(result.content)
-    expected = character * 30_000 + ('\n[truncated]' if size > 30_000 else '')
+    if size <= 30_000:
+        expected = character * 30_000
+    elif character == '😀':
+        # 4-byte UTF-8 exceeds the 120,000-byte pipe cap before _bound_stream runs.
+        expected = character * 30_000 + '\n[truncated]'
+    else:
+        marker = f'\n[…中间已省略（原 {size:,} 字符，共保留首尾）…]\n'
+        usable = 30_000 - len(marker)
+        head = usable // 5
+        expected = character * head + marker + character * (usable - head)
     assert payload['stdout'] == payload['stderr'] == expected
     assert payload['output_truncated'] == (size > 30_000)
     assert payload['output_complete']

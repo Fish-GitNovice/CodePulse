@@ -11,13 +11,13 @@ import os
 import posixpath
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
 import yaml
 
-from .matcher import ExactMatcher, Matcher, compile_matcher, matcher_any
+from .matcher import ExactMatcher, GlobMatcher, Matcher, compile_matcher, matcher_any
 from .models import PermissionEffect, PermissionMode
 from .trust import PolicyTrust, config_fingerprint, directory_key, entry_key
 from .. import bounded_yaml, userdirs
@@ -54,14 +54,26 @@ def normalize_tool(value: str) -> str:
 _SECRET_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file", "search", "edit"})
 # 模板文件里只有键名没有值，本来就该被读。
 _ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist"})
-_PRIVATE_KEY_NAMES = frozenset({"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
+_PRIVATE_KEY_NAMES = frozenset({
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "id_ed25519_sk", "id_ecdsa_sk", "privkey.pem", "id_rsa.pem",
+})
+_SAFE_KEY_NAMES = frozenset({"public.key"})
+_SAFE_KEY_SUFFIXES = (
+    ".example.key", ".sample.key", ".template.key",
+    ".pub.key", ".mock.key", ".fake.key", ".test.key",
+)
 # 通用凭据存储：.npmrc 可含 _authToken，.git-credentials/.netrc 是明文口令库，
 # credentials.json 是 gcloud 等工具的默认凭据文件名（2026-11-18 审计 G-2）。
-# PEM 证书不在列：公开证书不含私钥，私钥内容还有 secret_guard 的形态兜底。
+# 公开证书（.pem/.crt）不在列，私钥内容还有 secret_guard 的形态兜底。
 _CREDENTIAL_STORES = frozenset({
     ".git-credentials", ".netrc", "_netrc", ".npmrc", ".pypirc",
     "credentials.json", ".dockerconfigjson", ".pgpass", ".my.cnf",
+    ".envrc", ".htpasswd", "terraform.tfstate", "terraform.tfstate.backup",
+    "secrets.json", "secrets.yaml", "secrets.yml",
+    "secret.json", "secret.yaml", "secret.yml",
 })
+_CODEPULSE_SECRET_CONFIGS = frozenset({"config.yaml", "settings.local.yaml", "settings.local.json", "config.json"})
 
 
 def _file_name(value: str) -> tuple[str, str]:
@@ -115,7 +127,7 @@ def secret_file_name(value: str) -> str | None:
         parent == "account" and name in {"protector.bin", "keyblob", "session.json", "accounts.json", "auth.json", "auth.db", "auth.db-wal", "auth.db-shm"}
     ):
         return "CodePulse 账号或配额凭据文件"
-    if name == ".codepulse.yaml" or (name == "config.yaml" and parent == ".codepulse"):
+    if name == ".codepulse.yaml" or (parent == ".codepulse" and name in _CODEPULSE_SECRET_CONFIGS):
         return "项目配置可能含明文密钥"
     if (name == "credentials" and parent == ".aws") or (name == "config.json" and parent == ".docker"):
         return "凭据存储文件（可能含访问令牌或明文口令）"
@@ -123,8 +135,12 @@ def secret_file_name(value: str) -> str | None:
         return "凭据存储文件（可能含访问令牌或明文口令）"
     if name == ".env" or (name.startswith(".env.") and name not in _ENV_TEMPLATES):
         return "环境变量文件可能含凭据（模板文件 .env.example 等不受限）"
-    if name in _PRIVATE_KEY_NAMES or name == "private.key" or name.endswith((".p12", ".pfx", ".jks")):
-        # 公开证书（.pem/.crt）不在此列：它们不含私钥，读它们是正常需求；
+    if (
+        name in _PRIVATE_KEY_NAMES
+        or name.endswith((".p12", ".pfx", ".jks"))
+        or (name.endswith(".key") and name not in _SAFE_KEY_NAMES and not name.endswith(_SAFE_KEY_SUFFIXES))
+    ):
+        # 公开证书（.pem/.crt）与显式示例/公开/测试占位 .key 不在此列；
         # 私钥内容本身还有 secret_guard 的 PEM 形态兜底。
         return "私钥文件"
     if name in _CREDENTIAL_STORES:
@@ -140,12 +156,13 @@ def secret_file_reason(tool: str, value: str) -> str | None:
     if reason is None:
         return None
     if reason.startswith("项目配置"):
-        if tool == "edit":
-            return None
-        return "内置规则：项目配置可能含明文密钥，禁止直接读取；需要查看结构请用设置界面"
+        return "内置规则：项目配置可能含明文密钥，禁止直接读写；需要查看或修改请用设置界面"
     if reason.startswith("环境变量"):
         return "内置规则：环境变量文件可能含凭据，禁止直接读取；模板文件（.env.example 等）不受限"
     return "内置规则：私钥文件禁止读取"
+
+
+_BROAD_MCP = re.compile(r"^mcp__")
 
 
 @dataclass(frozen=True)
@@ -157,6 +174,7 @@ class Rule:
     exact: bool = False
     # 前缀语法编译出的匹配器；裸工具名规则（匹配该工具全部调用）保持 None。
     matcher: Matcher | None = None
+    broad: bool = False
 
 
 def _parse_entry(entry: Any, source: Path, *, trusted: bool = True) -> Rule | None:
@@ -251,10 +269,22 @@ class RuleSet:
         self.paths = (home / "permissions.yaml", self.cwd / ".codepulse" / "permissions.yaml", self.cwd / ".codepulse" / "permissions.local.yaml")
         self.reload()
 
+    @staticmethod
+    def _is_broad_grant(rule: Rule) -> bool:
+        if rule.effect != "allow":
+            return False
+        if _BROAD_MCP.match(rule.tool):
+            if rule.matcher is None and rule.pattern == "*":
+                return True
+            if isinstance(rule.matcher, GlobMatcher) and rule.matcher.pattern == "*":
+                return True
+        return bool(rule.exact and rule.pattern == rule.tool)
+
     def reload(self) -> None:
         self._pattern_cache.clear()
         self.layers = []
         self.policies = []
+        self.broad_grants: list[Rule] = []
         approvals = self.trust.approvals()
         self.default_mode: PermissionMode = "default"
         directories: list[Path] = []
@@ -274,7 +304,9 @@ class RuleSet:
             summary: list[str] = []
             pending = False
             for rule in rules:
-                summary.append(f"{rule.effect}: {rule.tool}({rule.pattern})")
+                is_broad = self._is_broad_grant(rule)
+                suffix = "（宽规则：任意参数）" if is_broad else ""
+                summary.append(f"{rule.effect}: {rule.tool}({rule.pattern}){suffix}")
                 if not trusted and not rule.exact and rule.matcher is None and rule.pattern != "*":
                     pending = True
                     if rule.effect == "deny":
@@ -282,6 +314,9 @@ class RuleSet:
                         active.append(Rule(rule.tool, "*", "deny", path))
                         summary.append(f"确认正则表达式前暂时禁止 {rule.tool} 的所有调用")
                 elif rule.effect == "deny" or trusted or _rule_key(rule) in approved:
+                    if is_broad:
+                        rule = replace(rule, broad=True)
+                        self.broad_grants.append(rule)
                     active.append(rule)
                 else:
                     pending = True
@@ -339,9 +374,24 @@ class RuleSet:
         self.trust.revoke(scope)
         self.reload()
 
+    def broad_rule_for(self, tool: str) -> tuple[PermissionEffect, str] | None:
+        normalized = normalize_tool(tool)
+        for layer in reversed(self.layers):
+            for rule in reversed(layer):
+                if rule.broad and (rule.tool == "*" or fnmatch.fnmatchcase(normalized, rule.tool)):
+                    return rule.effect, f"规则 {rule.source.name}: {rule.tool}({rule.pattern})"
+        return None
+
+    def migration_report(self) -> list[tuple[str, str]]:
+        """Pure report of active legacy broad grants across user, project, and local layers."""
+        report: list[tuple[str, str]] = []
+        for rule in self.broad_grants:
+            form = "mcp_bare" if _BROAD_MCP.match(rule.tool) and not rule.exact else "self_exact"
+            report.append((rule.tool, form))
+        return report
+
     def approve_local_rule(self, tool: str, value: str) -> None:
-        external = tool.startswith("mcp__")
-        rule = Rule(tool, "*" if external else value, "allow", self.paths[2], exact=not external)
+        rule = Rule(tool, value, "allow", self.paths[2], exact=True)
         self.trust.remember("local", entries=(_rule_key(rule),))
 
     def approve_local_directory(self, directory: Path, *, search_only: bool = False) -> None:
@@ -412,7 +462,7 @@ class RuleSet:
         self._pattern_cache[key] = resolved
         return resolved
 
-    def evaluate(
+    def _evaluate_rule(
         self,
         tool: str,
         value: str,
@@ -420,7 +470,8 @@ class RuleSet:
         exact_only: bool = False,
         resolved_path: Path | None = None,
         shell_prefix_only: bool = False,
-    ) -> tuple[PermissionEffect, str] | None:
+        registered: bool = False,
+    ) -> tuple[PermissionEffect, str, bool] | None:
         normalized = normalize_tool(tool)
         is_path_tool = normalized in {"read", "read_image", "review_ui", "read_document_image",
                                       "validate_file", "write", "edit", "generate_image", "generate_video"}
@@ -436,13 +487,14 @@ class RuleSet:
         for candidate in candidates:
             blocked = secret_file_reason(normalized, candidate)
             if blocked is not None:
-                return "deny", blocked
-        if is_path_tool and resolved is None:
-            return None
-        path_values, resolved_normcase = resolved if resolved is not None else (None, None)
+                return "deny", blocked, False
+        deny_only = is_path_tool and resolved is None
+        path_values, resolved_normcase = resolved if resolved is not None else ([value.replace("\\", "/")], os.path.normcase(value)) if deny_only else (None, None)
         first_non_deny: Rule | None = None
         for layer in reversed(self.layers):
             for rule in reversed(layer):
+                if deny_only and rule.effect != "deny":
+                    continue
                 if shell_prefix_only and not rule.pattern.removeprefix("=").startswith("["):
                     continue
                 if exact_only and not (rule.exact or isinstance(rule.matcher, ExactMatcher)):
@@ -454,9 +506,35 @@ class RuleSet:
                     path_values=path_values, resolved_normcase=resolved_normcase,
                 ):
                     if rule.effect == "deny":
-                        return "deny", f"规则 {rule.source.name}: {rule.tool}({rule.pattern})"
+                        return "deny", f"规则 {rule.source.name}: {rule.tool}({rule.pattern})", False
                     if first_non_deny is None:
                         first_non_deny = rule
         if first_non_deny is not None:
-            return first_non_deny.effect, f"规则 {first_non_deny.source.name}: {first_non_deny.tool}({first_non_deny.pattern})"
+            is_broad = first_non_deny.broad or (
+                registered
+                and first_non_deny.effect == "allow"
+                and (
+                    (first_non_deny.matcher is None and first_non_deny.pattern == "*")
+                    or (isinstance(first_non_deny.matcher, GlobMatcher) and first_non_deny.matcher.pattern == "*")
+                )
+            )
+            return (
+                first_non_deny.effect,
+                f"规则 {first_non_deny.source.name}: {first_non_deny.tool}({first_non_deny.pattern})",
+                is_broad,
+            )
         return None
+
+    def evaluate(
+        self,
+        tool: str,
+        value: str,
+        *,
+        exact_only: bool = False,
+        resolved_path: Path | None = None,
+        shell_prefix_only: bool = False,
+    ) -> tuple[PermissionEffect, str] | None:
+        matched = self._evaluate_rule(
+            tool, value, exact_only=exact_only, resolved_path=resolved_path, shell_prefix_only=shell_prefix_only,
+        )
+        return (matched[0], matched[1]) if matched is not None else None

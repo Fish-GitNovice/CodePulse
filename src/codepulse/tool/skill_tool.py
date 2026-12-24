@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..skills.types import ToolSpec
-from .base import Result, truncate
+from .base import Result
 from .ctx import cwd_from_ctx
 from ..child_env import filtered_environment
 from ..process_runtime import run_process
@@ -82,10 +82,12 @@ class SkillTool:
         # 信任门的用户脚本"就豁免——脱敏挡的是工具结果落盘，不是脚本本身。
         stdout = redact_with_notice(stdout)
         stderr = redact_with_notice(stderr)
-        output = truncate(stdout.strip())
+        # run_process 已按 output_limit 限住单条流大小；正文上限交给 BaseTool
+        # 的 limit_result，超长时它会把全文归档并给出可读的预览信封。
+        output = stdout.strip()
         if captured.exit_code != 0:
-            err_text = truncate(stderr.strip())
-            out_text = truncate(stdout.strip())
+            err_text = stderr.strip()
+            out_text = stdout.strip()
             if err_text and out_text:
                 detail = f"stderr:\n{err_text}\n\nstdout:\n{out_text}"
             else:

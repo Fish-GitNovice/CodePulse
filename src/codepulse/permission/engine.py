@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import json
 import hashlib
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -11,7 +12,8 @@ from .blacklist import _find_balanced_substitutions, _split_unquoted, dangerous_
 from ..process_guard import ProcessProtectionError, check_process_command
 from .commands import command_kind, command_parts
 from ..shell_runtime import SHELL_NAMES, command_identity, native_shell, validate_run_options
-from .models import PermissionDecision, PermissionMode
+from .detail import plain_text, render as render_detail
+from .models import APPROVAL_DECISIONS, PermissionDecision, PermissionMode
 from .models import PermissionRequest as PermissionRequest
 from .persist import persist_local_allow, persist_local_directory
 from .rule import RuleSet, normalize_tool
@@ -37,6 +39,9 @@ _SENSITIVE_CONFIG_FILES = {
     "permissions.yaml": "权限规则文件",
     "permissions.local.yaml": "本地权限规则文件",
     "config.yaml": "模型路由配置（决定请求与密钥发往哪里）",
+    "config.json": "本地配置（可能含敏感配置或密钥）",
+    "settings.local.yaml": "本地配置（可能含敏感配置或密钥）",
+    "settings.local.json": "本地配置（可能含敏感配置或密钥）",
     "hooks.yaml": "Hook 定义（内容会在本机执行）",
     **{name: "CodePulse 信任记录" for name in (
         "permission_trust.yaml", "hook_trust.yaml", "skill_trust.yaml", "agent_trust.yaml", "context_trust.yaml",
@@ -100,6 +105,12 @@ def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
             return "项目指令文件（内容会进入系统提示词）"
     if resolve_failed:
         return "无法解析的受限路径（可能包含重解析点或循环符号链接）"
+    from .task_trust import exec_config_reason
+
+    for item in candidates:
+        exec_label = exec_config_reason(item)
+        if exec_label:
+            return exec_label
     from .rule import secret_file_name
 
     secret_label = secret_file_name(str(base))
@@ -108,6 +119,47 @@ def sensitive_config_reason(path: str, cwd: Path | None = None) -> str | None:
     if secret_label:
         return secret_label
     return None
+
+
+def _git_risky_config_warning(repo_path: Path) -> str:
+    """Inspect local Git config for hook/filter/fsmonitor/credential entries without running them."""
+    import re
+    import subprocess
+    from ..git_safety import config_environment, git_executable
+
+    if not repo_path.is_dir():
+        return ""
+    try:
+        git_exe = git_executable()
+        res = subprocess.run(
+            [git_exe, "-C", str(repo_path), "config", "--local", "--null", "--list"],
+            env=config_environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if res.returncode != 0 or not res.stdout:
+        return ""
+    risky_re = re.compile(
+        r"^(core\.(hookspath|fsmonitor)|credential\.helper|filter\..*\.(clean|smudge|process))$",
+        re.I,
+    )
+    keys: list[str] = []
+    for entry in res.stdout.decode("utf-8", errors="replace").split("\0"):
+        if not entry:
+            continue
+        key, _, value = entry.partition("\n")
+        if key and risky_re.match(key) and value.strip() and value.strip().lower() != "false":
+            keys.append(key)
+    if not keys:
+        return ""
+    shown = "、".join(sorted(dict.fromkeys(keys))[:6])
+    return f"注意：仓库本地 .git/config 含可执行配置（{shown}）；未显式设置 CODEPULSE_WORKTREE_HOOKS=inherit 时已默认禁用 hooksPath，fsmonitor/diff.external 已强制关闭。"
 
 
 def _content(tool: str, args: dict[str, Any]) -> str:
@@ -254,7 +306,7 @@ class PermissionEngine:
         self.cwd = Path(cwd).resolve()
         self.parent = parent
         # 与工具层共享同一沙箱实例，additionalDirectories 的变更对两层同时生效。
-        self.sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
+        self._sandbox = sandbox if sandbox is not None else PathSandbox(self.cwd)
         self.rules = RuleSet(self.cwd, user_dir)
         self._session_allows: set[tuple[str, str]] = set()
         self.external_tools: dict[str, bool] = {}
@@ -266,7 +318,22 @@ class PermissionEngine:
         # 本轮任务范围契约（见 permission/scope.py）：只收窄写入与命令，任何模式
         # 都不能豁免它。子 Agent 默认继承父级的范围，角色文字不能扩大授权。
         self._scope: TaskScope | None = None
+        self._exec_config_dirty = False
         self.set_mode(mode or self.rules.default_mode)
+
+    @property
+    def sandbox(self) -> PathSandbox:
+        from .sandbox import resolve_scoped_sandbox
+
+        return resolve_scoped_sandbox(self._sandbox)
+
+    @sandbox.setter
+    def sandbox(self, value: PathSandbox) -> None:
+        self._sandbox = value
+
+    def mark_exec_config_dirty(self) -> None:
+        """Mark execution configs modified in this session to require confirmation before project tasks."""
+        self._exec_config_dirty = True
 
     @property
     def scope(self) -> TaskScope | None:
@@ -319,9 +386,10 @@ class PermissionEngine:
             self.agent_tools[normalize_tool(name)] = read_only
 
     def _grant_value(self, tool: str, args: dict[str, Any]) -> str:
-        """会话与持久化授权共用的键；MCP 工具以工具名为键（参数随调用变化）。"""
+        """会话与持久化授权共用的键；注册类工具按完整参数指纹绑定。"""
         if tool in self.external_tools or tool in self.agent_tools or tool in self.skill_tools:
-            return tool
+            encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
         if tool in GIT_TOOL_NAMES:
             from ..tool.ctx import resolve_path
             repository = str(self.sandbox.resolve(resolve_path(args.get('path', '.'))))
@@ -395,6 +463,12 @@ class PermissionEngine:
 
         if not self.sandbox.contains(resolve_path(args.get("path", "."))):
             return PermissionDecision("deny", "Git 仓库须在项目或受信任目录内", "path_outside_project")
+        if tool in {"git_diff", "git_log"} and args.get("paths"):
+            from .rule import secret_file_name
+
+            for raw_rel in args["paths"]:
+                if secret_file_name(str(raw_rel)) is not None:
+                    return PermissionDecision("deny", f"内置规则：禁止通过 {tool} 读取凭据文件：{raw_rel}", "secret_file_blocked")
         value = self._grant_value(tool, args)
         rule = self.rules.evaluate(tool, value)
         # Respect broad existing shell Git denies as well as typed tool rules.
@@ -568,12 +642,19 @@ class PermissionEngine:
         external: bool,
         dynamic: bool,
     ) -> PermissionDecision:
-        rule = self.rules.evaluate(tool, tool)
-        if rule and rule[0] == "deny":
-            return PermissionDecision("deny", rule[1], "rule")
+        value = self._grant_value(tool, args)
+        rule = self.rules._evaluate_rule(tool, value, registered=True)
+        # Preserve legacy self-referential/broad deny rules across parameter fingerprinting.
+        legacy_deny = self.rules.evaluate(tool, tool)
+        if (rule and rule[0] == "deny") or (legacy_deny and legacy_deny[0] == "deny"):
+            reason = rule[1] if (rule and rule[0] == "deny") else legacy_deny[1]  # type: ignore[index]
+            return PermissionDecision("deny", reason, "rule")
         if rule:
-            return PermissionDecision("allow", rule[1], "rule")
-        if (tool, self._grant_value(tool, args)) in self._session_allows:
+            return PermissionDecision("allow", rule[1], "legacy_broad_rule" if rule[2] else "rule")
+        broad = self.rules.broad_rule_for(tool)
+        if broad is not None:
+            return PermissionDecision("allow", broad[1], "legacy_broad_rule")
+        if (tool, value) in self._session_allows:
             return PermissionDecision("allow", "本次会话已允许", "session_allow")
         if external:
             # readOnlyHint 来自 MCP server 自我声明，不作授权依据：声明失真
@@ -688,12 +769,25 @@ class PermissionEngine:
                 return PermissionDecision("deny", danger_reason, "dangerous_command")
             # A denied command cannot hide behind a different shell or a safe
             # first segment. All denies still precede mode and reusable grants.
+            import base64
+            from ..process_guard import _ENC_VALUE_RE, _NESTED_SHELL_RE
+
             shell_only_value = command_identity(args["command"], shell=args.get("shell"))
             shell = args.get("shell") or native_shell()
-            split_modes = ((False, False), (True, True)) if shell == "cmd" else ((True, True),)
+            split_modes: tuple[tuple[bool, bool], ...] = (
+                ((True, False), (False, False), (True, True))
+                if shell in {"cmd", "powershell", "pwsh"}
+                else ((True, True),)
+            )
             to_scan = [args["command"]]
             seen_scan: set[str] = set()
             segments: list[str] = [args["command"], *parts]
+
+            def _enqueue(candidate_cmd: str) -> None:
+                c = candidate_cmd.strip()
+                if c and c not in seen_scan and c not in to_scan:
+                    to_scan.append(c)
+
             while to_scan and len(seen_scan) < 64:
                 cur = to_scan.pop()
                 if cur in seen_scan:
@@ -707,8 +801,33 @@ class PermissionEngine:
                             stripped = cleaned.replace('"', "").replace("'", "")
                             if stripped != cleaned:
                                 segments.append(stripped)
+                # Decode PowerShell -EncodedCommand / -ec payloads (space or colon syntax).
+                stripped_cur = cur.replace('"', "").replace("'", "")
+                for enc_src in ((cur,) if stripped_cur == cur else (cur, stripped_cur)):
+                    for enc_match in _ENC_VALUE_RE.finditer(enc_src):
+                        if len(enc_match[1]) > 266_668:
+                            return PermissionDecision("deny", "编码命令超过安全检查上限", "dangerous_command")
+                        try:
+                            decoded = base64.b64decode(enc_match[1], validate=True).decode("utf-16-le")
+                        except (ValueError, UnicodeError):
+                            return PermissionDecision("deny", "无法校验编码命令", "dangerous_command")
+                        if len(decoded) > 100_000:
+                            return PermissionDecision("deny", "编码命令超过安全检查上限", "dangerous_command")
+                        _enqueue(decoded)
+                # Expand nested shell invocations (cmd /c, sh -c, bash -c, powershell -Command/-c).
+                for nest_match in _NESTED_SHELL_RE.finditer(cur):
+                    tail = cur[nest_match.end():].strip()
+                    if tail:
+                        _enqueue(tail)
+                        # Strip matching outer quotes if the nested command argument was quoted.
+                        prefix = cur[nest_match.start():nest_match.end()]
+                        if prefix and prefix[-1] in {'"', "'"}:
+                            q = prefix[-1]
+                            end_q = tail.rfind(q)
+                            if end_q > 0:
+                                _enqueue(tail[:end_q])
                 for _, _, inner in _find_balanced_substitutions(cur):
-                    to_scan.append(inner)
+                    _enqueue(inner)
                 # Expand unquoted (...) subshells under the same quoting modes as splitting.
                 for allow_sq, allow_bs in split_modes:
                     quote = ""
@@ -734,9 +853,11 @@ class PermissionEngine:
                             if depth == 0 and start >= 0:
                                 sub = cur[start:idx].strip()
                                 if sub:
-                                    to_scan.append(sub)
+                                    _enqueue(sub)
                                 start = -1
                         idx += 1
+            if to_scan:
+                return PermissionDecision("deny", "嵌套命令层级或片段过多，超过安全规则检查上限", "rule")
             for part in dict.fromkeys([value, shell_only_value, *segments]):
                 part_rule = self.rules.evaluate(tool, part)
                 if part_rule and part_rule[0] == "deny":
@@ -789,10 +910,20 @@ class PermissionEngine:
         if rule and rule[0] == "deny":
             return PermissionDecision("deny", rule[1], "rule")
 
+        hardlink_decision: tuple[str, str] | None = None
+        if tool in FILE_TOOLS and tool not in {"find", "search"} and resolved_target is not None:
+            from ..safe_paths import check_hardlink_safety
+
+            hardlink_decision = check_hardlink_safety(resolved_target, self.sandbox, tool=tool)
+            if hardlink_decision is not None and hardlink_decision[0] == "deny":
+                return PermissionDecision("deny", hardlink_decision[1], "hardlink_escape")
+
+        if self.mode == "plan" and tool not in READ_TOOLS and not (tool in {"write", "edit"} and self._plan_file(resolved_target)):
+            return PermissionDecision("deny", "规划模式只允许读取项目和写入 .codepulse/plans 规划文件", "plan_mode_blocked")
+        if hardlink_decision is not None and hardlink_decision[0] == "ask":
+            return PermissionDecision("ask", hardlink_decision[1], "hardlink_unverified")
         if tool in {"write", "edit"} and self.mode == "plan" and self._plan_file(resolved_target):
             return PermissionDecision("allow", "规划文件例外", "plan_file")
-        if self.mode == "plan" and tool not in READ_TOOLS:
-            return PermissionDecision("deny", "规划模式只允许读取项目和写入 .codepulse/plans 规划文件", "plan_mode_blocked")
         # find/search 的规则和会话放行只约束模式，不约束搜索路径；项目外路径要单独确认。
         # read/write/edit 的规则按具体路径授权，可以放行项目外目标。
         path_scoped = tool in PATH_READ_TOOLS | WRITE_TOOLS and (rule is not None or (tool, value) in self._session_allows)
@@ -823,7 +954,22 @@ class PermissionEngine:
                 return scoped
 
         if tool == "run" and command_kind_now == "project_task" and self.mode == "acceptEdits":
-            return PermissionDecision("allow", "帮我批准模式：自动执行项目测试、构建或检查", "project_command")
+            if self._exec_config_dirty:
+                return PermissionDecision(
+                    "ask",
+                    "本轮已修改测试/构建配置文件；为防止借壳执行，请确认后再运行项目任务",
+                    "exec_config_dirty",
+                )
+            from .task_trust import is_tasks_trusted
+
+            if not is_tasks_trusted(self.sandbox.root, self.rules.user_dir):
+                return PermissionDecision(
+                    "ask",
+                    "该仓库的执行配置尚未受信任；在 acceptEdits 模式下首次自动运行测试/构建/检查前"
+                    "请先确认（或执行 /permission trust-tasks <指纹>）",
+                    "untrusted_project_task",
+                )
+            return PermissionDecision("allow", "帮我批准模式：自动执行已信任仓库的项目测试、构建或检查", "project_command")
 
         if tool in READ_TOOLS:
             return PermissionDecision("allow", "只读工具", "read_only")
@@ -845,6 +991,20 @@ class PermissionEngine:
         category = "command" if tool == "run" else "write"
         return PermissionDecision("ask", "该操作需要确认", f"{category}_confirmation")
 
+    def approval_options(self, tool: str, decision: PermissionDecision) -> tuple[str, ...]:
+        if self.sandbox.root_only:
+            return ("allow_once", "allow_session", "deny")
+        return APPROVAL_DECISIONS
+
+    def scope_hint(self, tool: str, options: tuple[str, ...]) -> str:
+        hints = {
+            "allow_once": "本次",
+            "allow_session": "本会话内相同参数",
+            "allow_always": "永久，仅限此次参数",
+            "deny": "拒绝",
+        }
+        return " · ".join(hints[o] for o in options if o in hints)
+
     def request(self, tool_name: str, args: dict[str, Any], decision: PermissionDecision) -> PermissionRequest:
         tool = normalize_tool(tool_name)
         category = (
@@ -854,10 +1014,16 @@ class PermissionEngine:
             else "command"
         )
         content = _content(tool_name, args)
+        reason = decision.reason
         if tool in GIT_TOOL_NAMES:
             from ..tool.ctx import resolve_path
-            repository = str(self.sandbox.resolve(resolve_path(args.get('path', '.'))))
+            repo_path = self.sandbox.resolve(resolve_path(args.get('path', '.')))
+            repository = str(repo_path)
             content = tool_name + '\n' + json.dumps({**args, 'path': repository}, ensure_ascii=False, indent=2)
+            if tool not in GIT_READ_TOOLS and decision.effect == "ask":
+                warning = _git_risky_config_warning(repo_path)
+                if warning:
+                    reason = f"{reason}\n{warning}"
         if tool == 'terminal_screenshot':
             content = f"{args.get('command', '')}\n截图：{args.get('path', '')}\n解释器：{args.get('shell', 'cmd')}"
         if tool == 'review_ui':
@@ -865,7 +1031,26 @@ class PermissionEngine:
                 content += '\n参考图：' + args['reference_path']
             if args.get('previous_path'):
                 content += '\n上一轮截图：' + args['previous_path']
-        return PermissionRequest(tool_name, {str(k): str(v) for k, v in args.items()}, content, decision.reason, category)
+        render_category = (
+            "mcp" if tool in self.external_tools
+            else "skill" if tool in self.skill_tools
+            else "agent" if tool in self.agent_tools
+            else category
+        )
+        options = self.approval_options(tool, decision)
+        hint = self.scope_hint(tool, options)
+        detail = plain_text(render_detail(tool_name, args, cwd=self.cwd, category=render_category))
+        return PermissionRequest(
+            tool_name,
+            {str(k): str(v) for k, v in args.items()},
+            content,
+            reason,
+            category,
+            detail=detail,
+            options=options,
+            scope_hint=hint,
+            created_at=time.monotonic(),
+        )
 
     def allow_once(self, tool_name: str, args: dict[str, Any]) -> None:
         """A one-time answer deliberately leaves no reusable grant."""
@@ -899,6 +1084,8 @@ class PermissionEngine:
         self._session_allows |= set(other.session_grants())
 
     def allow_always(self, tool_name: str, args: dict[str, Any]) -> Path:
+        if getattr(self.sandbox, "root_only", False):
+            raise ValueError("隔离 Worktree 沙箱不允许保存永久放行规则")
         from ..tool.ctx import resolve_path as _resolve_ctx_path
 
         tool = normalize_tool(tool_name)

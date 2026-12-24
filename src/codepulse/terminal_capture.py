@@ -168,10 +168,20 @@ async def _worker(request: Path) -> None:
         else:
             env = command_environment(args['cwd'], base_env)
         env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1')
+        from .secret_guard import redact as _redact_secret
         decoders = {fd: codecs.getincrementaldecoder('utf-8')('replace') for fd in (1, 2)}
+        line_bufs = {1: '', 2: ''}
 
         def output(fd: int, data: bytes) -> None:
-            print(decoders[fd].decode(data), end='', flush=True)
+            chunk = line_bufs[fd] + decoders[fd].decode(data)
+            if '\n' in chunk:
+                complete, line_bufs[fd] = chunk.rsplit('\n', 1)
+                print(_redact_secret(complete + '\n')[0], end='', flush=True)
+            elif len(chunk) > 4096:
+                print(_redact_secret(chunk)[0], end='', flush=True)
+                line_bufs[fd] = ''
+            else:
+                line_bufs[fd] = chunk
 
         # cmd receives the original command string, never list2cmdline-escaped /k text.
         command = 'chcp 65001 >nul & ' + args['command'] if shell == 'cmd' else None
@@ -195,8 +205,10 @@ async def _worker(request: Path) -> None:
                     await task
                 except asyncio.CancelledError:
                     pass
-        for decoder in decoders.values():
-            print(decoder.decode(b'', final=True), end='')
+        for fd, decoder in decoders.items():
+            tail = line_bufs[fd] + decoder.decode(b'', final=True)
+            if tail:
+                print(_redact_secret(tail)[0], end='', flush=True)
         code = 'timeout' if result.timed_out else 'nonzero_exit' if result.exit_code != 0 else 'ok'
         print(f'\n\nExit code: {result.exit_code}' + (' [TIMEOUT]' if result.timed_out else ''), flush=True)
         payload.update(code=code, exit_code=result.exit_code, timed_out=result.timed_out,

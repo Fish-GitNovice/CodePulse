@@ -181,6 +181,8 @@ class _Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self) -> None:
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
         # 默认严格同源 PREVIEW_CSP（保障 ui_test 自动化校验及时捕获外链依赖）；
         # 仅当请求携带当前进程桌面端内置预览拦截器附加的合法令牌时，才放行
         # https 外链 CDN 资源（DESKTOP_PREVIEW_CSP）。
@@ -417,6 +419,34 @@ class StaticPreviews:
         if notify_scope is not None:
             self._notify(notify_scope)
         return 'cancelled'
+
+    def close_scope(self, project: Path | str, session_id: str) -> int:
+        """Close running preview records for *(project, session_id)* and shut down unreferenced servers."""
+        sid = str(session_id or '').strip()
+        if not sid:
+            return 0
+        norm_scope = scope_key(str(project), sid)
+        closing = []
+        affected_roots: set[Path] = set()
+        now = time.time()
+        with self._lock:
+            for rec in self._records.values():
+                if rec.scope == norm_scope and rec.status == running:
+                    rec.status = killed
+                    rec.ended_at = now
+                    affected_roots.add(rec.root)
+            for root in affected_roots:
+                if not self._has_running_record_locked(root):
+                    item = self._servers.pop(root, None)
+                    if item is not None:
+                        closing.append(item)
+        for server, thread in closing:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        if affected_roots:
+            self._notify(norm_scope)
+        return len(closing)
 
     def close_project(self, project: Path | str) -> int:
         """Close any static preview servers rooted inside *project* so the folder can be deleted."""

@@ -61,6 +61,8 @@ def registered_count() -> int:
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:cpa|cpr)_[A-Za-z0-9_-]{16,}"), MASK),
     (re.compile(r"(?im)^([ \t]*(?:set-cookie|cookie|proxy-authorization):[ \t]*)(?!\[redacted\])\S[^\r\n]*"), r"\1" + MASK),
+    (re.compile(r"""(?i)(["'](?:set-cookie|cookie|proxy-authorization)["']\s*:\s*["'])(?!\[redacted\])([^"'\r\n]{4,})"""), r"\1" + MASK),
+    (re.compile(r"""(?i)((?:^|[\s"'`{,;])(?:set-cookie|cookie|proxy-authorization)\s*:\s*)(?!\[redacted\])(?:[^"'\r\n,}]*(?:=|basic\s+|bearer\s+)[^"'\r\n,}]*)"""), r"\1" + MASK),
     (re.compile(r"\bsk-[A-Za-z0-9_.\-]{16,}"), MASK),
     (re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9_.\-]{15,}"), MASK),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), MASK),

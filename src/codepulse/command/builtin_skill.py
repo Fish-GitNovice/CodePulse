@@ -51,8 +51,14 @@ async def handle_skill(ui: UI, arguments: str = "") -> None:
             ui.println(f"  /{skill.name:<20} {skill.description}")
         ui.println("Type /<skill-name> to invoke a skill.")
     if pending:
+        from ..secret_guard import redact
+        from ..terminal_text import strip_terminal_escapes
+
         ui.println("未确认（来自项目配置，已停用）：")
         for skill in pending:
-            ui.println(f"  /{skill.meta.name:<20} {skill.meta.description}")
-            ui.println(f"    {_describe(skill)}")
+            safe_name = strip_terminal_escapes(redact(skill.meta.name)[0])
+            safe_desc = strip_terminal_escapes(redact(skill.meta.description)[0])
+            safe_detail = strip_terminal_escapes(redact(_describe(skill))[0])
+            ui.println(f"  /{safe_name:<20} {safe_desc}")
+            ui.println(f"    {safe_detail}")
         ui.println("确认执行：/skill allow <名称>")

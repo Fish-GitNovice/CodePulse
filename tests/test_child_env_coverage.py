@@ -53,7 +53,6 @@ SINGLE_POLICY = {
 # 允许不传 env 的调用：(相对路径, 所在函数) → (允许条数, 理由)。
 # 「允许条数」让同一个函数里新增第二处未传参调用时仍然会失败。
 EXEMPT: dict[tuple[str, str], tuple[int, str]] = {
-    ("desktop/workspace/desktop_workspace_terminal.py", "_kill_process"): (1, "taskkill 超时兜底，同上"),
     ("automation/__main__.py", "main"): (
         1,
         "playwright install chromium 要读 PLAYWRIGHT_BROWSERS_PATH；"
@@ -195,7 +194,11 @@ def test_runtime_environment_hides_credentials_but_keeps_launchers():
         "DISPLAY": ":0", "XDG_RUNTIME_DIR": "/run/user/1000",
     }
     env = runtime_environment(base)
-    assert set(env) == {"PATH", "APPDATA", "LOCALAPPDATA", "TEMP", "DISPLAY", "XDG_RUNTIME_DIR"}
+    expected = {"PATH", "APPDATA", "LOCALAPPDATA", "TEMP", "DISPLAY", "XDG_RUNTIME_DIR"}
+    if os.name == "nt":
+        expected.add("NoDefaultCurrentDirectoryInExePath")
+        assert env["NoDefaultCurrentDirectoryInExePath"] == "1"
+    assert set(env) == expected
     # 缺了 APPDATA 在 Windows 上 npm / npx 直接起不来，白名单必须留它。
     assert env["APPDATA"]
 
@@ -223,8 +226,11 @@ def test_task_environment_survives_a_missing_config(tmp_path):
     """定时任务不能在配置文件缺失时直接失败——读不到等于没声明。"""
     from codepulse.child_env import task_environment
 
+    expected = {"PATH": "/usr/bin"}
+    if os.name == "nt":
+        expected["NoDefaultCurrentDirectoryInExePath"] = "1"
     assert task_environment((tmp_path / "nope.yaml",),
-                            {"PATH": "/usr/bin", "A_TOKEN": "x"}) == {"PATH": "/usr/bin"}
+                            {"PATH": "/usr/bin", "A_TOKEN": "x"}) == expected
 
 
 def test_config_search_paths_covers_the_user_level_file(tmp_path, monkeypatch):

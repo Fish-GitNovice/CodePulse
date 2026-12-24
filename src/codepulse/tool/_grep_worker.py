@@ -3,9 +3,17 @@ import json
 import sys
 from dataclasses import asdict
 
-from .base import truncate
+from .base import MAX_CONTENT, Result, _limit_large_result
 from .search import grep_sync
 from .search_worker import MAX_PACKET_BYTES
+
+
+def _bound(result: Result) -> Result:
+    result.raw_size = len(result.content)
+    if len(result.content) > MAX_CONTENT:
+        _limit_large_result(result)
+    result.returned_size = len(result.content)
+    return result
 
 
 def serve() -> None:
@@ -13,15 +21,14 @@ def serve() -> None:
         if len(raw) > MAX_PACKET_BYTES or not raw.endswith(b'\n'):
             return
         payload = json.loads(raw)
-        result = grep_sync(payload['args'], files=payload['files'])
-        result.content = truncate(result.content)
+        result = _bound(grep_sync(payload['args'], files=payload['files']))
         sys.stdout.buffer.write(json.dumps(asdict(result), ensure_ascii=False).encode('utf-8') + b'\n')
         sys.stdout.buffer.flush()
+
 
 if __name__ == "__main__":
     if '--serve' in sys.argv:
         serve()
     else:
-        result = grep_sync(json.loads(sys.stdin.buffer.read().decode("utf-8")))
-        result.content = truncate(result.content)
+        result = _bound(grep_sync(json.loads(sys.stdin.buffer.read().decode("utf-8"))))
         sys.stdout.buffer.write(json.dumps(asdict(result), ensure_ascii=False).encode("utf-8"))
