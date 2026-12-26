@@ -216,7 +216,7 @@ class RailDivider(QWidget):
 
 def plugin_badge_status(window) -> tuple[str | None, str]:
     """Return ``(badge_tone, tooltip)`` for the Plugins rail icon using cached remote entries."""
-    base_tip = "插件市场与扩展"
+    base_tip = "插件"
     page = getattr(window, "_plugins_page", None)
     entries = getattr(page, "_remote_market_entries", ()) if page is not None else ()
     if not entries:
@@ -235,7 +235,7 @@ def plugin_badge_status(window) -> tuple[str | None, str]:
     except Exception:
         return None, base_tip
     if updates > 0:
-        return "accent", f"{base_tip} · {updates} 个插件可更新"
+        return "accent", f"{base_tip} · {updates} 可更新"
     return None, base_tip
 
 
@@ -270,7 +270,7 @@ def usage_badge_status(
     rail: "LeftActivityRail | None" = None,
 ) -> tuple[str | None, str]:
     """Return ``(badge_tone, tooltip)`` for the Usage rail icon (zero network I/O)."""
-    base_tip = "用量统计"
+    base_tip = "用量"
     tone: str | None = None
     quota_note = ""
     try:
@@ -299,7 +299,7 @@ def usage_badge_status(
             )
             tok_txt = format_tokens_compact(today_tokens)
             if today_cost > 0.0:
-                summary_suffix = f" · 今日 {tok_txt}（{format_cost_usd(today_cost)}）"
+                summary_suffix = f" · 今日 {tok_txt} · {format_cost_usd(today_cost)}"
             else:
                 summary_suffix = f" · 今日 {tok_txt}"
     except Exception:
@@ -307,7 +307,7 @@ def usage_badge_status(
 
     tip = f"{base_tip}{summary_suffix}"
     if quota_note:
-        tip = f"{tip}\n额度提醒：{quota_note}"
+        tip = f"{tip}\n{quota_note}"
     return tone, tip
 
 
@@ -348,7 +348,7 @@ class LeftActivityRail(QFrame):
         self.search_button = RailIconButton(
             "搜索与命令",
             "rail_search",
-            "搜索与命令 (Ctrl+K)",
+            "搜索 · Ctrl+K",
             checkable=True,
             object_name="aetherSearch",
             parent=self,
@@ -361,7 +361,7 @@ class LeftActivityRail(QFrame):
         self.inbox_button = RailIconButton(
             "收件箱",
             "rail_bell",
-            "收件箱（待授权 / 失败 / 已完成）",
+            "收件箱",
             checkable=True,
             object_name="aetherInbox",
             parent=self,
@@ -371,7 +371,7 @@ class LeftActivityRail(QFrame):
         self.runtime_button = RailIconButton(
             "运行与诊断",
             "rail_pulse",
-            "运行与诊断（后台进程 / 异常 / 体检）",
+            "运行与诊断",
             checkable=True,
             object_name="aetherRuntime",
             parent=self,
@@ -394,7 +394,7 @@ class LeftActivityRail(QFrame):
         self.plugins_button = RailIconButton(
             "插件",
             "rail_puzzle",
-            "插件市场与扩展",
+            "插件",
             checkable=True,
             object_name="aetherPlugins",
             parent=self,
@@ -404,7 +404,7 @@ class LeftActivityRail(QFrame):
         self.usage_button = RailIconButton(
             "用量",
             "rail_usage",
-            "用量统计",
+            "用量",
             checkable=True,
             object_name="aetherUsage",
             parent=self,
@@ -426,7 +426,7 @@ class LeftActivityRail(QFrame):
 
     def set_search_shortcut(self, sequence: str) -> None:
         seq = str(sequence or "").strip()
-        tip = f"搜索与命令 ({seq})" if seq else "搜索与命令"
+        tip = f"搜索 · {seq}" if seq else "搜索"
         if self.search_button.toolTip() != tip:
             self.search_button.setToolTip(tip)
 
@@ -452,7 +452,7 @@ class LeftActivityRail(QFrame):
             self.inbox_button.set_badge_tone(inbox_badge_tone(self.w))
             self._set_tooltip_if_changed(
                 self.inbox_button,
-                f"收件箱 · {len(inbox_items)} 项待处理" if inbox_items else "收件箱（待授权 / 失败 / 已完成）",
+                f"收件箱 · {len(inbox_items)} 项" if inbox_items else "收件箱",
             )
 
             self.schedules_button.set_badge_tone(automation_badge_tone(self.w))
@@ -463,7 +463,7 @@ class LeftActivityRail(QFrame):
             ]
             self._set_tooltip_if_changed(
                 self.schedules_button,
-                f"定时任务 · {len(unseen)} 条未读结果" if unseen else "定时任务",
+                f"定时任务 · {len(unseen)} 未读" if unseen else "定时任务",
             )
         except Exception:
             pass
@@ -475,10 +475,10 @@ class LeftActivityRail(QFrame):
             rt_tone = runtime_badge_tone(self.w)
             self.runtime_button.set_badge_tone(rt_tone)
             if rt_tone == "warning":
-                rt_tip = "运行与诊断 · 近期有请求异常"
+                rt_tip = "运行与诊断 · 有异常"
             else:
                 live = len(pending_records()) + (len(previews.active()) if hasattr(previews, "active") else 0)
-                rt_tip = f"运行与诊断 · {live} 个活跃进程" if live > 0 else "运行与诊断（后台进程 / 异常 / 体检）"
+                rt_tip = f"运行与诊断 · {live} 活跃" if live > 0 else "运行与诊断"
             self._set_tooltip_if_changed(self.runtime_button, rt_tip)
         except Exception:
             pass

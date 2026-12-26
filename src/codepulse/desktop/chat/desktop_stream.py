@@ -17,7 +17,7 @@ from codepulse.stream_markdown import (
     fence_tail, stream_tail, has_link_reference_definition, prepare_cjk_markdown, prepare_table_line_breaks,
 )
 from codepulse.stream.adapt import adapt
-from codepulse.render.batcher import FrameBatcher
+from codepulse.desktop.chat.frame_batcher import FrameBatcher
 from codepulse.render.typewriter import advance
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, chat_line_height, list_indent_width
 from codepulse.desktop.desktop_tools import quiet_tool_activity, tool_display, tool_summary

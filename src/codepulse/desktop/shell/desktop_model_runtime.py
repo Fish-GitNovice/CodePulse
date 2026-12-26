@@ -136,20 +136,20 @@ class ModelRuntimeController:
                 tooltip = "思考已关闭"
             elif downgraded:
                 tooltip = (
-                    f"当前模型不支持 {reasoning_title(config, requested) or requested}，"
-                    f"已回退：{reasoning_title(config, level) or '默认'}"
+                    f"不支持 {reasoning_title(config, requested) or requested}，"
+                    f"已回退 {reasoning_title(config, level) or '默认'}"
                 )
                 if hint:
-                    tooltip = f"{tooltip}（{hint}）"
+                    tooltip = f"{tooltip} · {hint}"
             elif not options:
                 if getattr(config, "thinking", None) is True or (
                     hasattr(config, "supports") and config.supports(CAP_THINKING)
                 ):
-                    tooltip = "未识别型号的推理控制；可在「设置 → 模型」中配置推理方言与档位"
+                    tooltip = "未识别型号，可在模型设置中配置"
                 else:
                     tooltip = "不支持推理调节"
             elif hint:
-                tooltip = f"推理等级（{hint}）"
+                tooltip = f"推理等级 · {hint}"
             else:
                 tooltip = "推理等级"
             selector.setToolTip(tooltip)

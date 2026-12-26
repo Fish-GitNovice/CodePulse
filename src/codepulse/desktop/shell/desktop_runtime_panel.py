@@ -8,8 +8,8 @@ from pathlib import Path
 import platform
 import time
 
-from PySide6.QtCore import QThread, QUrl, Qt, QTimer, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QEvent, QRectF, QThread, QUrl, Qt, QTimer, Signal
+from PySide6.QtGui import QDesktopServices, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -38,6 +38,7 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     UsageRowRule as _RowRule,
     UsageStatusDot as _StatusDot,
     green_accent as _green_accent,
+    paint_card_row_hover,
     style_usage_label,
     usage_card_header as _card_header,
     usage_max_width,
@@ -244,19 +245,42 @@ class _DoctorWorker(QThread):
 
 
 class _ClickableRow(QFrame):
-    def __init__(self, on_click, parent=None) -> None:
+    def __init__(self, on_click, parent=None, *, round_bottom: bool = False, card_radius: int = 12) -> None:
         super().__init__(parent)
         self._on_click = on_click
+        self._round_bottom = bool(round_bottom)
+        self._card_radius = card_radius
+        self._hovered = False
         if callable(on_click):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.setObjectName("rtInteractiveRow")
-            theme.style_widget(
-                self,
-                "QFrame#rtInteractiveRow { background:transparent; border-radius:7px; }"
-                "QFrame#rtInteractiveRow:hover { background:@hover; }",
-            )
+            self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+            theme.style_widget(self, "QFrame#rtInteractiveRow { background:transparent; border:0; }")
         else:
             self.setStyleSheet("background:transparent;")
+
+    def event(self, event) -> bool:
+        if callable(self._on_click):
+            kind = event.type()
+            if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+                if not self._hovered:
+                    self._hovered = True
+                    self.update()
+            elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+                if self._hovered:
+                    self._hovered = False
+                    self.update()
+        return super().event(event)
+
+    def hideEvent(self, event) -> None:
+        self._hovered = False
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        if self._hovered and callable(self._on_click):
+            with QPainter(self) as p:
+                paint_card_row_hover(p, QRectF(self.rect()), card_radius=self._card_radius, round_bottom=self._round_bottom)
+        super().paintEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if callable(self._on_click) and event.button() == Qt.MouseButton.LeftButton:
@@ -276,14 +300,15 @@ def _add_kv_row(
     show_rule: bool = False,
     on_click=None,
     tooltip: str = "",
+    round_bottom: bool = False,
 ) -> None:
     if show_rule:
         layout.addWidget(_RowRule(parent))
-    row = _ClickableRow(on_click, parent)
+    row = _ClickableRow(on_click, parent, round_bottom=round_bottom)
     if tooltip:
         row.setToolTip(tooltip)
     hl = QHBoxLayout(row)
-    hl.setContentsMargins(ui_px(16), ui_px(6), ui_px(16), ui_px(6))
+    hl.setContentsMargins(ui_px(16), ui_px(8), ui_px(16), ui_px(8))
     hl.setSpacing(ui_px(10))
     hl.addWidget(_StatusDot(dot_tone, row), 0, Qt.AlignmentFlag.AlignVCenter)
     k = QLabel(key, row)
@@ -325,11 +350,25 @@ def _request_table_header(parent: QWidget) -> QWidget:
 
 
 class _RequestRow(QFrame):
-    def __init__(self, sample: RecentRequestSample, on_open, *, show_rule: bool = False, parent=None) -> None:
+    def __init__(
+        self,
+        sample: RecentRequestSample,
+        on_open,
+        *,
+        show_rule: bool = False,
+        round_bottom: bool = False,
+        card_radius: int = 12,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.sample = sample
         self._on_open = on_open
+        self._has_rule = bool(show_rule)
+        self._round_bottom = bool(round_bottom)
+        self._card_radius = card_radius
+        self._hovered = False
         self.setObjectName("rtReqRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         tip_parts = [f"会话：{sample.session_id[:16]}…"]
@@ -337,7 +376,6 @@ class _RequestRow(QFrame):
             tip_parts.append(f"输出：{sample.output_tokens:,} tokens")
         if sample.status == "error":
             tip_parts.append(f"异常：{sample.error_type}")
-        tip_parts.append("点击跳转到该会话")
         self.setToolTip("\n".join(tip_parts))
 
         wrap = QVBoxLayout(self)
@@ -348,7 +386,7 @@ class _RequestRow(QFrame):
 
         inner = QWidget(self)
         hl = QHBoxLayout(inner)
-        hl.setContentsMargins(ui_px(16), ui_px(6), ui_px(16), ui_px(6))
+        hl.setContentsMargins(ui_px(16), ui_px(8), ui_px(16), ui_px(8))
         hl.setSpacing(ui_px(10))
 
         dot_tone = "green" if sample.status == "ok" else ("amber" if sample.status == "error" else "muted")
@@ -390,11 +428,31 @@ class _RequestRow(QFrame):
         hl.addWidget(t_lbl, 0)
 
         wrap.addWidget(inner)
-        theme.style_widget(
-            self,
-            "QFrame#rtReqRow { background:transparent; border-radius:7px; }"
-            "QFrame#rtReqRow:hover { background:@hover; }",
-        )
+        theme.style_widget(self, "QFrame#rtReqRow { background:transparent; border:0; }")
+
+    def event(self, event) -> bool:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self.update()
+        return super().event(event)
+
+    def hideEvent(self, event) -> None:
+        self._hovered = False
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        if self._hovered:
+            top = 1 if self._has_rule else 0
+            rect = QRectF(0.0, float(top), float(self.width()), max(0.0, float(self.height() - top)))
+            with QPainter(self) as p:
+                paint_card_row_hover(p, rect, card_radius=self._card_radius, round_bottom=self._round_bottom)
+        super().paintEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -483,7 +541,7 @@ class RuntimePage(QWidget):
         bar.addWidget(self._log_dir_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._refresh_btn = _RefreshIconButton(inner)
-        self._refresh_btn.setToolTip("刷新状态")
+        self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.setAccessibleName("刷新状态")
         self._refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -633,10 +691,10 @@ class RuntimePage(QWidget):
         kpi_grid.setHorizontalSpacing(ui_px(10))
         kpi_grid.setVerticalSpacing(ui_px(10))
         cards = [
-            ("活跃进程", str(live_count), f"{len(procs)} 后台 · {len(active_previews)} 预览", "kit_cpu", "blue" if live_count else "ink", lambda: self._set_tab("processes"), "点击查看后台进程与预览服务"),
-            ("近期异常", str(len(real_errors)), "近 10 次会话扫描", "kit_alert", "amber" if real_errors else "ink", self._toggle_errors_only, "点击切换仅看异常请求"),
-            ("日志体积", _format_bytes(log_bytes) if log_bytes else "0 B", time.strftime("%m-%d %H:%M", time.localtime(log_mtime)) if log_mtime else "desktop.log", "kit_doc", "ink", lambda: self._set_tab("logs"), "点击查看 desktop.log"),
-            ("环境体检", doc_val, doc_sub, "kit_shield", doc_tone, self.run_doctor, "点击运行 /doctor 环境与 MCP 体检"),
+            ("活跃进程", str(live_count), f"{len(procs)} 后台 · {len(active_previews)} 预览", "kit_cpu", "blue" if live_count else "ink", lambda: self._set_tab("processes"), "查看进程"),
+            ("近期异常", str(len(real_errors)), "近 10 次会话扫描", "kit_alert", "amber" if real_errors else "ink", self._toggle_errors_only, "筛选异常"),
+            ("日志体积", _format_bytes(log_bytes) if log_bytes else "0 B", time.strftime("%m-%d %H:%M", time.localtime(log_mtime)) if log_mtime else "desktop.log", "kit_doc", "ink", lambda: self._set_tab("logs"), "查看日志"),
+            ("环境体检", doc_val, doc_sub, "kit_shield", doc_tone, self.run_doctor, "运行 /doctor"),
         ]
         for idx, (lbl, val, sub, sym, tone, cb, tip) in enumerate(cards):
             kpi_grid.addWidget(_RuntimeKpiCard(lbl, val, sub, sym, tone, cb, tip, kpi_host), 0, idx)
@@ -646,7 +704,7 @@ class RuntimePage(QWidget):
         # Recent model requests card with Usage-style inline throughput sparkline
         req_card = _UsageCard(self._host, radius=12)
         req_layout = QVBoxLayout(req_card)
-        req_layout.setContentsMargins(0, 0, 0, ui_px(6))
+        req_layout.setContentsMargins(1, 1, 1, 1)
         req_layout.setSpacing(0)
         avg_tps = 0.0
         tps_samples = [r for r in reqs if r.tps > 0]
@@ -676,14 +734,22 @@ class RuntimePage(QWidget):
             _add_kv_row(req_layout, req_card, msg, "正常" if self._errors_only else "-", tone="ink_soft", dot_tone="muted")
         else:
             req_layout.addWidget(_request_table_header(req_card))
-            for sample in reqs:
-                req_layout.addWidget(_RequestRow(sample, self._open_session, show_rule=True, parent=req_card))
+            for idx, sample in enumerate(reqs):
+                req_layout.addWidget(
+                    _RequestRow(
+                        sample,
+                        self._open_session,
+                        show_rule=True,
+                        round_bottom=(idx == len(reqs) - 1),
+                        parent=req_card,
+                    )
+                )
         self._layout.addWidget(req_card)
 
         # Environment snapshot card
         env_card = _UsageCard(self._host, radius=12)
         env_layout = QVBoxLayout(env_card)
-        env_layout.setContentsMargins(0, 0, 0, ui_px(4))
+        env_layout.setContentsMargins(1, 1, 1, 1)
         env_layout.setSpacing(0)
         env_layout.addWidget(
             _card_header(
@@ -699,13 +765,14 @@ class RuntimePage(QWidget):
         _add_kv_row(
             env_layout, env_card, "全局配置", cfg_text,
             dot_tone="green" if cfg_path.exists() else "amber",
-            show_rule=True, on_click=self._open_config_dir, tooltip="点击打开 ~/.codepulse 目录",
+            show_rule=True, on_click=self._open_config_dir, tooltip="打开 ~/.codepulse",
         )
         log_meta = time.strftime("%m-%d %H:%M", time.localtime(log_mtime)) if log_mtime else "暂无"
         _add_kv_row(
             env_layout, env_card, "桌面日志", f"desktop.log · {log_meta}",
             dot_tone="muted", show_rule=True,
-            on_click=lambda: self._set_tab("logs"), tooltip="点击查看日志详情",
+            on_click=lambda: self._set_tab("logs"), tooltip="查看日志",
+            round_bottom=not self._doctor_rows,
         )
         for label, value in self._doctor_rows[:14]:
             val_s = str(value)[:64]
@@ -721,7 +788,7 @@ class RuntimePage(QWidget):
     def _render_processes(self, procs: list, active_previews: list) -> None:
         p_card = _UsageCard(self._host, radius=12)
         p_layout = QVBoxLayout(p_card)
-        p_layout.setContentsMargins(0, 0, 0, ui_px(6))
+        p_layout.setContentsMargins(1, 1, 1, 1)
         p_layout.setSpacing(0)
         p_layout.addWidget(_card_header("跨会话后台进程", f"{len(procs)} 项", p_card))
         if not procs:
@@ -734,7 +801,7 @@ class RuntimePage(QWidget):
 
         s_card = _UsageCard(self._host, radius=12)
         s_layout = QVBoxLayout(s_card)
-        s_layout.setContentsMargins(0, 0, 0, ui_px(6))
+        s_layout.setContentsMargins(1, 1, 1, 1)
         s_layout.setSpacing(0)
         s_layout.addWidget(_card_header("本地静态预览服务", f"{len(active_previews)} 项", s_card))
         if not active_previews:
@@ -749,7 +816,7 @@ class RuntimePage(QWidget):
         when = time.strftime("%H:%M:%S", time.localtime(log_mtime)) if log_mtime else "-"
         card = _UsageCard(self._host, radius=12)
         col = QVBoxLayout(card)
-        col.setContentsMargins(0, 0, 0, ui_px(12))
+        col.setContentsMargins(1, 1, 1, ui_px(10))
         col.setSpacing(ui_px(4))
 
         hdr = QWidget(card)

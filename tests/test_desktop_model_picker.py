@@ -912,3 +912,74 @@ def test_model_menu_height_caps_when_many_groups_overflow(app):
     finally:
         popup.close()
         selector.deleteLater()
+
+
+@pytest.mark.parametrize("count", [14, 90])
+@pytest.mark.parametrize("mode", [theme.LIGHT, theme.DARK])
+def test_model_menu_uses_project_reveal_scrollbar_in_both_list_branches(app, count, mode):
+    """模型下拉清单在普通与大列表两条分支均复用项目细滚动条，悬浮覆盖且不挤占行宽。"""
+    from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector, ModelSettingsPopup
+    from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar
+
+    previous_theme = theme.current()
+    theme.set_theme(mode)
+    selector = ModelReasoningSelector()
+    for index in range(count):
+        selector.add_provider(ProviderConfig(
+            f"conn-{index}", "openai-compat", "offline-key", f"deepseek-v4.1-flash-{index}",
+            base_url=f"https://acme{index}.example/v1", display_name=f"连接 {index}", connection_id=f"conn-{index}",
+        ))
+    selector.setCurrentIndex(0)
+    popup = ModelSettingsPopup(selector)
+    popup.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        popup.show()
+        app.processEvents()
+        scroll = popup.choice_page.scroll
+        scroll._scrollbar_overlay.sync()
+        bar = scroll.verticalScrollBar()
+        assert isinstance(bar, RevealScrollBar)
+        assert bar.isVisible() and bar.maximum() > 0
+        assert bar.width() == RevealScrollBar.HANDLE_WIDTH + 2
+        assert bar.handle_rect().width() == RevealScrollBar.HANDLE_WIDTH
+        assert scroll.viewport().width() == scroll.contentsRect().width()
+    finally:
+        popup.close()
+        selector.deleteLater()
+        theme.set_theme(previous_theme)
+
+
+def test_model_menu_reveal_scrollbar_responds_to_hover_while_submenu_is_open(client):
+    """推理等级子菜单展开期间，指针移到主卡右侧滚动槽仍能淡入细滚动条，移开后收回。"""
+    from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar
+
+    client.providers = [
+        ProviderConfig(
+            f"conn-{index}", "openai-compat", "offline-key", "deepseek-v4-pro",
+            base_url=f"https://acme{index}.example/v1", display_name=f"连接 {index}", connection_id=f"conn-{index}",
+        )
+        for index in range(14)
+    ]
+    client._rebuild_provider_menu()
+    client._sync_reasoning_picker()
+    root, submenu = open_effort(client, model_index=0)
+    try:
+        scroll = root.choice_page.scroll
+        scroll._scrollbar_overlay.sync()
+        bar = scroll.verticalScrollBar()
+        assert isinstance(bar, RevealScrollBar)
+        assert bar.isVisible() and bar.maximum() > 0
+        assert bar.reveal_target() == 0.0
+
+        bar_global = bar.mapToGlobal(bar.rect().center())
+        _send_global_mouse_move(submenu, bar_global)
+        QApplication.processEvents()
+        assert bar.reveal_target() == 1.0
+
+        row_global = root.rows[0].mapToGlobal(QPoint(20, root.rows[0].height() // 2))
+        _send_global_mouse_move(submenu, row_global)
+        QApplication.processEvents()
+        assert bar.reveal_target() == 0.0
+    finally:
+        if root.isVisible():
+            root.close()

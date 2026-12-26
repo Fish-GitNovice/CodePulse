@@ -366,7 +366,7 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
     assert panel.cards[0].size_text == '2.0 KB'
     assert panel.paths == paths
     assert len(panel.cards) == 4
-    assert panel.all_button.text() == '查看所有产物 (5)  ›'
+    assert panel.all_button.text() == '查看所有产物 (5) ›'
     assert workspace.isHidden()
     # 产物排在回复正文之后、页脚之前（用户要求：放在对话的最后）。
     assert row.column_layout.indexOf(row.body) < row.column_layout.indexOf(panel)

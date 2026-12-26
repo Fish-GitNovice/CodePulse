@@ -204,7 +204,7 @@ class AccountChip(KeyboardFocusMixin, QPushButton):
         self._pixmap = _decode_avatar_pixmap(account.avatar_url) if account else None
         label = status_text or (account.display_name if account is not None else "未登录")
         self.setAccessibleName(f"账号：{label}")
-        self.setToolTip(f"{account.display_name} (@{account.username})" if account else "未登录 · 点击打开账号菜单")
+        self.setToolTip(f"{account.display_name} (@{account.username})" if account else "未登录")
         self.update()
 
     def enterEvent(self, event) -> None:
@@ -302,7 +302,7 @@ class GearSettingsButton(KeyboardFocusMixin, QPushButton):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
-        self.setToolTip("设置 (Ctrl+,)")
+        self.setToolTip("设置 · Ctrl+,")
         self.setAccessibleName("设置")
 
     def is_compact(self) -> bool:
@@ -482,7 +482,7 @@ def _active_model_info(window) -> tuple[str, str]:
     """Return concise ``(label, tooltip)`` for the currently selected model."""
     providers = list(getattr(window, "providers", None) or ())
     if not providers:
-        return "未配置", "尚未配置模型 · 点击打开模型设置"
+        return "未配置", "未配置模型"
     idx = getattr(window, "provider_index", None)
     if not isinstance(idx, int) or not (0 <= idx < len(providers)):
         prefs = getattr(window, "preferences", None)
@@ -518,9 +518,9 @@ def _active_model_info(window) -> tuple[str, str]:
         label = full_label
     provider_name = str(getattr(provider, "name", "") or "").strip()
     if provider_name and provider_name != full_label:
-        tip = f"当前模型：{full_label}（{provider_name}）· 点击管理模型"
+        tip = f"{full_label} · {provider_name}"
     else:
-        tip = f"当前模型：{full_label} · 点击管理模型"
+        tip = full_label
     return label, tip
 
 
@@ -542,11 +542,11 @@ def _today_usage_info(window) -> tuple[str, str]:
                 if getattr(ev, "day", "") == today_str
             )
             if today_cost > 0.0:
-                return tok_txt, f"今日用量：{tok_txt} tokens（{format_cost_usd(today_cost)}）· 点击查看统计"
-            return tok_txt, f"今日用量：{tok_txt} tokens · 点击查看统计"
+                return tok_txt, f"今日 {tok_txt} · {format_cost_usd(today_cost)}"
+            return tok_txt, f"今日 {tok_txt} tokens"
     except Exception:
         pass
-    return "0", "今日暂无用量 · 点击查看用量统计"
+    return "0", "今日暂无用量"
 
 
 def _shortcuts_hint(window) -> str:
@@ -777,8 +777,7 @@ class _SavedAccountRow(KeyboardFocusMixin, QPushButton):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
         self.setAccessibleName(f"切换到 {account.display_name}")
-        sub = account.email or f"@{account.username}"
-        self.setToolTip(f"切换到 {account.display_name}（{sub}）")
+        self.setToolTip(f"切换到 {account.display_name}")
 
     def enterEvent(self, event) -> None:
         self._hovered = True

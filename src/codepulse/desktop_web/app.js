@@ -1485,7 +1485,8 @@ async function refreshSettings() {
   for (const p of data.providers || []) {
     const item = document.createElement("div");
     item.className = "settings-item";
-    const label = p.name || p.display_name || "default";
+    const keyName = p.name || p.use || "";
+    const label = p.display_name || keyName || "default";
     item.innerHTML =
       `<div class="settings-item-main"><strong>${escapeHtml(label)} · ${escapeHtml(p.model)}</strong>` +
       `<span class="mono-muted">${escapeHtml(p.protocol || "default")} · Key: ${escapeHtml(p.api_key_masked || "未设置")}</span></div>`;
@@ -1497,7 +1498,7 @@ async function refreshSettings() {
     editBtn.className = "btn-ghost";
     editBtn.textContent = "编辑";
     editBtn.onclick = () => {
-      $("provName").value = p.name || p.display_name || "";
+      $("provName").value = keyName || p.display_name || "";
       $("provModel").value = p.model;
       $("provProtocol").value = p.protocol || "";
       $("provBaseUrl").value = p.base_url || "";
@@ -1507,13 +1508,13 @@ async function refreshSettings() {
     delBtn.type = "button";
     delBtn.className = "btn-danger";
     delBtn.textContent = "删除";
-    if (!p.name) {
+    if (!keyName) {
       delBtn.disabled = true;
-      delBtn.title = "config.yaml 中该条目缺少 name，请手动编辑文件";
+      delBtn.title = "config.yaml 中该条目缺少 name/use，请手动编辑文件";
     }
     delBtn.onclick = async () => {
-      if (!confirm(`删除提供商「${p.name}」？`)) return;
-      await apiJson(`/api/settings/provider/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+      if (!confirm(`删除提供商「${label}」？`)) return;
+      await apiJson(`/api/settings/provider/${encodeURIComponent(keyName)}`, { method: "DELETE" });
       await refreshSettings();
       const prov = await apiJson(`/api/providers?project=${encodeURIComponent(state.activeProject)}`);
       state.providers = prov.providers || [];

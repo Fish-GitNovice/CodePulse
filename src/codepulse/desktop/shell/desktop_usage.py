@@ -132,6 +132,75 @@ def _red_accent() -> QColor:
     return QColor("#f87171") if theme.is_dark() else QColor("#dc2626")
 
 
+def _card_row_path(
+    rect: QRectF,
+    *,
+    card_radius: int = 12,
+    inset: float = 1.0,
+    round_top: bool = False,
+    round_bottom: bool = False,
+) -> QPainterPath:
+    """Build a flush row path inside a rounded card's border (flat edges against dividers)."""
+    half_h = rect.height() / (2.0 if (round_top and round_bottom) else 1.0)
+    r = max(0.0, min(float(ui_px(card_radius)) - 0.5 * inset, rect.width() / 2.0, half_h))
+    rt = r if round_top else 0.0
+    rb = r if round_bottom else 0.0
+    left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+    path = QPainterPath()
+    if rt > 0:
+        path.moveTo(left + rt, top)
+        path.lineTo(right - rt, top)
+        path.arcTo(QRectF(right - 2 * rt, top, 2 * rt, 2 * rt), 90.0, -90.0)
+    else:
+        path.moveTo(left, top)
+        path.lineTo(right, top)
+    if rb > 0:
+        path.lineTo(right, bottom - rb)
+        path.arcTo(QRectF(right - 2 * rb, bottom - 2 * rb, 2 * rb, 2 * rb), 0.0, -90.0)
+        path.lineTo(left + rb, bottom)
+        path.arcTo(QRectF(left, bottom - 2 * rb, 2 * rb, 2 * rb), -90.0, -90.0)
+    else:
+        path.lineTo(right, bottom)
+        path.lineTo(left, bottom)
+    if rt > 0:
+        path.lineTo(left, top + rt)
+        path.arcTo(QRectF(left, top, 2 * rt, 2 * rt), 180.0, -90.0)
+    path.closeSubpath()
+    return path
+
+
+def _paint_card_row_hover(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    card_radius: int = 12,
+    inset: float = 1.0,
+    round_top: bool = False,
+    round_bottom: bool = False,
+    color: QColor | None = None,
+) -> None:
+    """Paint flush hover fill inside a rounded card (arc center matches _paint_card's 0.5px stroke)."""
+    if rect.width() <= 0 or rect.height() <= 0:
+        return
+    painter.save()
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(theme.token_color("hover") if color is None else color)
+    if round_top or round_bottom:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.drawPath(
+            _card_row_path(
+                rect,
+                card_radius=card_radius,
+                inset=inset,
+                round_top=round_top,
+                round_bottom=round_bottom,
+            )
+        )
+    else:
+        painter.drawRect(rect)
+    painter.restore()
+
+
 def _paint_card(widget: QFrame, painter: QPainter, *, radius: int = 12) -> None:
     r = float(ui_px(radius))
     if theme.paint_animation_surface(widget, painter, widget.rect(), int(r), hover=False):
@@ -1211,7 +1280,7 @@ class _RefreshIconButton(HoverTrackMixin, QPushButton):
         self.setFixedSize(ui_px(34), ui_px(34))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet("QPushButton { background:transparent; border:none; padding:0; }")
-        self.setToolTip("刷新用量")
+        self.setToolTip("刷新")
         self.setAccessibleName("刷新用量")
 
     def refresh_typography(self) -> None:
@@ -1569,7 +1638,7 @@ class BlueUsageHeatmap(QWidget):
                 tok, req, cost = self._grid[s_i][d_i]
                 tip = (
                     f"{d_str}  {slot_lbl}\n"
-                    f"Token：{format_tokens_exact(tok)}（{format_tokens_compact(tok)}）\n"
+                    f"Token：{format_tokens_exact(tok)}\n"
                     f"请求：{req} 次 · 费用：{format_cost_usd(cost if cost > 0 else None)}"
                 )
                 QToolTip.showText(event.globalPosition().toPoint(), tip, self)
@@ -2058,7 +2127,7 @@ class _ProjectRowCard(QFrame):
         sub_lbl = QLabel(sub_txt, objectName="usageMuted")
         top.addWidget(sub_lbl)
         self.open_btn = _ExternalLinkIconButton(self)
-        self.open_btn.setToolTip(f"切换到项目空间：{row.project_name}")
+        self.open_btn.setToolTip(f"打开 {row.project_name}")
         top.addWidget(self.open_btn)
         col.addLayout(top)
 
@@ -2119,23 +2188,12 @@ class _TableRowWidget(QWidget):
         if not self._hovered or self._header:
             return
         with QPainter(self) as painter:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(theme.token_color("hover"))
-            rect = QRectF(self.rect())
-            if self._round_bottom:
-                r = max(0.0, min(float(ui_px(12)) - 1.0, rect.width() / 2.0, rect.height()))
-                path = QPainterPath()
-                path.moveTo(rect.left(), rect.top())
-                path.lineTo(rect.right(), rect.top())
-                path.lineTo(rect.right(), rect.bottom() - r)
-                path.arcTo(QRectF(rect.right() - 2 * r, rect.bottom() - 2 * r, 2 * r, 2 * r), 0.0, -90.0)
-                path.lineTo(rect.left() + r, rect.bottom())
-                path.arcTo(QRectF(rect.left(), rect.bottom() - 2 * r, 2 * r, 2 * r), -90.0, -90.0)
-                path.closeSubpath()
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.drawPath(path)
-            else:
-                painter.drawRect(rect)
+            _paint_card_row_hover(
+                painter,
+                QRectF(self.rect()),
+                card_radius=12,
+                round_bottom=self._round_bottom,
+            )
 
 
 # ── Main PowerTools UsagePage ────────────────────────────────────────────────
@@ -2952,7 +3010,7 @@ class UsagePage(QWidget):
 
         # Card 1: Requests
         self.kpi_requests.value_label.setText(format_tokens_compact(summary.requests))
-        self.kpi_requests.value_label.setToolTip(f"总计 {summary.requests:,} 次请求")
+        self.kpi_requests.value_label.setToolTip(f"{summary.requests:,} 次请求")
         self.kpi_requests.line1_label.setText(
             f'<span style="color:{g_hex}">● {summary.success_requests:,} 成功</span>'
             f'&nbsp;&nbsp;<span style="color:{r_hex}">● {summary.error_requests:,} 错误</span>'
@@ -2969,7 +3027,7 @@ class UsagePage(QWidget):
 
         # Card 2: Total Tokens
         self.kpi_tokens.value_label.setText(format_tokens_compact(summary.total_tokens))
-        self.kpi_tokens.value_label.setToolTip(f"精确总计 {format_tokens_exact(summary.total_tokens)} tokens")
+        self.kpi_tokens.value_label.setToolTip(f"{format_tokens_exact(summary.total_tokens)} tokens")
         total_in_all = summary.input_tokens + summary.cached_tokens
         self.kpi_tokens.line1_label.setText(
             f'<span style="color:{muted_hex}">{format_tokens_compact(total_in_all)} 输入 / '
@@ -2988,7 +3046,7 @@ class UsagePage(QWidget):
         # Card 3: Estimated Cost
         cost_txt = format_cost_usd(summary.total_cost_usd if summary.priced_requests > 0 else None)
         self.kpi_cost.value_label.setText(cost_txt)
-        self.kpi_cost.value_label.setToolTip("基于主流模型公开 API 参考单价估算，仅供参考")
+        self.kpi_cost.value_label.setToolTip("按公开 API 单价估算")
         avg_cost = (summary.total_cost_usd / summary.priced_requests) if summary.priced_requests > 0 else None
         self.kpi_cost.line1_label.setText(
             f'<span style="color:{muted_hex}">单次均价 {format_cost_usd(avg_cost)}</span>'
@@ -3214,7 +3272,7 @@ class UsagePage(QWidget):
                 cl.addWidget(lbl, 0)
                 if model_id:
                     open_btn = _ExternalLinkIconButton(cell_w)
-                    open_btn.setToolTip(f"查看模型设置：{model_id}")
+                    open_btn.setToolTip(f"模型设置 · {model_id}")
                     open_btn.clicked.connect(lambda _=False: self._open_model_settings())
                     cl.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignVCenter)
                 cl.addStretch(1)
@@ -3276,11 +3334,9 @@ class UsagePage(QWidget):
             peak_tps = f"{m.peak_tok_per_sec:.1f} tok/s" if m.peak_tok_per_sec > 0 else "-"
             hit_str = f"{m.cache_hit_rate * 100:.1f}%"
             tip = (
-                f"{m.model}\n"
-                f"总量：{format_tokens_exact(m.total_tokens)} tokens\n"
-                f"输入：{format_tokens_exact(m.input_tokens)} · 输出：{format_tokens_exact(m.output_tokens)} · 缓存：{format_tokens_exact(m.cached_tokens)}\n"
-                f"请求：{m.requests:,} 次（错误 {m.error_requests:,} 次）· {m.sessions} 个会话\n"
-                f"平均速度：{avg_tps} · 峰值速度：{peak_tps}"
+                f"{m.model} · {format_tokens_exact(m.total_tokens)} tokens\n"
+                f"输入 {format_tokens_exact(m.input_tokens)} · 输出 {format_tokens_exact(m.output_tokens)} · 缓存 {format_tokens_exact(m.cached_tokens)}\n"
+                f"{m.requests:,} 次请求 · 错误 {m.error_requests:,} · {m.sessions} 会话"
             )
             row = self._add_model_table_row(
                 (

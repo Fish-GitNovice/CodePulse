@@ -134,7 +134,7 @@ class SettingsButton(KeyboardFocusMixin, QPushButton):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
         self.setObjectName("settingsButton")
-        self.setToolTip("设置 (Ctrl+,)")
+        self.setToolTip("设置 · Ctrl+,")
         self.setAccessibleName("设置")
 
     def enterEvent(self, event):
@@ -1209,7 +1209,7 @@ class SessionSearchInput(QLineEdit):
         self._clear_action = self.addAction(
             QIcon(), QLineEdit.ActionPosition.TrailingPosition,
         )
-        self._clear_action.setToolTip("清除搜索")
+        self._clear_action.setToolTip("清除")
         self._clear_action.triggered.connect(self.clear)
         self._clear_action.setVisible(False)
         self.textChanged.connect(self._sync_clear_action)

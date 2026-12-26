@@ -185,7 +185,7 @@ def test_plugin_update_badge_and_usage_quota_summary(window):
 
     tone, tip = plugin_badge_status(fake_win)
     assert tone == "accent"
-    assert "1 个插件可更新" in tip
+    assert "1 可更新" in tip
 
     # Same version clears badge.
     fake_page._remote_market_entries = [
@@ -199,7 +199,7 @@ def test_plugin_update_badge_and_usage_quota_summary(window):
     ]
     tone_same, tip_same = plugin_badge_status(fake_win)
     assert tone_same is None
-    assert tip_same == "插件市场与扩展"
+    assert tip_same == "插件"
 
     # Usage today summary + quota alert respects quota_feature privacy gate.
     today_str = date.today().isoformat()
@@ -248,7 +248,7 @@ def test_plugin_update_badge_and_usage_quota_summary(window):
         u_tone_off, u_tip_off = usage_badge_status(fake_usage_win)
         assert u_tone_off is None
         assert "今日 5.0K" in u_tip_off
-        assert "额度提醒" not in u_tip_off
+        assert "DeepSeek" not in u_tip_off
 
         # Enabled quota plugin surfaces danger/warning tone + note.
         quota_feature.set_enabled(True)
@@ -259,7 +259,7 @@ def test_plugin_update_badge_and_usage_quota_summary(window):
         u_tone_on, u_tip_on = usage_badge_status(fake_usage_win)
         assert u_tone_on == "danger"
         assert "今日 5.0K" in u_tip_on
-        assert "额度提醒：DeepSeek 剩余 8%" in u_tip_on
+        assert "DeepSeek 剩余 8%" in u_tip_on
 
         invalidate_quota_cache(None)
         _store_cache(

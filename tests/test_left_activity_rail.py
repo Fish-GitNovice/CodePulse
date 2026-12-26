@@ -331,11 +331,17 @@ def test_left_rail_inbox_runtime_home_and_badges(window):
         assert inbox_badge_tone(window) == "danger"
         rail._refresh_badges(force=True)
         assert rail.inbox_button.badge_tone() == "danger"
+        assert rail.inbox_button.toolTip() == "收件箱 · 2 项"
 
         # Dismissing all clears items and badge
         items = collect_inbox_items(window)
         window._inbox_dismissed_keys = {it.key for it in items}
         assert inbox_badge_tone(window) is None
+        rail._refresh_badges(force=True)
+        assert rail.inbox_button.toolTip() == "收件箱"
+        assert "（" not in rail.runtime_button.toolTip()
+        assert rail.plugins_button.toolTip() == "插件"
+        assert rail.search_button.toolTip() == "搜索 · Ctrl+K"
     finally:
         window.session_runs.runs.pop(("done-key",), None)
         window.session_runs.runs.pop(("wait-key",), None)

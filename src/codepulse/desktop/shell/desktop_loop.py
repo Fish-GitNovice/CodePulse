@@ -359,12 +359,6 @@ class TurnRunner:
         capability_mode = getattr(self, "capability_mode", None)
         directive = CAPABILITY_DIRECTIVES.get(capability_mode or "", "")
         custom = str(getattr(self, "custom_instructions", "") or "").strip()
-        if custom or directive:
-            from codepulse.prompt.budget import bounded_data_text
-            user = bounded_data_text(custom, 8000, "用户自定义指令") if custom else ""
-            instructions = "\n\n".join(t for t in (
-                directive, "【用户全局自定义指令】\n" + user if user else "", instructions,
-            ) if t)
         prompt = build_system_prompt(
             self.project,
             getattr(provider_cfg, "model", ""),
@@ -372,9 +366,11 @@ class TurnRunner:
             instructions=instructions,
             memory=memory,
             skills_catalog=skills_catalog,
+            user_instructions=custom,
+            directive=directive,
         )
-        # 长期团队：Lead 需要知道"怎么带人"，以及当前已经有哪些队在跑——
-        # 少了这段，模型会重新 TeamCreate 一个同名团队，或者忘了向既有队员派活。
+        # 长期团队：Lead 静态规则进 system.stable；动态队伍快照走 _dynamic_team_context 进 env_text，
+        # 避免每次增删团队或队员状态变化都击穿 system.stable 的 prompt cache。
         team = getattr(self, "team_manager", None)
         if team is not None:
             from codepulse.team.coordinator import lead_prompt
@@ -383,14 +379,21 @@ class TurnRunner:
             if worktree_mgr is None:
                 worktree_mgr = getattr(getattr(self, "agent_tool", None), "worktree_mgr", None)
             prompt += lead_prompt(worktree_enabled=worktree_mgr is not None)
-            teams = team.list()
-            if teams:
-                import json
-
-                prompt += "\nCurrent teams: " + json.dumps(
-                    [item.snapshot() for item in teams], ensure_ascii=False
-                )
         return prompt
+
+    def _dynamic_team_context(self) -> str:
+        """Render volatile team snapshots for the non-cached dynamic environment tail."""
+        team = getattr(self, "team_manager", None)
+        if team is None:
+            return ""
+        teams = team.list()
+        if not teams:
+            return ""
+        import json
+
+        return "Current teams: " + json.dumps(
+            [item.snapshot() for item in teams], ensure_ascii=False
+        )
 
     async def _ask_permission(self, request) -> str:
         return await self._permission_through(events.bind_events(self.messages), request)
@@ -812,6 +815,8 @@ class TurnRunner:
                 from codepulse.model_scope import execution_source
                 self.agent.model_source = execution_source(self)
                 self.agent.turn_id = getattr(controller, 'turn_id', '')
+                if hasattr(self, "_dynamic_team_context"):
+                    self.agent.dynamic_context_fn = self._dynamic_team_context
                 retry_note = str(getattr(self, '_retry_continuation_note', '') or '')
                 if retry_note:
                     self.agent._initial_continuation_note = retry_note
@@ -828,7 +833,14 @@ class TurnRunner:
                     if service is None:
                         service = AutomaticMemory(memory_manager, provider_cfg)
                         services.append(service)
-                    self.agent.on_loop_complete = service.submit
+                    _mem_session_dir = getattr(getattr(self.agent, 'context_manager', None), 'runtime', None)
+                    _mem_trace_dir = getattr(_mem_session_dir, 'session_dir', None)
+                    _mem_turn_id = str(getattr(self.agent, 'turn_id', '') or '')
+
+                    def _submit_auto_memory(conv, *, _svc=service, _sdir=_mem_trace_dir, _tid=_mem_turn_id):
+                        return _svc.submit(conv, session_dir=_sdir, turn_id=_tid)
+
+                    self.agent.on_loop_complete = _submit_auto_memory
                 self.agent.trace_context = {'mcp_connections': {
                     **{name: 'connected' for name in mcp.manager.clients},
                     **{name: 'lazy' for name in getattr(mcp.manager, "lazy_servers", {}) if name not in mcp.manager.clients},

@@ -11,8 +11,10 @@ from codepulse.desktop.shell.desktop_usage import (
     _RefreshIconButton as RefreshIconButton,  # noqa: F401
     _SegmentedTrack as SegmentedTrack,  # noqa: F401
     _blue_accent as blue_accent,
+    _card_row_path as card_row_path,  # noqa: F401
     _green_accent as green_accent,
     _paint_card as paint_card,
+    _paint_card_row_hover as paint_card_row_hover,  # noqa: F401
     _red_accent as red_accent,
 )
 from codepulse.desktop.theme import desktop_theme as theme

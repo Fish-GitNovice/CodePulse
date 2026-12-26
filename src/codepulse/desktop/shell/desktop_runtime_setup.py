@@ -437,6 +437,7 @@ class RuntimeSetupController:
             system_prompt=self._skill_system_prompt(),
             provider_factory=_subagent_provider,
             summary_provider=getattr(self._app, "live_summary_provider", None),
+            active_skills=getattr(self._app, "active_skills", None),
         )
 
     def _provider_for_model(self, model):

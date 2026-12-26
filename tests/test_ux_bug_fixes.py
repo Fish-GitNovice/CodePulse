@@ -78,7 +78,7 @@ def test_provider_search_combo_popup_fit_includes_summary_height(app):
     popup = ComboPopup(combo)
     expected_min = (
         8 * ui_px(ChoiceDelegate.HEIGHT)
-        + 2 * (POPUP_MARGIN + 6)
+        + 2 * (POPUP_MARGIN + 4)
         + popup._search.sizeHint().height()
         + popup._summary.height()
     )

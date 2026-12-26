@@ -18,7 +18,7 @@ from codepulse.desktop.chat.desktop_chat import ChatTranscript
 from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
-from codepulse.desktop.theme.desktop_typography import set_ui_size, text_font, ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, text_font, ui_px
 from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.glass import LiquidPanel, PromptEdit, button as chat_button, label
 from codepulse.glass.controls import SEND_ROUND_BUTTON, GlassSelector, GlassSessionPopup
@@ -64,8 +64,9 @@ class TaskConversation(QWidget):
         header.setContentsMargins(ui_px(20), ui_px(12), ui_px(20), ui_px(12))
         header.setSpacing(ui_px(10))
 
-        self.back_button = button('‹  全部任务', back or (lambda: None), 'taskBackLink')
+        self.back_button = button('‹ 全部任务', back or (lambda: None), 'taskBackLink')
         self.back_button.setFont(ui_font(13, 500))
+        set_ui_height(self.back_button, 30)
         self.back_button.setAccessibleName('返回任务列表')
         header.addWidget(self.back_button)
 
@@ -108,7 +109,7 @@ class TaskConversation(QWidget):
             self._menu_actions.append(control)
 
         self.more = button('⋯', self._show_actions, 'taskCardIconBtn')
-        self.more.setFixedSize(ui_px(30), ui_px(28))
+        self.more.setFixedSize(ui_px(28), ui_px(28))
         self.more.setAccessibleName('任务操作')
         self.more.popup_toggle = PopupToggle.attach(
             self.more, lambda: popup_open(self._action_popup), self._dismiss_actions)

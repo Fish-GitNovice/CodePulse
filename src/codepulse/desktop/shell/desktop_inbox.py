@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QFrame,
@@ -35,6 +35,7 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     UsagePillButton as _UsagePillButton,
     UsageRowRule,
     ensure_kit_icons as _ensure_compact_icons,
+    paint_card_row_hover,
     style_usage_label,
     usage_card_header,
     usage_max_width,
@@ -271,10 +272,25 @@ def _kind_tone(kind: str) -> str:
 class _InboxRow(QFrame):
     """Usage-grade inbox row with tinted rounded-square icon badge and pill CTA."""
 
-    def __init__(self, item: InboxItem, on_open, on_dismiss, *, show_rule: bool = False, parent=None) -> None:
+    def __init__(
+        self,
+        item: InboxItem,
+        on_open,
+        on_dismiss,
+        *,
+        show_rule: bool = False,
+        round_bottom: bool = False,
+        card_radius: int = 12,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.item = item
+        self._has_rule = bool(show_rule)
+        self._round_bottom = bool(round_bottom)
+        self._card_radius = card_radius
+        self._hovered = False
         self.setObjectName("inboxRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         wrap = QVBoxLayout(self)
@@ -338,11 +354,31 @@ class _InboxRow(QFrame):
         row.addWidget(done_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         wrap.addWidget(inner)
-        theme.style_widget(
-            self,
-            "QFrame#inboxRow { background:transparent; border-radius:8px; }"
-            "QFrame#inboxRow:hover { background:@hover; }",
-        )
+        theme.style_widget(self, "QFrame#inboxRow { background:transparent; border:0; }")
+
+    def event(self, event) -> bool:
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self.update()
+        return super().event(event)
+
+    def hideEvent(self, event) -> None:
+        self._hovered = False
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        if self._hovered:
+            top = 1 if self._has_rule else 0
+            rect = QRectF(0.0, float(top), float(self.width()), max(0.0, float(self.height() - top)))
+            with QPainter(self) as p:
+                paint_card_row_hover(p, rect, card_radius=self._card_radius, round_bottom=self._round_bottom)
+        super().paintEvent(event)
 
 
 class InboxPage(QWidget):
@@ -420,7 +456,7 @@ class InboxPage(QWidget):
         bar.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._refresh_btn = _RefreshIconButton(inner)
-        self._refresh_btn.setToolTip("刷新收件箱")
+        self._refresh_btn.setToolTip("刷新")
         self._refresh_btn.setAccessibleName("刷新收件箱")
         self._refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -434,25 +470,25 @@ class InboxPage(QWidget):
         self._kpi_all = _UsageKpiCard(
             "待处理", "0", "跨会话与定时汇总", "kit_inbox", "ink",
             on_click=lambda: self._set_filter("all"),
-            tooltip="查看全部待处理通知",
+            tooltip="查看全部",
             parent=inner,
         )
         self._kpi_waiting = _UsageKpiCard(
             "待回应", "0", "授权请求与补充问题", "kit_bell", "ink",
             on_click=lambda: self._toggle_filter("waiting"),
-            tooltip="点击筛选待回应通知",
+            tooltip="筛选待回应",
             parent=inner,
         )
         self._kpi_error = _UsageKpiCard(
             "未完成", "0", "执行异常或中断任务", "kit_alert", "ink",
             on_click=lambda: self._toggle_filter("error"),
-            tooltip="点击筛选未完成与异常通知",
+            tooltip="筛选未完成",
             parent=inner,
         )
         self._kpi_done = _UsageKpiCard(
             "已完成", "0", "后台完成与定时回报", "compact_check", "ink",
             on_click=lambda: self._toggle_filter("done"),
-            tooltip="点击筛选已完成与定时回报",
+            tooltip="筛选已完成",
             parent=inner,
         )
         self._kpi_cards = (self._kpi_all, self._kpi_waiting, self._kpi_error, self._kpi_done)
@@ -463,7 +499,7 @@ class InboxPage(QWidget):
 
         self._sheet = _UsageCard(inner, radius=12)
         self._list_layout = QVBoxLayout(self._sheet)
-        self._list_layout.setContentsMargins(ui_px(2), 0, ui_px(2), ui_px(6))
+        self._list_layout.setContentsMargins(1, 1, 1, 1)
         self._list_layout.setSpacing(0)
         outer.addWidget(self._sheet)
 
@@ -679,7 +715,14 @@ class InboxPage(QWidget):
             return
 
         for idx, item in enumerate(shown):
-            row_widget = _InboxRow(item, self._open_item, self._dismiss_item, show_rule=idx > 0, parent=self._sheet)
+            row_widget = _InboxRow(
+                item,
+                self._open_item,
+                self._dismiss_item,
+                show_rule=idx > 0,
+                round_bottom=(idx == len(shown) - 1),
+                parent=self._sheet,
+            )
             self._list_layout.addWidget(row_widget)
             row_widget.show()
 

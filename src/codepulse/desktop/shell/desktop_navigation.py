@@ -172,12 +172,17 @@ class ConversationDelegate(QStyledItemDelegate):
         key = (compact, typography.ui_scale(), NAVIGATION_FONT_STACK)
         if key != self._font_key:
             title_size = typography.SIDEBAR_TITLE_SIZE if compact else 14
-            self._title_font = navigation_font(title_size, 400)
-            # 选中态使用原生 Medium(500)，避免 13px 圆体 Bold(700) 笔画过粗粘连发黑。
-            self._title_strong_font = navigation_font(title_size, 500)
+            # 会话标题在常态与选中态统一使用原生 Medium(500)：
+            # CJK 回退字体 Resource Han Rounded CN 仅打包 500/700 两档，请求 400 会落回 500，
+            # 而前置西文字体 Inter 同时具备 400 与 500；此前 400→500 的字重切换只会让英文/数字
+            # 变粗变宽、中文纹丝不动，导致混排标题（如「你知道aa榜测试…」）在点击切换时横向跳动
+            # 并偏移右侧渐隐边界。统一为 500 既避免 13px 圆体 Bold(700) 笔画过粗粘连，也让中英文
+            # 字重协调、与空间行/悬浮卡一致，选中层级通过柔和胶囊底色与文字亮度区分。
+            self._title_font = navigation_font(title_size, 500)
+            self._title_strong_font = self._title_font
             self._detail_font = navigation_font(10 if compact else 12, 400)
             self._title_metrics = QFontMetricsF(self._title_font)
-            self._title_strong_metrics = QFontMetricsF(self._title_strong_font)
+            self._title_strong_metrics = self._title_metrics
             self._detail_metrics = QFontMetricsF(self._detail_font)
             self._font_key = key
 

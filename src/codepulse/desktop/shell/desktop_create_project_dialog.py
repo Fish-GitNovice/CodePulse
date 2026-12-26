@@ -92,7 +92,7 @@ class _FolderDropCard(QWidget):
         self.clear_button.setFixedSize(24, 24)
         self.clear_button.setIconSize(QSize(12, 12))
         self.clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.clear_button.setToolTip('清除已选文件夹')
+        self.clear_button.setToolTip('清除')
         self.clear_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.clear_button.clicked.connect(self._on_clear_clicked)
         self.clear_button.hide()

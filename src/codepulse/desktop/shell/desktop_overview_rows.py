@@ -958,7 +958,7 @@ class _SubagentRow(QWidget):
         }.get(item.status, item.status)
         tip = f"{item.title}\n状态：{status_cn}"
         if item.last_activity:
-            tip += f" | 最近工具：{item.last_activity}"
+            tip += f" · {item.last_activity}"
         if item.model_full:
             tip += f"\n模型：{item.model_full}"
         self.setToolTip(tip)

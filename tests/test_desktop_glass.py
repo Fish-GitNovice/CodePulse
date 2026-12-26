@@ -3453,7 +3453,8 @@ def test_permission_arrow_rotates_with_popup_and_reverses_on_close(window):
 
 @pytest.mark.parametrize("index,mode,write,command", [
     (0, "default", "ask", "ask"),
-    (1, "bypassPermissions", "allow", "allow"),
+    (1, "acceptEdits", "allow", "ask"),
+    (2, "bypassPermissions", "allow", "allow"),
 ])
 def test_permission_selector_controls_worker_decisions(window, monkeypatch, index, mode, write, command):
     from codepulse.permission import PermissionEngine
@@ -3471,11 +3472,14 @@ def test_permission_selector_controls_worker_decisions(window, monkeypatch, inde
     monkeypatch.setattr(desktop_loop, "Agent", InspectingAgent)
     monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
     monkeypatch.setattr(desktop_loop, "PermissionEngine", lambda cwd, **kwargs: PermissionEngine(cwd, user_dir=window.project/"test-home", **kwargs))
-    assert window.permission_menu.count() == 2
+    assert window.permission_menu.count() == 3
     window.permission_menu.showPopup()
     QApplication.processEvents()
-    window.permission_menu.popup.switch.setChecked(bool(index))
-    if index:
+    if mode == "acceptEdits":
+        window.permission_menu.popup.edit_switch.setChecked(True)
+        window.permission_menu._dismiss_popup()
+    elif mode == "bypassPermissions":
+        window.permission_menu.popup.switch.setChecked(True)
         confirmation = window.permission_menu.confirmation_dialog
         confirmation.acknowledgement.setChecked(True)
         confirmation.allow_button.click()
@@ -3566,7 +3570,7 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
                 yield TextDelta("文件读取和命令执行完成。")
                 yield StreamEnd("end_turn")
     monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: LocalProvider())
-    window.permission_menu.setCurrentIndex(1)
+    window.permission_menu.select_mode("bypassPermissions")
     window.input.setPlainText("运行本地工具检查")
     window.send()
     deadline = time.monotonic()+8

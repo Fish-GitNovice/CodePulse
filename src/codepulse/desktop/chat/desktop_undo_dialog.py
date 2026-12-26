@@ -176,7 +176,7 @@ class UndoConfirmDialog(GlassDialog):
         self.cancel_button.clicked.connect(self.reject)
         actions.addWidget(self.cancel_button)
 
-        self.confirm_button = QPushButton("确认  ↵")
+        self.confirm_button = QPushButton("确认 ↵")
         self.confirm_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.confirm_button.setFixedHeight(30)
         theme.style_widget(

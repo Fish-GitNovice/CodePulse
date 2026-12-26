@@ -469,7 +469,7 @@ class SpeedMeter(QWidget):
         self._sync_size()
         if stalled:
             self.setAccessibleDescription(f"等待模型新输出，最近速度 {new_text}")
-            self.setToolTip(f"等待模型新输出（暂缓计算，最近 {new_text}）")
+            self.setToolTip(f"等待模型新输出 · 最近 {new_text}")
         else:
             self.setAccessibleDescription(f"当前模型速度 {new_text}")
             self.setToolTip(f"模型速度：{new_text}" if self._compact else "")

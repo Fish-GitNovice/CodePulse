@@ -411,13 +411,13 @@ class VideoPreview(QWidget):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        self.play_button = self._button("play", "播放或暂停视频", self.toggle)
+        self.play_button = self._button("play", "播放", self.toggle)
         row.addWidget(self.play_button)
         self.clock = QLabel("0:00 / 0:00")
         self.clock.setObjectName("videoClock")
         row.addWidget(self.clock)
         row.addStretch()
-        self.mute_button = self._button("volume", "静音或恢复音量", self._mute)
+        self.mute_button = self._button("volume", "静音", self._mute)
         self.volume = ScrubSlider(tooltip=False)
         self.volume.setRange(0, 100)
         self.volume.setSingleStep(5)
@@ -690,12 +690,16 @@ class VideoPreview(QWidget):
 
     def _mute(self):
         self.audio.setMuted(not self.audio.isMuted())
-        self._icon(self.mute_button, "muted" if self.audio.isMuted() else "volume")
+        muted = self.audio.isMuted()
+        self._icon(self.mute_button, "muted" if muted else "volume")
+        self.mute_button.setToolTip("取消静音" if muted else "静音")
 
     def _volume(self, value):
         self.audio.setVolume(value/100)
-        self.audio.setMuted(value == 0)
-        self._icon(self.mute_button, "muted" if value == 0 else "volume")
+        muted = value == 0
+        self.audio.setMuted(muted)
+        self._icon(self.mute_button, "muted" if muted else "volume")
+        self.mute_button.setToolTip("取消静音" if muted else "静音")
 
     def _error(self, *_):
         self._priming = False

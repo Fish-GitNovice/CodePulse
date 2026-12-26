@@ -592,8 +592,8 @@ def _dark_pixels(image, rect, threshold=520):
     return count
 
 
-def test_selected_row_uses_soft_grey_surface_bold_title_and_time(qapp):
-    """参考图：当前会话是中性浅灰圆角条 + 更粗的标题 + 行尾相对时间。"""
+def test_selected_row_uses_soft_grey_surface_consistent_title_weight_and_time(qapp):
+    """当前会话使用柔和圆角底色 + 恒定 Medium(500) 标题字重（避免中英混排点击跳动）+ 行尾相对时间。"""
     before = theme.current()
     theme.set_theme('light')
     listing = QListWidget()
@@ -608,13 +608,85 @@ def test_selected_row_uses_soft_grey_surface_bold_title_and_time(qapp):
         assert plain.pixelColor(8, 15).alpha() == 0
         # 行尾时间（"7分钟前"）落在右侧那一段。
         assert _dark_pixels(selected, QRect(236, 6, 80, 18), 700) > 0
-        # 选中标题更重：offscreen 下字重会被解析成同一档，直接看字体对象。
-        assert delegate._title_strong_font.weight() > delegate._title_font.weight()
+        # 常态与选中态保持同一原生 Medium(500) 字重，中英文字形与宽度完全稳定。
+        assert delegate._title_font.weight() == 500
+        assert delegate._title_strong_font.weight() == delegate._title_font.weight()
         assert delegate._detail_font.pixelSize() < delegate._title_font.pixelSize()
         assert delegate._detail_font.weight() <= delegate._title_font.weight()
     finally:
         listing.close()
         theme.set_theme(before)
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('ui_size', [14, 16, 18])
+@pytest.mark.parametrize('title', ['你知道aa榜测试模型对比分析', '创建一个HTML，内容简单点'])
+def test_mixed_script_session_title_does_not_shift_on_selection(qapp, mode, ui_size, title):
+    """混排标题（中英文/数字）在点击选中、取消选中与悬停切换时，字形宽度与水平落位零偏移。"""
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    before_theme = theme.current()
+    before_size = typography._ui_font_size
+    theme.set_theme(mode)
+    typography.set_ui_font_size(ui_size)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', True)
+    listing.setProperty('titleInset', navigation.HEADING_TEXT_INSET)
+    item = QListWidgetItem(title, listing)
+    item.setData(navigation.TIP_ROLE, (title, time.time() - 18 * 3600, '空间', ''))
+    row_rect = QRect(0, 0, 212, typography.ui_px(navigation.ConversationDelegate.COMPACT_ROW_HEIGHT))
+    try:
+        delegate = navigation.ConversationDelegate(listing)
+
+        def paint_on_sidebar(state):
+            image = QImage(row_rect.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(theme.token_color('sidebar'))
+            option = QStyleOptionViewItem()
+            option.widget = listing
+            option.rect = row_rect
+            option.state = QStyle.StateFlag.State_Enabled | state
+            painter = QPainter(image)
+            try:
+                delegate.paint(painter, option, listing.model().index(0, 0))
+            finally:
+                painter.end()
+            return image
+
+        plain = paint_on_sidebar(QStyle.StateFlag.State_None)
+        hovered = paint_on_sidebar(QStyle.StateFlag.State_MouseOver)
+        selected = paint_on_sidebar(QStyle.StateFlag.State_Selected)
+        sel_hover = paint_on_sidebar(QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver)
+
+        # 字体度量严格一致：选中前后文字总宽与右侧渐隐触发条件零变化。
+        assert delegate._title_strong_metrics.horizontalAdvance(title) == delegate._title_metrics.horizontalAdvance(title)
+
+        # 按各自底色与文字色还原标题区域的墨迹覆盖率（0..1），逐像素验证字形与渐隐完全重合。
+        def normalized_coverage(image: QImage, bg: QColor, ink: QColor) -> list[float]:
+            span = max(1.0, abs(ink.red() - bg.red()) + abs(ink.green() - bg.green()) + abs(ink.blue() - bg.blue()))
+            values = []
+            for y in range(2, image.height() - 2):
+                for x in range(navigation.HEADING_TEXT_INSET, 140):
+                    c = image.pixelColor(x, y)
+                    diff = abs(c.red() - bg.red()) + abs(c.green() - bg.green()) + abs(c.blue() - bg.blue())
+                    values.append(min(1.0, diff / span))
+            return values
+
+        title_ink = theme.token_color('session_title')
+        selected_ink = theme.token_color('ink')
+        base_cov = normalized_coverage(plain, theme.token_color('sidebar'), title_ink)
+        assert max(base_cov) > 0.7, '标题区域应渲染出清晰文字墨迹'
+        for img, bg_token, ink in (
+            (hovered, 'sidebar_hover', title_ink),
+            (selected, 'session_selected', selected_ink),
+            (sel_hover, 'session_selected', selected_ink),
+        ):
+            other_cov = normalized_coverage(img, theme.token_color(bg_token), ink)
+            max_delta = max(abs(a - b) for a, b in zip(base_cov, other_cov))
+            assert max_delta < 0.03, f'选中/悬停切换导致字形或渐隐发生偏移（最大覆盖率差 {max_delta:.3f}）'
+    finally:
+        listing.close()
+        typography.set_ui_font_size(before_size)
+        theme.set_theme(before_theme)
 
 
 def test_wide_row_hover_uses_neutral_grey_distinct_from_selection(qapp):

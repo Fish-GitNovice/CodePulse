@@ -195,11 +195,11 @@ class ChoiceDelegate(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
         if (chosen or active) and enabled:
             painter.setBrush(theme.token_color('hover' if active else 'sheet_alt'))
-            painter.drawRoundedRect(rect, 7, 7)
+            painter.drawRoundedRect(rect, 8, 8)
         if active and enabled and not (option.state & QStyle.StateFlag.State_MouseOver):
             # 键盘高亮态在悬停底色之上加一圈 1px 内描边：纯键盘导航也看得清落点。
             # 内缩由 `paint_outline` 统一吸附到设备像素网格（以前写死 1/2，横竖不等宽）。
-            theme.paint_outline(painter, rect, 7, 'border_strong')
+            theme.paint_outline(painter, rect, 8, 'border_strong')
         painter.setFont(self.fonts[chosen])
         painter.setPen(theme.token_color('ink' if enabled else 'faint'))
         # 行首图标（品牌 logo）：只要这一列有图标，就统一留槽位（见 icon_gutter），
@@ -451,7 +451,12 @@ class ComboPopup(WhitePopup):
     def _fit(self, rows=None):
         rows = self._row_count() if rows is None else rows
         # 过滤到空时留一行的高度给"没有匹配"的提示，弹层不会缩成一条缝。
-        height = min(max(rows, 1), 8)*ui_px(ChoiceDelegate.HEIGHT)+2*(POPUP_MARGIN+6)
+        list_h = min(max(rows, 1), 8) * ui_px(ChoiceDelegate.HEIGHT)
+        # QListView 默认 minimumSizeHint().height() 约 55px；选项只有 1~2 行时
+        # 会把弹层撑高并在底部多出一段空白。显式锁住高度才能上下完全对称。
+        self.view.setFixedHeight(list_h)
+        self._empty.setFixedHeight(ui_px(ChoiceDelegate.HEIGHT))
+        height = list_h + 2 * (POPUP_MARGIN + 4)
         if self._catalogue or self._search is not None:
             height += self._summary.height()
         width = min(ui_px(360), max(ui_px(122) + 2*POPUP_MARGIN,

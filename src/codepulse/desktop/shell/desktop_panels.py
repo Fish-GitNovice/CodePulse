@@ -1296,7 +1296,7 @@ class ContextPopup(QWidget):
         source = window_source_label(window_source) if window_source else ""
         explanation = " · ".join(part for part in (basis, source) if part)
         if explanation:
-            explanation += "\n用量参考当前会话，窗口上限以服务商实际限制为准。"
+            explanation += "\n上限以服务商为准"
         self._title.setToolTip(explanation)
         self._title.setAccessibleDescription(explanation)
         self._model_note_full = ""
@@ -1426,7 +1426,7 @@ class ContextPopup(QWidget):
         if has_cache:
             self._cache_title.setText("输入构成 · 估算" if cache_estimated else "上次请求输入")
             self._cache_total.setText(tokens_text(total_cache_io))
-            self._cache_total.setToolTip(f"{total_cache_io:,} tokens，下方占比按本次输入总量计算。")
+            self._cache_total.setToolTip(f"{total_cache_io:,} tokens · 按本次输入计算")
             c_tenths = _allocate_largest_remainder(1000, [t for _, t, _ in cache_stats])
             c_segs: list[tuple[float, QColor]] = []
             for idx, (name, tokens, colour) in enumerate(cache_stats):

@@ -117,7 +117,7 @@ class CommitSplitButton(QFrame):
         self.primary_button = _PillTextButton('提交', self)
         self.primary_button.setFont(navigation_font(12.5, 400))
         self.primary_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.primary_button.setToolTip('提交当前更改')
+        self.primary_button.setToolTip('提交更改')
         self.primary_button.setFixedWidth(ui_px(45))
         self.primary_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self.primary_button.clicked.connect(on_commit)
@@ -125,7 +125,7 @@ class CommitSplitButton(QFrame):
 
         self.dropdown_button = _PillChevronButton('', self)
         self.dropdown_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.dropdown_button.setToolTip('更多提交操作')
+        self.dropdown_button.setToolTip('更多操作')
         self.dropdown_button.setFixedWidth(ui_px(26))
         self.dropdown_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self.dropdown_button.clicked.connect(on_menu)

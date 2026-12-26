@@ -442,10 +442,10 @@ class _WorkspaceSetupMixin:
         tools_row = QHBoxLayout()
         tools_row.setContentsMargins(0, 0, 0, 0)
         tools_row.setSpacing(2)
-        self.change_filter_button = self._tool('search', '筛选变更文件', self._toggle_change_filter, tools_row)
+        self.change_filter_button = self._tool('search', '筛选变更', self._toggle_change_filter, tools_row)
         self.change_filter_button.setObjectName('workspaceChangeFilterBtn')
         self.change_filter_button.setCheckable(True)
-        self.change_refresh_button = self._tool('refresh', '刷新变更状态', self.refresh, tools_row)
+        self.change_refresh_button = self._tool('refresh', '刷新变更', self.refresh, tools_row)
         top_row.addLayout(tools_row)
         change_layout.addWidget(self._change_topbar)
 

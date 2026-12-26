@@ -33,6 +33,7 @@ from codepulse.desktop.theme.desktop_popup import (
     popup_screen_area,
     popup_window_bounds,
 )
+from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
 from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import draw_chevron, draw_text_centred, elide, ui_font
 from codepulse.glass.controls import (
@@ -559,6 +560,7 @@ class _ModelCascadeGuard(QObject):
         self._installed = False
         self._pressed_index = None
         self._forwarding_wheel = False
+        self._bar_hovered_by_guard = False
         self._last_pointer_pos: QPoint | None = None
         self._close_timer = QTimer(self)
         self._close_timer.setSingleShot(True)
@@ -578,6 +580,7 @@ class _ModelCascadeGuard(QObject):
     def detach(self):
         self._close_timer.stop()
         self._last_pointer_pos = None
+        self._sync_scrollbar_hover(None)
         if not self._installed:
             return
         self._installed = False
@@ -585,6 +588,46 @@ class _ModelCascadeGuard(QObject):
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
+
+    def _vertical_scrollbar(self):
+        if not isValid(self.root):
+            return None
+        page = getattr(self.root, "choice_page", None)
+        scroll = getattr(page, "scroll", None) if page is not None and isValid(page) else None
+        if scroll is None or not isValid(scroll):
+            return None
+        bar = scroll.verticalScrollBar()
+        return bar if bar is not None and isValid(bar) else None
+
+    def _sync_scrollbar_hover(self, global_pos: QPoint | None) -> bool:
+        """Keep RevealScrollBar hover/fade responsive while submenu owns popup grab."""
+        bar = self._vertical_scrollbar()
+        if not isinstance(bar, RevealScrollBar):
+            self._bar_hovered_by_guard = False
+            return False
+        hit = (
+            global_pos is not None
+            and bar.isVisible()
+            and bar.maximum() > bar.minimum()
+            and QRect(bar.mapToGlobal(QPoint(0, 0)), bar.size()).contains(global_pos)
+        )
+        if hit:
+            self._bar_hovered_by_guard = True
+            bar._hovered = True
+            bar._flush_pending_thumb_length()
+            if not bar.updatesEnabled():
+                bar.setUpdatesEnabled(True)
+            bar.sync_handle_hover(bar.mapFromGlobal(global_pos))
+            bar.sync_reveal()
+            return True
+        if self._bar_hovered_by_guard:
+            self._bar_hovered_by_guard = False
+            if not bar.underMouse() and not bar.isSliderDown():
+                bar._hovered = False
+                bar._handle_hovered = False
+                bar._hover_control = QStyle.SubControl.SC_None
+                bar.sync_reveal()
+        return False
 
     def schedule_close(self) -> None:
         if not self._close_timer.isActive():
@@ -660,13 +703,22 @@ class _ModelCascadeGuard(QObject):
             if _card_global_rect(submenu).contains(global_pos):
                 self._close_timer.stop()
                 self._last_pointer_pos = global_pos
+                self._sync_scrollbar_hover(None)
                 submenu.handle_hover(global_pos)
                 return False
             submenu.set_hovered(None)
             if _card_global_rect(self.root).contains(global_pos):
                 self._last_pointer_pos = global_pos
+                if self._sync_scrollbar_hover(global_pos):
+                    idx = self.root.row_index_at(global_pos)
+                    if idx is not None and idx == self.root.submenu_row_index:
+                        self._close_timer.stop()
+                    elif not submenu.keyboard_focus:
+                        self.schedule_close()
+                    return False
                 self.root.handle_cascade_hover(global_pos)
                 return False
+            self._sync_scrollbar_hover(None)
             moved = (
                 etype == QEvent.Type.MouseMove
                 or (self._last_pointer_pos is not None and global_pos != self._last_pointer_pos)
@@ -707,6 +759,9 @@ class _ModelCascadeGuard(QObject):
                     event.modifiers(),
                 )
                 QApplication.sendEvent(bar, forwarded)
+                if isinstance(bar, RevealScrollBar):
+                    bar.sync_handle_hover(local_pos.toPoint())
+                    bar.sync_reveal()
                 event.accept()
                 return True
             if etype == QEvent.Type.MouseButtonRelease:
@@ -1180,6 +1235,7 @@ class CompactModelChoices(QWidget):
             view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
             view.setStyleSheet("QListView { background:transparent; border:0; padding:0; outline:none; }")
             view.viewport().setAutoFillBackground(False)
+            install_reveal_scrollbars(view, width=RevealScrollBar.HANDLE_WIDTH + 2)
             view.clicked.connect(lambda index: self.choose(index.row()))
             view.activated.connect(lambda index: self.choose(index.row()))
             self.scroll = view
@@ -1192,6 +1248,7 @@ class CompactModelChoices(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.viewport().setAutoFillBackground(False)
+        install_reveal_scrollbars(scroll, width=RevealScrollBar.HANDLE_WIDTH + 2)
         content = QWidget()
         content.setAutoFillBackground(False)
         choices = QVBoxLayout(content)

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
-from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, ui_font
 from codepulse.glass import label
 from codepulse.glass.controls import GlassSessionPopup
@@ -479,7 +479,7 @@ class TaskCard(QFrame):
         header.addWidget(self.switch, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.more_button = button('⋯', self._show_menu, 'taskCardIconBtn')
-        self.more_button.setFixedSize(ui_px(26), ui_px(24))
+        self.more_button.setFixedSize(ui_px(26), ui_px(26))
         self.more_button.setAccessibleName('任务操作')
         self.more_button.popup_toggle = PopupToggle.attach(
             self.more_button, lambda: popup_open(self._action_popup), self._dismiss_menu)
@@ -783,7 +783,7 @@ class TaskHub(QWidget):
         header.addWidget(self.new_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.refresh_button = RefreshIconButton(self.inner)
-        self.refresh_button.setToolTip('刷新任务')
+        self.refresh_button.setToolTip('刷新')
         self.refresh_button.setAccessibleName('刷新任务')
         if callable(on_refresh):
             self.refresh_button.clicked.connect(on_refresh)
@@ -1126,9 +1126,10 @@ class TaskForm(QWidget):
         # Single clean header: ‹ 返回 + Title
         heading = QHBoxLayout()
         heading.setSpacing(ui_px(10))
-        self.back_button = self.close_button = button('‹  返回', cancel, 'taskBackLink')
+        self.back_button = self.close_button = button('‹ 返回', cancel, 'taskBackLink')
         self.back_button.setAccessibleName('取消新建任务')
         self.back_button.setFont(ui_font(13, 500))
+        set_ui_height(self.back_button, 30)
         heading.addWidget(self.back_button)
         self.heading = label('新建定时任务', font_size=16)
         heading.addWidget(self.heading)
@@ -1273,9 +1274,15 @@ class TaskForm(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(ui_px(10))
         actions.addStretch()
-        actions.addWidget(button('取消', cancel, 'taskCancel'))
+        self.cancel_button = button('取消', cancel, 'taskCancel')
+        self.cancel_button.setFont(ui_font(13, 500))
+        set_ui_height(self.cancel_button, 34)
+        self.cancel_button.setMinimumWidth(ui_px(80))
+        actions.addWidget(self.cancel_button)
         self.save_button = button('创建', save, 'taskPrimary')
-        self.save_button.setMinimumWidth(ui_px(96))
+        self.save_button.setFont(ui_font(13, 500))
+        set_ui_height(self.save_button, 34)
+        self.save_button.setMinimumWidth(ui_px(80))
         actions.addWidget(self.save_button)
         column.addLayout(actions)
         column.addStretch(1)
@@ -1292,7 +1299,7 @@ class TaskForm(QWidget):
             control.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         for spin in (self.when, self.end_at, self.minutes):
             if spin.lineEdit() is not None:
-                spin.lineEdit().setTextMargins(ui_px(6), 0, 0, 0)
+                spin.lineEdit().setTextMargins(0, 0, 0, 0)
         self.reflow()
         self.sync_trigger()
         self.sync_ready()
@@ -1569,14 +1576,14 @@ def style_workspace(page):
         ' border-radius:9px; padding:7px 12px; }'
         'QPushButton:hover { background:@hover; } QPushButton:disabled { color:@muted; }'
         'QPushButton#taskFlat { border:0; text-align:left; padding:7px 26px 7px 4px; }'
-        'QPushButton#taskBackLink { border:0; padding:6px 10px; border-radius:8px; color:@muted; }'
+        'QPushButton#taskBackLink { border:0; padding:0 10px 2px 10px; border-radius:8px; color:@muted; font-size:13px; font-weight:500; }'
         'QPushButton#taskBackLink:hover { background:@hover; color:@ink; }'
         'QPushButton#taskPrimaryCTA, QPushButton#taskPrimaryCTA:hover, QPushButton#taskPrimaryCTA:disabled {'
         ' background:transparent; border:0; padding:0; }'
-        'QPushButton#hubFilter { color:@muted; border:0; padding:5px 14px 7px 14px; border-radius:15px; }'
+        'QPushButton#hubFilter { color:@muted; border:0; padding:0 14px 2px 14px; border-radius:15px; font-size:12.5px; font-weight:500; }'
         'QPushButton#hubFilter:hover { background:@hover; color:@ink; }'
         'QPushButton#hubFilter:checked { color:@ink; background:@selected; }'
-        'QPushButton#hubGhostToggle { border:1px solid @border_strong; border-radius:14px; padding:4px 12px 6px 12px; color:@muted; }'
+        'QPushButton#hubGhostToggle { border:1px solid @border_strong; border-radius:14px; padding:0 12px 2px 12px; color:@muted; font-size:12px; font-weight:500; }'
         'QPushButton#hubGhostToggle:checked { background:@selected; color:@ink; border-color:@focus; }'
         'QPushButton#taskCardIconBtn { border:0; border-radius:7px; padding:0; color:@muted; font-size:16px; }'
         'QPushButton#taskCardIconBtn:hover { background:@hover; color:@ink; }'
@@ -1585,10 +1592,10 @@ def style_workspace(page):
         'QPushButton#taskCardLinkBtn { border:0; border-radius:8px; padding:3px 8px 5px 8px; color:@ink_soft; font-size:12px; }'
         'QPushButton#taskCardLinkBtn:hover { background:@hover; color:@ink; }'
         f'QPushButton#taskPrimary {{ background:{cta_bg}; color:{cta_fg}; border-color:{cta_bg};'
-        ' border-radius:18px; padding:8px 22px 10px 22px; }'
+        ' border-radius:17px; padding:0 20px 2px 20px; font-size:13px; font-weight:500; }'
         f'QPushButton#taskPrimary:hover {{ background:{cta_hover}; border-color:{cta_hover}; }}'
-        'QPushButton#taskPrimary:disabled { background:@hover; color:@muted; border-color:@hover; }'
-        'QPushButton#taskCancel { background:@hover; border-color:transparent; border-radius:18px; padding:8px 22px 10px 22px; }'
+        'QPushButton#taskPrimary:disabled { background:@hover; color:@muted; border-color:@border; }'
+        'QPushButton#taskCancel { background:@hover; border-color:transparent; border-radius:17px; padding:0 20px 2px 20px; font-size:13px; font-weight:500; }'
         'QPushButton#taskClose { border:0; font-size:23px; padding:0; }'
         'QLineEdit, QPlainTextEdit, QDateTimeEdit, QSpinBox, QComboBox {'
         ' background:@sheet; color:@ink; border:1px solid @border_strong; border-radius:8px; padding:7px 10px; }'

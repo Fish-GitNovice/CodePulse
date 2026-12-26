@@ -132,7 +132,7 @@ class DesktopCommandHandlers:
             w._command_output("已重新读取权限规则。")
         else:
             w._command_output(
-                "用法：/permission [mode default|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]",
+                "用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]",
                 True,
             )
 

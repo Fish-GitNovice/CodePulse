@@ -168,6 +168,7 @@ class _TuiExtensionsMixin:
             max_iterations=self.preferences.max_iterations,
             provider_factory=self._provider_for_model,
             summary_provider=getattr(self, "summary_provider", None),
+            active_skills=getattr(self, "active_skills", None),
         )
 
     def _provider_for_model(self, model: str) -> Provider | None:

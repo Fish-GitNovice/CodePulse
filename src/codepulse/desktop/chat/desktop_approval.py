@@ -114,7 +114,7 @@ class ApprovalCard(QWidget):
         self.allow_button.clicked.connect(self.accept)
         self.scope_button = QPushButton('⌄')
         self.scope_button.setAccessibleName('选择授权范围')
-        self.scope_button.setToolTip('选择授权范围')
+        self.scope_button.setToolTip('授权范围')
         self.scope_button.setProperty('_typographyControlWidth', SCOPE_WIDTH)
         self.scope_button.setFixedWidth(ui_px(SCOPE_WIDTH))
         self.scope_button.clicked.connect(self.toggle_scope)

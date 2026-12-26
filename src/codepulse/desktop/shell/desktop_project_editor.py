@@ -93,7 +93,7 @@ class ProjectEditorDialog(FormDialog):
                 # 项目根不能单独摘掉——那是「移除本地项目」的事。
                 trailing = small_icon_button(
                     CROSS, lambda _checked=False, path=folder: self._drop_folder(path),
-                    tooltip="不再访问这个文件夹", dpr=self._dpr)
+                    tooltip="移除文件夹", dpr=self._dpr)
             row = FormRow(icon=FOLDER_BODY, text=folder.name, trailing=trailing, dpr=self._dpr)
             row.text_label.setToolTip(str(folder))
             self.card.add_row(row)

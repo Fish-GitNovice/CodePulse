@@ -72,12 +72,13 @@ def test_full_access_dialog_has_clean_corners_without_a_second_outline(window, a
 def test_full_access_switch_saves_reopens_and_returns_to_default(window, app, appearance):
     window.apply_theme(appearance)
     selector = window.permission_menu
-    assert [selector.itemData(index) for index in range(selector.count())] == ["default", "bypassPermissions"]
+    assert [selector.itemData(index) for index in range(selector.count())] == ["default", "acceptEdits", "bypassPermissions"]
     assert selector.text() == "默认权限"
     selector.showPopup()
     app.processEvents()
     popup = selector.popup
-    assert len(popup.findChildren(SettingsSwitch)) == 1
+    assert len(popup.findChildren(SettingsSwitch)) == 2
+    assert not popup.edit_switch.isChecked()
     assert not popup.switch.isChecked()
     assert "当前为默认权限" in popup.description.text()
     assert "项目内读取和网页查询自动执行" in popup.description.text()
@@ -136,21 +137,22 @@ def test_permission_hint_stays_three_lines_with_a_full_tail(window, app):
 def test_restoring_a_legacy_edit_mode_uses_default_permissions(window, app):
     window.preferences = replace(window.preferences, permission_mode="acceptEdits")
     window._restore_preferences()
-    assert window.preferences.permission_mode == window.permission_mode == "default"
-    assert window.permission_menu.currentData() == "default"
+    assert window.preferences.permission_mode == window.permission_mode == "acceptEdits"
+    assert window.permission_menu.currentData() == "acceptEdits"
     window.permission_menu.showPopup()
+    assert window.permission_menu.popup.edit_switch.isChecked()
     assert not window.permission_menu.popup.switch.isChecked()
-    # 降级必须说清楚：以前是悄悄变回「默认」，用户只看到"设置没生效"。
-    assert "允许编辑" in window.status.text()
+    assert "允许编辑：" in window.permission_menu.popup.description.text()
 
 
 def test_legacy_edit_mode_is_reported_instead_of_claiming_a_switch(window, app):
-    """`/permission mode acceptEdits` 不能一边回落默认、一边回"已切换"。"""
-    assert window._apply_permission_mode("acceptEdits") is False
-    assert window.permission_mode == "default"
-    assert "允许编辑" in window.transcript.current.body.toPlainText()
-    # 真实档位仍然照常生效。
+    """桌面端恢复克制的 acceptEdits 后，`/permission mode acceptEdits` 可直接切换且不放开完全访问。"""
+    assert window._apply_permission_mode("acceptEdits") is True
+    assert window.permission_mode == "acceptEdits"
+    assert window.permission_menu.currentData() == "acceptEdits"
+    # 切换回默认档位仍然照常生效。
     assert window._apply_permission_mode("default") is True
+    assert window.permission_mode == "default"
 
 
 @pytest.mark.parametrize('mode', ['default', 'bypassPermissions'])
@@ -184,7 +186,7 @@ def test_desktop_weather_turn_never_opens_an_operation_approval(app, tmp_path, m
         return 'deny'
     monkeypatch.setattr(window, '_permission_through', unexpected_approval)
     try:
-        window.permission_menu.setCurrentIndex(0 if mode == 'default' else 1)
+        window.permission_menu.select_mode(mode)
         assert window.permission_mode == mode
         window.input.setPlainText('今天玉林的天气怎么样')
         window.send()
@@ -221,7 +223,7 @@ def test_permission_switch_keyboard_cancel_and_external_updates(window, app):
     with QSignalBlocker(selector):
         selector.setCurrentIndex(0)
     assert not selector.popup.switch.isChecked()
-    selector.setCurrentIndex(1)
+    selector.select_mode("bypassPermissions")
     QTest.keyClick(selector.popup.switch, Qt.Key.Key_Escape)
     assert selector.popup is None
     assert window.permission_mode == "bypassPermissions"
@@ -349,7 +351,7 @@ def test_permission_selector_stays_clickable_and_syncs_mode_while_busy(window, a
     )
 
     selector = window.permission_menu
-    selector.setCurrentIndex(1)
+    selector.select_mode("bypassPermissions")
     assert window.permission_mode == "bypassPermissions"
 
     window.input.setPlainText("运行中切换权限")

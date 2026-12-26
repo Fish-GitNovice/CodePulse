@@ -165,7 +165,7 @@ def apply_window_shortcuts(window) -> dict[str, str]:
 
     nav_settings_btn = getattr(window, "settings_nav_button", None)
     if nav_settings_btn is not None and isValid(nav_settings_btn):
-        nav_settings_btn.setToolTip(f"设置 ({mapping['openPrefs']})")
+        nav_settings_btn.setToolTip(f"设置 · {mapping['openPrefs']}")
 
     bar = getattr(window, "window_bar", None)
     if bar is not None and isValid(bar):

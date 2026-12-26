@@ -255,7 +255,7 @@ class _RetryDismissButton(ui.KeyboardFocusMixin, ui.HoverSuppressionMixin, QPush
         self.setFont(self._label_font())
         typography.set_ui_height(self, self.HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.setToolTip('关闭提示')
+        self.setToolTip('关闭')
         self.setAccessibleName('关闭重试提示')
 
     def _label_font(self):

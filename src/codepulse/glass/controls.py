@@ -1331,7 +1331,7 @@ class GlassChoiceRow(QPushButton):
         self.selected_title_font = popup_font(14, 700)
         self.detail_font = popup_font(13)
         self.setFont(self.title_font)
-        width = popup.choice_width - 2*(POPUP_MARGIN+6) - 20
+        width = popup.choice_width - 2*(POPUP_MARGIN+4) - 20
         bounds = QFontMetricsF(self.detail_font).boundingRect(
             QRectF(0, 0, width, 1000), int(Qt.TextFlag.TextWordWrap), description)
         self.setFixedHeight(max(ui_px(48), ui_px(32) + round(bounds.height())) if description else ui_px(POPUP_ROW_HEIGHT))
@@ -1447,7 +1447,7 @@ class GlassChoicePopup(GlassPopup):
         self.choice_width = min(ui_px(POPUP_MAX_WIDTH), max(ui_px(minimum), round(content_width)+2*(POPUP_MARGIN+4)+20))
         self.setFont(control_font(14))
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(POPUP_MARGIN+4, POPUP_MARGIN+5, POPUP_MARGIN+4, POPUP_MARGIN+4)
+        layout.setContentsMargins(POPUP_MARGIN+4, POPUP_MARGIN+4, POPUP_MARGIN+4, POPUP_MARGIN+4)
         layout.setSpacing(3)
         heading = label(selector.heading, "muted")
         heading.setContentsMargins(8, 0, 0, 0)

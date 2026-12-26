@@ -188,7 +188,7 @@ class ArtifactCard(QPushButton):
         if self.summary:
             tooltip_lines.append(self.summary)
         if is_snapshot:
-            tooltip_lines.append('原路径文件已被修改或覆盖，点击打开本会话交付快照')
+            tooltip_lines.append('原文件已变动，打开交付快照')
         self.setToolTip('\n'.join(tooltip_lines))
         return target, is_snapshot
 
@@ -414,7 +414,7 @@ class ArtifactPanel(QWidget):
                     summary=clean_summary, root=root or self.root,
                 )
             )
-        self.all_button.setText(f'查看所有产物 ({len(self.paths)})  ›')
+        self.all_button.setText(f'查看所有产物 ({len(self.paths)}) ›')
         self.all_button.setVisible(len(self.paths) > 4)
         self.reflow(force=True)
         self.changed.emit()
