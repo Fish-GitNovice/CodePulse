@@ -294,7 +294,9 @@ def test_coordinator_filter_is_enforced_at_execution(tmp_path):
         provider = Provider([[ToolCallComplete("x", "write", {"path": "bad.txt", "content": "bad"}), StreamEnd(stop_reason="tool_calls")], [TextDelta("stopped"), StreamEnd()]])
         agent = Agent(provider, new_default_registry(tmp_path), permission_mode="bypassPermissions", tool_filter=lambda n: n in COORDINATOR_TOOLS)
         conv = Conversation()
-        await agent.run_to_completion(conv, "Task")
+        with pytest.raises(RuntimeError, match="blocked"):
+            await agent.run_to_completion(conv, "Task")
+        assert agent.completion_report["status"] == "needs_attention"
         assert not (tmp_path / "bad.txt").exists()
         assert "tool_filtered" in str(conv.messages())
     asyncio.run(check())

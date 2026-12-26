@@ -336,6 +336,9 @@ def test_run_to_completion_returns_last_assistant_text(tmp_path):
 def test_run_to_completion_executes_tools_and_reports_events(tmp_path):
     provider = FakeProvider([
         [ToolCallComplete("a", "write", {"path": "a.txt", "content": "hello"}), StreamEnd(stop_reason="tool_calls", input_tokens=10)],
+        [ToolCallComplete("proof", "verify_task", {"checks": [
+            {"kind": "file_contains", "path": "a.txt", "contains": "hello"}]}),
+         StreamEnd(stop_reason="tool_calls", input_tokens=3)],
         [TextDelta("写好了"), StreamEnd(input_tokens=5, output_tokens=2)],
     ])
 
@@ -356,8 +359,11 @@ def test_run_to_completion_executes_tools_and_reports_events(tmp_path):
     assert [(e.tool.name, e.tool.phase) for e in forwarded if e.tool] == [
         ("write", ToolPhase.START),
         ("write", ToolPhase.END),
+        ("verify_task", ToolPhase.START),
+        ("verify_task", ToolPhase.END),
     ]
-    assert sum(e.input_tokens for e in forwarded) == 15
+    assert sum(e.input_tokens for e in forwarded) == 10 + 3 + 5
+    assert agent.completion_report["status"] == "completed"
 
 
 def test_run_to_completion_raises_on_max_turns(tmp_path):
@@ -402,7 +408,10 @@ def test_dont_ask_denies_operations_without_consent(tmp_path):
     ])
     agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path), dont_ask=True, origin="definition")
     conv = Conversation()
-    assert asyncio.run(agent.run_to_completion(conv, "跑命令")) == "done"
+    with pytest.raises(RuntimeError, match="blocked") as caught:
+        asyncio.run(agent.run_to_completion(conv, "跑命令"))
+    assert str(caught.value).splitlines()[-1] == "done"
+    assert agent.completion_report["status"] == "needs_attention"
     # 不询问不能等于自动批准；需要授权的命令没有执行。
     payload = json.loads(provider.requests[1].messages[-1].tool_results[0].content)
     assert payload["is_error"] and payload["code"] == "permission_denied"
@@ -419,8 +428,12 @@ def test_approval_upgrader_receives_labelled_request(tmp_path):
         [ToolCallComplete("a", "run", {"command": "echo hi"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("done"), StreamEnd()],
     ]
-    agent = Agent(FakeProvider(script), new_default_registry(tmp_path), "system", cwd=str(tmp_path), approval_upgrader=upgrader, origin="definition")
-    asyncio.run(agent.run_to_completion(Conversation(), "跑命令"))
+    proof = [ToolCallComplete("proof", "verify_task", {"checks": [
+        {"kind": "tool_result", "tool_id": "a", "contains": "hi"}]}), StreamEnd(stop_reason="tool_calls")]
+    approved = FakeProvider([script[0], proof, script[1]])
+    agent = Agent(approved, new_default_registry(tmp_path), "system", cwd=str(tmp_path), approval_upgrader=upgrader, origin="definition")
+    assert asyncio.run(agent.run_to_completion(Conversation(), "跑命令")) == "done"
+    assert agent.completion_report["status"] == "completed"
     assert seen and seen[0].tool_name == "run"
 
     # upgrader 说「没处理」时退回自己的审批通道；没有审批通道就是明确的拒绝理由
@@ -429,7 +442,8 @@ def test_approval_upgrader_receives_labelled_request(tmp_path):
 
     provider = FakeProvider(script)
     agent = Agent(provider, new_default_registry(tmp_path), "system", cwd=str(tmp_path), approval_upgrader=decline, origin="definition")
-    asyncio.run(agent.run_to_completion(Conversation(), "跑命令"))
+    with pytest.raises(RuntimeError, match="blocked"):
+        asyncio.run(agent.run_to_completion(Conversation(), "跑命令"))
     result = json.loads(provider.requests[1].messages[-1].tool_results[0].content)
     assert result["is_error"] is True and "无法询问" in result["content"]
 

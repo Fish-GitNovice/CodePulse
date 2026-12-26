@@ -29,10 +29,30 @@ Before reporting completion, self-verify your changed files (syntax, unit/render
 including balanced Canvas save/restore and complete fill/stroke for rendering code) and
 list exact modified files plus verified scope.
 After finishing, you remain idle and can receive follow-up work.
-If assigned a Worktree, make all changes there. Verify your assigned work,
-commit the task changes on that branch, and report the branch and test results
-to the lead for review and integration. Never merge peers' branches yourself.
 """
+
+
+def _team_worktree_guidance(sandbox) -> str:
+    if sandbox is None or not getattr(sandbox, "root_only", False):
+        return (
+            "If assigned a Worktree, make all changes there and report the branch, "
+            "modified files, and verification results to the lead. Never merge peers' branches yourself.\n"
+        )
+    parts = ["You are working inside an isolated Worktree. Make all edits inside your Worktree root."]
+    if sandbox.worktree_execution_error("git_commit"):
+        parts.append(
+            "Write-mode Git tools (e.g. git_commit/git_stage) are blocked in isolated Worktrees; "
+            "leave changes in the Worktree working tree and report changed files to the lead for review and commit."
+        )
+    else:
+        parts.append("Commit your task changes on the Worktree branch and report branch and test results to the lead.")
+    if sandbox.worktree_execution_error("run"):
+        parts.append(
+            "Shell command execution (`run`) is disabled in this isolated Worktree environment; "
+            "do not call `run`, rely on file read/edit/search tools, and list verification commands for the lead."
+        )
+    parts.append("Never merge peers' branches yourself.")
+    return " ".join(parts) + "\n"
 
 
 class TeammateAgent(Agent):
@@ -121,7 +141,7 @@ class TeamRuntime:
         child_host = replace(host, registry=registry, cwd=cwd)
         args = AgentArgs(model=member.model)
         base = self.agent_tool._build_child(child_host, definition, args, list(definition.tools), list(definition.disallowed_tools), False, False, member.name, cwd=cwd)
-        system = base.system + TEAM_PROMPT
+        system = base.system + TEAM_PROMPT + _team_worktree_guidance(registry.sandbox)
         system += f"\nYour team is {team.name}; your name is {member.name}; teammates: {', '.join(team.members)}."
         if member.plan_mode_required:
             system += "\nFirst produce a plan. Wait for lead approval before implementing."
@@ -129,6 +149,7 @@ class TeamRuntime:
         allowed = apply_agent_tool_filter(FilterParams(
             all=names, source=int(definition.source), allowed=list(definition.tools),
             disallowed=list(definition.disallowed_tools),
+            skill_tools=registry.skill_tool_names(),
         ))
         # Only actual team members get the shared board and mailbox. A role's
         # explicit deny list is still applied by the agent after this step.
@@ -155,6 +176,7 @@ class TeamRuntime:
                 approval_upgrader=base.approval_upgrader,
                 hook_engine=host.hook_engine,
                 file_history=base.file_history,
+                active_skills=base.active_skills,
                 notification_fn=lambda: self.manager.drain(team.name, member.name),
                 summary_provider=host.summary_provider if base.provider is host.provider else None,
             ),
@@ -454,6 +476,9 @@ class TeamRuntime:
             if writer:
                 writer.close()
             team.save()
+        lock = self._member_locks.get(member.agent_id)
+        if lock is not None and not lock.locked():
+            self._member_locks.pop(member.agent_id, None)
 
     async def stop_team(self, team):
         with self.manager._lock:
@@ -491,3 +516,4 @@ class TeamRuntime:
         finally:
             if self.watchers:
                 await asyncio.gather(*self.watchers, return_exceptions=True)
+            self._member_locks.clear()

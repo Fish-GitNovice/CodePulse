@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from ..sessions import current_client
@@ -22,6 +24,7 @@ class ProjectBackend:
         self.catalog = load_catalog(project)
         self.tasks = Manager(storage_dir=Path(project) / '.codepulse' / 'tasks' / current_client())
         self.teams = TeamManager(project)
+        self._worktree_manager = worktree_manager
         # Concurrent conversations in one project share tools/connections, but
         # children inherit only the parent turn's provider and permissions.
         self._host: ContextVar[Any] = ContextVar(f"subagent_host_{id(self)}", default=None)
@@ -40,6 +43,26 @@ class ProjectBackend:
         self.team_tools: list[Tool] = [cls(self.teams) for cls in (
             tools.TeamCreateTool, tools.TeamDeleteTool, tools.SpawnTeammateTool,
             tools.ListTeamsTool, tools.TaskCreateTool, tools.TaskUpdateTool)]
+
+    def agent_tool_for(self, host: Callable[[], Any]) -> AgentTool:
+        """Build a session-scoped AgentTool sharing project tasks/teams/catalog without mutating backend.host."""
+        return AgentTool(
+            self.catalog,
+            self.tasks,
+            host,
+            bg_enabled=self.agent_tool.bg_enabled,
+            worktree_mgr=self._worktree_manager,
+            team_mgr=self.teams,
+        )
+
+    @contextmanager
+    def bind_host(self, value: Any) -> Iterator[None]:
+        """Bind ``host`` only within the active async task/context, restoring previous state on exit."""
+        token = self._host.set(value)
+        try:
+            yield
+        finally:
+            self._host.reset(token)
 
     @property
     def host(self) -> Any:

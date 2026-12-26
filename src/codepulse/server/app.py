@@ -29,6 +29,8 @@ from starlette.routing import Route
 from .. import bounded_yaml, config as cp_config, sessions, userdirs
 from ..child_env import runtime_environment
 from ..git_safety import git_executable, inspection_environment
+from ..http_redirects import same_http_origin
+from ..provider_catalog import is_loopback_url, normalize_base_url, resolve_provider
 from ..agent.headless_runtime import CoreSessionService, _build_daemon_service, event_to_dict
 from ..agent.types import PlanMode
 from ..config import load_effective
@@ -61,6 +63,8 @@ _SKIP_DIR_NAMES = frozenset(IGNORED_DIRS) | frozenset({
     ".codepulse", ".pytest_cache", ".mypy_cache", ".ruff_cache", "__pycache__",
 })
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_API_KEY_CHARSET = re.compile(r"[\x21-\x7E]+")
+_VALID_PROTOCOLS = frozenset({"anthropic", "openai", "openai-compat"})
 
 
 def _valid_session_id(session_id: str) -> bool:
@@ -379,14 +383,18 @@ class ServerState:
         user_config_file: Path | None = None,
         service_builder: Callable[..., tuple[CoreSessionService, Callable[[], Any]]] | None = None,
         shutdown_callback: Callable[[], None] | None = None,
+        session_client: str = sessions.CLIENT_DESKTOP,
     ) -> None:
-        sessions.set_client(sessions.CLIENT_DESKTOP)
+        sessions.set_client(session_client)
         self.token = token or secrets.token_urlsafe(32)
         self.extra_projects = [Path(p).resolve() for p in (extra_projects or ())]
         self.allowed_hosts = set(allowed_hosts) if allowed_hosts is not None else None
         self.web_dir = (web_dir or STATIC_WEB_DIR).resolve()
         self.user_config_file = Path(user_config_file) if user_config_file is not None else cp_config.user_config_path()
         self.service_builder = service_builder or _build_daemon_service
+        self._custom_service_builder = service_builder is not None
+        from ..session.runtime_pool import ProjectRuntimePool
+        self.runtime_pool = ProjectRuntimePool(max_projects=3, idle_ttl_seconds=300.0)
         self.shutdown_callback = shutdown_callback
         self.terminals = TerminalManager()
         self.hub = TurnEventHub()
@@ -617,6 +625,7 @@ class ServerState:
                 await asyncio.gather(turn.task, return_exceptions=True)
             self.hub.close_turn(turn, status="cancelled")
         await self.hub.drain_orphan_cleanups()
+        await self.runtime_pool.close_all()
         self.terminals.close_all()
         from ..background import background_hub
         await asyncio.to_thread(background_hub().kill_all, budget=2.0)
@@ -854,6 +863,12 @@ def create_app(state: ServerState) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, FileNotFoundError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        lease_holder = await asyncio.to_thread(inspect_session_lease, project, session_id)
+        if lease_holder is not None:
+            return JSONResponse(
+                {"error": "该会话正在其他进程中运行，暂不可重命名", "locked_by": lease_holder.public_dict()},
+                status_code=409,
+            )
         try:
             saved = await asyncio.to_thread(sessions.rename_session, str(project), session_id, title)
         except Exception as exc:
@@ -875,6 +890,12 @@ def create_app(state: ServerState) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=400)
         if state.hub.get(make_turn_key(project, session_id)) is not None:
             return JSONResponse({"error": "请先停止正在生成的会话再删除"}, status_code=409)
+        lease_holder = await asyncio.to_thread(inspect_session_lease, project, session_id)
+        if lease_holder is not None:
+            return JSONResponse(
+                {"error": "该会话正在其他进程中运行，请先停止后再删除", "locked_by": lease_holder.public_dict()},
+                status_code=409,
+            )
         ok = await asyncio.to_thread(sessions.delete_session, str(project), session_id)
         return JSONResponse({"ok": bool(ok), "session_id": session_id})
 
@@ -999,6 +1020,7 @@ def create_app(state: ServerState) -> Starlette:
             raise
 
         def _build_in_thread() -> tuple[CoreSessionService, Callable[[], Any]]:
+            extra_kwargs: dict[str, Any] = {} if state._custom_service_builder else {"runtime_pool": state.runtime_pool}
             result = state.service_builder(
                 project,
                 model=model,
@@ -1007,6 +1029,7 @@ def create_app(state: ServerState) -> Starlette:
                 session_id=session_id,
                 conversation=existing_conv,
                 synced=synced,
+                **extra_kwargs,
             )
             if turn.cancelled:
                 _schedule_orphan_cleanup(result[1])
@@ -1028,9 +1051,14 @@ def create_app(state: ServerState) -> Starlette:
                 await _run_cleanup_async(cleanup)
             return JSONResponse({"error": "回合已取消"}, status_code=409)
 
+        controller = getattr(service, "controller", None)
+
         def _append_user_msg() -> None:
-            if images:
-                service.conversation.add_user(prompt or "请查看附件图片", images=images)
+            text = (prompt or "请查看附件图片") if images else prompt
+            if controller is not None:
+                controller.submit_user(text, images=images)
+            elif images:
+                service.conversation.add_user(text, images=images)
             else:
                 service.conversation.add_user(prompt)
 
@@ -1054,13 +1082,18 @@ def create_app(state: ServerState) -> Starlette:
                     state.hub.publish(turn, "done", {"cancelled": True})
                     return
                 state.hub.publish(turn, "ready", {"project": str(project)})
-                async with aclosing(service.run_turn(plan_mode)) as stream:
+                turn_stream = (
+                    controller.run(service.agent, mode=plan_mode, service=service)
+                    if controller is not None
+                    else service.run_turn(plan_mode)
+                )
+                async with aclosing(turn_stream) as stream:
                     async for event in stream:
                         data = event_to_dict(event)
                         if data:
                             state.hub.publish(turn, "agent", data)
                 persist_error = ""
-                if not turn.cancelled and service.conversation.on_append is None:
+                if controller is None and not turn.cancelled and service.conversation.on_append is None:
                     msgs = service.conversation.messages()
 
                     def _persist_fallback() -> None:
@@ -1525,42 +1558,101 @@ def create_app(state: ServerState) -> Starlette:
         model = str(body.get("model") or "").strip()
         if not name or not model:
             return JSONResponse({"error": "name 和 model 不能为空"}, status_code=400)
-        protocol = str(body.get("protocol") or "").strip()
-        base_url = str(body.get("base_url") or "").strip()
+        protocol = str(body.get("protocol") or "").strip().lower()
+        if protocol and protocol not in _VALID_PROTOCOLS:
+            return JSONResponse({"error": "protocol 必须是 anthropic / openai / openai-compat 之一"}, status_code=400)
+        has_base_url = "base_url" in body
+        base_url = str(body.get("base_url") or "").strip() if has_base_url else ""
+        if base_url and not cp_config._valid_provider_base_url(base_url):
+            return JSONResponse({"error": "base_url 必须是不含账号密码和控制字符的 http(s) 地址"}, status_code=400)
         display_name = str(body.get("display_name") or "").strip()
         api_key = str(body.get("api_key") or "").strip()
+        if "•" in api_key:
+            return JSONResponse({"error": "API 密钥不能包含脱敏圆点（•），留空可保留原密钥或请填写真实密钥"}, status_code=400)
+        if api_key and not api_key.startswith("${") and not _API_KEY_CHARSET.fullmatch(api_key):
+            return JSONResponse({"error": "API 密钥只能包含可见 ASCII 字符，请检查是否混入了空格、换行或全角符号"}, status_code=400)
 
-        def _do_upsert(raw: dict[str, Any]) -> tuple[bool, None]:
+        def _do_upsert(raw: dict[str, Any]) -> tuple[bool, str | None]:
             providers = raw.get("providers")
             if not isinstance(providers, list):
                 providers = []
-            existing = next((p for p in providers if isinstance(p, dict) and str(p.get("name") or "") == name), None)
+            existing = next(
+                (p for p in providers if isinstance(p, dict) and str(p.get("name") or p.get("use") or "") == name),
+                None,
+            )
             if existing is None:
-                entry: dict[str, Any] = {"name": name, "model": model}
+                preset = resolve_provider(name)
+                eff_proto = protocol or (preset.protocol if preset is not None else "")
+                if not eff_proto:
+                    return False, "新增提供商需要填写 protocol（openai-compat / openai / anthropic）"
+                norm_url = normalize_base_url(base_url, protocol=eff_proto) if base_url else ""
+                target_url = norm_url or (preset.base_url if preset is not None else "") or ""
+                key_required = preset.api_key_required if preset is not None else not is_loopback_url(target_url)
+                has_preset_env = bool(
+                    preset is not None
+                    and preset.api_key_env
+                    and os.environ.get(preset.api_key_env, "").strip()
+                )
+                if not api_key and key_required and not has_preset_env:
+                    return False, "新增提供商需要填写 api_key（或 ${环境变量名}）"
+                entry: dict[str, Any] = {"model": model}
+                if preset is not None:
+                    entry["use"] = preset.key
+                    if name != preset.key:
+                        entry["name"] = name
+                    if protocol and protocol != preset.protocol:
+                        entry["protocol"] = protocol
+                else:
+                    entry["name"] = name
+                    entry["protocol"] = eff_proto
                 if display_name:
                     entry["display_name"] = display_name
-                if protocol:
-                    entry["protocol"] = protocol
-                if base_url:
-                    entry["base_url"] = base_url
+                if norm_url and (preset is None or norm_url != (preset.base_url or "")):
+                    entry["base_url"] = norm_url
                 if api_key:
                     entry["api_key"] = api_key
+                elif not key_required:
+                    entry["api_key"] = "local"
                 providers.append(entry)
             else:
+                preset = resolve_provider(str(existing.get("use") or ""))
+                prev_proto = str(existing.get("protocol") or (preset.protocol if preset is not None else "") or "")
+                eff_proto = protocol or prev_proto
+                prev_raw_url = str(existing.get("base_url") or "")
+                prev_target = prev_raw_url or (preset.base_url if preset is not None else "") or ""
+                next_raw_url = base_url if has_base_url else prev_raw_url
+                if next_raw_url and not existing.get("use_custom_protocol"):
+                    next_norm_url = normalize_base_url(next_raw_url, protocol=eff_proto or "openai-compat")
+                else:
+                    next_norm_url = next_raw_url
+                next_target = next_norm_url or (preset.base_url if preset is not None else "") or ""
+                same_route = (
+                    (eff_proto == prev_proto)
+                    and ((not prev_target and not next_target) or same_http_origin(prev_target, next_target))
+                )
+                if not api_key and not same_route:
+                    key_required = preset.api_key_required if preset is not None else not is_loopback_url(next_target)
+                    if key_required:
+                        return False, "连接地址或协议已变更，请重新填写 API Key"
                 existing["model"] = model
                 if display_name:
                     existing["display_name"] = display_name
                 if protocol:
                     existing["protocol"] = protocol
-                if base_url:
-                    existing["base_url"] = base_url
-                # Preserve existing secret when user leaves api_key empty.
+                if has_base_url:
+                    if next_norm_url:
+                        existing["base_url"] = next_norm_url
+                    else:
+                        existing.pop("base_url", None)
+                # Preserve existing secret when user leaves api_key empty on the same route.
                 if api_key:
                     existing["api_key"] = api_key
             raw["providers"] = providers
             return True, None
 
-        await asyncio.to_thread(_mutate_raw_user_config, state.user_config_file, _do_upsert)
+        err_msg = await asyncio.to_thread(_mutate_raw_user_config, state.user_config_file, _do_upsert)
+        if err_msg:
+            return JSONResponse({"ok": False, "error": err_msg}, status_code=400)
         return JSONResponse({"ok": True, "name": name, "model": model})
 
     async def delete_provider_endpoint(request: Request) -> Response:
@@ -1573,7 +1665,10 @@ def create_app(state: ServerState) -> Starlette:
             providers = raw.get("providers")
             if not isinstance(providers, list):
                 return False, False
-            new_list = [p for p in providers if not (isinstance(p, dict) and str(p.get("name") or "") == name)]
+            new_list = [
+                p for p in providers
+                if not (isinstance(p, dict) and str(p.get("name") or p.get("use") or "") == name)
+            ]
             if len(new_list) == len(providers):
                 return False, False
             raw["providers"] = new_list

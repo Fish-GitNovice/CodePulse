@@ -852,7 +852,13 @@ class Manager:
                 self._sync_snapshot(bt)
 
     def _publish(self, task_id: str) -> None:
-        # 无界队列 put_nowait 不会失败；保留直调形式便于将来改回有界时统一收口。
+        # 保留足够大的有界缓冲，防止无消费者场景下 _done 队列无限膨胀（BUG-13）。
+        cap = max(64, self.max_retained * 4)
+        while self._done.qsize() >= cap:
+            try:
+                self._done.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         self._done.put_nowait(task_id)
 
 

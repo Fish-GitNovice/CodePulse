@@ -850,7 +850,9 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8765, db_path: Path | str | None = None) -> _AuthHTTPServer:
-    resolved_db = db_path if db_path is not None else (Path.home() / ".codepulse" / "account" / "auth.db")
+    from .. import userdirs
+
+    resolved_db = db_path if db_path is not None else (userdirs.path("account") / "auth.db")
     db = AuthDatabase(resolved_db)
     public_url = f"http://{host}:{port}" if port else ""
     handler = make_handler(db, public_base_url=public_url)
@@ -858,10 +860,12 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, db_path: Path | str
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .. import userdirs
+
     parser = argparse.ArgumentParser(description="CodePulse local SQLite SSO auth server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--db", default=str(Path.home() / ".codepulse" / "account" / "auth.db"))
+    parser.add_argument("--db", default=str(userdirs.path("account") / "auth.db"))
     args = parser.parse_args(argv)
 
     server = create_server(host=args.host, port=args.port, db_path=args.db)

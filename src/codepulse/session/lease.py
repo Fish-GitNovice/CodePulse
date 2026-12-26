@@ -129,6 +129,21 @@ def inspect_session_lease(project: Path | str, session_id: str) -> LeaseInfo | N
     return holder if _is_holder_alive(holder) else None
 
 
+def active_project_lease_count(project: Path | str) -> int:
+    """Count active in-process session leases owned under ``project`` (for runtime pool refcounting)."""
+    try:
+        sessions_root = os.path.normcase(os.path.abspath(str(sessions.sessions_dir(str(project)))))
+    except (OSError, ValueError):
+        return 0
+    prefix = sessions_root.rstrip("\\/") + os.sep
+    with _PROCESS_LEASES_LOCK:
+        total = 0
+        for key, holders in _PROCESS_LEASES.items():
+            if key.startswith(prefix) or key == sessions_root:
+                total += len(holders)
+        return total
+
+
 class SessionLease:
     """Owned execution lease token for one active session turn."""
 

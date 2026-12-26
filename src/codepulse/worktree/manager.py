@@ -25,12 +25,16 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+import hashlib
 from pathlib import Path
+import tempfile
+import time
 
 from .git import git_toplevel, has_unpushed_commits, has_worktree_changes, resolve_head_sha_from_fs, run_git
 from .session import WorktreeSession, load_session, save_session
 from .setup import DEFAULT_SYMLINK_DIRS, perform_post_creation_setup, warn
 from .slug import flat_slug, is_ephemeral, unflat_slug, validate_slug
+from ..background_registry import _pid_alive
 from ..mutations import atomic_write
 from ..safe_paths import is_link
 
@@ -89,6 +93,55 @@ class Worktree:
     head_commit: str
     created: datetime = field(default_factory=datetime.now)
     manual: bool = False
+    owner_pid: int = 0
+
+
+@contextlib.asynccontextmanager
+async def _cross_process_worktree_lock(repo_root: str, *, timeout: float = 30.0):
+    """Non-blocking async cross-process lock stored in tempdir (avoids Windows WinError 32 in repo)."""
+    norm_key = os.path.normcase(str(Path(repo_root).resolve())) + "::worktree"
+    digest = hashlib.sha256(norm_key.encode("utf-8")).hexdigest()
+    uid_suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    directory = Path(tempfile.gettempdir()) / f"codepulse-file-locks{uid_suffix}"
+    if os.name != "nt":
+        if directory.is_symlink():
+            raise PermissionError(f"锁目录为符号链接，已拒绝：{directory}")
+        directory.mkdir(mode=0o700, exist_ok=True)
+    else:
+        directory.mkdir(exist_ok=True)
+    lock_file = directory / digest
+    if os.name != "nt" and lock_file.is_symlink():
+        raise PermissionError(f"锁文件为符号链接，已拒绝：{lock_file}")
+    deadline = time.monotonic() + timeout
+    with lock_file.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError) as exc:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"等待 Worktree 跨进程锁超时：{repo_root}") from exc
+                await asyncio.sleep(0.02)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 async def _finish_operation(operation) -> None:
@@ -154,7 +207,7 @@ class Manager:
             raise ValueError(f"无效的基线分支或提交引用：{base_ref!r}")
         wt_path = self.worktree_dir / flat
         branch = f"{BRANCH_PREFIX}{flat}"
-        async with self.lock:
+        async with self.lock, _cross_process_worktree_lock(self.repo_root):
             if name in self.active:
                 raise ValueError(f"Worktree 已存在：{name}")
             existing = {flat_slug(key) for key in self.active}
@@ -188,7 +241,15 @@ class Manager:
                 await _finish_operation(add_worktree())
                 await perform_post_creation_setup(self.repo_root, wt_path, self.symlink_dirs)
                 head = await run_git(wt_path, "rev-parse", "HEAD")
-                worktree = Worktree(name=name, path=str(wt_path), branch=branch, based_on=base_ref, head_commit=head, manual=manual)
+                worktree = Worktree(
+                    name=name,
+                    path=str(wt_path),
+                    branch=branch,
+                    based_on=base_ref,
+                    head_commit=head,
+                    manual=manual,
+                    owner_pid=os.getpid(),
+                )
                 self._save_metadata(worktree)
             except BaseException:
                 # A failed add may mean a different owner already has this branch.
@@ -267,7 +328,7 @@ class Manager:
     async def remove(self, name: str, opts: ExitOptions | None = None) -> None:
         """删除一个 Worktree；允许删的不是当前会话，但同样受变更保护。"""
         options = opts or ExitOptions()
-        async with self.lock:
+        async with self.lock, _cross_process_worktree_lock(self.repo_root):
             worktree = self.active.get(name)
             if worktree is None:
                 raise ValueError(f"没有这个 Worktree：{name}")
@@ -358,11 +419,12 @@ class Manager:
         只认 `agent-a<7hex>` 这种 SubAgent 临时命名：用户手动创建的 Worktree 永远
         不会被自动清理。
         """
-        async with self.lock:
+        async with self.lock, _cross_process_worktree_lock(self.repo_root):
             removed: list[str] = []
             if not self.worktree_dir.is_dir():
                 return removed
             current = Path(self._session.worktree_path) if self._session is not None else None
+            my_pid = os.getpid()
             for child in sorted(self.worktree_dir.iterdir()):
                 if is_link(child):
                     warn(f"跳过过期清理中的符号链接/联接目录：{child}")
@@ -379,6 +441,8 @@ class Manager:
                     continue
                 worktree = self.active.get(unflat_slug(child.name))
                 if worktree is None or not worktree.head_commit or worktree.manual:
+                    continue
+                if worktree.owner_pid and worktree.owner_pid != my_pid and _pid_alive(worktree.owner_pid):
                     continue
                 has_changes, has_unpushed = await asyncio.gather(
                     has_worktree_changes(str(child), worktree.head_commit),
@@ -476,9 +540,15 @@ class Manager:
             )
 
     def _save_metadata(self, worktree: Worktree) -> None:
-        data = {"name": worktree.name, "branch": worktree.branch, "based_on": worktree.based_on,
-                "head_commit": worktree.head_commit, "manual": worktree.manual,
-                "created": worktree.created.isoformat()}
+        data = {
+            "name": worktree.name,
+            "branch": worktree.branch,
+            "based_on": worktree.based_on,
+            "head_commit": worktree.head_commit,
+            "manual": worktree.manual,
+            "created": worktree.created.isoformat(),
+            "owner_pid": int(worktree.owner_pid or os.getpid()),
+        }
         atomic_write(self.metadata_dir / f"{flat_slug(worktree.name)}.json", json.dumps(data))
 
     def _recover_worktree(self, name: str, path: Path) -> Worktree:
@@ -495,6 +565,9 @@ class Manager:
                 return worktree
             worktree.created = datetime.fromisoformat(data["created"])
             worktree.head_commit, worktree.based_on, worktree.manual = data["head_commit"], data["based_on"], data["manual"]
+            raw_pid = data.get("owner_pid")
+            if isinstance(raw_pid, int) and raw_pid > 0:
+                worktree.owner_pid = raw_pid
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return worktree

@@ -128,6 +128,7 @@ class SessionController:
             self._file_history = None
         self.conversation = conversation if conversation is not None else Conversation()
         self.persistence_error = None
+        self.conversation.persistence_error = None
 
     def restore_runtime(self, runtime: SessionRuntime) -> None:
         """Resume session context without reviving a previous event generation."""
@@ -246,6 +247,7 @@ class SessionController:
             if self.persistence_error is not None or title is not None:
                 writer.snapshot(self.conversation.messages(), title or sessions.title_from_messages(self.conversation.messages()))
                 self.persistence_error = None
+                self.conversation.persistence_error = None
             writer.flush()
         if not self._discarded and self.conversation._anchor_input_tokens is not None:
             self.save_stats()

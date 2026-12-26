@@ -14,7 +14,28 @@ COLLABORATION_TOOLS = frozenset({"TaskCreate", "TaskGet", "TaskList", "TaskUpdat
 
 
 def obj(required=(), **props):
-    return {"type": "object", "properties": {k: ({"type": "string"} if v is str else {"type": "boolean"} if v is bool else {"type": "array", "items": {"type": "string"}} if v is list else {"type": "object"}) for k, v in props.items()}, "required": list(required), "additionalProperties": False}
+    properties = {}
+    for k, spec in props.items():
+        if isinstance(spec, dict):
+            properties[k] = dict(spec)
+        elif spec is str:
+            properties[k] = {"type": "string"}
+        elif spec is bool:
+            properties[k] = {"type": "boolean"}
+        elif spec is list:
+            properties[k] = {"type": "array", "items": {"type": "string"}}
+        else:
+            properties[k] = {"type": "object"}
+    return {"type": "object", "properties": properties, "required": list(required), "additionalProperties": False}
+
+
+def _prop(kind: str, description: str, *, enum: list[str] | None = None) -> dict:
+    spec: dict = {"type": kind, "description": description}
+    if kind == "array":
+        spec["items"] = {"type": "string"}
+    if enum is not None:
+        spec["enum"] = list(enum)
+    return spec
 
 
 class TeamTool:
@@ -58,6 +79,8 @@ class TeamTool:
                 spec = self.parameters["properties"].get(key)
                 if not spec or not isinstance(value, types[spec["type"]]):
                     raise ValueError(f"参数类型错误：{key}")
+                if "enum" in spec and value not in spec["enum"]:
+                    raise ValueError(f"参数 {key} 不在允许选项中：{', '.join(map(str, spec['enum']))}")
                 if key in self.parameters["required"] and isinstance(value, str) and not value.strip():
                     raise ValueError(f"{key} 不能为空")
                 if isinstance(value, list) and not all(isinstance(item, str) for item in value):
@@ -76,8 +99,12 @@ class TeamTool:
 
 class TeamCreateTool(TeamTool):
     name = "TeamCreate"
-    description = "创建持久化协作团队，返回 team 名称。backend 可选 in-process / tmux / iterm2。"
-    parameters = obj(["name"], name=str, backend=str)
+    description = "创建持久化协作团队，返回 team 名称。推荐使用默认 in-process 后端（保留 MCP/Skills/审批能力）。"
+    parameters = obj(
+        ["name"],
+        name=_prop("string", "团队名称（字母/数字/短横线）"),
+        backend=_prop("string", "运行后端；默认推荐 in-process（tmux/iterm2 独立窗格不继承 MCP 与交互审批）", enum=["", "in-process", "tmux", "iterm2"]),
+    )
 
     async def run(self, args):
         return self.manager.create(args["name"], args.get("backend") or None).snapshot()
@@ -86,7 +113,11 @@ class TeamCreateTool(TeamTool):
 class TeamDeleteTool(TeamTool):
     name = "TeamDelete"
     description = "删除团队配置和邮箱。默认拒绝删除活跃团队；force=true 会停止成员。Worktree 保留供 review。"
-    parameters = obj(["name"], name=str, force=bool)
+    parameters = obj(
+        ["name"],
+        name=_prop("string", "要删除的团队名称"),
+        force=_prop("boolean", "为 true 时强制停止活跃成员并删除团队"),
+    )
 
     async def run(self, args):
         await self.manager.delete(args["name"], force=args.get("force", False))
@@ -105,7 +136,16 @@ class ListTeamsTool(TeamTool):
 class SpawnTeammateTool(TeamTool):
     name = "SpawnTeammate"
     description = "在团队中启动长期后台队员（未传 team 时默认当前活跃团队）。完成后保持上下文，可用 SendMessage 续派；在 Git 仓库根目录工作区可要求 Worktree 隔离或先提交计划。"
-    parameters = obj(["name", "task"], team=str, name=str, task=str, subagent_type=str, model=str, isolation=str, plan_mode_required=bool)
+    parameters = obj(
+        ["name", "task"],
+        team=_prop("string", "目标团队名称（省略时使用当前活跃团队）"),
+        name=_prop("string", "队员名称，在团队内唯一"),
+        task=_prop("string", "分配给该队员的自包含任务指令"),
+        subagent_type=_prop("string", "子 Agent 角色名（默认 general-purpose）"),
+        model=_prop("string", "模型覆盖（默认 inherit 沿用主模型）"),
+        isolation=_prop("string", "工作区隔离策略：留空共享工作区，worktree 使用独立 Git Worktree", enum=["", "worktree"]),
+        plan_mode_required=_prop("boolean", "为 true 时队员必须先提交计划并获 lead 批准后再实施"),
+    )
 
     async def run(self, args):
         if self.manager.runtime is None:
@@ -125,11 +165,24 @@ class SpawnTeammateTool(TeamTool):
 
 class SendMessageTool(TeamTool):
     name = "SendMessage"
-    description = "给团队成员发消息：team、to（名字/ID/*）、message、summary；支持 shutdown_request、plan_approval_request 和 lead 的 plan_approval_response（payload.approve）。无 team 且使用 name 时兼容后台子 Agent 续派。"
-    parameters = obj(["message"], team=str, to=str, name=str, message=str, summary=str, type=str, payload=dict)
+    description = "给团队成员发消息或给后台子 Agent 续派任务。可用 scope='team' 或 scope='subagent' 显式区分两者（默认 auto 自动判断）。"
+    parameters = obj(
+        ["message"],
+        scope=_prop("string", "路由作用域：auto（默认自动判断）、team（团队邮箱）或 subagent（后台子 Agent 续派）", enum=["auto", "team", "subagent"]),
+        team=_prop("string", "目标团队名称（scope=team 或 auto 团队路由时使用）"),
+        to=_prop("string", "团队收件人名字、member_id 或 '*' 广播"),
+        name=_prop("string", "后台子 Agent 名称（scope=subagent 或无 team/to 回退时使用）"),
+        message=_prop("string", "消息正文或续派指令"),
+        summary=_prop("string", "可选：团队消息摘要（用于通知预览）"),
+        type=_prop("string", "团队消息类型（默认 text）", enum=["text", "shutdown_request", "plan_approval_request", "plan_approval_response"]),
+        payload=_prop("object", "可选：结构化附加数据（如 plan_approval_response 的 {approve: true/false}）"),
+    )
 
     async def run(self, args):
-        if not current_team.get() and not args.get("team") and not args.get("to") and self.fallback:
+        scope = args.get("scope") or "auto"
+        if scope == "subagent" or (scope == "auto" and not current_team.get() and not args.get("team") and not args.get("to") and self.fallback):
+            if not self.fallback:
+                raise ValueError("当前上下文不支持后台子 Agent 续派")
             return await self.fallback.execute({"name": args.get("name", ""), "message": args["message"]})
         ctx = self.context(args)
         if not str(args.get("to") or "").strip():
@@ -159,7 +212,14 @@ def _check_task_owner(team: Team, ctx: TeamContext, row: dict, assignee: str | N
 class TaskCreateTool(TeamTool):
     name = "TaskCreate"
     description = "创建团队共享任务：title、description、assignee、blocked_by（依赖任务 ID）。"
-    parameters = obj(["title"], team=str, title=str, description=str, assignee=str, blocked_by=list)
+    parameters = obj(
+        ["title"],
+        team=_prop("string", "团队名称（省略时使用当前活跃团队）"),
+        title=_prop("string", "任务标题"),
+        description=_prop("string", "任务详细说明"),
+        assignee=_prop("string", "指派的队员名称"),
+        blocked_by=_prop("array", "前置依赖任务 ID 列表"),
+    )
 
     async def run(self, args):
         ctx = self.context(args)
@@ -175,24 +235,38 @@ class TaskCreateTool(TeamTool):
 
 class TaskListTool(TeamTool):
     name = "TaskList"
-    description = "列出团队共享任务；无 team、无团队上下文时列出旧后台任务。"
-    parameters = obj(team=str)
+    description = "列出团队共享任务板或当前会话的后台子 Agent 任务（可用 scope='team'/'subagent' 明确指定，默认 auto）。"
+    parameters = obj(
+        team=_prop("string", "团队名称（指定后查询团队任务板）"),
+        scope=_prop("string", "查询作用域：auto（默认）、team（团队任务板）或 subagent（后台子 Agent 列表）", enum=["auto", "team", "subagent"]),
+    )
     read_only = True
 
     async def run(self, args):
-        if not args.get("team") and not current_team.get() and self.fallback:
+        scope = args.get("scope") or "auto"
+        if scope == "subagent" or (scope == "auto" and not args.get("team") and not current_team.get() and self.fallback):
+            if not self.fallback:
+                raise ValueError("当前上下文无后台子 Agent 任务列表")
             return await self.fallback.execute({})
         return self.manager.tasks(self.context(args).team)
 
 
 class TaskGetTool(TeamTool):
     name = "TaskGet"
-    description = "查询 task_id。指定 team 查共享任务，不指定 team 时查旧后台任务。"
-    parameters = obj(["task_id"], team=str, task_id=str)
+    description = "查询 task_id 详情；可用 scope='team'/'subagent' 明确指定查团队任务板还是后台子 Agent。"
+    parameters = obj(
+        ["task_id"],
+        team=_prop("string", "团队名称（查询团队任务时使用）"),
+        task_id=_prop("string", "要查询的任务 ID"),
+        scope=_prop("string", "查询作用域：auto（默认）、team 或 subagent", enum=["auto", "team", "subagent"]),
+    )
     read_only = True
 
     async def run(self, args):
-        if not args.get("team") and not current_team.get() and self.fallback:
+        scope = args.get("scope") or "auto"
+        if scope == "subagent" or (scope == "auto" and not args.get("team") and not current_team.get() and self.fallback):
+            if not self.fallback:
+                raise ValueError("当前上下文无后台子 Agent 任务详情")
             return await self.fallback.execute({"task_id": args["task_id"]})
         row = next((r for r in self.manager.tasks(self.context(args).team) if r["id"] == args["task_id"]), None)
         if row is None:
@@ -203,7 +277,15 @@ class TaskGetTool(TeamTool):
 class TaskUpdateTool(TeamTool):
     name = "TaskUpdate"
     description = "更新团队任务 status（pending/in_progress/completed）、assignee、add_blocked_by、add_blocks。队员可认领未分配任务、更新自己的任务。转派由负责人操作。未完成依赖会阻止启动。"
-    parameters = obj(["task_id"], team=str, task_id=str, status=str, assignee=str, add_blocked_by=list, add_blocks=list)
+    parameters = obj(
+        ["task_id"],
+        team=_prop("string", "团队名称（省略时使用当前活跃团队）"),
+        task_id=_prop("string", "要更新的任务 ID"),
+        status=_prop("string", "新任务状态", enum=["pending", "in_progress", "completed"]),
+        assignee=_prop("string", "新的负责队员名称"),
+        add_blocked_by=_prop("array", "追加前置依赖任务 ID"),
+        add_blocks=_prop("array", "追加被本任务阻塞的下游任务 ID"),
+    )
 
     async def run(self, args):
         ctx = self.context(args)

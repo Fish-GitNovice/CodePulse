@@ -164,6 +164,85 @@ def test_settings_mask_secrets_and_preserve_on_blank_update(tmp_path):
     assert raw_after["providers"] == []
 
 
+def test_settings_provider_validation_and_preset_use_entries(tmp_path):
+    state = _make_state(tmp_path)
+    state.user_config_file.write_text(
+        yaml.safe_dump({
+            "providers": [
+                {"use": "moonshot", "model": "kimi-k2", "api_key": "sk-moon-secret-4321"},
+                {
+                    "name": "relay",
+                    "protocol": "openai-compat",
+                    "base_url": "https://relay.example.com/v1",
+                    "model": "m1",
+                    "api_key": "sk-relay-secret-7777",
+                },
+            ],
+        }, sort_keys=False),
+        encoding="utf-8",
+    )
+    client = TestClient(create_app(state))
+    auth = {"Authorization": "Bearer test-token-123"}
+
+    # Updating a `use:`-only preset entry updates in place without duplicating it.
+    upd = client.post(
+        "/api/settings/provider",
+        json={"name": "moonshot", "model": "kimi-k3", "api_key": ""},
+        headers=auth,
+    )
+    assert upd.status_code == 200
+    raw = yaml.safe_load(state.user_config_file.read_text(encoding="utf-8"))
+    assert len(raw["providers"]) == 2
+    assert raw["providers"][0]["use"] == "moonshot"
+    assert raw["providers"][0]["model"] == "kimi-k3"
+    assert raw["providers"][0]["api_key"] == "sk-moon-secret-4321"
+
+    # Rejects masked bullet placeholders and non-ASCII keys.
+    assert client.post(
+        "/api/settings/provider",
+        json={"name": "relay", "model": "m1", "api_key": "sk-•••7777"},
+        headers=auth,
+    ).status_code == 400
+    assert client.post(
+        "/api/settings/provider",
+        json={"name": "relay", "model": "m1", "api_key": "sk-bad key"},
+        headers=auth,
+    ).status_code == 400
+
+    # Rejects changing endpoint origin or protocol while leaving api_key blank.
+    assert client.post(
+        "/api/settings/provider",
+        json={"name": "relay", "model": "m1", "base_url": "https://other.example.com/v1", "api_key": ""},
+        headers=auth,
+    ).status_code == 400
+    assert client.post(
+        "/api/settings/provider",
+        json={"name": "relay", "model": "m1", "protocol": "anthropic", "api_key": ""},
+        headers=auth,
+    ).status_code == 400
+
+    # Normalizes /chat/completions suffix and allows deleting `use:`-only entry.
+    norm = client.post(
+        "/api/settings/provider",
+        json={
+            "name": "relay",
+            "model": "m2",
+            "protocol": "openai-compat",
+            "base_url": "https://relay.example.com/v1/chat/completions",
+            "api_key": "",
+        },
+        headers=auth,
+    )
+    assert norm.status_code == 200
+    raw2 = yaml.safe_load(state.user_config_file.read_text(encoding="utf-8"))
+    assert raw2["providers"][1]["base_url"] == "https://relay.example.com/v1"
+    assert raw2["providers"][1]["api_key"] == "sk-relay-secret-7777"
+
+    assert client.delete("/api/settings/provider/moonshot", headers=auth).status_code == 200
+    raw3 = yaml.safe_load(state.user_config_file.read_text(encoding="utf-8"))
+    assert len(raw3["providers"]) == 1 and raw3["providers"][0]["name"] == "relay"
+
+
 def test_git_status_and_diff_endpoints(tmp_path):
     proj_path = tmp_path / "demo_proj"
     proj_path.mkdir()

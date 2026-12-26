@@ -1,6 +1,7 @@
-"""Qt's native OS notifications; the durable inbox remains the source of truth."""
+"""OS notification bridge for automation runs; the durable inbox remains the source of truth."""
 from __future__ import annotations
 
+import importlib
 import os
 from pathlib import Path
 
@@ -18,23 +19,17 @@ def notify(home, run_id):
 
 
 def show_notification(home, run_id):
-    from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QApplication, QStyle, QSystemTrayIcon
     from .store import Store
+
     with Store(Path(home)).connect() as connection:
         row = connection.execute('SELECT name,status,result FROM runs WHERE id=?', (run_id,)).fetchone()
     if row is None:
         return
-    app = QApplication([])
-    app.setQuitOnLastWindowClosed(False)
-    app.setApplicationName('CodePulse')
-    if not QSystemTrayIcon.isSystemTrayAvailable() or not QSystemTrayIcon.supportsMessages():
+    try:
+        backend = importlib.import_module('codepulse.desktop.automation.desktop_notifications')
+    except ImportError:
         return
-    tray = QSystemTrayIcon(app.style().standardIcon(QStyle.StandardPixmap.SP_MessageBoxInformation))
-    tray.setToolTip('CodePulse 定时任务')
-    tray.show()
-    QTimer.singleShot(300, lambda: tray.showMessage('CodePulse · ' + row['name'],
-                          (row['status'] + '\n' + row['result'])[:240], QSystemTrayIcon.MessageIcon.Information, 8000))
-    QTimer.singleShot(10000, app.quit)
-    app.exec()
-    tray.hide()
+    backend.show_qt_notification(
+        'CodePulse · ' + str(row['name']),
+        f"{row['status']}\n{row['result']}",
+    )

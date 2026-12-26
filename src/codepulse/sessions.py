@@ -44,7 +44,7 @@ _LOG = logging.getLogger(__name__)
 from . import session_cache
 from .conversation import Conversation, UsageAnchor
 from .history_window import HISTORY_PAGE_CHARS, record_display_chars, record_render_overhead
-from .llm import Message
+from .llm import Message, ToolResultBlock
 from .mutations import file_lock, path_lock, win_long_path
 from .secret_guard import redact
 from .sessions_codec import (
@@ -162,7 +162,8 @@ def _warn_sync_folder(path: Path) -> None:
 # （测试、迁移工具）可以给 `client=` 传值。
 CLIENT_TERMINAL = "terminal"
 CLIENT_DESKTOP = "desktop"
-CLIENTS = (CLIENT_TERMINAL, CLIENT_DESKTOP)
+CLIENT_WEB = "web"
+CLIENTS = (CLIENT_TERMINAL, CLIENT_DESKTOP, CLIENT_WEB)
 
 # 作用域要能跨进程传递：团队功能会用 `python -m codepulse --teammate` 起子进程
 # （tmux / iTerm2 pane），那条路径不会经过 `cli.main` 里的 set_client。子进程
@@ -381,6 +382,8 @@ class Writer:
             except BaseException:
                 self.close()
                 raise
+        if not self.had_records:
+            _maybe_prune_sessions_from_env(cwd, keep_session_id=self.session_id)
 
     def _init_after_open(self, model: str, provider: str) -> None:
         self.model, self.provider = model, provider
@@ -417,7 +420,7 @@ class Writer:
     def _write_locked(self, record: dict[str, Any], *, timestamp: float | None = None, sync: bool = True) -> bytes | None:
         """Write while the caller holds both the writer and archive file locks."""
         if self._file.closed:
-            return None
+            raise RuntimeError("会话归档写入器已关闭，无法继续写入")
         stamp = max(time.time() if timestamp is None else timestamp, self._timestamp_floor + .000001)
         record = {"model": self.model, "provider": self.provider, **record, "ts": stamp}
         encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
@@ -1027,6 +1030,123 @@ def _restore_context_anchor(conversation: Conversation, record: object, fingerpr
     ))
 
 
+def _reconcile_trailing_tools_from_journal(
+    cwd: str,
+    jsonl_path: Path,
+    meta: SessionMeta,
+    conversation: Conversation,
+) -> SessionMeta:
+    """When a JSONL session ended with an unpaired assistant(tool_use), recover durable
+    step outcomes from ``executions.sqlite3`` so completed side effects are never dropped
+    and replayed on resume (BUG-19).
+    """
+    if not meta.needs_recovery or not win_long_path(jsonl_path).exists():
+        return meta
+    db_path = Path(cwd).resolve() / ".codepulse" / "executions.sqlite3"
+    if not win_long_path(db_path).is_file():
+        return meta
+    try:
+        replay = _ArchiveReplay(keep_messages=True)
+        replay.feed_file(jsonl_path)
+    except OSError:
+        return meta
+    tail = replay.result_tail
+    if not tail:
+        return meta
+    assistant_msg = next((m for m in tail if m.role == "assistant" and m.tool_uses), None)
+    if assistant_msg is None:
+        return meta
+    call_ids = [u.tool_use_id for u in assistant_msg.tool_uses if u.tool_use_id]
+    if not call_ids:
+        return meta
+    existing_results = {
+        r.tool_use_id: r
+        for m in tail
+        for r in m.tool_results
+        if r.tool_use_id
+    }
+    import sqlite3
+
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        try:
+            marks = ",".join("?" for _ in call_ids)
+            if assistant_msg.execution_id:
+                rows = conn.execute(
+                    f"SELECT tool_id, status, result, read_only FROM steps WHERE run_id=? AND tool_id IN ({marks})",
+                    [assistant_msg.execution_id, *call_ids],
+                ).fetchall()
+            else:
+                proj = str(Path(cwd).resolve())
+                rows = conn.execute(
+                    f"SELECT s.tool_id, s.status, s.result, s.read_only FROM steps s "
+                    f"JOIN executions e ON e.id = s.run_id "
+                    f"WHERE e.project=? AND s.tool_id IN ({marks}) ORDER BY s.updated DESC",
+                    [proj, *call_ids],
+                ).fetchall()
+            for row in rows:
+                rows_by_id.setdefault(str(row["tool_id"]), dict(row))
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return meta
+    if not rows_by_id:
+        return meta
+    has_durable_effect = any(
+        row.get("status") in {"completed", "failed", "uncertain"} or bool(row.get("result"))
+        for row in rows_by_id.values()
+    )
+    if not has_durable_effect:
+        return meta
+    from .tool.base import Result
+
+    merged_results: list[ToolResultBlock] = []
+    all_resolved = True
+    for call in assistant_msg.tool_uses:
+        cid = call.tool_use_id
+        if cid in existing_results:
+            merged_results.append(existing_results[cid])
+            continue
+        step = rows_by_id.get(cid)
+        status = str(step.get("status") or "") if step else ""
+        raw_res = step.get("result") if step else None
+        if raw_res:
+            try:
+                durable = Result(**json.loads(raw_res))
+                merged_results.append(durable.to_block(cid, status, str(Path(cwd).resolve())))
+                continue
+            except (TypeError, ValueError, KeyError):
+                pass
+        if status == "completed":
+            merged_results.append(
+                ToolResultBlock(cid, "此操作已完成并由执行日志确认，请勿重复执行。", False, execution_status="completed")
+            )
+        elif status in {"running", "uncertain"} and not (step and step.get("read_only")):
+            all_resolved = False
+            merged_results.append(
+                ToolResultBlock(
+                    cid,
+                    "此前该写入/副作用操作在中断前已发起但结果未确认，请先核对实际状态再决定下一步，切勿盲目重复执行。",
+                    True,
+                    execution_status="uncertain",
+                )
+            )
+        else:
+            all_resolved = False
+            merged_results.append(
+                ToolResultBlock(cid, "上次执行在此步骤中断，未记录完成结果。", True, execution_status="interrupted")
+            )
+    conversation.history.append(assistant_msg)
+    conversation.history.append(Message("user", "", tool_results=merged_results))
+    return replace(
+        meta,
+        message_count=len(conversation.history),
+        needs_recovery=not all_resolved,
+    )
+
+
 def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
     """恢复历史和匹配该版本的实测锚点。旧档案无锚点时按本地估算。"""
     jsonl_path = get_session_file_path(cwd, session_id)
@@ -1036,6 +1156,8 @@ def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
         meta_fp = _stat_fingerprint(jsonl_path.with_name("metadata.json"))
         legacy_fp = _stat_fingerprint(path)
     meta, conversation = _read_session_archive(jsonl_path, path, session_id)
+    if meta.needs_recovery and archive_fp is not None:
+        meta = _reconcile_trailing_tools_from_journal(cwd, jsonl_path, meta, conversation)
     # 累计用量是旁挂文件：老会话没有就保持 0，界面按「暂无缓存统计」处理。
     # 用 jsonl 的目录而不是旧版 `<id>.json` 的父目录——后者是 sessions 根。
     stats = _read_stats(jsonl_path.parent)
@@ -1333,17 +1455,42 @@ _LAST_META_FINGERPRINT: dict[tuple[str, str, str], tuple[Any, ...]] = {}
 # 单条 SessionMeta 连指纹约 1 KiB，留到两万条也只占约 20 MiB，比让重度用户的侧栏
 # 每次刷新卡住几秒划算。
 _LAST_META_LIMIT = 20000
+_HEADLESS_META_LIMIT = 2048
+
+
+def _effective_meta_cache_limit() -> int:
+    raw = os.environ.get("CODEPULSE_META_CACHE_LIMIT", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    # Keep 20k ceiling for desktop sidebar performance; use tighter bound for high-churn headless/CLI runs.
+    if current_client() in {CLIENT_DESKTOP, "desktop-web"}:
+        return _LAST_META_LIMIT
+    return min(_LAST_META_LIMIT, _HEADLESS_META_LIMIT)
+
+
+def evict_remembered_meta(cwd: str, session_id: str) -> None:
+    """Explicitly evict one session's metadata entry from the in-process cache."""
+    key = (current_client(), str(cwd), session_id)
+    with _META_CACHE_LOCK:
+        _LAST_META.pop(key, None)
+        _LAST_META_FINGERPRINT.pop(key, None)
 
 
 def _remember_meta(cwd: str, session_id: str, meta: SessionMeta, fingerprint: tuple[Any, ...] | None = None) -> SessionMeta:
     key = (current_client(), str(cwd), session_id)
+    limit = _effective_meta_cache_limit()
     with _META_CACHE_LOCK:
         _LAST_META.pop(key, None)
         _LAST_META[key] = meta
         _LAST_META_FINGERPRINT.pop(key, None)
         if fingerprint is not None:
             _LAST_META_FINGERPRINT[key] = fingerprint
-        while len(_LAST_META) > _LAST_META_LIMIT:
+        while len(_LAST_META) > limit:
             oldest = next(iter(_LAST_META))
             _LAST_META.pop(oldest, None)
             _LAST_META_FINGERPRINT.pop(oldest, None)
@@ -1738,5 +1885,103 @@ def delete_session(cwd: str, session_id: str) -> bool:
         except Exception:
             pass
     return removed
+
+
+_SESSION_PRUNE_LOCK = threading.Lock()
+_SESSION_PRUNE_COUNTER = 0
+_SESSION_PRUNE_INTERVAL = 32
+
+
+def _configured_max_sessions() -> int | None:
+    raw = os.environ.get("CODEPULSE_MAX_SESSIONS", "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _maybe_prune_sessions_from_env(cwd: str | Path, *, keep_session_id: str = "") -> None:
+    global _SESSION_PRUNE_COUNTER
+    limit = _configured_max_sessions()
+    if limit is None:
+        return
+    should_run = False
+    with _SESSION_PRUNE_LOCK:
+        _SESSION_PRUNE_COUNTER += 1
+        if limit < _SESSION_PRUNE_INTERVAL or _SESSION_PRUNE_COUNTER >= _SESSION_PRUNE_INTERVAL:
+            _SESSION_PRUNE_COUNTER = 0
+            should_run = True
+    if should_run:
+        try:
+            prune_old_sessions(cwd, max_sessions=limit, keep_session_id=keep_session_id)
+        except Exception:
+            _LOG.debug("自动滚动清理旧会话失败", exc_info=True)
+
+
+def prune_old_sessions(
+    cwd: str | Path,
+    *,
+    max_sessions: int,
+    keep_session_id: str = "",
+) -> int:
+    """Retain at most ``max_sessions`` newest sessions for the current client scope (BUG-13).
+
+    Never removes ``keep_session_id`` or any session currently holding an active ``SessionLease``.
+    """
+    limit = max(1, int(max_sessions))
+    root = sessions_dir(str(cwd))
+    io_root = win_long_path(root)
+    if not io_root.is_dir():
+        return 0
+    client_subdirs = {c.lower() for c in CLIENTS if c != CLIENT_TERMINAL}
+    entries: dict[str, float] = {}
+    try:
+        with os.scandir(io_root) as it:
+            for entry in it:
+                name = entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    if current_client() == CLIENT_TERMINAL and name.lower() in client_subdirs:
+                        continue
+                    try:
+                        jsonl = Path(entry.path) / "conversation.jsonl"
+                        mtime = jsonl.stat().st_mtime if jsonl.exists() else entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    entries[name] = max(entries.get(name, 0.0), mtime)
+                elif entry.is_file(follow_symlinks=False) and name.endswith(".json"):
+                    sid = name[:-5]
+                    if not sid:
+                        continue
+                    try:
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    entries[sid] = max(entries.get(sid, 0.0), mtime)
+    except OSError:
+        return 0
+    if len(entries) <= limit:
+        return 0
+    from .session.lease import inspect_session_lease
+
+    ordered = sorted(entries.items(), key=lambda item: item[1])
+    to_remove = len(ordered) - limit
+    removed = 0
+    for sid, _ in ordered:
+        if removed >= to_remove:
+            break
+        if sid == keep_session_id:
+            continue
+        if inspect_session_lease(cwd, sid) is not None:
+            continue
+        try:
+            if delete_session(str(cwd), sid):
+                removed += 1
+        except (OSError, ValueError):
+            continue
+    return removed
+
 
 
