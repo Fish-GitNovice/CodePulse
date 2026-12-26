@@ -178,6 +178,7 @@ def test_outside_acceptance_respects_existing_authorization(tmp_path, access):
 
 def test_acceptance_cancellation_stops_the_validation_worker(tmp_path, monkeypatch):
     import threading
+    (tmp_path / 'report.md').write_text('# Valid input', encoding='utf-8')
     started, stopped = threading.Event(), threading.Event()
     def validate(path, cancelled):
         started.set()

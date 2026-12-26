@@ -14,11 +14,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
 from uuid import uuid4
 import weakref
+
+from .secret_guard import redact, redact_json_value
 
 
 def encoded(value):
@@ -38,9 +41,144 @@ class RecoveryBlocked(ValueError):
 _OWNER_LOCK_DIR = '.journal-owners'
 _owner_tokens: dict[str, tuple[str, object]] = {}
 _owner_refs: dict[str, int] = {}
-_owner_tokens_lock = threading.Lock()
+# A terminal commit and its fallback can both lose to the same database
+# writer. Share only those known-stopped runs across handles for this owner.
+_pending_interrupts: dict[str, set[tuple[str, str]]] = {}
+# A GC finalizer can re-enter this registry on the allocating thread.
+_owner_tokens_lock = threading.RLock()
 _reconciled_paths: set[str] = set()
-_reconcile_lock = threading.Lock()
+_reconcile_lock = threading.RLock()
+
+
+class _ProcessGCRWLock:
+    """In-process RW coordinator around one cross-process FileLock for journal GC (BUG-11).
+
+    Multiple concurrent sessions in the same process share one acquired OS lock
+    during begin()/checkpoint() instead of serializing every commit on NTFS,
+    while exclusive GC (prune/sweep) still blocks both local and foreign processes.
+    """
+
+    def __init__(self, lock_path: Path) -> None:
+        from filelock import FileLock
+
+        self.lock_path = lock_path
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._writer_tid: int | None = None
+        self._writer_depth = 0
+        self._waiting_writers = 0
+        self._os_lock = FileLock(str(lock_path), thread_local=False)
+
+    def _ensure_dir(self) -> None:
+        if not self.lock_path.parent.is_dir():
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def shared(self):
+        self._ensure_dir()
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer and self._writer_tid == tid:
+                self._writer_depth += 1
+                reentered = True
+            else:
+                reentered = False
+                while self._writer or self._waiting_writers > 0:
+                    self._cond.wait()
+                if self._readers == 0:
+                    self._os_lock.acquire()
+                self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                if reentered:
+                    self._writer_depth -= 1
+                else:
+                    self._readers -= 1
+                    if self._readers == 0:
+                        try:
+                            self._os_lock.release()
+                        except Exception:
+                            pass
+                        self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self):
+        self._ensure_dir()
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer and self._writer_tid == tid:
+                self._writer_depth += 1
+                reentered = True
+            else:
+                reentered = False
+                self._waiting_writers += 1
+                try:
+                    while self._writer or self._readers > 0:
+                        self._cond.wait()
+                    self._os_lock.acquire()
+                    self._writer = True
+                    self._writer_tid = tid
+                    self._writer_depth = 1
+                finally:
+                    self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer_depth -= 1
+                if not reentered and self._writer_depth <= 0:
+                    self._writer = False
+                    self._writer_tid = None
+                    self._writer_depth = 0
+                    try:
+                        self._os_lock.release()
+                    except Exception:
+                        pass
+                    self._cond.notify_all()
+
+    def try_exclusive(self) -> bool:
+        from filelock import Timeout
+
+        self._ensure_dir()
+        with self._cond:
+            if self._writer or self._readers > 0:
+                return False
+            try:
+                self._os_lock.acquire(timeout=0)
+            except Timeout:
+                return False
+            self._writer = True
+            self._writer_tid = threading.get_ident()
+            self._writer_depth = 1
+            return True
+
+    def release_exclusive(self) -> None:
+        with self._cond:
+            self._writer = False
+            self._writer_tid = None
+            self._writer_depth = 0
+            try:
+                self._os_lock.release()
+            except Exception:
+                pass
+            self._cond.notify_all()
+
+
+_GC_RWLOCKS: weakref.WeakValueDictionary[str, _ProcessGCRWLock] = weakref.WeakValueDictionary()
+_GC_RWLOCKS_GUARD = threading.Lock()
+
+
+def _gc_rwlock_for(lock_path: Path) -> _ProcessGCRWLock:
+    key = os.path.normcase(str(lock_path.resolve()))
+    with _GC_RWLOCKS_GUARD:
+        rw = _GC_RWLOCKS.get(key)
+        if rw is None:
+            rw = _ProcessGCRWLock(lock_path)
+            _GC_RWLOCKS[key] = rw
+        return rw
 
 
 def _owner_dir(db_path: Path) -> Path:
@@ -54,14 +192,26 @@ def owner_token(db_path: Path) -> str:
         held = _owner_tokens.get(key)
         if held is not None:
             return held[0]
-        from filelock import FileLock
-        token = f'{os.getpid()}-{uuid4().hex[:12]}'
-        marker = _owner_dir(Path(db_path))
-        marker.mkdir(parents=True, exist_ok=True)
-        lock = FileLock(str(marker / f'{token}.lock'), thread_local=False)
-        lock.acquire(timeout=5)
-        _owner_tokens[key] = (token, lock)
-        return token
+    # Construct and acquire the candidate outside the registry. Different
+    # threads use distinct marker names, then publish just one per database.
+    from filelock import FileLock
+    token = f'{os.getpid()}-{uuid4().hex[:12]}'
+    marker = _owner_dir(Path(db_path))
+    marker.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(marker / f'{token}.lock'), thread_local=False)
+    lock.acquire(timeout=5)
+    candidate = (token, lock)
+    try:
+        with _owner_tokens_lock:
+            winner = _owner_tokens.setdefault(key, candidate)
+    except BaseException:
+        lock.release()
+        _discard_owner_marker(db_path, token)
+        raise
+    if winner is not candidate:
+        lock.release()
+        _discard_owner_marker(db_path, token)
+    return winner[0]
 
 
 def _retain_owner(db_path: Path) -> str:
@@ -79,6 +229,7 @@ def _release_owner(db_path: Path, key: str) -> None:
             return
         _owner_refs.pop(key, None)
         held = _owner_tokens.pop(key, None)
+        pending = _pending_interrupts.pop(key, None)
     if held is not None:
         token, lock = held
         try:
@@ -86,6 +237,10 @@ def _release_owner(db_path: Path, key: str) -> None:
         except Exception:
             pass
         _discard_owner_marker(db_path, token)
+    if pending:
+        # The next owner can now use ordinary dead-process reconciliation.
+        with _reconcile_lock:
+            _reconciled_paths.discard(key)
 
 
 def _discard_owner_marker(db_path: Path, token: str) -> None:
@@ -128,18 +283,138 @@ def owner_alive(db_path: Path, token: str) -> bool:
         return False
 
 
+# Clear pre-execution failure phrases from generic non-builtin `tool_error`
+# adapters (e.g., missing target file/directory) where no write could have landed.
+_PRECONDITION_ERROR_HINTS = (
+    'no such file',
+    'no such directory',
+    'file not found',
+    'does not exist',
+    'not exist',
+    'enoent',
+    'not a directory',
+    'is a directory',
+    'cannot write to',
+    'invalid argument',
+    'invalid_args',
+    'invalid_arguments',
+    'missing required',
+    'validation error',
+    '文件不存在',
+    '目录不存在',
+    '路径不存在',
+    '找不到文件',
+    '前置条件不满足',
+    '参数错误',
+    '参数无效',
+    '缺少必填参数',
+)
+
+# Transport, timeout, server, or partial-commit signals mean an external action
+# may have reached the target; never classify those as safely retryable.
+_UNCERTAIN_TRANSPORT_RE = re.compile(
+    r'\b(?:timeout|timed\s+out|connection\s+(?:reset|aborted|refused|closed|error|lost|broken)'
+    r'|unexpected[_\s]eof|ssl(?:error|\s+error)?|tls\s+error'
+    r'|http\s*50[0234]|status\s*(?:code\s*)?50[0234]|50[234]'
+    r'|internal\s+server\s+error|service\s+unavailable|bad\s+gateway|gateway\s+timeout'
+    r'|rate\s+limit|partially\s+(?:written|applied|committed)|already\s+committed)\b',
+    re.I,
+)
+
+
+def is_definite_precondition_error(result) -> bool:
+    """Return True when a generic ``tool_error`` clearly failed before mutating state."""
+    if not getattr(result, 'is_error', False):
+        return False
+    if getattr(result, 'failed_before_mutation', False) or getattr(result, 'code', '') == 'precondition_failed':
+        return True
+    if getattr(result, 'code', '') != 'tool_error':
+        return False
+    content = str(getattr(result, 'content', '') or '').lower()
+    if not content or _UNCERTAIN_TRANSPORT_RE.search(content):
+        return False
+    return any(pattern in content for pattern in _PRECONDITION_ERROR_HINTS)
+
+
+def is_retryable_tool_error(result) -> bool:
+    """Return True for a generic ``tool_error`` without transport/timeout uncertainty signals.
+
+    These errors still lock against blind immediate identical replay until a
+    subsequent non-read-only tool succeeds and advances environment state.
+    """
+    if not getattr(result, 'is_error', False) or getattr(result, 'code', '') != 'tool_error':
+        return False
+    content = str(getattr(result, 'content', '') or '')
+    return not _UNCERTAIN_TRANSPORT_RE.search(content)
+
+
+_QUERY_ACTION_VERBS = frozenset({
+    'list', 'get', 'status', 'query', 'inspect', 'check', 'read', 'show',
+    'describe', 'view', 'fetch', 'search', 'find', 'count', 'snapshot',
+    'info', 'ping', 'health', 'ls', 'cat', 'stat',
+})
+
+
+def is_query_action(arguments: object) -> bool:
+    """Return True when a multi-action tool call explicitly invokes a read-only query verb."""
+    if not isinstance(arguments, dict):
+        return False
+    for key in ('action', 'operation', 'op'):
+        raw = arguments.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in _QUERY_ACTION_VERBS:
+            return True
+    return False
+
+
+_ALWAYS_UNCERTAIN_CODES = frozenset({
+    'timeout', 'mcp_error', 'nonzero_exit', 'video_generation_error', 'internal_error',
+})
+
+# Structured pre-commit / retryable codes explicitly declared by a tool contract
+# (distinct from opaque transport/timeout failures where commit state is unknown).
+_EXPLICIT_RETRYABLE_CODES = frozenset({
+    'transient_error', 'retryable_error', 'lock_busy', 'invalid_stage',
+    'dependency_unmet', 'dependency_not_met', 'not_found',
+})
+
+
+def is_explicit_retryable_error(result) -> bool:
+    """Return True when a tool explicitly certifies a retryable pre-commit failure."""
+    if not getattr(result, 'is_error', False):
+        return False
+    code = str(getattr(result, 'code', '') or '')
+    if code in _ALWAYS_UNCERTAIN_CODES:
+        return False
+    if code in _EXPLICIT_RETRYABLE_CODES:
+        return True
+    content = str(getattr(result, 'content', '') or '')
+    if _UNCERTAIN_TRANSPORT_RE.search(content):
+        return False
+    if content.lstrip().startswith('{'):
+        try:
+            parsed = json.loads(content)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get('retryable') is True:
+            return True
+    return False
+
+
 def mutation_uncertain(result, read_only=False):
     # Only errors known to precede execution are safely retryable. A shell
     # nonzero exit, MCP error, or media error may follow a successful commit.
-    safe = {'invalid_arguments', 'invalid_tool_schema', 'unknown_tool', 'permission_denied', 'rule',
+    safe = {'invalid_arguments', 'invalid_args', 'invalid_tool_schema', 'validation_error',
+            'missing_parameter', 'missing_argument', 'bad_request', 'unknown_tool', 'permission_denied', 'rule',
             'approval_expired', 'approval_budget_exhausted',
             'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
             'file_exists', 'shell_unavailable', 'shell_start_error', 'process_protected', 'video_generation_not_configured',
             'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required',
             'automation_precondition', 'local_state_changed', 'user_steering_pending', 'already_executed',
             'git_unavailable', 'not_a_repository', 'git_nothing_staged', 'git_conflict',
-            'git_dirty_worktree', 'git_remote_missing'}
-    return result.is_error and not read_only and result.code not in safe
+            'git_dirty_worktree', 'git_remote_missing', 'precondition_failed'}
+    if not result.is_error or read_only or result.code in safe:
+        return False
+    return not (is_definite_precondition_error(result) or is_explicit_retryable_error(result))
 
 
 def result_status(result, read_only=False):
@@ -164,6 +439,12 @@ class ExecutionJournal:
     # Share the sweep clock across all sessions using this database.
     _SWEEP_INTERVAL = 3600
     _KEEP_COMPLETED = 100
+    # Pending writes and their recovery chain must outlive the history quota.
+    _PRUNABLE = (
+        "project=? AND status NOT IN ('running','interrupted') "
+        "AND NOT EXISTS (SELECT 1 FROM steps s WHERE s.run_id=executions.id "
+        "AND s.read_only=0 AND s.status IN ('running','uncertain'))"
+    )
 
     def __init__(self, project, directory=None):
         self.project = str(Path(project).resolve())
@@ -174,6 +455,7 @@ class ExecutionJournal:
         from .mutations import path_lock
         lock_path = self.path.parent / 'journal.gc.lock'
         self._local_gc_lock = path_lock(lock_path)
+        self._gc_rwlock = _gc_rwlock_for(lock_path)
         # Concurrent tools compete for SQLite's single writer. Wake the next
         # local statement at commit instead of relying on busy-handler polling.
         self._step_lock = path_lock(self.path)
@@ -395,26 +677,32 @@ class ExecutionJournal:
             self._release_db(db, discard=discard)
 
     @contextmanager
-    def _gc_lock(self):
-        directory = self.path.parent
-        if not directory.is_dir():
-            directory.mkdir(parents=True, exist_ok=True)
-        # Local sessions can wake on release instead of polling the OS lock.
-        # Reuse the lock object, acquiring and releasing the OS lock each time.
-        with self._local_gc_lock, self._process_gc_lock:
-            yield
+    def _gc_lock(self, *, exclusive: bool = True):
+        if exclusive:
+            with self._gc_rwlock.exclusive():
+                yield
+        else:
+            with self._gc_rwlock.shared():
+                yield
 
     def begin(self, messages, policy, run_id=None):
+        self._retry_interrupts()
         run_id = run_id or uuid4().hex
-        with self._gc_lock():
+        with self._gc_lock(exclusive=False):
             with self.connect() as db:
                 db.execute('INSERT INTO executions (id,project,status,messages,policy,report,updated,owner) '
                            'VALUES (?,?,?,?,?,?,?,?)',
-                           (run_id, self.project, 'running', self._messages(db, run_id, messages), encoded(policy), '{}',
+                           (run_id, self.project, 'running', self._messages(db, run_id, messages), encoded(redact_json_value(policy)), '{}',
                             stamp(), owner_token(self.path)))
                 if policy.get('resumed_from'):
-                    db.execute("UPDATE executions SET status='continued',report=?,updated=? WHERE id=? AND project=?",
-                               (encoded({'resumed_by': run_id}), stamp(), policy['resumed_from'], self.project))
+                    parent = policy['resumed_from']
+                    changed = db.execute(
+                        "UPDATE executions SET status='continued',report=json_set(report,'$.resumed_by',?),updated=? "
+                        "WHERE id=? AND project=? AND status NOT IN ('continued','completed','answered')",
+                        (run_id, stamp(), parent, self.project),
+                    )
+                    if parent == run_id or changed.rowcount != 1:
+                        raise RecoveryBlocked('父任务不存在、已完成或已被其他执行续做')
         return run_id
 
     def _sync_generation(self, db):
@@ -445,7 +733,7 @@ class ExecutionJournal:
             parent = tails[-1] if tails else None
             with self.messages.checked_dir():
                 for message in messages[common:]:
-                    parent = self.messages.put_journal_node(parent, _message_to_dict(message))
+                    parent = self.messages.put_journal_node(parent, redact_json_value(_message_to_dict(message)))
                     tails.append(parent)
             snapshot = (list(messages), tails)
             self._prefixes[run_id] = snapshot
@@ -454,34 +742,28 @@ class ExecutionJournal:
 
     def prune_completed(self, *, keep: int = _KEEP_COMPLETED, automatic: bool = False) -> int:
         """Retain active/resumable runs plus recent finished executions, then GC orphan message blobs."""
-        from filelock import FileLock, Timeout
-
         keep = max(1, int(keep))
-        lock = FileLock(str(self.path.parent / 'journal.gc.lock'), thread_local=False)
-        if not self._local_gc_lock.acquire(blocking=False):
+        if not self._gc_rwlock.try_exclusive():
             return 0
         try:
-            try:
-                lock.acquire(timeout=0)
-            except Timeout:
-                return 0
             with self._messages_lock:
                 with self.connect() as db:
+                    # Keep candidate selection and deletion in the same writer
+                    # transaction, including when called outside checkpoint().
+                    if not db.in_transaction:
+                        db.execute('BEGIN IMMEDIATE')
                     count, rows = self._prune_rows(db, keep, automatic=automatic)
                 if rows is not None:
                     self._sweep_messages(rows, automatic=automatic)
                 return count
         finally:
-            try:
-                lock.release()
-            finally:
-                self._local_gc_lock.release()
+            self._gc_rwlock.release_exclusive()
 
     def _prune_rows(self, db, keep, *, automatic):
         """Select retained roots under the writer locks. Never unlink before commit."""
         candidates = [
             row['id'] for row in db.execute(
-                "SELECT id FROM executions WHERE project=? AND status NOT IN ('running','interrupted') "
+                f"SELECT id FROM executions WHERE {self._PRUNABLE} "
                 "ORDER BY updated DESC, rowid DESC LIMIT -1 OFFSET ?",
                 (self.project, keep),
             ).fetchall()
@@ -574,17 +856,29 @@ class ExecutionJournal:
             with self.connect() as db:
                 db.execute("UPDATE journal_maintenance SET completed_at=? WHERE name='messages'", (time.time(),))
 
+    def checkpoint_matches(self, run_id, messages, *, status, report):
+        """Confirm a commit even if post-commit retention raised an exception."""
+        from .sessions import _message_to_dict
+        stored = self.get(run_id)
+        if stored['status'] != status or stored['report'] != redact_json_value(report):
+            return False
+        expected = [redact_json_value(_message_to_dict(m)) for m in messages]
+        return encoded(stored['messages']) == encoded(expected)
+
     def checkpoint(self, run_id, messages, *, status='running', report=None):
         newly_processed: list[str] = []
         sweep_rows = None
         prune_error = None
         nested = getattr(self._local, 'db', None) is not None
-        with self._gc_lock():
+        with self._gc_lock(exclusive=(status != 'running' and not nested)):
             with self.connect() as db:
-                db.execute('UPDATE executions SET messages=?,status=?,report=?,updated=?,owner=? '
-                           'WHERE id=? AND project=?',
-                           (self._messages(db, run_id, messages), status, encoded(report or {}), stamp(),
-                            owner_token(self.path), run_id, self.project))
+                updated = db.execute(
+                    'UPDATE executions SET messages=?,status=?,report=?,updated=?,owner=? '
+                    "WHERE id=? AND project=? AND status!='continued'",
+                    (self._messages(db, run_id, messages), status, encoded(redact_json_value(report or {})), stamp(),
+                     owner_token(self.path), run_id, self.project))
+                if updated.rowcount != 1:
+                    raise RecoveryBlocked('执行记录不存在或已续做，未覆盖原检查点')
                 for message in messages:
                     sid = message.steering_id
                     if sid and message.turn_status != 'steering_pending' and sid not in self._processed_steering:
@@ -592,7 +886,7 @@ class ExecutionJournal:
                                    (sid,))
                         newly_processed.append(sid)
                 if status != 'running' and not nested and db.execute(
-                        "SELECT 1 FROM executions WHERE project=? AND status NOT IN ('running','interrupted') "
+                        f"SELECT 1 FROM executions WHERE {self._PRUNABLE} "
                         "LIMIT 1 OFFSET ?", (self.project, self._KEEP_COMPLETED),
                 ).fetchone() is not None:
                     # Keep the frequent retention DELETEs in the final checkpoint
@@ -635,12 +929,21 @@ class ExecutionJournal:
             if run is None or run['status'] != 'running':
                 return ''
             db.execute("INSERT INTO steering_inputs (id,run_id,content,status,payload) VALUES (?,?,?,'pending',?)",
-                       (identity, run_id, text, encoded(payload) if images or attachment_context else '{}'))
+                       (identity, run_id, redact(text)[0], encoded(redact_json_value(payload)) if images or attachment_context else '{}'))
         return identity
 
     def reject_steering(self, identity: str) -> None:
         with self.connect(timeout=0.25) as db:
             db.execute("UPDATE steering_inputs SET status='blocked' WHERE id=?", (identity,))
+
+    def defer_interrupt(self, run_id: str) -> None:
+        """Queue a stopped run for the next claimable reconcile without touching SQLite.
+
+        Used when a write transaction is busy or unavailable: the queued run is
+        retried by ``begin``/``reconcile_stale_runs`` after acquiring its lease.
+        """
+        with _owner_tokens_lock:
+            _pending_interrupts.setdefault(self._owner_key, set()).add((self.project, run_id))
 
     def interrupt(self, run_id: str) -> int:
         """Record a stopped run: a mutation that was in flight stays unverified.
@@ -649,48 +952,86 @@ class ExecutionJournal:
         small transaction: it must not be torn by the cancellation it records.
         Read-only steps had no external effect and only need to stop looking busy.
         """
-        with self.connect(timeout=5) as db:
-            changed = db.execute(
-                "UPDATE steps SET status='uncertain',updated=? WHERE run_id=? AND status='running' AND read_only=0",
-                (stamp(), run_id),
-            ).rowcount
-            db.execute("UPDATE steps SET status='not_applied',updated=? "
-                       "WHERE run_id=? AND status='running' AND read_only=1", (stamp(), run_id))
-            db.execute("UPDATE executions SET status='interrupted',updated=? "
-                       "WHERE id=? AND project=? AND status='running'", (stamp(), run_id, self.project))
-        with self._messages_lock:
-            self._prefixes.pop(run_id, None)
+        try:
+            with self.connect(timeout=5) as db:
+                changed = db.execute(
+                    "UPDATE steps SET status='uncertain',updated=? WHERE run_id=? AND status='running' AND read_only=0",
+                    (stamp(), run_id),
+                ).rowcount
+                db.execute("UPDATE steps SET status='not_applied',updated=? "
+                           "WHERE run_id=? AND status='running' AND read_only=1", (stamp(), run_id))
+                db.execute("UPDATE executions SET status='interrupted',updated=? "
+                           "WHERE id=? AND project=? AND status='running'", (stamp(), run_id, self.project))
+            return changed
+        except (sqlite3.Error, OSError):
+            # Both explicit cancellation and a failed terminal commit use
+            # this path. Keep the failure visible to the caller.
+            with _owner_tokens_lock:
+                _pending_interrupts.setdefault(self._owner_key, set()).add((self.project, run_id))
+            raise
+        finally:
+            with self._messages_lock:
+                self._prefixes.pop(run_id, None)
+
+    def _mark_abandoned(self, db, run_id, owner) -> int:
+        # Check the owner and status inside the write transaction before
+        # touching steps. Another worker may have continued this execution.
+        changed = db.execute(
+            "UPDATE executions SET status='interrupted',updated=? "
+            "WHERE id=? AND project=? AND owner=? AND status='running'",
+            (stamp(), run_id, self.project, owner),
+        ).rowcount
+        if changed:
+            db.execute("UPDATE steps SET status=CASE WHEN read_only=0 THEN 'uncertain' ELSE 'not_applied' END,"
+                       "updated=? WHERE run_id=? AND status='running'", (stamp(), run_id))
         return changed
 
+    def _retry_interrupts(self) -> int:
+        if getattr(self._local, 'db', None) is not None:
+            return 0  # Do not acknowledge a retry inside a caller's transaction.
+        with _owner_tokens_lock:
+            pending = _pending_interrupts.get(self._owner_key)
+            if not pending:
+                return 0
+            runs = [rid for project, rid in pending if project == self.project]
+        token = owner_token(self.path)
+        count = 0
+        for rid in runs:
+            try:
+                with self.claim(rid), self.connect(timeout=0) as db:
+                    changed = self._mark_abandoned(db, rid, token)
+            except RecoveryBlocked:
+                continue  # The original execution lease is still held.
+            except (sqlite3.Error, OSError):
+                break  # Leave the queue intact while the database is busy.
+            count += changed
+            with _owner_tokens_lock:
+                pending.discard((self.project, rid))
+        return count
+
     def reconcile_stale_runs(self) -> int:
-        """Close runs whose owning process is gone; leave live ones untouched.
+        """Close known-stopped local runs and runs whose owning process is gone.
 
         A process advertises itself with a marker lock it holds until exit, so a
         run is only judged abandoned when that lock is actually free. Timestamps
         are never evidence here: a long task in another window is not stale.
         """
+        count = self._retry_interrupts()
         token = owner_token(self.path)
         with self.connect(timeout=1) as db:
             rows = db.execute("SELECT id,owner FROM executions WHERE project=? AND status='running'",
                               (self.project,)).fetchall()
-        stale = [row['owner'] for row in rows
-                 if row['owner'] and row['owner'] != token and not owner_alive(self.path, row['owner'])]
-        abandoned = [row['id'] for row in rows if row['owner'] in set(stale)]
-        if not abandoned:
-            return 0
+        owners = {row['owner'] for row in rows if row['owner'] and row['owner'] != token}
+        stale = {owner for owner in owners if not owner_alive(self.path, owner)}
+        if not stale:
+            return count
         with self.connect(timeout=5) as db:
-            for run_id in abandoned:
-                # The mutation may have landed before the process died, so it
-                # stays pending human verification instead of being replayed.
-                db.execute("UPDATE steps SET status='uncertain',updated=? "
-                           "WHERE run_id=? AND status='running' AND read_only=0", (stamp(), run_id))
-                db.execute("UPDATE steps SET status='not_applied',updated=? "
-                           "WHERE run_id=? AND status='running' AND read_only=1", (stamp(), run_id))
-                db.execute("UPDATE executions SET status='interrupted',updated=? "
-                           "WHERE id=? AND project=? AND status='running'", (stamp(), run_id, self.project))
-        for owner in set(stale):
+            for row in rows:
+                if row['owner'] in stale:
+                    count += self._mark_abandoned(db, row['id'], row['owner'])
+        for owner in stale:
             _discard_owner_marker(self.path, owner)
-        return len(abandoned)
+        return count
 
     def _blocked_notice(self, run_id: str) -> str:
         try:
@@ -817,7 +1158,7 @@ class ExecutionJournal:
                 'INSERT OR IGNORE INTO steps (run_id,tool_id,name,fingerprint,read_only,status,result,updated,arguments,approval,approval_code,approved_at) '
                 'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                 (run_id, call.tool_id, call.tool_name, '', bool(read_only), status,
-                 None, stamp(), encoded(call.arguments), decision, code, now),
+                 None, stamp(), encoded(redact_json_value(call.arguments)), decision, code, now),
             )
             db.execute(
                 'UPDATE steps SET approval=?, approval_code=?, approved_at=? WHERE run_id=? AND tool_id=?',
@@ -828,7 +1169,7 @@ class ExecutionJournal:
 
     def intent(self, run_id, call, read_only):
         fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
-        arguments = encoded(call.arguments)
+        arguments = encoded(redact_json_value(call.arguments))
 
         claimed: list[bool] = []
 
@@ -836,7 +1177,7 @@ class ExecutionJournal:
             # A duplicate tool_id inside one response must not kill the turn with a
             # raw unique-key error, and a step that already reached a final state
             # must keep it: resume reads those statuses to refuse replays.
-            db.execute(
+            cursor = db.execute(
                 'INSERT INTO steps (run_id,tool_id,name,fingerprint,read_only,status,result,updated,arguments) '
                 'VALUES (?,?,?,?,?,?,?,?,?) '
                 'ON CONFLICT(run_id,tool_id) DO UPDATE SET '
@@ -846,9 +1187,9 @@ class ExecutionJournal:
                 (run_id, call.tool_id, call.tool_name, fingerprint, bool(read_only), 'running', None, stamp(),
                  arguments),
             )
-            row = db.execute('SELECT status FROM steps WHERE run_id=? AND tool_id=?',
-                             (run_id, call.tool_id)).fetchone()
-            claimed.append(row is not None and row[0] == 'running')
+            # A running row can belong to a different worker. Only this
+            # statement's insert/transition confers ownership.
+            claimed.append(cursor.rowcount == 1)
 
         self._write_step(write, small=read_only and len(arguments) <= 8192)
         return claimed[0] if claimed else False
@@ -860,7 +1201,10 @@ class ExecutionJournal:
         model_content = getattr(result, 'model_content', None)
         if model_content is not None:
             value['model_content'] = model_content
-        payload = encoded(value)
+        for key in ('data_version', 'archive_path', 'failed_before_mutation'):
+            if field_value := getattr(result, key, None):
+                value[key] = field_value
+        payload = encoded(redact_json_value(value))
 
         simple = not result.is_error and not result.verification
 
@@ -970,8 +1314,16 @@ class ExecutionJournal:
                 step = steps.get(result.tool_use_id)
                 if step and step['result']:
                     durable = Result(**json.loads(step['result']))
-                    result = ToolResultBlock(result.tool_use_id, durable.to_content(), durable.is_error,
-                                             result.image, step['status'])
+                    block = durable.to_block(result.tool_use_id, step['status'], result.env_key or self.project)
+                    # Older receipts omit version/archive fields. Only reuse the
+                    # checkpoint metadata when it describes this exact result.
+                    if (block.content == result.content and block.is_error == result.is_error
+                            and (not block.data_version or block.data_version == result.data_version)):
+                        block.raw_hash = result.raw_hash
+                        block.data_version = block.data_version or result.data_version
+                        block.archive_path = block.archive_path or result.archive_path
+                    block.image = result.image
+                    result = block
                 elif step and step['status'] == 'not_applied':
                     result = ToolResultBlock(result.tool_use_id, '用户已核对该操作没有生效，可以按当前授权重试。', True)
                 results.append(result)
@@ -994,8 +1346,7 @@ class ExecutionJournal:
                     value = None
                 if value:
                     result = Result(**value)
-                    missing.append(ToolResultBlock(call.tool_use_id, result.to_content(), result.is_error,
-                                                   execution_status=step['status']))
+                    missing.append(result.to_block(call.tool_use_id, step['status'], self.project))
                 else:
                     text = ('此操作已由用户核对为完成，不得重复执行。' if step and step['status'] == 'completed'
                             else '上次执行在此中断；没有确认成功结果，可根据当前状态继续。')
@@ -1026,12 +1377,18 @@ class ExecutionJournal:
             run = self.get(run_id)
             for step in reversed(run['steps']):
                 if not step['read_only'] and step['status'] == 'completed':
+                    raw_args = step.get('arguments')
+                    parsed_args = json.loads(raw_args) if raw_args else {}
+                    if is_query_action(parsed_args):
+                        # Multi-action tools (read_only=False) support query actions like
+                        # list/status/get/snapshot; never replay a stale pre-resume snapshot
+                        # as a durable mutation receipt.
+                        continue
                     if step['name'] == 'browser':
-                        args = json.loads(step['arguments'])
-                        if args.get('action') == 'close' and not args.get('page_id'):
+                        if parsed_args.get('action') == 'close' and not parsed_args.get('page_id'):
                             browser_closed = True
                             continue
-                        if args.get('action') == 'open' and browser_closed:
+                        if parsed_args.get('action') == 'open' and browser_closed:
                             continue
                     value = json.loads(step['result']) if step['result'] else {
                         'content': '用户已核对完成，续做时未重复执行。', 'is_error': False, 'code': 'ok'}
@@ -1086,5 +1443,91 @@ def policy_for(agent, *, include_runtime=False):
     from .model_scope import validate_execution_source
     policy.update(validate_execution_source(getattr(agent, 'model_source', {})))
     if include_runtime:
+        plan_store = getattr(agent, 'plan_store', None)
+        plan_session_id = str(getattr(plan_store, 'session', '') or '')
         policy.update(system_prompt=agent.system, origin=agent.origin, max_iterations=agent.max_iterations)
+        if plan_session_id:
+            policy['plan_session_id'] = plan_session_id
     return policy
+
+
+def latest_execution_id(messages) -> str:
+    """Return the most recent non-empty ``execution_id`` recorded in a session's messages."""
+    for msg in reversed(messages or ()):
+        if isinstance(msg, dict):
+            raw = msg.get("execution_id")
+        else:
+            raw = getattr(msg, "execution_id", "")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def reconcile_session_execution(
+    project: str | Path,
+    messages,
+    *,
+    directory: str | Path | None = None,
+) -> dict[str, object] | None:
+    """Reconcile a persisted session against ``ExecutionJournal`` without merging CAS stores.
+
+    Looks up the latest ``execution_id`` attached to ``conversation.jsonl`` messages,
+    runs startup stale-run reconciliation on the journal, and reports whether an
+    interrupted run or uncertain mutation steps require human review / ``/continue``.
+    Returns ``None`` when the session has no recorded ``execution_id``.
+    """
+    exec_id = latest_execution_id(messages)
+    if not exec_id:
+        return None
+    db_path = Path(directory or Path(project) / ".codepulse") / "executions.sqlite3"
+    if not db_path.is_file():
+        return {
+            "execution_id": exec_id,
+            "found": False,
+            "journal_status": "missing",
+            "needs_recovery": False,
+            "interrupted": False,
+            "uncertain_steps": [],
+            "journal_message_count": 0,
+            "session_message_count": len(messages) if messages is not None else 0,
+            "resumed_by": "",
+        }
+    journal = ExecutionJournal(project, directory=directory)
+    try:
+        reconcile_on_startup(journal)
+        try:
+            run = journal.get(exec_id)
+        except ValueError:
+            return {
+                "execution_id": exec_id,
+                "found": False,
+                "journal_status": "pruned",
+                "needs_recovery": False,
+                "interrupted": False,
+                "uncertain_steps": [],
+                "journal_message_count": 0,
+                "session_message_count": len(messages) if messages is not None else 0,
+                "resumed_by": "",
+            }
+        uncertain = [
+            str(step["tool_id"])
+            for step in run["steps"]
+            if not step["read_only"]
+            and step["name"] != "start_preview"
+            and step["status"] in {"running", "uncertain"}
+        ]
+        status = str(run["status"])
+        interrupted = status == "interrupted"
+        return {
+            "execution_id": exec_id,
+            "found": True,
+            "journal_status": status,
+            "needs_recovery": interrupted or bool(uncertain),
+            "interrupted": interrupted,
+            "uncertain_steps": uncertain,
+            "journal_message_count": len(run["messages"]),
+            "session_message_count": len(messages) if messages is not None else 0,
+            "resumed_by": str(run["report"].get("resumed_by") or ""),
+        }
+    finally:
+        journal.close()

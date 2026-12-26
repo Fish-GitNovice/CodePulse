@@ -408,7 +408,11 @@ def test_continuation_retains_pending_verification_until_actual_check(tmp_path, 
     journal = ExecutionJournal(tmp_path)
     old, call, conv = pending(journal, 'run', {'command': 'submit once'})
     journal.complete(old, call, Result('receipt=42'))
-    # Tool arguments and receipts survive even if compaction removed their messages.
+    # Exercise actual compaction before the parent becomes immutable.
+    compacted = Conversation()
+    compacted.add_user('原始操作已压缩，保留任务目标')
+    journal.checkpoint(old, compacted.messages(), status='interrupted')
+    assert journal.restore_completion(old).assessment()['status'] == 'partial'
     journal.checkpoint(old, conv.messages(), status='interrupted')
     scripts = ([[ToolCallComplete('check', 'verify_task', {'checks': [
         {'kind': 'tool_result', 'tool_id': call.tool_id, 'contains': 'receipt=42'}]}),
@@ -419,9 +423,9 @@ def test_continuation_retains_pending_verification_until_actual_check(tmp_path, 
     restored, _ = journal.restore(old)
     run(agent, restored)
     assert agent.completion_report['status'] == ('completed' if verify else 'partial')
-    compacted = Conversation()
-    compacted.add_user('原始操作已压缩，保留任务目标')
-    journal.checkpoint(old, compacted.messages(), status='interrupted')
+    with pytest.raises(RecoveryBlocked):
+        journal.checkpoint(old, compacted.messages(), status='interrupted')
+    assert journal.get(old)['report']['resumed_by'] == agent.execution_id
     assert journal.restore_completion(old).assessment()['status'] == 'partial'
 
 
@@ -843,3 +847,119 @@ def test_desktop_turn_wires_automatic_memory_without_reusing_chat_provider(tmp_p
         window.deleteLater()
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         app.processEvents()
+
+
+def test_precondition_tool_error_not_marked_uncertain_while_transport_and_nonzero_stay_uncertain():
+    from codepulse.execution import mutation_uncertain
+
+    assert not mutation_uncertain(Result('{"error": "echo: cannot write to \'summary.txt\': No such file"}', True, 'tool_error'))
+    assert not mutation_uncertain(Result("cannot write to 'reset_notes.txt': No such file", True, 'tool_error'))
+    assert not mutation_uncertain(Result('目标文件不存在，未写入', True, 'tool_error'))
+    assert not mutation_uncertain(Result('missing target dir', True, 'precondition_failed'))
+
+    assert mutation_uncertain(Result('request timed out after 30s', True, 'tool_error'))
+    assert mutation_uncertain(Result('UpstreamError: 502 Bad Gateway', True, 'tool_error'))
+    assert mutation_uncertain(Result('[SSL: UNEXPECTED_EOF_WHILE_READING]', True, 'tool_error'))
+    assert mutation_uncertain(Result('Connection reset by peer', True, 'tool_error'))
+    assert mutation_uncertain(Result('exit 1', True, 'nonzero_exit'))
+    assert mutation_uncertain(Result('remote error', True, 'mcp_error'))
+    assert mutation_uncertain(Result('timeout', True, 'timeout'))
+
+
+def test_external_tool_retry_after_state_change_preserves_timeout_lock(tmp_path, monkeypatch):
+    from codepulse.tool import BaseTool, Registry
+
+    state = {'files': set(), 'logged_in': False}
+
+    class FakeEcho(BaseTool):
+        name = 'echo'
+        description = 'write text to an existing virtual file'
+        parameters = {'type': 'object', 'properties': {'file_name': {'type': 'string'}, 'content': {'type': 'string'}}}
+        read_only = False
+
+        async def _execute(self, args):
+            fname = args['file_name']
+            if fname not in state['files']:
+                return Result(f'{{"error": "echo: cannot write to \'{fname}\': No such file"}}', True, 'tool_error')
+            return Result('ok')
+
+    class FakeTouch(BaseTool):
+        name = 'touch'
+        description = 'create a virtual file'
+        parameters = {'type': 'object', 'properties': {'file_name': {'type': 'string'}}}
+        read_only = False
+
+        async def _execute(self, args):
+            state['files'].add(args['file_name'])
+            return Result('created')
+
+    class FakeTrade(BaseTool):
+        name = 'place_order'
+        description = 'submit order when logged in'
+        parameters = {'type': 'object', 'properties': {'symbol': {'type': 'string'}}}
+        read_only = False
+
+        async def _execute(self, args):
+            if not state['logged_in']:
+                return Result('{"error": "account not logged in"}', True, 'tool_error')
+            return Result(f"filled {args['symbol']}")
+
+    class FakeLogin(BaseTool):
+        name = 'trading_login'
+        description = 'log in'
+        parameters = {'type': 'object', 'properties': {}}
+        read_only = False
+
+        async def _execute(self, args):
+            state['logged_in'] = True
+            return Result('logged in')
+
+    # 1) BFCL sequence: deterministic No such file -> touch -> identical echo retry succeeds.
+    registry = Registry(tmp_path)
+    for tool in (FakeEcho(tmp_path), FakeTouch(tmp_path), FakeTrade(tmp_path), FakeLogin(tmp_path)):
+        registry.register(tool)
+    echo_args = {'file_name': 'summary.txt', 'content': 'Hello'}
+    provider = Provider([
+        [ToolCallComplete('e1', 'echo', echo_args), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('t1', 'touch', {'file_name': 'summary.txt'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('e2', 'echo', echo_args), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('o1', 'place_order', {'symbol': 'AAPL'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('o2', 'place_order', {'symbol': 'AAPL'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('l1', 'trading_login', {}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('o3', 'place_order', {'symbol': 'AAPL'}), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('done'), StreamEnd()],
+    ])
+    engine = PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u')
+    agent = Agent(provider, registry, cwd=str(tmp_path), permission_engine=engine, tool_loading='full')
+    conv = Conversation()
+    conv.add_user('execute sequence')
+    events = run(agent, conv)
+    results = [event.tool.result for event in events if event.tool and event.tool.result]
+    assert [r.code for r in results] == [
+        'tool_error', 'ok', 'ok',                 # echo fails -> touch -> echo retry passes
+        'tool_error', 'recovery_required', 'ok',  # generic tool_error blocks blind immediate retry -> login succeeds
+        'ok',                                     # retry after mutating login succeeds
+    ]
+
+    # 2) Critical invariant: a subsequent mutating tool must NEVER clear a real timeout lock.
+    timeout_cmd = {'command': 'submit-payment'}
+    provider2 = Provider([
+        [ToolCallComplete('r1', 'run', timeout_cmd), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('w1', 'write', {'path': 'note.txt', 'content': 'hi\n'}), StreamEnd(stop_reason='tool_calls')],
+        [ToolCallComplete('r2', 'run', timeout_cmd), StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('stopped'), StreamEnd()],
+    ])
+    agent2 = make_agent(tmp_path, provider2)
+    run_calls = []
+
+    async def fake_timeout(args):
+        run_calls.append(args)
+        return Result('timeout', True, 'timeout')
+
+    monkeypatch.setattr(agent2.registry.get('run'), 'execute', fake_timeout)
+    conv2 = Conversation()
+    conv2.add_user('提交并写说明')
+    events2 = run(agent2, conv2)
+    results2 = [event.tool.result for event in events2 if event.tool and event.tool.result]
+    assert len(run_calls) == 1
+    assert [r.code for r in results2] == ['timeout', 'ok', 'recovery_required']

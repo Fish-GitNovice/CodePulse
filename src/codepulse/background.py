@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from . import background_registry
 from .child_env import runtime_environment
@@ -35,8 +35,10 @@ from .secret_guard import redact
 from .permission.os_sandbox import create_run_job, sandbox_enabled, spawn_restricted_windows
 from .process_runtime import _taskkill_argv, kill_process_tree_sync
 
-# 单个任务保留的输出上限（字节）。与 WorkBuddy 的 clampOutputBytes 一致。
+# 单个任务保留的输出上限（字节）：前 256 KB 固定头部 + 其余 1.75 MB 滚动尾部环形缓冲，
+# 既保留启动横幅/监听端口，也始终保留最新运行日志与错误栈。
 OUTPUT_LIMIT = 2 * 1024 * 1024
+HEAD_LIMIT = 256 * 1024
 # 批量终止的总预算：关窗 / 退出时所有任务并发收，最多等这么久。
 # 预算耗尽仍存活的**信号已经同步发出**（见 ``_force_kill_async``），只剩"等它
 # 真正退出"没做完——那部分交给 Job Object（KILL_ON_JOB_CLOSE）和下次启动对账。
@@ -213,10 +215,59 @@ class TerminalView:
         return format_duration(self.started_at, self.ended_at)
 
 
+class _TaskOutputProxy:
+    """Bytearray-compatible view over a task's head+tail ring buffer."""
+
+    __slots__ = ("_task",)
+
+    def __init__(self, task: "_Task") -> None:
+        self._task = task
+
+    def _bytes(self) -> bytes:
+        return bytes(self._task.head) + bytes(self._task.tail)
+
+    def extend(self, chunk: bytes | bytearray | memoryview) -> None:
+        with self._task.lock:
+            self._task.append_output(bytes(chunk))
+
+    def clear(self) -> None:
+        with self._task.lock:
+            self._task.head.clear()
+            self._task.tail.clear()
+            self._task.total_bytes = 0
+            self._task.truncated = False
+
+    def decode(self, encoding: str = "utf-8", errors: str = "strict") -> str:
+        return self._bytes().decode(encoding, errors)
+
+    def __bytes__(self) -> bytes:
+        return self._bytes()
+
+    def __len__(self) -> int:
+        return len(self._task.head) + len(self._task.tail)
+
+    def __bool__(self) -> bool:
+        return bool(self._task.head or self._task.tail)
+
+    def __getitem__(self, item):
+        return self._bytes()[item]
+
+    def __contains__(self, item) -> bool:
+        return item in self._bytes()
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _TaskOutputProxy):
+            return self._bytes() == other._bytes()
+        if isinstance(other, (bytes, bytearray)):
+            return self._bytes() == bytes(other)
+        return NotImplemented
+
+
 class _Task:
-    __slots__ = ("terminal_id", "command", "cwd", "description", "scope", "output",
-                 "process", "job", "started_at", "ended_at", "exit_code", "signal_name",
-                 "interrupted", "truncated", "drained", "notified_at", "lock")
+    __slots__ = ("terminal_id", "command", "cwd", "description", "scope", "head", "tail",
+                 "total_bytes", "process", "job", "started_at", "ended_at", "exit_code",
+                 "signal_name", "interrupted", "truncated", "drained", "notified_at",
+                 "lock", "cond")
 
     def __init__(self, terminal_id: str, command: str, cwd: str, description: str,
                  scope: tuple[str, str]) -> None:
@@ -225,7 +276,9 @@ class _Task:
         self.cwd = cwd
         self.description = description
         self.scope = scope
-        self.output = bytearray()
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total_bytes = 0
         self.process: subprocess.Popen | None = None
         self.job = None
         self.started_at = time.time()
@@ -237,6 +290,47 @@ class _Task:
         self.drained = threading.Event()
         self.notified_at = 0.0
         self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+
+    @property
+    def output(self) -> _TaskOutputProxy:
+        return _TaskOutputProxy(self)
+
+    @property
+    def buffered_bytes(self) -> int:
+        return len(self.head) + len(self.tail)
+
+    @property
+    def dropped_bytes(self) -> int:
+        return max(0, self.total_bytes - len(self.head) - len(self.tail))
+
+    def append_output(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        limit = max(0, int(OUTPUT_LIMIT))
+        head_cap = min(HEAD_LIMIT, limit // 8) if limit >= 8 else limit
+        tail_cap = max(0, limit - head_cap)
+        self.total_bytes += len(chunk)
+        remaining = chunk
+        head_room = head_cap - len(self.head)
+        if head_room > 0:
+            take = remaining[:head_room]
+            self.head += take
+            remaining = remaining[len(take):]
+        if remaining:
+            if tail_cap <= 0:
+                self.truncated = True
+            else:
+                if len(remaining) >= tail_cap:
+                    self.tail = bytearray(remaining[-tail_cap:])
+                    self.truncated = True
+                else:
+                    self.tail += remaining
+                    overflow = len(self.tail) - tail_cap
+                    if overflow > 0:
+                        del self.tail[:overflow]
+                        self.truncated = True
+        self.cond.notify_all()
 
     def view(self) -> TerminalView:
         with self.lock:
@@ -250,7 +344,7 @@ class _Task:
                 ended_at=self.ended_at,
                 exit_code=self.exit_code,
                 signal=self.signal_name,
-                output_bytes=len(self.output),
+                output_bytes=self.total_bytes,
                 truncated=self.truncated,
             )
 
@@ -450,11 +544,11 @@ class BackgroundTasks:
         if over > 0:
             doomed.update(task.terminal_id for task in kept[:over])
             kept = kept[over:]
-        held = sum(len(task.output) for task in kept)
+        held = sum(task.buffered_bytes for task in kept)
         for task in kept:
             if held <= _FINISHED_OUTPUT_BUDGET:
                 break
-            held -= len(task.output)
+            held -= task.buffered_bytes
             doomed.add(task.terminal_id)
         for tid in doomed:
             self._order.remove(tid)
@@ -479,16 +573,12 @@ class BackgroundTasks:
                 if not chunk:
                     break
                 with task.lock:
-                    room = OUTPUT_LIMIT - len(task.output)
-                    if room > 0:
-                        task.output += chunk[:room]
-                        if len(chunk) > room:
-                            task.truncated = True
-                    else:
-                        task.truncated = True
+                    task.append_output(chunk)
                 self._notify(task)
         finally:
-            task.drained.set()
+            with task.lock:
+                task.drained.set()
+                task.cond.notify_all()
             try:
                 stream.close()
             except (OSError, ValueError):
@@ -511,6 +601,7 @@ class BackgroundTasks:
                 task.exit_code = code
                 if code is not None and code < 0:
                     task.signal_name = _signal_name(-code)
+            task.cond.notify_all()
         background_registry.forget(process.pid)
         with task.lock:
             job = task.job
@@ -544,27 +635,81 @@ class BackgroundTasks:
             return any(task.ended_at is None for task in self._tasks.values())
 
     def output_text(self, terminal_id: str, offset: int = 0) -> tuple[str, int]:
-        """取 offset 之后的新输出；返回 (文本, 新 offset)，offset 只落在字符边界。"""
+        """取 offset 之后的新输出；返回 (文本, 新 offset)，offset 为单调绝对字节偏移且落在字符边界。"""
         with self._lock:
             task = self._tasks.get(terminal_id)
         if task is None:
             return "", 0
         with task.lock:
             offset = max(0, offset)
-            if offset >= len(task.output):
-                return "", len(task.output)
-            data = bytes(task.output)
+            total = task.total_bytes
+            if offset >= total:
+                return "", total
+            head = bytes(task.head)
+            tail = bytes(task.tail)
             final = task.truncated or task.drained.is_set()
-        # Offsets refer to original bytes. Mask in full context, including the
-        # assignment or credential prefix before a caller-supplied offset.
-        text, consumed = (_decode_text(data), len(data)) if final else decode_prefix(data)
-        masked, hits = redact(text)
-        if not offset:
-            return masked, consumed
-        if not hits:
-            return _decode_text(data[offset:consumed]), consumed
-        prefix = redact(_decode_text(data[:offset]))[0]
-        return masked[len(os.path.commonprefix([prefix, masked])):], consumed
+        text, next_offset, _skipped, _hits = _slice_redacted_window(
+            head, tail, total, offset, max_bytes=None, final=final,
+        )
+        return text, next_offset
+
+    def read_window(
+        self,
+        terminal_id: str,
+        offset: int = 0,
+        *,
+        max_bytes: int = 32_768,
+        wait_seconds: float = 0.0,
+        scope: tuple[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """受会话作用域隔离的增量读取，支持最长 15s 的事件驱动等待与环缓冲跳隙报告。"""
+        with self._lock:
+            task = self._tasks.get(terminal_id)
+        if task is None or (scope is not None and task.scope != scope):
+            return None
+        offset = max(0, int(offset))
+        limit = max(256, int(max_bytes))
+        wait = min(15.0, max(0.0, float(wait_seconds)))
+        with task.lock:
+            if wait > 0 and task.total_bytes <= offset and task.ended_at is None and not task.drained.is_set():
+                deadline = time.monotonic() + wait
+                while task.total_bytes <= offset and task.ended_at is None and not task.drained.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    task.cond.wait(timeout=remaining)
+            head = bytes(task.head)
+            tail = bytes(task.tail)
+            total = task.total_bytes
+            dropped = task.dropped_bytes
+            truncated = task.truncated
+            final = task.drained.is_set()
+            status = status_of(task.exit_code, task.interrupted) if task.ended_at is not None else running
+            exit_code = task.exit_code
+            sig = task.signal_name
+            command = task.command
+            cwd = task.cwd
+        text, next_offset, skipped, hits = _slice_redacted_window(
+            head, tail, total, offset, max_bytes=limit, final=final,
+        )
+        return {
+            "terminal_id": terminal_id,
+            "status": status,
+            "running": status == running,
+            "exit_code": exit_code,
+            "signal": sig,
+            "command": command,
+            "cwd": cwd,
+            "output": text,
+            "offset": offset,
+            "next_offset": next_offset,
+            "total_bytes": total,
+            "dropped_bytes": dropped,
+            "skipped_bytes": skipped,
+            "truncated": truncated,
+            "has_more": next_offset < total,
+            "secrets_redacted": hits,
+        }
 
     def full_output(self, terminal_id: str) -> str:
         with self._lock:
@@ -572,12 +717,19 @@ class BackgroundTasks:
         if task is None:
             return ""
         with task.lock:
-            data = bytes(task.output)
+            data = bytes(task.head) + bytes(task.tail)
             final = task.truncated or task.drained.is_set()
         text = _decode_text(data) if final else decode_prefix(data)[0]
         return redact(text)[0]
 
     # ── 取消与清理 ────────────────────────────────────────────────
+    def cancel_scoped(self, terminal_id: str, *, scope: tuple[str, str] | None = None) -> str:
+        """只允许取消指定会话作用域内的后台任务。"""
+        with self._lock:
+            task = self._tasks.get(terminal_id)
+        if task is None or (scope is not None and task.scope != scope):
+            return "not_found"
+        return self.cancel(terminal_id)
     def cancel(self, terminal_id: str) -> str:
         """返回 cancelled / already_exited / not_found / cancel_failed。"""
         with self._lock:
@@ -658,6 +810,7 @@ class BackgroundTasks:
                     task.exit_code = code
                     if code < 0:
                         task.signal_name = _signal_name(-code)
+                task.cond.notify_all()
         else:
             # 2s 内进程未退出：不提前落账以免成为孤儿，改为异步按进程树强杀。
             _force_kill_async(process)
@@ -764,6 +917,70 @@ class BackgroundTasks:
             self._tasks.clear()
             self._order.clear()
             self._subscribers.clear()
+
+
+def _redact_segment(context_bytes: bytes, rel_start: int, rel_end: int, *, final: bool) -> tuple[str, int, int]:
+    """Decode and redact ``context_bytes[rel_start:rel_end]`` using full surrounding context."""
+    window = context_bytes[:rel_end]
+    if final and rel_end == len(context_bytes):
+        end_cut = len(window)
+        full_text = _decode_text(window)
+    else:
+        full_text, end_cut = decode_prefix(window)
+        if end_cut < rel_start:
+            return "", 0, 0
+    masked, hits = redact(full_text)
+    consumed = max(0, end_cut - rel_start)
+    if rel_start == 0:
+        return masked, consumed, hits
+    if not hits:
+        return _decode_text(context_bytes[rel_start:end_cut]), consumed, 0
+    prefix = redact(_decode_text(context_bytes[:rel_start]))[0]
+    return masked[len(os.path.commonprefix([prefix, masked])):], consumed, hits
+
+
+def _slice_redacted_window(
+    head: bytes,
+    tail: bytes,
+    total_bytes: int,
+    offset: int,
+    *,
+    max_bytes: int | None,
+    final: bool,
+) -> tuple[str, int, int, int]:
+    """Return ``(text, next_offset, skipped_bytes, redact_hits)`` over head + rolling tail."""
+    if offset >= total_bytes:
+        return "", total_bytes, 0, 0
+    head_len = len(head)
+    tail_len = len(tail)
+    tail_start = total_bytes - tail_len
+    dropped = max(0, tail_start - head_len)
+
+    if dropped == 0:
+        combined = head + tail
+        end = len(combined) if max_bytes is None else min(len(combined), offset + max_bytes)
+        text, consumed, hits = _redact_segment(combined, offset, end, final=final)
+        return text, offset + consumed, 0, hits
+
+    if offset < head_len:
+        end = head_len if max_bytes is None else min(head_len, offset + max_bytes)
+        text, consumed, hits = _redact_segment(head, offset, end, final=True)
+        next_off = offset + consumed
+        skipped = 0
+        if next_off >= head_len:
+            next_off = tail_start
+            skipped = dropped
+        return text, next_off, skipped, hits
+
+    skipped = 0
+    effective = offset
+    if effective < tail_start:
+        skipped = tail_start - effective
+        effective = tail_start
+    rel_start = effective - tail_start
+    rel_end = tail_len if max_bytes is None else min(tail_len, rel_start + max_bytes)
+    text, consumed, hits = _redact_segment(tail, rel_start, rel_end, final=final)
+    return text, effective + consumed, skipped, hits
 
 
 def _signal_name(number: int) -> str:

@@ -79,8 +79,12 @@ async def connect_background_mcp(project, policy, registry, *, trust_path=None):
 async def close_provider(provider):
     if provider is None:
         return
+    client = getattr(provider, '_client', None)
+    inner = getattr(client, '_client', None) if client is not None else None
     close = getattr(provider, 'close', None)
     if close is not None:
         await close()
-    elif (client := getattr(provider, '_client', None)) is not None:
+    elif client is not None:
         await client.close()
+    if inner is not None and getattr(inner, '_codepulse_owned', False) and not getattr(inner, 'is_closed', True):
+        await inner.aclose()

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .mutations import atomic_write
+from .mutations import atomic_write, file_lock
 from .secret_guard import redact
 
 MAX_ENTRIES = 200
@@ -43,17 +43,25 @@ def append_memory(entries: list[str], text: str) -> tuple[list[str], bool]:
 
 
 def save(directory: str | Path, entries: list[str], *, durable: bool = False) -> None:
-    atomic_write(
-        Path(directory) / FILENAME,
-        "".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in entries[-MAX_ENTRIES:]),
-        durable=durable,
-    )
+    target = Path(directory) / FILENAME
+    with file_lock(target):
+        atomic_write(
+            target,
+            "".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in entries[-MAX_ENTRIES:]),
+            durable=durable,
+        )
 
 
 def append(directory: str | Path, text: str, *, durable: bool = False) -> list[str]:
-    entries, changed = append_memory(load(directory), text)
-    if not text.strip():
+    target = Path(directory) / FILENAME
+    with file_lock(target):
+        entries, changed = append_memory(load(directory), text)
+        if not text.strip():
+            return entries
+        if changed or not target.exists():
+            atomic_write(
+                target,
+                "".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in entries[-MAX_ENTRIES:]),
+                durable=durable,
+            )
         return entries
-    if changed or not (Path(directory) / FILENAME).exists():
-        save(directory, entries, durable=durable)
-    return entries

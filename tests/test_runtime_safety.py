@@ -230,6 +230,10 @@ class WriterProvider:
         if self.calls == 1:
             yield ToolCallComplete("write", "write", {"path": "a.txt", "content": "child"})
             yield StreamEnd(stop_reason="tool_calls")
+        elif self.calls == 2:
+            yield ToolCallComplete("proof", "verify_task", {"checks": [
+                {"kind": "file_contains", "path": "a.txt", "contains": "child"}]})
+            yield StreamEnd(stop_reason="tool_calls")
         else:
             yield TextDelta("done")
             yield StreamEnd()
@@ -281,10 +285,11 @@ def test_child_inherits_parent_checkpoint_and_iteration_budget(tmp_path):
                         file_history=history, max_iterations=3)
     tool = AgentTool(Catalog(), Manager(), lambda: host)
     child = tool._build_child(host, Definition("writer", "write", max_turns=100, permission_mode="acceptEdits"),
-                              AgentArgs(), ["write"], [], False, False, "writer")
+                              AgentArgs(), ["write", "read", "verify_task"], [], False, False, "writer")
     assert child.max_iterations == 3
     assert child.file_history is history
-    asyncio.run(child.run_to_completion(Conversation(), "write"))
+    assert asyncio.run(child.run_to_completion(Conversation(), "write")) == "done"
+    assert child.completion_report["status"] == "completed"
     assert path.read_text(encoding="utf-8") == "child"
     history = FileHistory(tmp_path, "audit-child")
     history.rewind(0)
@@ -301,8 +306,9 @@ def test_fork_launcher_inherits_checkpoint_from_active_parent(tmp_path):
     parent = Agent(WriterProvider(), registry, cwd=str(tmp_path), file_history=history, max_iterations=3)
     async def check():
         with active_agent(parent, Conversation()):
-            await launch_fork(ForkLaunchOpts(WriterProvider(), registry, Conversation(), cwd=str(tmp_path),
-                                            permission_engine=permission))
+            result = await launch_fork(ForkLaunchOpts(WriterProvider(), registry, Conversation(), cwd=str(tmp_path),
+                                                      permission_engine=permission))
+            assert result == "done"
     asyncio.run(check())
     assert path.read_text(encoding="utf-8") == "child"
     history.rewind(0)
@@ -342,7 +348,7 @@ def test_command_fork_skill_creates_parent_checkpoint_and_restores_changes(tmp_p
         async def append_assistant_message(self, text):
             controller.conversation.add_assistant(text)
     ui = UI()
-    skill = Skill(SkillMeta("writer", "write", mode="fork", allowed_tools=["write"]),
+    skill = Skill(SkillMeta("writer", "write", mode="fork", allowed_tools=["write", "read", "verify_task"]),
                   "write", str(tmp_path), SkillSource.PROJECT)
     try:
         asyncio.run(executor._run_fork(ui, skill, "write"))

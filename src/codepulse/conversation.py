@@ -27,23 +27,36 @@ from .llm import ImageBlock, Message, ThinkingBlock, ToolResultBlock, ToolUseBlo
 # CJK 统一表意文字、扩展 A、日文假名、韩文谚文、CJK 标点与全角符号。
 _CJK_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef\U00020000-\U0002fa1f\U00030000-\U0003347f]")
 _CJK_RUN_RE = re.compile(r"[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef\U00020000-\U0002fa1f\U00030000-\U0003347f]+")
+# 密集 ASCII 结构符/数字（JSON 标点、数字 CSV、符号流在 BPE 中约 1.5~2 字符/token，远高于英文散文的 3.5）。
+_DENSE_ASCII_DEL = dict.fromkeys(map(ord, '0123456789{}[]":,;/\\|<>@#$%^&*+~`='), None)
 _CONVERSATION_IDS = itertools.count(1)
 
 
-def text_units(text: str) -> int:
-    """文本的 token 估算单位：CJK 字符按每字 1 token，其余按 3.5 字符 1 token。
+def _ascii_units(text: str) -> int:
+    n = len(text)
+    if n == 0:
+        return 0
+    dense = n - len(text.translate(_DENSE_ASCII_DEL))
+    if dense == 0:
+        return n * 2 // 7
+    # 普通字母/空白按 2/7（~3.5 字符/token），数字与密集 JSON/CSV 标点按 4/7（~1.75 字符/token）。
+    return ((n - dense) * 2 + dense * 4) // 7
 
-    单一 3.5 字符/token 的口径按英文校准；中文在 qwen / claude 分词下约
-    1~1.5 字/token，统一除以 3.5 会把中文内容低估 2~3 倍——主动压缩因此
-    触发偏晚，更容易走"请求被拒 → 紧急压缩"这条最贵的路径。预算检查的
-    方向性是"高估只提前压缩，低估才撞上下文上限"，所以取偏高的口径。
+
+def text_units(text: str) -> int:
+    """文本的 token 估算单位：CJK 按每字 1 token，英文散文按 3.5 字符/token，密集数字/JSON 标点按约 1.75 字符/token。
+
+    单一 3.5 字符/token 的口径按英文散文校准；中文及密集 JSON/数字 CSV 在 BPE 下
+    会被低估 2~3 倍——主动压缩因此触发偏晚，更容易撞上下文上限。预算检查的方向性
+    是「高估只提前压缩，低估才撞上下文上限」，所以对 CJK 与密集 ASCII 字符采用更高权重。
     """
     if not text:
         return 0
     if text.isascii():
-        return len(text) * 2 // 7
-    cjk = len(text) - len(_CJK_RUN_RE.sub("", text))
-    return cjk + (len(text) - cjk) * 2 // 7
+        return _ascii_units(text)
+    rest = _CJK_RUN_RE.sub("", text)
+    cjk = len(text) - len(rest)
+    return cjk + _ascii_units(rest)
 
 
 def _block_breakdown(m: Message) -> tuple[int, int, int, int]:
@@ -169,6 +182,8 @@ class Conversation:
     compactions: int = field(default=0, repr=False, compare=False)
     #: 单调递增的历史版本号：用于 L4 压缩提交前的并发变更检测。
     version: int = field(default=0, repr=False, compare=False)
+    #: 最近一次持久化回调（on_append/on_replace/on_patch）抛出的未恢复异常。
+    persistence_error: Exception | None = field(default=None, init=False, repr=False, compare=False)
     instance_id: int = field(default_factory=_CONVERSATION_IDS.__next__, init=False, repr=False, compare=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
 
@@ -192,7 +207,10 @@ class Conversation:
                 # messages to serialize JSON; shallow-copying lists isolates container edits
                 # without deep-copying multi-megabyte histories on every compaction/append.
                 callback(list(value) if isinstance(value, list) else value)
-            except Exception:
+                if callback is self.on_replace:
+                    self.persistence_error = None
+            except Exception as exc:
+                self.persistence_error = exc
                 logging.getLogger(__name__).warning("会话持久化失败", exc_info=True)
 
     def _append(self, message: Message) -> None:
@@ -415,6 +433,7 @@ class Conversation:
         turn_status: str = "",
         turn_error: str = "",
         completion_report: dict | None = None,
+        execution_id: str = "",
     ) -> None:
         """追加 assistant 回复。thinking_blocks 带签名随历史保存，
         下一轮请求原样回传（anthropic 协议的篡改校验需要它）。"""
@@ -428,6 +447,7 @@ class Conversation:
                 turn_status=turn_status,
                 turn_error=turn_error,
                 completion_report=completion_report or {},
+                execution_id=execution_id,
             )
         )
 
@@ -615,7 +635,7 @@ class Conversation:
         with self._lock:
             old = self.history[index]
             new = replace(old, **changes)
-            metadata_only = changes.keys() <= {"turn_status", "turn_error", "completion_report"}
+            metadata_only = changes.keys() <= {"turn_status", "turn_error", "completion_report", "execution_id"}
             if self.on_patch and metadata_only:
                 self._notify(self.on_patch, (index % len(self.history), len(self.history), old.role, changes))
             else:

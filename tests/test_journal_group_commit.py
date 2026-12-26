@@ -88,7 +88,7 @@ def test_group_savepoint_isolates_duplicate_and_partial_browser_receipt(ledger):
     journal, rid = ledger
     browser = ToolCallComplete('b', 'browser', {'action': 'close'})
     other = ToolCallComplete('other', 'read', {'path': 'input'})
-    journal.intent(rid, browser, False)
+    assert journal.intent(rid, browser, False) is True
     with journal.connect() as db:
         db.execute("UPDATE steps SET arguments='{' WHERE tool_id='b'")
     receipt = SimpleNamespace(content='ok', is_error=False, code='ok', verification={'scope': 'browser_closed'})
@@ -98,8 +98,8 @@ def test_group_savepoint_isolates_duplicate_and_partial_browser_receipt(ledger):
             (journal.complete, rid, browser, receipt),
             (journal.intent, rid, other, True),
         ])
-        # 同批次并发重复 intent 现在幂等成功：既不抛唯一键错误，也不撤销同批次的写入（审计 P1-1）。
-        assert duplicate.result(timeout=5) is True
+        # 已认领的步骤不能再次授权执行，也不能撤销同批次其他步骤。
+        assert duplicate.result(timeout=5) is False
         with pytest.raises(json.JSONDecodeError):
             invalid.result(timeout=5)
         assert valid.result(timeout=5) is True

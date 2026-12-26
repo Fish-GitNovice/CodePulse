@@ -11,6 +11,7 @@ import threading
 import time
 
 from codepulse.conversation import text_units
+from codepulse.metrics import AUXILIARY_PURPOSES, normalize_purpose
 from codepulse.mutations import win_long_path
 from codepulse.usage_stats import estimate_event_cost_usd
 
@@ -131,6 +132,14 @@ class TelemetrySummary:
     tool_ms: float = 0.0
     is_streaming: bool = False
     has_live_sample: bool = False
+    # Dual-accounting fields aligned with metrics.py (billable = main + auxiliary).
+    main_tokens: int = 0
+    auxiliary_tokens: int = 0
+    billable_total_tokens: int = 0
+    auxiliary_cost_usd: float | None = None
+    billable_cost_usd: float | None = None
+    auxiliary_requests: int = 0
+    usage_by_purpose: tuple[tuple[str, int, int, int], ...] = ()
 
 
 class SessionTelemetry:
@@ -151,6 +160,16 @@ class SessionTelemetry:
         self.total_cost_usd: float = 0.0
         self.priced_requests: int = 0
         self.request_count: int = 0
+        # Auxiliary LLM accounting (reply_review / compact / ui_review / memory) kept out of
+        # foreground speed/TTFT curves while preserved in billable totals.
+        self.auxiliary_fresh_input: int = 0
+        self.auxiliary_output: int = 0
+        self.auxiliary_cached: int = 0
+        self.auxiliary_cache_read: int = 0
+        self.auxiliary_cost_usd: float = 0.0
+        self.auxiliary_priced_requests: int = 0
+        self.auxiliary_request_count: int = 0
+        self.usage_by_purpose: dict[str, list[int]] = {}
 
         # Active in-flight model step state
         self.in_flight: bool = False
@@ -178,6 +197,14 @@ class SessionTelemetry:
         copy.total_cost_usd = self.total_cost_usd
         copy.priced_requests = self.priced_requests
         copy.request_count = self.request_count
+        copy.auxiliary_fresh_input = self.auxiliary_fresh_input
+        copy.auxiliary_output = self.auxiliary_output
+        copy.auxiliary_cached = self.auxiliary_cached
+        copy.auxiliary_cache_read = self.auxiliary_cache_read
+        copy.auxiliary_cost_usd = self.auxiliary_cost_usd
+        copy.auxiliary_priced_requests = self.auxiliary_priced_requests
+        copy.auxiliary_request_count = self.auxiliary_request_count
+        copy.usage_by_purpose = {k: list(v) for k, v in self.usage_by_purpose.items()}
         copy.in_flight = self.in_flight
         copy.active_started_mono = self.active_started_mono
         copy.active_first_output_mono = self.active_first_output_mono
@@ -453,6 +480,44 @@ class SessionTelemetry:
     def is_streaming_live(self) -> bool:
         return bool(self.in_flight and self.active_stream_tokens > 0)
 
+    def note_auxiliary_usage(
+        self,
+        *,
+        purpose: str,
+        model: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        input_includes_cache: bool = False,
+        elapsed_ms: float = 0.0,
+        usage_available: bool = True,
+    ) -> None:
+        """Record an auxiliary LLM call (compact / reply_review / ui_review / memory) in billable totals."""
+        norm_purpose = normalize_purpose(purpose)
+        self.model_ms += _safe_float(elapsed_ms)
+        self.auxiliary_request_count += 1
+        bucket = self.usage_by_purpose.setdefault(norm_purpose, [0, 0, 0])
+        bucket[0] += 1
+        if not usage_available:
+            return
+        in_tok = _safe_int(input_tokens)
+        out_tok = _safe_int(output_tokens)
+        c_read = _safe_int(cache_read)
+        c_write = _safe_int(cache_write)
+        cached = c_read + c_write
+        fresh = max(0, in_tok - cached) if input_includes_cache else in_tok
+        self.auxiliary_fresh_input += fresh
+        self.auxiliary_output += out_tok
+        self.auxiliary_cached += cached
+        self.auxiliary_cache_read += c_read
+        bucket[1] += fresh + cached
+        bucket[2] += out_tok
+        cost = estimate_event_cost_usd(model, fresh, out_tok, cached) if model else None
+        if cost is not None:
+            self.auxiliary_cost_usd += cost
+            self.auxiliary_priced_requests += 1
+
     def snapshot(
         self,
         *,
@@ -507,6 +572,24 @@ class SessionTelemetry:
 
         live_out = self.active_stream_tokens if self.in_flight else 0
         total_tokens = self.total_fresh_input + self.total_output + self.total_cached + live_out
+        aux_tokens = self.auxiliary_fresh_input + self.auxiliary_output + self.auxiliary_cached
+        billable_total = total_tokens + aux_tokens
+        main_cost = self.total_cost_usd if self.priced_requests > 0 else None
+        aux_cost = self.auxiliary_cost_usd if self.auxiliary_priced_requests > 0 else None
+        billable_cost = (
+            (self.total_cost_usd if self.priced_requests > 0 else 0.0)
+            + (self.auxiliary_cost_usd if self.auxiliary_priced_requests > 0 else 0.0)
+            if (self.priced_requests > 0 or self.auxiliary_priced_requests > 0)
+            else None
+        )
+        purpose_rows: list[tuple[str, int, int, int]] = []
+        main_in = self.total_fresh_input + self.total_cached
+        main_steps = max(len(self.steps), self.request_count)
+        if main_steps > 0 or main_in > 0 or self.total_output > 0:
+            purpose_rows.append(("main", main_steps, main_in, self.total_output))
+        for p_name in sorted(self.usage_by_purpose):
+            p_req, p_in, p_out = self.usage_by_purpose[p_name]
+            purpose_rows.append((p_name, p_req, p_in, p_out))
         in_pool = self.total_fresh_input + self.total_cached
         cache_hit = (self.total_cache_read / in_pool) if in_pool > 0 else None
 
@@ -525,7 +608,7 @@ class SessionTelemetry:
             steps=max(len(self.steps), self.request_count),
             actual_model=clean_model,
             total_tokens=total_tokens,
-            cost_usd=(self.total_cost_usd if self.priced_requests > 0 else None),
+            cost_usd=main_cost,
             avg_tps=avg_tps,
             peak_tps=peak_tps,
             latest_tps=latest_tps,
@@ -539,6 +622,13 @@ class SessionTelemetry:
             tool_ms=self.tool_ms,
             is_streaming=self.is_streaming_live(),
             has_live_sample=latest_tps > 0.0,
+            main_tokens=total_tokens,
+            auxiliary_tokens=aux_tokens,
+            billable_total_tokens=billable_total,
+            auxiliary_cost_usd=aux_cost,
+            billable_cost_usd=billable_cost,
+            auxiliary_requests=self.auxiliary_request_count,
+            usage_by_purpose=tuple(purpose_rows),
         )
 
 
@@ -617,9 +707,16 @@ def load_session_telemetry(
                         telemetry.note_tool_end(tool_id, _safe_float(rec.get("run_ms")))
                     elif ev_type == "request_error":
                         first_output_by_req.pop(str(rec.get("request_id") or ""), None)
-                        if rec.get("purpose") != "reply_review":
+                        purpose = normalize_purpose(rec.get("purpose"))
+                        if purpose in AUXILIARY_PURPOSES:
+                            telemetry.note_auxiliary_usage(
+                                purpose=purpose,
+                                elapsed_ms=_safe_float(rec.get("elapsed_ms")),
+                                usage_available=False,
+                            )
+                        else:
                             telemetry.request_count += 1
-                        telemetry.model_ms += _safe_float(rec.get("elapsed_ms"))
+                            telemetry.model_ms += _safe_float(rec.get("elapsed_ms"))
                     elif ev_type == "response":
                         req_id = str(rec.get("request_id") or "")
                         ttft = first_output_by_req.pop(req_id, 0.0) if req_id else 0.0
@@ -627,8 +724,19 @@ def load_session_telemetry(
                         req_provider = str(rec.get("provider") or "").strip()
                         model = str(rec.get("response_model") or req_model or "").strip()
                         elapsed = _safe_float(rec.get("elapsed_ms"))
-                        if rec.get("purpose") == "reply_review":
-                            telemetry.model_ms += elapsed
+                        purpose = normalize_purpose(rec.get("purpose"))
+                        if purpose in AUXILIARY_PURPOSES:
+                            telemetry.note_auxiliary_usage(
+                                purpose=purpose,
+                                model=model,
+                                input_tokens=_safe_int(rec.get("input_tokens")),
+                                output_tokens=_safe_int(rec.get("output_tokens")),
+                                cache_read=_safe_int(rec.get("cache_read")),
+                                cache_write=_safe_int(rec.get("cache_write")),
+                                input_includes_cache=bool(rec.get("input_includes_cache") is True),
+                                elapsed_ms=elapsed,
+                                usage_available=(rec.get("usage_available") is not False),
+                            )
                             continue
                         if req_model or model:
                             telemetry.last_request_model = req_model or model

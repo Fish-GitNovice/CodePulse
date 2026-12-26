@@ -51,6 +51,7 @@ class HeadlessOptions:
     no_session: bool = False
     allowed_tools: tuple[str, ...] | None = None
     images: tuple[str, ...] = ()
+    reasoning: str = ""
 
 
 @dataclass
@@ -169,6 +170,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="附带本地图片文件（可重复指定，支持 png/jpg/webp/gif，单张不超过 5 MiB）",
     )
     parser.add_argument(
+        "--reasoning",
+        choices=("low", "high", "max"),
+        default="",
+        help="可选：覆盖本次运行的思考强度档位（low / high / max）",
+    )
+    parser.add_argument(
         "--daemon",
         action="store_true",
         help="以标准输入/输出 JSONL 守护进程模式运行（Core Agent 无头协议服务）",
@@ -204,6 +211,7 @@ def parse_args(argv: Sequence[str]) -> HeadlessOptions:
         no_session=bool(args.no_session),
         allowed_tools=allowed,
         images=tuple(item.strip() for item in args.images),
+        reasoning=str(getattr(args, "reasoning", "") or "").strip(),
     )
 
 
@@ -259,6 +267,9 @@ async def run_headless_async(
 
     cfg = load_effective(cwd)
     provider_cfg = _select_provider(cfg.providers, options.model)
+    if options.reasoning:
+        from .reasoning import with_reasoning_level
+        provider_cfg = with_reasoning_level(provider_cfg, options.reasoning)
     build_provider = provider_factory or new_provider
     provider = build_provider(provider_cfg)
     summary_provider = None
@@ -545,12 +556,19 @@ async def run_headless_async(
                     {"session_id": session_id, "cwd": str(cwd), "reason": "other"},
                 )
 
+        effective_outcome = outcome
         if timed_out:
             status, exit_code = "timeout", 124
+            effective_outcome = "timeout"
+        elif blocked_tools and not answer and not error and stop_reason in {"", "end_turn", "stop", "empty_reply"}:
+            status, exit_code = "blocked", 1
+            effective_outcome = "blocked"
         elif error or outcome in {
             "error", "failed", "max_iterations", "turn_deadline", "no_progress", "cancelled", "interrupted",
         } or stop_reason in {"max_iterations", "turn_deadline", "no_progress", "cancelled", "unknown_tool_limit", "error"}:
             status, exit_code = ("blocked", 1) if outcome == "blocked" else ("failed", 1)
+            if outcome == "blocked" and stop_reason in {"max_iterations", "turn_deadline", "no_progress"}:
+                effective_outcome = stop_reason
         elif outcome in {"blocked", "needs_input"} or (blocked_tools and not answer):
             status, exit_code = "blocked", 1
         else:
@@ -560,7 +578,7 @@ async def run_headless_async(
 
         res = HeadlessResult(
             status=status,
-            outcome=outcome or ("answered" if exit_code == 0 else status),
+            outcome=effective_outcome or ("answered" if exit_code == 0 else status),
             exit_code=exit_code,
             session_id=session_id,
             model=provider_cfg.model,
