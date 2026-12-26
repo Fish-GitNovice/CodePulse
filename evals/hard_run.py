@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import sys
 import tempfile
@@ -26,9 +27,10 @@ for candidate in (ROOT, ROOT / "src"):
 
 from evals.harness.hard import TASKS as HARD_TASKS  # noqa: E402
 from evals.harness.r3 import TASKS as R3_TASKS  # noqa: E402
+from evals.harness.repo_coding import TASKS as REPO_TASKS  # noqa: E402
 from evals.harness.runner import run_task  # noqa: E402
 
-SUITES = {"hard": HARD_TASKS, "r3": R3_TASKS}
+SUITES = {"hard": HARD_TASKS, "r3": R3_TASKS, "repo": REPO_TASKS}
 
 
 def _suite(name: str):
@@ -55,7 +57,8 @@ def _pick_provider(name: str | None):
     return new_provider(chosen), f"{chosen.name}/{chosen.model}"
 
 
-async def _run(selected, provider, timeout: float, out_path: Path) -> bool:
+async def _run(selected, provider, timeout: float, out_path: Path, *,
+               tool_loading: str = 'adaptive', harness_profile: str = 'slim') -> bool:
     results = []
     started = time.monotonic()
     # Preserve artifacts and avoid a bulk-delete cleanup after expensive model work.
@@ -68,8 +71,15 @@ async def _run(selected, provider, timeout: float, out_path: Path) -> bool:
     print(f'产物保留：{base}', flush=True)
     if selected:
         for index, task in enumerate(selected, start=1):
-            print(f"[{index}/{len(selected)}] {task.id} …", flush=True)
-            result = await run_task(task, provider, base=base / task.id, timeout=timeout)
+            print(f"[{index}/{len(selected)}] {task.id} [{tool_loading}/{harness_profile}] …", flush=True)
+            sig = inspect.signature(run_task)
+            extra: dict[str, str] = {}
+            has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if 'tool_loading' in sig.parameters or has_varkw:
+                extra['tool_loading'] = tool_loading
+            if 'harness_profile' in sig.parameters or has_varkw:
+                extra['harness_profile'] = harness_profile
+            result = await run_task(task, provider, base=base / task.id, timeout=timeout, **extra)
             payload = asdict(result)
             payload["final_text"] = result.final_text[:6000]
             results.append(payload)
@@ -79,6 +89,8 @@ async def _run(selected, provider, timeout: float, out_path: Path) -> bool:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps({
                 "side": "codepulse",
+                "tool_loading": tool_loading,
+                "harness_profile": harness_profile,
                 "workspace": str(base),
                 "elapsed_s": round(time.monotonic() - started, 1),
                 "results": results,
@@ -92,10 +104,13 @@ def main() -> int:
             output.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", help="逗号分隔的任务 id")
-    parser.add_argument("--suite", default="hard", choices=sorted(SUITES), help="题集：hard=前两轮 12 题，r3=第三轮 8 题")
+    parser.add_argument("--suite", default="hard", choices=sorted(SUITES),
+                        help="题集：hard=前两轮 12 题，r3=第三轮 8 题，repo=多文件真实 Git 仓库 8 题")
     parser.add_argument("--json", default="evals/reports/hard-codepulse.json")
     parser.add_argument("--timeout", type=float, default=480.0)
     parser.add_argument("--model", default="deepseek")
+    parser.add_argument("--tool-loading", choices=("full", "adaptive", "guided"), default="adaptive")
+    parser.add_argument("--harness-profile", choices=("slim", "baseline", "legacy", "minimal"), default="slim")
     args = parser.parse_args()
 
     suite = _suite(args.suite)
@@ -109,8 +124,9 @@ def main() -> int:
         selected = [index[item] for item in wanted]
 
     provider, label = _pick_provider(args.model)
-    print(f"被测：{label}  题目：{len(selected)}")
-    return 0 if asyncio.run(_run(selected, provider, args.timeout, Path(args.json))) else 1
+    print(f"被测：{label}  题目：{len(selected)}  档位：{args.tool_loading}/{args.harness_profile}")
+    return 0 if asyncio.run(_run(selected, provider, args.timeout, Path(args.json),
+                                 tool_loading=args.tool_loading, harness_profile=args.harness_profile)) else 1
 
 
 if __name__ == "__main__":

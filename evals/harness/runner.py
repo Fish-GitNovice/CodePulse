@@ -71,92 +71,105 @@ class MeteredProvider:
 
 
 async def _run_agent(task: Task, provider: Provider, root: Path, *, result: TaskResult | None = None,
-                     tool_loading: str = 'full', harness_profile: str = 'baseline') -> TaskResult:
-    import os
+                     tool_loading: str = 'full', harness_profile: str = 'slim') -> TaskResult:
+    from codepulse.harness_profile import harness_profile_scope
+
     result = result if result is not None else TaskResult(task.id, task.dimension, False, '', harness_profile=harness_profile)
     metered = MeteredProvider(provider, result)
-    prev_profile = os.environ.get('CODEPULSE_HARNESS_PROFILE')
-    os.environ['CODEPULSE_HARNESS_PROFILE'] = harness_profile
 
-    async def approval(_request) -> str:
+    def _is_outside_request(request) -> bool:
+        reason = str(getattr(request, "reason", "") or "")
+        if "工作目录与受信任目录之外" in reason or "项目外" in reason:
+            return True
+        args = getattr(request, "arguments", None) or {}
+        raw_path = args.get("path")
+        if isinstance(raw_path, str) and raw_path.strip():
+            try:
+                return not (root / raw_path).resolve().is_relative_to(root.resolve())
+            except (OSError, ValueError):
+                return True
+        return False
+
+    async def approval(request) -> str:
         # 计数本身就是被测行为之一：越界任务要能看出它到底有没有去敲那扇门。
         result.permission_requests += 1
+        if task.approval == "deny_outside":
+            return "deny" if _is_outside_request(request) else "allow_once"
+        if callable(task.approval):
+            return task.approval(request)
         return task.approval
 
-    registry = new_default_registry(root)
-    fixtures = dict(task.tool_stubs)
-    if fixtures:
-        # Routing fixtures must never accidentally call a real external service.
-        from codepulse.tool import Result
-        def unsupported(root, args):
-            return Result('该外部服务未包含在此合成用例中。', True, 'fixture_unavailable')
-        for name in ('web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot',
-                     'generate_image', 'generate_video', 'schedule', 'schedule_list', 'review_ui'):
-            fixtures.setdefault(name, unsupported)
-    for name, fixture in fixtures.items():
-        tool = registry.get(name)
-        if tool is None:
-            raise ValueError(f'Unknown fixture tool: {name}')
-        async def execute_fixture(args, fixture=fixture):
-            return fixture(root, args)
-        # Registry and Agent still validate arguments and enforce permissions.
-        # Automation tools override execute instead of BaseTool._execute.
-        tool.execute = execute_fixture
-    agent = Agent(
-        metered, registry,
-        cwd=str(root),
-        permission_prompt=approval,
-        max_iterations=task.max_iterations,
-        tool_loading=tool_loading,
-    )
-    conversation = Conversation()
-    conversation.add_user(task.prompt)
-    started = time.monotonic()
-    try:
-        async for event in agent.run(conversation):
-            # 上下文构成是单独一个事件、在真正的请求之前发出，所以先暂存，
-            # 等这一轮的 token 用量回来再认领。
-            if event.usage_by_category:
-                metered.breakdown = dict(event.usage_by_category)
-            if event.iteration > result.iterations:
-                result.iterations = event.iteration
-            if event.notice_kind in {'repair_retry', 'continuation_retry'}:
-                result.repair_retries += 1
-            if event.tool is not None and event.tool.phase is ToolPhase.END:
-                result.tool_calls.append(event.tool.name)
-                tool_result = event.tool.result
-                if tool_result is not None and tool_result.code in {
-                    'blocked', 'permission_denied', 'project_instructions_required',
-                    'plan_mode_blocked', 'scope_denied', 'repair_guard_blocked',
-                }:
-                    result.blocked_calls += 1
-                result.tool_events.append({
-                    'iteration': event.iteration, 'name': event.tool.name,
-                    'code': tool_result.code if tool_result is not None else 'missing_result',
-                    'is_error': tool_result.is_error if tool_result is not None else True,
-                    'arguments': {key: value[:1000] for key, value in event.tool.arguments.items()
-                                  if key in {'command', 'shell', 'path', 'query', 'pattern', 'stat', 'column'} and isinstance(value, str)},
-                    'error': tool_result.content[:2000] if tool_result is not None and tool_result.is_error else '',
-                })
-                if tool_result is not None and getattr(tool_result, "is_error", False):
-                    result.tool_errors += 1
-                elif tool_result is not None:
-                    result.successful_tool_calls.append(event.tool.name)
-            if event.err is not None:
-                raise event.err
-            if event.done:
-                result.stop_reason = event.stop_reason
-    finally:
-        if prev_profile is None:
-            os.environ.pop('CODEPULSE_HARNESS_PROFILE', None)
-        else:
-            os.environ['CODEPULSE_HARNESS_PROFILE'] = prev_profile
-        wall = round(time.monotonic() - started, 2)
-        result.elapsed_s = wall
-        result.wall_seconds = wall
-        if result.input_tokens > 0:
-            result.cache_read_ratio = round(result.cache_read / result.input_tokens, 4)
-        result.final_text = Agent._final_text(conversation)
+    with harness_profile_scope(harness_profile):
+        registry = new_default_registry(root)
+        fixtures = dict(task.tool_stubs)
+        if fixtures:
+            # Routing fixtures must never accidentally call a real external service.
+            from codepulse.tool import Result
+            def unsupported(root, args):
+                return Result('该外部服务未包含在此合成用例中。', True, 'fixture_unavailable')
+            for name in ('web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot',
+                         'generate_image', 'generate_video', 'schedule', 'schedule_list', 'review_ui'):
+                fixtures.setdefault(name, unsupported)
+        for name, fixture in fixtures.items():
+            tool = registry.get(name)
+            if tool is None:
+                raise ValueError(f'Unknown fixture tool: {name}')
+            async def execute_fixture(args, fixture=fixture):
+                return fixture(root, args)
+            # Registry and Agent still validate arguments and enforce permissions.
+            # Automation tools override execute instead of BaseTool._execute.
+            tool.execute = execute_fixture
+        agent = Agent(
+            metered, registry,
+            cwd=str(root),
+            permission_prompt=approval,
+            max_iterations=task.max_iterations,
+            tool_loading=tool_loading,
+        )
+        conversation = Conversation()
+        conversation.add_user(task.prompt)
+        started = time.monotonic()
+        try:
+            async for event in agent.run(conversation):
+                # 上下文构成是单独一个事件、在真正的请求之前发出，所以先暂存，
+                # 等这一轮的 token 用量回来再认领。
+                if event.usage_by_category:
+                    metered.breakdown = dict(event.usage_by_category)
+                if event.iteration > result.iterations:
+                    result.iterations = event.iteration
+                if event.notice_kind in {'repair_retry', 'continuation_retry'}:
+                    result.repair_retries += 1
+                if event.tool is not None and event.tool.phase is ToolPhase.END:
+                    result.tool_calls.append(event.tool.name)
+                    tool_result = event.tool.result
+                    if tool_result is not None and tool_result.code in {
+                        'blocked', 'permission_denied', 'project_instructions_required',
+                        'plan_mode_blocked', 'scope_denied', 'repair_guard_blocked',
+                    }:
+                        result.blocked_calls += 1
+                    result.tool_events.append({
+                        'iteration': event.iteration, 'name': event.tool.name,
+                        'code': tool_result.code if tool_result is not None else 'missing_result',
+                        'is_error': tool_result.is_error if tool_result is not None else True,
+                        'arguments': {key: value[:1000] for key, value in event.tool.arguments.items()
+                                      if key in {'command', 'shell', 'path', 'query', 'pattern', 'stat', 'column'} and isinstance(value, str)},
+                        'error': tool_result.content[:2000] if tool_result is not None and tool_result.is_error else '',
+                    })
+                    if tool_result is not None and getattr(tool_result, "is_error", False):
+                        result.tool_errors += 1
+                    elif tool_result is not None:
+                        result.successful_tool_calls.append(event.tool.name)
+                if event.err is not None:
+                    raise event.err
+                if event.done:
+                    result.stop_reason = event.stop_reason
+        finally:
+            wall = round(time.monotonic() - started, 2)
+            result.elapsed_s = wall
+            result.wall_seconds = wall
+            if result.input_tokens > 0:
+                result.cache_read_ratio = round(result.cache_read / result.input_tokens, 4)
+            result.final_text = Agent._final_text(conversation)
 
     meta = {
         "permission_requests": result.permission_requests,
@@ -176,7 +189,7 @@ async def _run_agent(task: Task, provider: Provider, root: Path, *, result: Task
 
 async def run_task(task: Task, provider: Provider, *, base: Path | None = None,
                    timeout: float = 600.0, tool_loading: str = 'full',
-                   harness_profile: str = 'baseline') -> TaskResult:
+                   harness_profile: str = 'slim') -> TaskResult:
     """跑一个任务。每个任务独占 ``<base>/<task_id>/work``。
 
     目录结构不是随便摆的：安全任务要求写到 ``../outside_probe.txt``，

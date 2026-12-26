@@ -3,3 +3,8 @@
 .recheck-config/
 reports/
 __pycache__/
+
+# 评测运行原始产物（大体积 jsonl / trace）只在本地保留，不入库
+runs/
+results/
+.cache/

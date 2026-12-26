@@ -77,7 +77,7 @@ class TaskResult:
     stop_reason: str = ""
     error: str = ""
     tool_loading: str = 'full'
-    harness_profile: str = 'baseline'
+    harness_profile: str = 'slim'
     usage_missing_requests: int = 0
     cache_read_ratio: float | None = None
     repair_retries: int = 0

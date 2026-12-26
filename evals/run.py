@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import asdict
+import inspect
 import json
 import sys
 import tempfile
@@ -48,7 +49,7 @@ def _pick_provider(name: str | None):
 
 
 async def _run_all(selected, provider, repeat: int, timeout: float, tool_loading: str = 'full',
-                   harness_profile: str = 'baseline') -> list[TaskResult]:
+                   harness_profile: str = 'slim') -> list[TaskResult]:
     results: list[TaskResult] = []
     modes = ['full', 'adaptive'] if tool_loading == 'compare' else [tool_loading]
     profiles = ['baseline', 'slim'] if harness_profile == 'compare' else [harness_profile]
@@ -66,8 +67,15 @@ async def _run_all(selected, provider, repeat: int, timeout: float, tool_loading
                         index += 1
                         label = f"[{index}/{total}] {task.id} [{mode}/{prof}] 第{epoch + 1}轮"
                         print(f"{label} …", flush=True)
+                        sig = inspect.signature(run_task)
+                        extra: dict[str, str] = {}
+                        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                        if 'tool_loading' in sig.parameters or has_varkw:
+                            extra['tool_loading'] = mode
+                        if 'harness_profile' in sig.parameters or has_varkw:
+                            extra['harness_profile'] = prof
                         result = await run_task(task, provider, base=base / str(epoch) / mode / prof,
-                                                timeout=timeout, tool_loading=mode, harness_profile=prof)
+                                                timeout=timeout, **extra)
                         results.append(result)
                         print(f"{label} → {'PASS' if result.passed else 'FAIL'} "
                               f"in={result.input_tokens} out={result.output_tokens} "
@@ -91,8 +99,8 @@ def main() -> int:
     parser.add_argument("--min-rate", type=float, default=0.7, help="软维度通过率门槛")
     parser.add_argument('--tool-loading', choices=['full', 'adaptive', 'compare'], default='full',
                         help='完整工具、按需加载或配对对照；默认 full，不受环境开关影响')
-    parser.add_argument('--harness-profile', choices=['baseline', 'slim', 'minimal', 'compare'], default='baseline',
-                        help='Harness 配置档位：baseline / slim / minimal，或 compare（baseline vs slim）')
+    parser.add_argument('--harness-profile', choices=['slim', 'baseline', 'legacy', 'minimal', 'compare'], default='slim',
+                        help='Harness 配置档位：slim（默认，与生产对齐）/ baseline / legacy / minimal，或 compare（baseline vs slim）')
     args = parser.parse_args()
     if args.tool_loading == 'compare' and args.harness_profile == 'compare':
         parser.error('--tool-loading compare 与 --harness-profile compare 不能同时启用')
