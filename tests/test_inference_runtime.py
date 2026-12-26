@@ -96,7 +96,7 @@ async def test_execution_journal_error_is_not_downgraded(tmp_path):
         return Result('already completed')
     class BrokenJournal:
         def intent(self, *args):
-            pass
+            return True  # Simulate an acquired step, then fail its commit.
         def complete(self, *args):
             raise OSError('journal unavailable')
     registry = Registry(tmp_path)

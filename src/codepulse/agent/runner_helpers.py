@@ -73,6 +73,11 @@ class _TurnRunState:
     auto_compaction_transient: bool = False
     auto_compaction_transient_failures: int = 0
     auto_compaction_retry_at: float = 0.0
+    auto_compactions_this_turn: int = 0
+    last_auto_compact_iteration: int = -10
+    auto_compaction_min_messages: int = 0
+    auto_compaction_stalled_count: int = 0
+    truthfulness_repair_used: bool = False
     active_response: _Response | None = None
     response_saved: bool = False
     pending_calls: list[ToolCallComplete] = field(default_factory=list)
@@ -103,6 +108,7 @@ def save_assistant_turn(
     turn_status: str = "",
     turn_error: str = "",
     completion_report: dict[str, object] | None = None,
+    execution_id: str = "",
 ) -> None:
     conv.add_assistant(
         response.text,
@@ -115,6 +121,7 @@ def save_assistant_turn(
         turn_status=turn_status,
         turn_error=turn_error,
         completion_report=completion_report,
+        execution_id=execution_id,
     )
 
 
@@ -220,6 +227,8 @@ def is_synthetic_text(text: str) -> bool:
 
 def extract_final_text(conv: Conversation) -> str:
     for message in reversed(conv.history):
+        if message.role == "user" and not message.tool_results:
+            break
         if (message.role == "assistant" and message.turn_status != "repair_retry"
                 and message.content and not is_synthetic_text(message.content)):
             return message.content

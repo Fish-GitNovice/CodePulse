@@ -115,11 +115,11 @@ def test_agent_builds_request_with_dynamic_environment_and_transient_reminder(tm
     assert "当前模型: model-x" in request.system.environment
     assert request.reminder.startswith("<system-reminder>")
     assert all("<system-reminder>" not in message.content for message in conversation.history)
-    # 规划模式只暴露只读工具；含 native-plan 引入的 update_plan。16 个历史
-    # 只读工具之外，Git 工具入库后又带来 5 个只读查询（status/diff/log/
-    # branches/remotes），写类 git 工具必须仍然被挡在外面。
-    assert len(request.tools) == 21
+    # 规划模式只暴露只读工具；含 native-plan 引入的 update_plan、后台只读进程
+    # read_process 以及 5 个只读 Git 查询（status/diff/log/branches/remotes）。
+    assert len(request.tools) == 22
     tool_names = {tool['name'] for tool in request.tools}
+    assert 'read_process' in tool_names
     assert {'git_status', 'git_diff', 'git_log', 'git_branches', 'git_remotes'} <= tool_names
     assert not tool_names & {'git_stage', 'git_unstage', 'git_commit', 'git_branch', 'git_switch',
                              'git_remote', 'git_fetch', 'git_pull', 'git_push', 'git_init', 'git_clone'}

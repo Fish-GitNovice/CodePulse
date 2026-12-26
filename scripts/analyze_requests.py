@@ -48,6 +48,67 @@ def ui_workflows(records):
     return summaries
 
 
+def _prefix_stability(records):
+    """Track adjacent main-request prefix continuity across tools, system, and message history."""
+    by_turn = {}
+    for item in records:
+        if item.get('event') != 'transport':
+            continue
+        if item.get('purpose') not in (None, '', 'main'):
+            continue
+        by_turn.setdefault(item.get('turn_id', ''), []).append(item)
+    adjacent_pairs = 0
+    tools_changes = 0
+    system_changes = 0
+    prefix_breaks = 0
+    zero_shared_inputs = 0
+    for items in by_turn.values():
+        for prev, curr in zip(items, items[1:]):
+            adjacent_pairs += 1
+            if prev.get('tools_hash') and curr.get('tools_hash') and prev['tools_hash'] != curr['tools_hash']:
+                tools_changes += 1
+            if (prev.get('system_stable_hash') and curr.get('system_stable_hash')
+                    and prev['system_stable_hash'] != curr['system_stable_hash']):
+                system_changes += 1
+            if prev.get('prefix_hash') != curr.get('prefix_hash'):
+                prefix_breaks += 1
+            if curr.get('shared_input_items') == 0:
+                zero_shared_inputs += 1
+    return {
+        'adjacent_main_pairs': adjacent_pairs,
+        'tools_hash_changes': tools_changes,
+        'system_stable_hash_changes': system_changes,
+        'prefix_breaks': prefix_breaks,
+        'zero_shared_inputs': zero_shared_inputs,
+    }
+
+
+def _tokens_by_purpose(responses):
+    buckets = {}
+    for item in responses:
+        purpose = str(item.get('purpose') or 'main')
+        bucket = buckets.setdefault(purpose, {
+            'responses': 0,
+            'measured_requests': 0,
+            'input_tokens': 0,
+            'output_tokens': 0,
+            'cache_read_tokens': 0,
+            'cache_write_tokens': 0,
+        })
+        bucket['responses'] += 1
+        if item.get('usage_available'):
+            bucket['measured_requests'] += 1
+            in_tok = item.get('input_tokens', 0) + (
+                0 if item.get('input_includes_cache') else
+                item.get('cache_read', 0) + item.get('cache_write', 0)
+            )
+            bucket['input_tokens'] += in_tok
+            bucket['output_tokens'] += item.get('output_tokens', 0)
+            bucket['cache_read_tokens'] += item.get('cache_read', 0)
+            bucket['cache_write_tokens'] += item.get('cache_write', 0)
+    return buckets
+
+
 def analyze(records):
     records = [item for item in records if isinstance(item, dict)]
     responses = [item for item in records if item.get('event') == 'response']
@@ -86,6 +147,8 @@ def analyze(records):
         'cache_measured_requests': len(cache),
         'cache_hit_fraction': round(hits / inputs, 4) if inputs else None,
         'tokens': token_totals,
+        'tokens_by_purpose': _tokens_by_purpose(responses),
+        'prefix_stability': _prefix_stability(records),
         'ui_workflows': ui_workflows(records),
         'timings_ms': {
             'mcp_connect': timings('startup', 'mcp_connect_ms'),

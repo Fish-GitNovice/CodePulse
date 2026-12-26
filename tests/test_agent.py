@@ -250,23 +250,25 @@ def test_failed_followup_without_new_text_keeps_earlier_generated_content(tmp_pa
 
 
 def test_duplicate_call_id_rejected_before_effects(tmp_path):
-    # Audit P1-1: duplicate tool_id slots in one response are disambiguated by rename
-    # instead of aborting the whole turn; both calls run with distinct tool_use_ids.
+    # Keep both protocol pairs but suppress the duplicate side effect.
     call = ToolCallComplete('a', 'write', {'path': 'bad', 'content': 'bad'})
     conv, provider, events = execute(tmp_path, [
         [call, call, StreamEnd(stop_reason='tool_calls')],
-        [StreamEnd(stop_reason='end_turn')],
+        [TextDelta('已写一次。'), StreamEnd(stop_reason='end_turn')],
     ])
     assert (tmp_path / 'bad').read_text(encoding='utf-8') == 'bad'
     assert not [ev for ev in events if ev.err]
     assistant = next(m for m in conv.history if m.role == 'assistant' and m.tool_uses)
     ids = [u.tool_use_id for u in assistant.tool_uses]
     assert ids == ['a', 'a__d2']
+    assert [r.is_error for m in conv.history for r in m.tool_results] == [False, True]
 
 
 def test_empty_followup_gets_visible_placeholder(tmp_path):
     conv, provider, events = execute(tmp_path, [
         [ToolCallComplete('a', 'find', {'pattern': '*'}), StreamEnd(stop_reason='tool_calls')],
-        [StreamEnd()],
+        [StreamEnd()], [StreamEnd()], [StreamEnd()],
     ])
     assert conv.history[-1].content and events[-1].done
+    assert len(provider.requests) == 4
+    assert events[-1].outcome == 'failed' and events[-1].stop_reason == 'empty_reply'

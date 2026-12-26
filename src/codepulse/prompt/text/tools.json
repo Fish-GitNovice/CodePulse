@@ -9,8 +9,12 @@
       "text": "read 的 offset/limit 对应提取文字的行号，不是原文页码；OCR 结果、复杂公式和 Excel 缓存值都要核对，截断时不能声称已读完整文档。提取文字不等于获得覆盖原文件源码的许可，修改 Office/PDF 需合适的脚本或专用工具。查找文件和搜索内容优先用 find/search，不用 run 拼凑这些已有能力。"
     },
     {
-      "tools": ["read", "find", "search"],
-      "text": "已知具体文件路径时直接 read；路径或位置未知时先用 find/search 定位，再按 offset/limit 读取相关范围。不要为了几行修改探索无关目录或连续通读所有文件，也不要反复读取本轮已经取得且未发生变化的片段。互不依赖的 read/find/search 在同一轮一起提交，程序会并发执行；有依赖的读取等前一步结果出来后再继续。需要完整文件时可显式增大 limit 或按下一页提示补齐；截断内容不能当作完整原文，超长行按提示定向处理。"
+      "tools": ["read"],
+      "text": "已知具体文件路径时直接 read，按 offset/limit 读取相关范围。不要为了几行修改连续通读所有文件，也不要反复读取本轮已经取得且未发生变化的片段。需要完整文件时可显式增大 limit 或按下一页提示补齐；截断内容不能当作完整原文，超长行按提示定向处理。"
+    },
+    {
+      "tools": ["find", "search"],
+      "text": "路径或位置未知时先用 find/search 定位，已知路径读取文件请使用文件读取工具（若在延迟目录中先用 discover_tools 加载，不用 search 匹配全行替代读文件）。不要为了几行修改探索无关目录；互不依赖的只读检索在同一轮一起提交，程序会并发执行。"
     },
     {
       "tools": ["read_document_image"],
@@ -42,11 +46,11 @@
     },
     {
       "tools": ["deliver"],
-      "text": "deliver 只登记实际生成的文件为成品，路径以工具返回为准；一次任务有多个成品就逐个调用，成品在项目外（如桌面）也可以登记。"
+      "text": "deliver 只登记用户明确要求生成/保存的最终成品文件，路径以工具返回为准；日常文字摘录、待办清单或简短提纲未要求存文件时直接正文回复，无需写盘或调用；一次任务有多个成品就逐个调用，成品在项目外（如桌面）也可以登记。"
     },
     {
       "tools": ["run"],
-      "text": "不要把 Bash 的 heredoc、跨行换行、单引号或 PowerShell 的 $变量语法交给 cmd（Windows 多行脚本请指定 shell=\"powershell\"）；包含空格的路径正确引用。检查返回的 shell、cwd、exit_code、stdout 和 stderr；查询工具的非零码不一定表示操作故障，不能借此掩盖构建或测试失败。启动结果不明时先检查进程、监听状态和日志；output_complete=false 表示输出管道未完整结束，不等于命令超时，不要据此重启或重复启动。"
+      "text": "不要把 Bash 的 heredoc、跨行换行、单引号或 PowerShell 的 &/$变量语法交给 cmd（Windows 执行 PowerShell 语法或多行脚本请指定 shell=\"powershell\"，Windows 路径勿传 shell=\"bash\"）；包含空格的路径正确引用。检查返回的 shell、cwd、exit_code、stdout 和 stderr；查询工具的非零码不一定表示操作故障，不能借此掩盖构建或测试失败。启动结果不明时先检查进程、监听状态和日志；output_complete=false 表示输出管道未完整结束，不等于命令超时，不要据此重启或重复启动。"
     },
     {
       "tools": ["run"],

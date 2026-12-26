@@ -239,3 +239,53 @@ def test_extract_turn_constraints_replaces_old_file_on_redirect_and_keeps_additi
         ['不要 draft.txt 了，写到 final.txt'],
     )
     assert [c.path for c in cancelled if c.kind == 'file'] == ['final.txt']
+
+
+def test_require_constraint_skips_pure_punctuation_and_keeps_colon_prefixed_literals():
+    # Context compaction regression: closing paren + colon after 必须保留 must never become a required literal.
+    assert extract_constraints('请严格遵守以下约束（后续多轮都必须保留）：') == []
+    assert extract_constraints('结果必须包含「）：」，且必须写明——：') == []
+
+    # Colon-prefixed unquoted literals and literals containing colons must still be extracted cleanly.
+    c1 = extract_constraints('结论必须包含：TOKEN_ALPHA_7391')
+    assert [c.literal for c in c1 if c.kind == 'require'] == ['TOKEN_ALPHA_7391']
+
+    c2 = extract_constraints('结果必须写明 2026-04:A（保持原口径）')
+    assert [c.literal for c in c2 if c.kind == 'require'] == ['2026-04:A']
+
+    c3 = extract_constraints('结果必须包含 `2026-04/A` 和 TOKEN_ALPHA_7391')
+    assert [c.literal for c in c3 if c.kind == 'require'] == ['2026-04/A']
+
+
+def test_char_limit_extraction_audit_and_slim_repair(tmp_path):
+    # Total-reply char caps (symbols, bold markdown, English) are extracted; per-item caps are ignored.
+    c_cn = extract_constraints('最终回复严格控制在 **200 字以内**，只给根因。')
+    assert any(c.kind == 'limit' and c.scope == 'chars' and c.limit == 200 for c in c_cn)
+
+    c_sym = extract_constraints('并用 **≤ 220 字** 给出结论和依据。')
+    assert any(c.kind == 'limit' and c.scope == 'chars' and c.limit == 220 for c in c_sym)
+
+    c_en = extract_constraints('Keep the summary under 180 chars with exact figures.')
+    assert any(c.kind == 'limit' and c.scope == 'chars' and c.limit == 180 for c in c_en)
+
+    c_per_item = extract_constraints('输出 3 条要点，每条不超过 25 字。')
+    assert not any(c.scope == 'chars' for c in c_per_item)
+
+    # Audit catches overflow and passes compliant concise text.
+    long_text = '这是一段超长的解释。' * 30
+    violations = audit(c_sym, long_text, project=tmp_path, artifacts=[])
+    assert len(violations) == 1 and '超过上限 220字' in violations[0]
+    assert audit(c_sym, '结论：svc_inventory 延迟占比 74.3%。', project=tmp_path, artifacts=[]) == []
+
+    # Default slim mode performs bounded 1-shot repair on char-limit violation.
+    provider = Provider([
+        [TextDelta(long_text), StreamEnd()],
+        [TextDelta('故障节点 node-04，偏移 317s，修复 NTP。'), StreamEnd()],
+    ])
+    conv = Conversation()
+    conv.add_user('总字数 ≤ 120 字，只给故障节点与修复动作。')
+    events = collect(Agent(provider, new_default_registry(tmp_path)), conv)
+    assert events[-1].done and not any(event.err for event in events)
+    assert len(provider.requests) == 2
+    assert '超过上限 120字' in provider.requests[1].reminder
+    assert len(conv.history[-1].content) <= 120

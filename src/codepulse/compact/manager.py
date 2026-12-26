@@ -32,7 +32,7 @@ from .const import (
 )
 from .layer1 import deduplicate_results, offload_and_snip
 from .images import archive_images, image_archive_transaction, load_compaction_history
-from .budget import compaction_threshold, input_limit, safety_margin
+from .budget import adaptive_result_limits, compaction_threshold, input_limit, safety_margin
 from .recovery import build_recovery_attachment
 from .state import SessionRuntime
 from .summary_prompt import SUMMARY_SYSTEM_PROMPT
@@ -46,9 +46,35 @@ def set_auto_compact_enabled(enabled: bool) -> None:
     _AUTO_COMPACT_ENABLED = bool(enabled)
 
 
-def auto_compact_enabled() -> bool:
-    """返回当前是否允许自动压缩上下文。"""
+def auto_compact_enabled(runtime: SessionRuntime | None = None) -> bool:
+    """返回当前是否允许自动压缩上下文；会话级设置优先于进程默认开关。"""
+    if runtime is not None and runtime.auto_compact_enabled is not None:
+        return bool(runtime.auto_compact_enabled)
     return _AUTO_COMPACT_ENABLED
+
+
+MAX_COMPACTION_ARCHIVES = 5
+
+
+def _prune_compaction_archives(directory: Path, *, keep: int = MAX_COMPACTION_ARCHIVES) -> None:
+    """Keep only the newest ``keep`` compaction archive JSON files in one session directory."""
+    try:
+        target = win_long_path(directory)
+        if not target.is_dir():
+            return
+        files = sorted(
+            (p for p in target.iterdir() if p.is_file() and p.suffix == ".json"),
+            key=lambda p: p.name,
+        )
+        if len(files) <= keep:
+            return
+        for stale in files[:-keep]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 from .token import count_tokens_with_fallback, message_chars, message_units, request_overhead
 
 
@@ -211,11 +237,17 @@ def _verify_archive_json(path: Path, raw_history: list[Message]) -> bool:
     return True
 
 
-def keep_start(messages: list[Message], *, recent_units: int = RECENT_TOKEN_MINIMUM) -> int:
+def keep_start(
+    messages: list[Message],
+    *,
+    recent_units: int = RECENT_TOKEN_MINIMUM,
+    min_messages: int = RECENT_MESSAGE_MINIMUM,
+) -> int:
     """Keep recent evidence with complete tool pairs; pin the user separately."""
     start = len(messages)
     units = 0
-    while start > 0 and (units < recent_units or len(messages) - start < RECENT_MESSAGE_MINIMUM):
+    floor_messages = max(1, int(min_messages))
+    while start > 0 and (units < recent_units or len(messages) - start < floor_messages):
         start -= 1
         units += message_units(messages[start])
     # Tool results may span several messages; include the owning assistant.
@@ -304,6 +336,12 @@ class ContextManager:
         self.summary_window = (int(getattr(summary_provider, 'context_window', self.context_window))
                                if summary_provider is not None else self.context_window)
         self.last_error = ""
+        self._active_trace: Any = None
+        if 0 < self.context_window <= 32_000:
+            self.runtime.archive_reread_chars = min(
+                int(getattr(self.runtime, "archive_reread_chars", 8_000) or 8_000),
+                max(1_600, self.context_window // 4),
+            )
 
     def _default_output_budget(self) -> int:
         declared = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -350,15 +388,55 @@ class ContextManager:
                 return True
             return False
 
+    def _effective_result_limits(self) -> tuple[int, int]:
+        return adaptive_result_limits(self.context_window)
+
     def prepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
-        return offload_and_snip(conv.messages(), self.runtime, elide_mutations=self._should_elide_mutations(conv))
+        elide = self._should_elide_mutations(conv)
+        single_limit, message_limit = self._effective_result_limits()
+        return offload_and_snip(
+            conv.messages(),
+            self.runtime,
+            elide_mutations=elide,
+            image_pressure=elide,
+            single_limit=single_limit,
+            message_limit=message_limit,
+        )
 
     async def aprepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
         # Spilling large tool results must not block cancellation or other
         # conversations sharing the worker loop.
         messages = conv.messages()
         elide = self._should_elide_mutations(conv)
-        return await asyncio.to_thread(offload_and_snip, messages, self.runtime, elide_mutations=elide)
+        single_limit, message_limit = self._effective_result_limits()
+        return await asyncio.to_thread(
+            offload_and_snip,
+            messages,
+            self.runtime,
+            elide_mutations=elide,
+            image_pressure=elide,
+            single_limit=single_limit,
+            message_limit=message_limit,
+        )
+
+    async def aprepare_messages_under_pressure(self, conv: Conversation) -> tuple[list[Message], int]:
+        """Last-resort Layer-1 spill for active-turn tool results when Layer-2 has no earlier history."""
+        messages = conv.messages()
+        with self.runtime.replacements.lock:
+            self.runtime.replacements.mutations_elided = True
+        single_limit, message_limit = self._effective_result_limits()
+        tight_single = min(single_limit, 6_000)
+        tight_message = min(message_limit, 8_000)
+        return await asyncio.to_thread(
+            offload_and_snip,
+            messages,
+            self.runtime,
+            elide_mutations=True,
+            image_pressure=True,
+            single_limit=tight_single,
+            message_limit=tight_message,
+            rescan_kept=True,
+        )
 
     def _tokenizer(self) -> Any:
         tok = getattr(self.provider, 'tokenizer', None) or getattr(self.provider, 'count_tokens', None)
@@ -393,9 +471,34 @@ class ContextManager:
         return estimated >= limit
 
     async def _summary_stream(self, request: Request) -> str:
+        from ..request_trace import TurnTrace, begin_auxiliary_trace, current_trace, record_stream_end
+
+        trace = current_trace() or self._active_trace
+        owned_trace: TurnTrace | None = None
+        summary_model = str(getattr(self.summary_provider, "model", "") or "")
+        summary_provider_name = str(getattr(self.summary_provider, "name", "") or "")
+        if trace is None and not getattr(self.runtime, "preview_only", False):
+            metrics_dir = self.runtime.root / ".codepulse" / "metrics" / "turns"
+            owned_trace = TurnTrace(
+                self.runtime.session_dir,
+                provider=summary_provider_name,
+                model=summary_model,
+                origin="compact",
+                metrics_directory=metrics_dir,
+            )
+            trace = owned_trace
+        record = begin_auxiliary_trace(
+            trace,
+            request,
+            0,
+            purpose="compact",
+            model=summary_model,
+            provider=summary_provider_name,
+        )
         events = stream_request(self.summary_provider, request, tools=[])
         output: list[str] = []
         complete = False
+        end_event: StreamEnd | None = None
         try:
             async for event in events:
                 if isinstance(event, TextDelta):
@@ -403,14 +506,35 @@ class ContextManager:
                 elif isinstance(event, (ToolCallStart, ToolCallComplete)):
                     raise ContextCompactionError("摘要请求不能调用工具")
                 elif isinstance(event, StreamEnd):
+                    end_event = event
+                    if record is not None:
+                        record_stream_end(
+                            record,
+                            event,
+                            purpose="compact",
+                            model=summary_model,
+                            provider=summary_provider_name,
+                        )
                     if event.stop_reason in {'length', 'max_tokens'}:
                         raise ResponseIncompleteError('摘要输出达到长度上限，必须分块重新生成')
                     complete = event.stop_reason in {'end_turn', 'stop', 'stop_sequence'}
                     break
+        except BaseException as exc:
+            if record is not None and end_event is None and isinstance(exc, Exception):
+                record(
+                    "request_error",
+                    error_type=type(exc).__name__,
+                    purpose="compact",
+                    model=summary_model,
+                    provider=summary_provider_name,
+                )
+            raise
         finally:
             close = getattr(events, "aclose", None)
             if close is not None:
                 await close()
+            if owned_trace is not None:
+                owned_trace.close()
         if not complete:
             raise ContextCompactionError("摘要响应未完整结束")
         text = "".join(output).strip()
@@ -572,8 +696,28 @@ class ContextManager:
         raw_source = raw_history
         output_budget = (request.max_output_tokens if request is not None else None) or self._default_output_budget()
         available = self.input_limit(output_budget)
-        recent_units = min(RECENT_TOKEN_MINIMUM, max(1, available // 2))
-        start = keep_start(source, recent_units=recent_units)
+        # Subtract fixed request overhead (system/tools/env/reminder) so small windows (<=32K)
+        # do not protect a recent tail larger than the entire remaining history budget.
+        overhead = (
+            request_overhead(request, tokenizer=self._tokenizer())
+            if request is not None
+            else 0
+        )
+        history_budget = max(512, available - overhead) if overhead > 0 else available
+        if history_budget < RECENT_TOKEN_MINIMUM:
+            recent_units = max(1, history_budget // 3)
+            recent_messages = 2
+        else:
+            recent_units = min(RECENT_TOKEN_MINIMUM, max(1, history_budget // 2))
+            recent_messages = RECENT_MESSAGE_MINIMUM
+        start = keep_start(source, recent_units=recent_units, min_messages=recent_messages)
+        if start == 0 and reason == "emergency" and len(source) > 1:
+            # Emergency 400 recovery: when the normal protected tail leaves nothing to
+            # summarize (e.g. right after auto-compact), progressively relax the tail.
+            emerg_units = max(1, min(RECENT_TOKEN_MINIMUM // 4, history_budget // 4))
+            start = keep_start(source, recent_units=emerg_units, min_messages=1)
+            if start == 0:
+                start = keep_start(source, recent_units=1, min_messages=1)
         if start == 0:
             # All messages are in the protected tail, including any owners
             # needed to avoid orphaning tool results.
@@ -661,8 +805,14 @@ class ContextManager:
             # Use the real projection rules without registering replacements or
             # creating files until an actual request needs them.
             preview = self.runtime.projection_preview()
+            single_limit, message_limit = self._effective_result_limits()
             projected, _ = offload_and_snip(
-                candidate, preview, elide_mutations=preview.replacements.mutations_elided)
+                candidate,
+                preview,
+                elide_mutations=preview.replacements.mutations_elided,
+                single_limit=single_limit,
+                message_limit=message_limit,
+            )
             projected = deduplicate_results(sanitize_request_messages(projected), runtime=preview)
             counter = Conversation()
             new_units = counter._sum_units(projected, replay_thinking=request.replay_thinking)
@@ -708,6 +858,7 @@ class ContextManager:
                 archive.publish()
                 if not conv.compare_and_replace(candidate, expected_version=start_version):
                     raise HistoryConflictError('压缩提交前历史发生变化，已保留最新历史')
+                _prune_compaction_archives(directory)
             return ''
 
         commit_task = asyncio.create_task(asyncio.to_thread(archive_and_commit))
@@ -754,11 +905,26 @@ class ContextManager:
                 del ledger.replacements[tool_id]
             for tool_id in [key for key in ledger.replacement_meta if key not in live]:
                 del ledger.replacement_meta[tool_id]
+            live_archives = {meta[1] for meta in ledger.replacement_meta.values() if meta[1]}
+            for message in conv.history:
+                for block in message.tool_results:
+                    if block.archive_path:
+                        live_archives.add(block.archive_path)
+            for arch_key in [key for key in ledger.archive_hashes if key not in live_archives]:
+                del ledger.archive_hashes[arch_key]
+            for arch_key in [key for key in ledger.archive_reads if key not in live_archives]:
+                del ledger.archive_reads[arch_key]
+            ledger.elided_image_ids.intersection_update(live)
+            if len(ledger.large_digests) > 64:
+                ledger.large_digests.clear()
+
+    def is_auto_compact_enabled(self) -> bool:
+        return auto_compact_enabled(self.runtime)
 
     async def acompact(self, conv: Conversation, tool_defs: list[dict[str, Any]], *, reason: str = "manual",
                        messages: list[Message] | None = None, request: Request | None = None) -> bool:
         async with self.runtime.compact_lock:
-            if reason == "auto" and (not auto_compact_enabled() or self.runtime.auto_compact.tripped()):
+            if reason == "auto" and (not self.is_auto_compact_enabled() or self.runtime.auto_compact.tripped()):
                 return False
             use_messages = messages
             try:

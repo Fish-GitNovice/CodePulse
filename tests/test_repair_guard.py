@@ -520,4 +520,63 @@ def test_unlisted_cdn_imports_and_reference_files_do_not_become_missing_targets(
     assert g7.block('edit', {'path': 'config.yaml'}).code == 'forbidden_modification'
 
 
+def test_docstring_doctest_and_placeholder_paths_do_not_deadlock_greenfield_coding(tmp_path):
+    """BigCodeBench/7 regression: example paths in docstrings/code fences/placeholders must not become missing targets."""
+    bcb7_prompt = (
+        'Read the following function signature and docstring, and fully implement the function described.\n'
+        'import csv\n'
+        'def task_func(csv_file_path):\n'
+        '    """\n'
+        '    Find the best-selling product from a given CSV file with sales data.\n'
+        '    Example:\n'
+        '    >>> task_func("path/to/sales.csv")\n'
+        '    \'Product ABC\'\n'
+        '    """\n\n'
+        'Workspace requirement:\n'
+        '1. Implement the complete solution in `solution.py` inside the current workspace.\n'
+        '2. Write and run a thorough local verification test via Python to confirm edge cases and imports work cleanly.\n'
+    )
+    g1 = RepairGuard(bcb7_prompt, str(tmp_path))
+    assert not g1.missing
+    assert g1.block('write', {'path': 'solution.py'}) is None
+    assert g1.block('write', {'path': 'test_solution.py'}) is None
+    assert g1.block('run', {'command': 'python -c "open(\'tmp.csv\', \'w\').write(\'a,1\')"'}) is None
+    assert g1.block('deliver', {'path': 'solution.py'}) is None
+
+    # Docstring / fenced code block examples with .py or .json paths must also be ignored when absent.
+    code_example_prompt = (
+        'Implement `loader.py` and run tests.\n'
+        '```python\n'
+        'def load_cfg(p):\n'
+        '    """\n'
+        '    >>> load_cfg("example.json")\n'
+        '    >>> run_helper("demo.py")\n'
+        '    """\n'
+        '```\n'
+    )
+    g2 = RepairGuard(code_example_prompt, str(tmp_path))
+    assert not g2.missing
+    assert g2.block('write', {'path': 'loader.py'}) is None
+    assert g2.block('write', {'path': 'test_loader.py'}) is None
+
+    # Plain-text example clause must be skipped, while a real missing repair target stays strictly guarded.
+    mixed = RepairGuard(
+        '修复 missing.py 的 bug，例如处理 sample.csv 时报错。',
+        str(tmp_path),
+    )
+    assert mixed.block('write', {'path': 'missing.py'}).code == 'missing_repair_target'
+    assert mixed.missing == {'missing.py'}
+    assert mixed.block('write', {'path': 'unrelated.py'}).code == 'missing_repair_target'
+    assert mixed.block('run', {'command': 'echo x > proof.txt'}).code == 'missing_repair_target'
+
+    # Bare placeholder path outside quotes/docstrings is also ignored when absent.
+    placeholder = RepairGuard(
+        'Write `tool.py` to parse path/to/config.json and run unit tests.',
+        str(tmp_path),
+    )
+    assert not placeholder.missing
+    assert placeholder.block('write', {'path': 'tool.py'}) is None
+    assert placeholder.block('write', {'path': 'test_tool.py'}) is None
+
+
 

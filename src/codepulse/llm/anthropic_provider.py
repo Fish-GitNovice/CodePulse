@@ -25,6 +25,7 @@ import asyncio
 from dataclasses import dataclass, field
 import json
 from typing import TYPE_CHECKING, Any, AsyncIterator
+from urllib.parse import urlsplit
 
 import anthropic as _anthropic
 from anthropic import AsyncAnthropic
@@ -42,6 +43,7 @@ from . import (
     ToolCallDelta,
     ToolCallStart,
     client_options,
+    configured_max_concurrency,
     disable_redirects,
     generation_options,
     normalize_request,
@@ -169,6 +171,8 @@ class AnthropicProvider:
         self._client = disable_redirects(AsyncAnthropic(
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         ))
+        self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.anthropic.com"
+        self._max_concurrency = configured_max_concurrency(cfg)
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
@@ -191,6 +195,11 @@ class AnthropicProvider:
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def freeze_midturn_tools(self) -> bool:
+        """Anthropic caches tools -> system -> messages; mutating tools mid-turn busts the full cache."""
+        return True
 
     @property
     def model(self) -> str:
@@ -413,3 +422,5 @@ class AnthropicProvider:
             raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}") from e
         except httpx.HTTPError as e:
             raise NetworkError(f"Anthropic 流式传输中断：{safe_error_text(e)}") from e
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError) as e:
+            raise UpstreamError(f"Anthropic 流式响应解析异常：{safe_error_text(e)}") from e

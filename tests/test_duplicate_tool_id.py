@@ -15,7 +15,7 @@ from codepulse.compact.manager import _validate_tool_pairs
 from codepulse.conversation import Conversation
 from codepulse.execution import ExecutionJournal
 from codepulse.llm import (
-    Message, StreamEnd, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock,
+    Message, StreamEnd, TextDelta, ToolCallComplete, ToolCallDelta, ToolCallStart, ToolResultBlock, ToolUseBlock,
 )
 from codepulse.llm.serialization import sanitize_request_messages
 from codepulse.permission import PermissionEngine
@@ -63,7 +63,7 @@ def test_duplicate_tool_id_in_one_response_is_renamed_and_both_calls_run(tmp_pat
             ToolCallComplete('dup', 'write', {'path': 'b.txt', 'content': 'B'}),
             StreamEnd(stop_reason='tool_calls'),
         ],
-        [StreamEnd(stop_reason='end_turn')],
+        [TextDelta('完成写入。'), StreamEnd(stop_reason='end_turn')],
     ])
     agent = make_agent(tmp_path, provider)
     conv = Conversation()
@@ -89,7 +89,7 @@ def test_streamed_chunks_of_one_call_are_not_split_by_the_rename(tmp_path):
             ToolCallComplete('one', 'write', {'path': 'a.txt', 'content': 'A'}),
             StreamEnd(stop_reason='tool_calls'),
         ],
-        [StreamEnd(stop_reason='end_turn')],
+        [TextDelta('完成写入。'), StreamEnd(stop_reason='end_turn')],
     ])
     agent = make_agent(tmp_path, provider)
     conv = Conversation()
@@ -138,12 +138,13 @@ def test_journal_intent_is_idempotent_without_clobbering_terminal_steps(tmp_path
         journal.close()
 
 
-def test_journal_intent_reclaims_a_step_that_is_still_running(tmp_path):
+def test_journal_intent_rejects_a_step_that_is_still_running(tmp_path):
     journal = ExecutionJournal(tmp_path)
     try:
         rid = journal.begin([Message('user', 'q')], {})
         call = ToolCallComplete('step', 'write', {'path': 'a.txt', 'content': 'A'})
         assert journal.intent(rid, call, False) is True
-        assert journal.intent(rid, call, False) is True
+        assert journal.intent(rid, call, False) is False
+        assert journal.get(rid)['steps'][0]['status'] == 'running'
     finally:
         journal.close()

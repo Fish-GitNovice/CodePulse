@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from ..git_safety import git_executable, inspection_environment
-from ..shell_runtime import SHELL_NAMES, native_shell
+from ..shell_runtime import SHELL_NAMES, is_wsl_bash_stub, native_shell, which_shell
 
 
 _SHELLS_CACHE: tuple[str, object, str] | None = None
@@ -43,7 +43,12 @@ def _available_shells() -> str:
     cached = _SHELLS_CACHE
     if cached is not None and cached[0] == path_env and cached[1] is which_fn:
         return cached[2]
-    value = ", ".join(name for name in SHELL_NAMES if which_fn(name))
+    found_names: list[str] = []
+    for name in SHELL_NAMES:
+        resolved = which_shell(name, exclude_wsl_stub=True)
+        if resolved and not is_wsl_bash_stub(resolved):
+            found_names.append(name)
+    value = ", ".join(found_names)
     _SHELLS_CACHE = (path_env, which_fn, value)
     return value
 

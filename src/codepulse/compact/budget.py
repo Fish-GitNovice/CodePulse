@@ -6,8 +6,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .const import (
+    CHARS_PER_TOKEN,
     DEFAULT_OUTPUT_RESERVE,
     MANUAL_SAFETY_MARGIN,
+    MESSAGE_RESULT_CHARS,
+    SINGLE_RESULT_CHARS,
     STAGE_TOKEN_RESERVE,
 )
 
@@ -96,9 +99,10 @@ def input_limit(window_tokens: int, output_tokens: int = 0) -> int:
     out = max(0, int(output_tokens))
     safety = safety_margin(window)
     stage = stage_reserve(window)
-    if is_slim() and window >= 64_000 and out > DEFAULT_OUTPUT_RESERVE:
+    if is_slim() and out > DEFAULT_OUTPUT_RESERVE:
         # High-output reasoning defaults already provide spare headroom; avoid
-        # double-reserving full stage_reserve while preserving input + out + safety <= window.
+        # double-reserving full stage_reserve (including narrow <64K windows)
+        # while strictly preserving input + out + safety <= window.
         stage = max(0, stage - (out - DEFAULT_OUTPUT_RESERVE))
     return max(0, window - out - safety - stage)
 
@@ -108,3 +112,21 @@ def compaction_threshold(window_tokens: int, output_tokens: int | None = None) -
     window = max(1, int(window_tokens))
     out = min(DEFAULT_OUTPUT_RESERVE, window // 4) if output_tokens is None else max(0, int(output_tokens))
     return input_limit(window, out)
+
+
+def adaptive_result_limits(window_tokens: int) -> tuple[int, int]:
+    """Scale Layer-1 spill thresholds with context window to avoid single-turn overflow on <=32K/64K models.
+
+    Large windows (>=128K) keep the 64K single-result default so prompt-cache prefixes stay stable.
+    Smaller windows tighten single/message limits proportionally (e.g. 32K -> 16.8K / 28K chars)
+    so medium reads (~35KB) spill cleanly to disk instead of exhausting the window before Layer-2
+    compaction has any earlier history to summarize.
+    """
+    raw = int(window_tokens or 0)
+    if raw <= 0:
+        return SINGLE_RESULT_CHARS, MESSAGE_RESULT_CHARS
+    window = max(4_096, raw)
+    window_chars = int(window * CHARS_PER_TOKEN)
+    single = min(SINGLE_RESULT_CHARS, max(6_000, int(window_chars * 0.15)))
+    message = min(MESSAGE_RESULT_CHARS, max(single + 2_000, int(window_chars * 0.25)))
+    return single, message

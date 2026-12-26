@@ -74,6 +74,8 @@ class SubAgentHost:
     provider_factory: Callable[[str], Provider | None] | None = None
     # 沿用父 provider 时顺带复用摘要 provider（避免推理模型带思考参数跑压缩摘要）。
     summary_provider: Provider | None = None
+    # 已激活的 Skill SOP（子 Agent 启动时做独立克隆，继承约束但不回写父会话）。
+    active_skills: Any = None
 
 
 @dataclass
@@ -214,7 +216,9 @@ class AgentTool:
                 return Result(json.dumps(result, ensure_ascii=False))
             except Exception as exc:
                 return Result(str(exc), True, "team_spawn_failed")
-        host = self.host() if callable(self.host) else self.host
+        caller = current_caller()
+        caller_host = getattr(caller[0], "_subagent_host", None) if caller is not None else None
+        host = caller_host if caller_host is not None else (self.host() if callable(self.host) else self.host)
         if host is None or host.provider is None:
             return Result("模型尚未就绪，暂时无法启动子 Agent", True, "provider_unavailable")
 
@@ -240,6 +244,8 @@ class AgentTool:
                 "background_disabled",
             )
 
+        skill_names_fn = getattr(host.registry, "skill_tool_names", None)
+        skill_tool_names = skill_names_fn() if callable(skill_names_fn) else frozenset()
         allowed = apply_agent_tool_filter(
             FilterParams(
                 all=[str(item["name"]) for item in host.registry.definitions()],
@@ -248,6 +254,7 @@ class AgentTool:
                 fork=is_fork,
                 allowed=list(definition.tools),
                 disallowed=list(definition.disallowed_tools),
+                skill_tools=skill_tool_names,
             )
         )
         denied = background_denied_tools(background)
@@ -406,6 +413,9 @@ class AgentTool:
         history = host.file_history or (caller[0].file_history if caller is not None else None)
         if history is not None and Path(cwd or host.cwd or host.registry.cwd).resolve() != Path(history.root).resolve():
             history = None  # Isolated worktrees are reviewed/merged separately.
+        parent_skills = host.active_skills or (caller[0].active_skills if caller is not None else None)
+        clone_skills = getattr(parent_skills, "clone", None)
+        child_active_skills = clone_skills() if callable(clone_skills) else parent_skills
         base_prompt = host.system_prompt
         if not base_prompt:
             from ..memory.context_trust import prompt_instructions
@@ -435,6 +445,7 @@ class AgentTool:
                     # Background work without an approval channel fails closed on ask.
                     approval_upgrader=upgrader,
                     hook_engine=host.hook_engine,
+                    active_skills=child_active_skills,
                     summary_provider=child_summary,
                 ),
             )

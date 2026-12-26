@@ -52,6 +52,16 @@ _LIMIT_SYMBOL = re.compile(r'(?:≤|<=|小于等于)\s*(\d{1,3})\s*(条|项|个|
 _LIMIT_EN = re.compile(
     r'\b(?:at most|no more than|up to|max(?:imum)?(?:\s+of)?)\s*(\d{1,3})\s*'
     r'(bullets?|items?|points?|lines?|pages?|rows?|slides?|paragraphs?|steps?)', re.I)
+# 整篇回复的硬字数/字符上限；显式排除“每条/单条/每行”等局部限长。
+_PER_ITEM_CHAR_PREFIX = re.compile(
+    r'(?:每|单)(?:个|条|行|步|项|段|句|页|款|列)(?:要点|条目|标题|摘要|描述|字段|选项)?\s*(?:长度|字数)?\s*$'
+)
+_CHAR_LIMIT_RE = re.compile(
+    r'(?:不超过|最多|至多|不多于|不要超过|控制在|限制在|压到|限|≤|<=|小于等于)\s*(\d{2,4})\s*(?:个)?(?:字|字符)(?:以内)?'
+    r'|(\d{2,4})\s*(?:个)?(?:字|字符)以内'
+    r'|\b(?:at\s+most|no\s+more\s+than|max(?:imum)?(?:\s+of)?|within|under|<=)\s*(\d{2,4})\s*(?:chars?|characters?)\b',
+    re.I,
+)
 
 # 必须有。动词表要收得紧：只认"交付内容里必须出现某物"的写法。
 _REQUIRE_CN = re.compile(
@@ -65,7 +75,7 @@ _FILE_REDIRECT = re.compile(
     re.I,
 )
 _FILE_WORDS = re.compile(
-    r'(?:保存(?:为|到)?|另存为|存(?:为|入|到)|输出(?:为|到|至)?|写(?:到|入|进)(?:到)?|落盘(?:到|为|至)?'
+    r'(?:保存(?:为|到)?|另存为|存(?:为|入|到)|输出(?:为|到|至)?|写(?:出|到|入|进)(?:到|为)?|落盘(?:到|为|至)?'
     r'|(?:(?:输出|目标|结果|交付|成品)文件|文件名)\s*(?:改|换)(?:成|为|到)'
     r'|(?:改|重)(?:保存|存储|输出|写|命名)(?:为|到|成|进)'
     r'|文件名(?:为|是|叫)|命名(?:为|成)|生成'
@@ -137,15 +147,20 @@ def _strip_fences(text: str) -> str:
     return _FENCE.sub(lambda match: ' ' * len(match[0]), text)
 
 
+_LITERAL_HAS_CONTENT = re.compile(r'[A-Za-z0-9\u4e00-\u9fff]')
+
+
 def _literal(fragment: str) -> str:
     quoted = _QUOTED.search(fragment)
     if quoted:
-        token = next(group for group in quoted.groups() if group)
-        return token.strip()[:MAX_LITERAL_CHARS]
-    token = re.split(r'[，。；;,\n]|（|\(', fragment, 1)[0].strip()
-    token = re.sub(r'^(?:的|为|是|了|：|:)', '', token).strip(' 。，,、')
-    # 只有短名词短语才可能是可核对的字面量；单字（"的""了"）多半是切错了。
-    if 2 <= len(token) <= MAX_LITERAL_CHARS and ' ' not in token.strip():
+        token = next(group for group in quoted.groups() if group).strip()[:MAX_LITERAL_CHARS]
+        return token if _LITERAL_HAS_CONTENT.search(token) else ''
+    token = re.split(r'[，。；;,\n（）()]', fragment, 1)[0].strip()
+    token = re.sub(r'^(?:的|为|是|了|：|:)\s*', '', token).strip(' 。，,、：:')
+    # 只有含有效字符的短名词短语才可能是可核对的字面量；单字或纯标点（如"）："）多半是切错了。
+    if (2 <= len(token) <= MAX_LITERAL_CHARS
+            and ' ' not in token
+            and _LITERAL_HAS_CONTENT.search(token)):
         return token
     return ''
 
@@ -189,6 +204,16 @@ def extract_constraints(text: str, *, limit: int = MAX_CONSTRAINTS) -> list[Cons
                 if 0 < count <= 200:
                     add(Constraint('limit', snippet, limit=count, unit=limit_match.group(2).lower(), scope=_scope(sentence)))
                 break
+        plain_sentence = re.sub(r'\*{1,2}|`', '', sentence)
+        char_match = _CHAR_LIMIT_RE.search(plain_sentence)
+        if char_match:
+            prefix = plain_sentence[:char_match.start()]
+            if not _PER_ITEM_CHAR_PREFIX.search(prefix) and not _NEGATION_BEFORE.search(prefix):
+                raw_n = char_match.group(1) or char_match.group(2) or char_match.group(3)
+                if raw_n:
+                    char_count = int(raw_n)
+                    if 15 <= char_count <= 5000:
+                        add(Constraint('limit', snippet, limit=char_count, unit='字', scope='chars'))
         for pattern in (_REQUIRE_CN, _REQUIRE_EN):
             require_match = pattern.search(sentence)
             if require_match and not _NEGATION_BEFORE.search(sentence[:require_match.start()]):
@@ -295,6 +320,14 @@ def _pptx_body_limits(path: Path) -> list[tuple[int, int]]:
 
 def check_limits(constraint: Constraint, answer: str, artifacts: list[Path]) -> str:
     """返回违规说明；无法测量时返回空串。"""
+    if constraint.scope == 'chars':
+        actual = len(answer.strip())
+        if actual > constraint.limit:
+            safe_target = max(20, int(constraint.limit * 0.85))
+            return (f'「{constraint.text}」未满足：当前正文共 {actual} 字，'
+                    f'超过上限 {constraint.limit}{constraint.unit}（多出 {actual - constraint.limit} 字）；'
+                    f'请大幅精简至 ≤{safe_target}{constraint.unit}，用极短句仅保留核心结论与关键数值')
+        return ''
     if constraint.scope == 'page':
         deck = next((path for path in artifacts if path.suffix.lower() == '.pptx'), None)
         if deck is None:

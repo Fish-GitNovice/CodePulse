@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import difflib
 import hashlib
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .. import trust_store, userdirs
+from ..mutations import atomic_write
 from ..prompt.budget import INSTRUCTION_BYTES, bounded_text
 from .instructions import load_instructions
 
@@ -14,10 +17,43 @@ if TYPE_CHECKING:
     from .manager import MemoryManager
 
 NOTICE = "项目指令或记忆尚未确认，已暂不加载。输入 /memory review 查看，/memory trust 确认。"
+_MAX_DIFF_LINES = 80
 
 
 def _path() -> Path:
     return userdirs.path("context_trust.yaml")
+
+
+def _baseline_path(root: Path, kind: str) -> Path:
+    key = hashlib.sha256(os.path.normcase(str(root.resolve())).encode("utf-8")).hexdigest()[:24]
+    return userdirs.path("context_trust_baselines") / f"{key}_{kind}.txt"
+
+
+def _read_baseline(root: Path, kind: str) -> str | None:
+    path = _baseline_path(root, kind)
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _write_baseline(root: Path, kind: str, text: str) -> None:
+    path = _baseline_path(root, kind)
+    try:
+        if text:
+            atomic_write(path, text, mode=0o600)
+        elif path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _clear_baselines(root: Path) -> None:
+    for kind in ("instructions", "memory"):
+        try:
+            _baseline_path(root, kind).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _digest(value: str) -> str:
@@ -53,10 +89,35 @@ class Review:
         sections = []
         for label, kind, text in (("项目指令", "instructions", self.instructions),
                                   ("项目记忆索引", "memory", self.memory)):
-            if text:
-                status = "已确认" if approved(self.root, kind, text) else "待确认"
-                sections.append(f"{label}（{status}）\n\n" + "\n".join(
+            if not text:
+                continue
+            if approved(self.root, kind, text):
+                sections.append(f"{label}（已确认）\n\n" + "\n".join(
                     "    " + line for line in text.splitlines()))
+                continue
+            baseline = _read_baseline(self.root, kind)
+            if baseline is not None and baseline != text:
+                diff_lines = list(
+                    difflib.unified_diff(
+                        baseline.splitlines(),
+                        text.splitlines(),
+                        fromfile=f"{label}（上次已确认）",
+                        tofile=f"{label}（当前待确认）",
+                        lineterm="",
+                        n=2,
+                    )
+                )
+                if diff_lines:
+                    shown = diff_lines[:_MAX_DIFF_LINES]
+                    more = f"\n    ...（其余 {len(diff_lines) - _MAX_DIFF_LINES} 行差异已省略）" if len(diff_lines) > _MAX_DIFF_LINES else ""
+                    sections.append(
+                        f"{label}（内容已变更，待重新确认 · 差异预览）\n\n"
+                        + "\n".join("    " + line for line in shown)
+                        + more
+                    )
+                    continue
+            sections.append(f"{label}（待确认）\n\n" + "\n".join(
+                "    " + line for line in text.splitlines()))
         return "\n\n".join(sections) or "当前项目没有可加载的指令或记忆索引。"
 
     def question(self) -> str:
@@ -75,6 +136,8 @@ def accept(manager: MemoryManager, seen: Review) -> str:
     trust_store.remember_many(_path(), str(seen.root), {
         "instructions": _digest(seen.instructions), "memory": _digest(seen.memory),
     })
+    _write_baseline(seen.root, "instructions", seen.instructions)
+    _write_baseline(seen.root, "memory", seen.memory)
     return "已确认当前项目指令和记忆索引，从下一次请求开始生效。"
 
 
@@ -86,4 +149,5 @@ def prune_question(notes) -> str:
 
 def revoke(manager: MemoryManager) -> str:
     trust_store.forget(_path(), str(manager.project_root))
+    _clear_baselines(manager.project_root)
     return "已撤销当前项目指令和记忆索引授权。已有对话记录仍会保留。"

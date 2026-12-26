@@ -34,9 +34,11 @@ def cfg(**overrides) -> ProviderConfig:
 
 # ── 纯函数：档位推导 ────────────────────────────────────────
 
-def test_non_deepseek_keeps_the_configured_budget():
+@pytest.mark.parametrize("profile,default", [("legacy", 4096), ("slim", 16_384)])
+def test_non_deepseek_keeps_the_configured_budget(monkeypatch, profile, default):
     """别家模型的思考成本差异太大，放大预算属于瞎猜。"""
-    assert output_budget(cfg(model="gpt-test")) == 4096
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", profile)
+    assert output_budget(cfg(model="gpt-test")) == default
     assert output_budget(cfg(model="gpt-test", max_output_tokens=2048)) == 2048
 
 
@@ -69,10 +71,12 @@ def test_explicit_budget_wins():
     assert output_budget(cfg(max_output_tokens=40_000)) == 40_000
 
 
-def test_unset_budget_derives_from_the_model():
+@pytest.mark.parametrize("profile,default", [("legacy", 4096), ("slim", 16_384)])
+def test_unset_budget_derives_from_the_model(monkeypatch, profile, default):
     """None 才是"没配过"：交给模型官方档位推导。"""
     assert output_budget(cfg(max_output_tokens=None)) == 65_536
-    assert output_budget(cfg(model="gpt-test")) == 4096
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", profile)
+    assert output_budget(cfg(model="gpt-test")) == default
 
 
 def test_explicit_4096_is_honored():
@@ -138,7 +142,8 @@ def test_responses_sends_the_derived_budget():
     assert captured["max_output_tokens"] == 65_536
 
 
-def test_anthropic_provider_uses_the_derived_budget():
+@pytest.mark.parametrize("profile,default", [("legacy", 4096), ("slim", 16_384)])
+def test_anthropic_provider_uses_the_derived_budget(monkeypatch, profile, default):
     """anthropic 协议同样要按 DeepSeek 档位推导，而不是固定 4096。"""
     from codepulse.llm.anthropic_provider import AnthropicProvider
 
@@ -146,7 +151,8 @@ def test_anthropic_provider_uses_the_derived_budget():
     disabled = cfg(protocol="anthropic", params={"extra_body": {"thinking": {"type": "disabled"}}})
     assert AnthropicProvider(disabled)._max_output_tokens == 8_192
     claude = cfg(protocol="anthropic", model="claude-sonnet-4-6")
-    assert AnthropicProvider(claude)._max_output_tokens == 4_096
+    monkeypatch.setenv("CODEPULSE_HARNESS_PROFILE", profile)
+    assert AnthropicProvider(claude)._max_output_tokens == default
 
 
 def test_request_level_budget_still_overrides_the_derived_one():

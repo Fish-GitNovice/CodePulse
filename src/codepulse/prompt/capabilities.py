@@ -4,8 +4,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 
-def render_capabilities(tool_names: Iterable[str], *, model_capabilities: Iterable[str] | None = None) -> str:
+def render_capabilities(
+    tool_names: Iterable[str],
+    *,
+    model_capabilities: Iterable[str] | None = None,
+    has_tools: bool | None = None,
+) -> str:
     names = set(tool_names)
+    any_tools = bool(names) if has_tools is None else bool(has_tools)
     lines = [
         "【本轮能力与工具边界】",
         "只使用本轮提供的工具；直接附带的图片按消息中实际可见内容作答，看不清则说明限制。",
@@ -15,7 +21,7 @@ def render_capabilities(tool_names: Iterable[str], *, model_capabilities: Iterab
         ({"start_preview"}, "start_preview 仅用于项目内静态 HTML；已有框架开发服务按项目命令启动。"),
         ({"review_ui"}, "review_ui 调用已配置的视觉模型审查截图；无视觉候选时如实说明未验收。"),
         ({"validate_file"}, "validate_file 在交付前校验文件，rendered 不等于答案或视觉通过。"),
-        ({"deliver"}, "只有 deliver 登记的文件才作为成品交付；只 deliver 这些目标文件（不登记中间 *.html/脚本）。聊天正文不内联渲染本地 Markdown 图片（![...](path)），请引导用户在产物面板查看。"),
+        ({"deliver"}, "只有 deliver 登记的文件才作为成品交付；只 deliver 这些目标文件（不登记中间 *.html/脚本）。日常问答、群聊摘录、待办清单或简短提纲未要求存文件时直接正文回复，不擅自写盘或 deliver。聊天正文不内联渲染本地 Markdown 图片（![...](path)），请引导用户在产物面板查看。"),
         ({"run"}, "run 的依赖、路径与退出结果须实际检查；退出码非 0 不算成功。"),
         ({"terminal_screenshot"}, "需要真实终端运行截图时直接用 terminal_screenshot，核对退出码并查看实际图片。"),
         ({"get_weather"}, "get_weather 仅内部核对多源数据；回答只给天气、气温与必要建议。"),
@@ -46,9 +52,9 @@ def render_capabilities(tool_names: Iterable[str], *, model_capabilities: Iterab
     if external:
         lines.append(f"本轮提供 {external} 个 MCP 工具，能力以 schema 与实际结果为准。")
     if 'discover_tools' in names:
-        lines.append('需要目录中延迟加载的工具时先用 discover_tools 加载。')
+        lines.append('需要目录中延迟加载的工具时先用 discover_tools 加载；未在当前工具列表或延迟目录中的工具均未启用，禁止惯性调用，加载替代工具后请直接按其 schema 调用。')
     else:
         lines.append("未列出的工具不可调用；无定时工具时不承诺后台提醒。")
-    if not names:
+    if not any_tools:
         lines.append("本次请求没有可调用工具，仅依据已有信息回答，不声称执行新操作。")
     return "\n".join(lines)

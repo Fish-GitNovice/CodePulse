@@ -37,6 +37,7 @@ from . import (
     ToolCallDelta,
     ToolCallStart,
     client_options,
+    configured_max_concurrency,
     disable_redirects,
     generation_options,
     normalize_request,
@@ -73,6 +74,7 @@ class OpenAIProvider:
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         ))
         self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.openai.com"
+        self._max_concurrency = configured_max_concurrency(cfg)
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
         self._name = cfg.name
@@ -342,4 +344,8 @@ class OpenAIProvider:
         except httpx.HTTPError as e:
             raise NetworkError(
                 f"流式传输中断（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
+        except (UnicodeDecodeError, AttributeError, KeyError, TypeError, ValueError) as e:
+            raise UpstreamError(
+                f"流式响应解析异常（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e

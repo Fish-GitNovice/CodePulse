@@ -21,11 +21,14 @@ class StallPolicy:
     repeated_failures_cap: int = 10
     # Pure status polling is exempt from stale_rounds, but still bounded.
     poll_rounds: int = 20
+    # Unedited shell probing after run failures (prevents command-variation bypasses).
+    unedited_run_probes: int = 5
     stale_warning: int = 3
     failure_warning: int = 2
     preview_warning: int = 3
     repeated_warning: int = 3
     poll_warning: int = 12
+    unedited_run_warning: int = 3
 
     def __post_init__(self) -> None:
         for stop_name, warn_name in (
@@ -34,6 +37,7 @@ class StallPolicy:
             ('preview_failures', 'preview_warning'),
             ('repeated_failures', 'repeated_warning'),
             ('poll_rounds', 'poll_warning'),
+            ('unedited_run_probes', 'unedited_run_warning'),
         ):
             stop = getattr(self, stop_name)
             warning = getattr(self, warn_name)
@@ -57,6 +61,7 @@ class StallPolicy:
             ('preview_failures', 'preview_warning'),
             ('repeated_failures', 'repeated_warning'),
             ('poll_rounds', 'poll_warning'),
+            ('unedited_run_probes', 'unedited_run_warning'),
         ):
             if stop_name in overrides and warn_name not in overrides:
                 values[warn_name] = min(values[warn_name], max(1, values[stop_name]))
@@ -84,6 +89,22 @@ def _payload(content: object) -> object:
         if isinstance(content, dict) and 'is_error' in content and 'content' in content:
             content = content['content']
     return content
+
+
+_VOLATILE_DIAG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b'), '<ts>'),
+    (re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.I), '<uuid>'),
+    (re.compile(r'\b(?:req(?:uest)?|trace|corr(?:elation)?|call|run|span|job|task|session)[-_]?id\s*[:=]\s*[\w.\-]+', re.I), '<req_id>'),
+    (re.compile(r'\b(?:ts|timestamp|time|epoch|nonce|attempt|pid)\s*[:=]\s*\d+(?:\.\d+)?\b', re.I), '<num>'),
+    (re.compile(r'\b(?:0x[0-9a-f]{6,}|[0-9a-f]{16,})\b', re.I), '<hex>'),
+    (re.compile(r'\b\d{10,19}(?:\.\d+)?\b'), '<epoch>'),
+)
+
+
+def _normalize_diagnostic(text: str) -> str:
+    for pattern, repl in _VOLATILE_DIAG_PATTERNS:
+        text = pattern.sub(repl, text)
+    return re.sub(r'\s+', ' ', text).strip()
 
 
 def _failure_key(call: ToolCallComplete, result: ToolResultBlock) -> bytes | None:
@@ -114,7 +135,15 @@ def _failure_key(call: ToolCallComplete, result: ToolResultBlock) -> bytes | Non
         diagnostic = diagnostic.replace(command, '<command>')
     if isinstance(url, str) and url:
         diagnostic = diagnostic.replace(url, '<url>')
-    diagnostic = re.sub(r'\s+', ' ', diagnostic).strip()
+    diagnostic = _normalize_diagnostic(diagnostic)
+    if call.tool_name == 'web_fetch' and (
+        '环境级不可恢复' in diagnostic
+        or '无法直连读取任何外部网页正文' in diagnostic
+        or 'fake-ip' in diagnostic.lower()
+    ):
+        # Environment-wide fetch blocks affect every external URL equally;
+        # collapse distinct URLs into one failure key so retries stop fast.
+        scope = 'env_web_fetch'
     return sha256(json.dumps([call.tool_name, scope, diagnostic], ensure_ascii=False).encode('utf-8')).digest()
 
 
@@ -147,13 +176,13 @@ def _routine_success(call: ToolCallComplete, result: ToolResultBlock) -> bool:
 
 class ToolProgress:
     # Status polling is explicitly supported by these asynchronous task tools.
-    POLL_TOOLS = frozenset({'TaskGet', 'TaskList'})
+    POLL_TOOLS = frozenset({'TaskGet', 'TaskList', 'read_process'})
 
     def __init__(self, policy: StallPolicy | None = None):
         self.policy = policy or STALL
-        self.recent: deque[set[bytes]] = deque(maxlen=8)
+        self.recent: deque[set[bytes]] = deque(maxlen=32)
         self.stale_rounds = 0
-        self.failures: deque[set[bytes]] = deque(maxlen=8)
+        self.failures: deque[set[bytes]] = deque(maxlen=32)
         self.failure_rounds = 0
         self.completed = 0
         self.read_succeeded = False
@@ -169,6 +198,9 @@ class ToolProgress:
         self.repeated_failures = 0
         self.total_repeated_failures = 0
         self.poll_rounds = 0
+        self.unedited_run_failures = 0
+        self.unedited_run_probes = 0
+        self._unedited_run_warned = False
 
     @property
     def warning_due(self) -> bool:
@@ -180,7 +212,10 @@ class ToolProgress:
                 or self.preview_failures >= self.policy.preview_failures
                 or self.repeated_failures >= self.policy.repeated_failures
                 or self.total_repeated_failures >= self.policy.repeated_failures_cap
-                or self.poll_rounds >= self.policy.poll_rounds)
+                or self.poll_rounds >= self.policy.poll_rounds
+                or (self.unedited_run_failures >= 2
+                    and self.unedited_run_probes > self.unedited_run_failures
+                    and self.unedited_run_probes >= self.policy.unedited_run_probes))
 
     def continuation_reminder(self) -> str:
         recovery = ('\n已重复出现相同失败证据。先判断是参数/环境错误、访问限制、网络故障还是目标不存在；'
@@ -188,6 +223,9 @@ class ToolProgress:
                     '不要只换命令拼写、URL 参数或无关检查重置失败计数。'
                     '涉及发送、提交、删除或生成时，先确认原操作是否生效；无法核实则报告阻塞。'
                     if self.failure_rounds >= 1 or max(self.failure_counts.values(), default=0) >= 2 else '')
+        unedited_run = ('\n在未修改任何文件的情况下已多次执行命令行试探并持续失败。'
+                        '若缺失外部依赖、闭源模块或受权限/环境限制，请立即停止换命令探测或扫描宿主机，直接如实汇报阻塞原因。'
+                        if self.unedited_run_failures >= 2 and self.unedited_run_probes >= self.policy.unedited_run_warning else '')
         preview = (f'\n本机预览启动/访问已失败至少 {self.policy.preview_warning} 次；先读取日志、确认入口和实际监听状态，'
                    '不要继续只换端口或命令写法。静态 HTML 使用 start_preview；'
                    '不能把启动进程退出码 0 当作服务探活成功。' if self.preview_failures >= self.policy.preview_warning else '')
@@ -196,7 +234,7 @@ class ToolProgress:
         return (f'同一请求已收到 {self.completed} 次工具回执；最近回执（仅状态，不代表业务验收）：'
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
                 + '\n按用户目标和回执继续，保留已完成步骤。进度汇报不结束任务。完成必要验证再交付，'
-                  '写入只证明落盘。遇到真实阻碍或用户要求暂停时停下。' + recovery + preview + polling)
+                  '写入只证明落盘。遇到真实阻碍或用户要求暂停时停下。' + recovery + unedited_run + preview + polling)
 
     def observe(self, calls: list[ToolCallComplete], results: list[ToolResultBlock]) -> int:
         previous_failures = self.failure_rounds
@@ -205,6 +243,8 @@ class ToolProgress:
         failures = set()
         new_success = False
         round_edited = False
+        round_non_preview_run = False
+        round_non_preview_run_failed = False
         known = set().union(*self.recent)
         routine = []
         current_failures: set[bytes] = set()
@@ -237,6 +277,10 @@ class ToolProgress:
                     self.preview_failures += 1
                 elif preview_probe:
                     self.preview_failures = 0
+            elif call.tool_name == 'run':
+                round_non_preview_run = True
+                if result.is_error:
+                    round_non_preview_run_failed = True
             image_token: Any = None
             if result.image is not None:
                 img = result.image
@@ -250,7 +294,7 @@ class ToolProgress:
             evidence.add(key)
             new_ok = not result.is_error and key not in known and call.tool_name not in self.POLL_TOOLS
             new_success |= new_ok
-            if new_ok and call.tool_name in {'write', 'edit'}:
+            if new_ok and call.tool_name in {'write', 'edit', 'apply_patch'}:
                 round_edited = True
             if result.is_error:
                 failure = _failure_key(call, result)
@@ -275,6 +319,15 @@ class ToolProgress:
                                 'status': 'error' if result.is_error else 'ok'})
         if round_edited:
             self._failure_edited.update(self.failure_counts)
+            self.unedited_run_failures = 0
+            self.unedited_run_probes = 0
+            self._unedited_run_warned = False
+        elif round_non_preview_run:
+            if round_non_preview_run_failed:
+                self.unedited_run_failures += 1
+                self.unedited_run_probes += 1
+            elif self.unedited_run_failures >= 1:
+                self.unedited_run_probes += 1
         for failure in current_failures:
             self.total_failure_counts[failure] = self.total_failure_counts.pop(failure, 0) + 1
             self._failure_progress_streak[failure] = 0
@@ -299,7 +352,7 @@ class ToolProgress:
                     continue
                 streak = self._failure_progress_streak.get(failure, 0) + 1
                 self._failure_progress_streak[failure] = streak
-                if streak >= 4:
+                if streak >= (2 if round_edited else 4):
                     remaining = self.failure_counts[failure] - 1
                     if remaining <= 0:
                         self.failure_counts.pop(failure, None)
@@ -324,11 +377,19 @@ class ToolProgress:
             self._failure_edited.discard(oldest)
         self.repeated_failures = max((self.failure_counts.get(key, 0) for key in current_failures), default=0)
         self.total_repeated_failures = max((self.total_failure_counts.get(key, 0) for key in current_failures), default=0)
+        unedited_run_warning_now = (
+            self.unedited_run_failures >= 2
+            and self.unedited_run_probes >= self.policy.unedited_run_warning
+            and not self._unedited_run_warned
+        )
+        if unedited_run_warning_now:
+            self._unedited_run_warned = True
         self._warning_due = (self.stale_rounds == self.policy.stale_warning
                              or self.repeated_failures == self.policy.repeated_warning
                              or (self.total_repeated_failures == self.policy.repeated_failures
                                  and self.repeated_failures < self.policy.repeated_warning)
                              or self.poll_rounds == self.policy.poll_warning
+                             or unedited_run_warning_now
                              or (self.failure_rounds == self.policy.failure_warning
                                  and previous_failures != self.policy.failure_warning))
         self.routine_success = bool(routine) and len(routine) == len(calls) and all(routine) and not self.stalled

@@ -56,6 +56,8 @@ TRUNCATION_MAX_RETRIES = 2
 # 模型把工具调用泄露成未解析的原始标记（如 DeepSeek DSML）时的自动重试次数。
 # 只给一次：偶发抽风通常一轮即可恢复；若网关解析持续故障，再重试只是浪费耗时和额度。
 MALFORMED_TOOL_CALL_MAX_RETRIES = 1
+# 模型正常结束（stop/end_turn）却返回空正文且无工具调用时的自动重试上限。
+EMPTY_REPLY_MAX_RETRIES = 2
 # 单次截断若已耗费较长时间且无有效产出（尤其是思考阶段死循环），继续翻倍重跑只会
 # 把 2 分钟拖成 10 分钟以上；超过阈值后只允许一次策略修正重试或立即止损。
 TRUNCATION_SLOW_RETRY_SECONDS = 120.0
@@ -199,8 +201,8 @@ def truncation_retry_guidance(cause: str, truncated_tools: tuple[str, ...] | lis
     if cause == "thinking_exhausted":
         return (
             "上一轮因单次输出达到 token 上限被截断，且主要额度消耗在思考阶段，未能产出有效正文或工具调用。"
-            "不要重复冗长思考或穷举方案，请把思考压缩到最短，直接输出精简结果，"
-            "或先用 write 写出最小可运行骨架，再用 edit 分段补全细节。"
+            "请先迅速收敛思考、不要反复穷举或推演细节，直接输出清晰完整的结构化正文；"
+            "若涉及超长代码文件，先用 write 写出最小可运行骨架，再用 edit 分段补全细节。"
         )
     if cause == "tool_args_truncated":
         target = f"（{tools}）" if tools else ""
@@ -359,6 +361,7 @@ class AgentOptions:
     turn_limits: TurnLimits | None = None
     stall_policy: StallPolicy | None = None
     tool_loading: str | None = None
+    include_environment: bool = True
     approval_ttl_seconds: float = APPROVAL_TTL_SECONDS
 
 

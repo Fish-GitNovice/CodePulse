@@ -21,6 +21,7 @@ from contextlib import aclosing
 from pathlib import Path
 from typing import Any, TextIO
 
+from ..secret_guard import redact, redact_json_value
 from ..child_env import filtered_environment
 from ..conversation import Conversation
 from ..llm import ImageBlock
@@ -67,7 +68,7 @@ def event_to_dict(event: Event) -> dict[str, Any]:
     if event.done:
         payload["done"] = True
     if event.err is not None:
-        payload["error"] = {"type": type(event.err).__name__, "message": str(event.err)}
+        payload["error"] = {"type": type(event.err).__name__, "message": redact(str(event.err))[0]}
     if event.iteration:
         payload["iteration"] = event.iteration
     if (
@@ -171,9 +172,10 @@ def event_to_dict(event: Event) -> dict[str, Any]:
 class CoreSessionService:
     """Thin protocol-driven facade decoupling frontends from concrete ``Agent`` internals."""
 
-    def __init__(self, agent: CoreAgentProtocol, conv: Conversation) -> None:
+    def __init__(self, agent: CoreAgentProtocol, conv: Conversation, *, controller: Any = None) -> None:
         self.agent = agent
         self.conversation = conv
+        self.controller = controller
         self._active_task: asyncio.Task[Any] | None = None
 
     async def run_turn(
@@ -183,7 +185,12 @@ class CoreSessionService:
         sink: TurnEventSink | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Execute a single turn via :class:`CoreAgentProtocol` and optionally notify ``sink``."""
-        self._active_task = asyncio.current_task()
+        if self._active_task is not None:
+            raise RuntimeError('当前会话正在执行另一轮请求')
+        active = asyncio.current_task()
+        self._active_task = active
+        self._cancel_requested = False
+        initial = active.cancelling() if active is not None else 0
         try:
             call = self.agent.run(self.conversation) if mode is None else self.agent.run(self.conversation, mode)
             async with aclosing(call) as stream:
@@ -192,7 +199,12 @@ class CoreSessionService:
                         sink(event)
                     yield event
         finally:
-            self._active_task = None
+            # Agent consumes the cancellation and returns a terminal event.
+            # Pay back exactly our own request, never a caller's outer cancel.
+            if self._cancel_requested and active is not None and active.cancelling() > initial:
+                active.uncancel()
+            if self._active_task is active:
+                self._active_task = None
 
     async def stream_json_events(
         self,
@@ -222,8 +234,9 @@ class CoreSessionService:
         """Request cancellation of the active headless turn, if any."""
         task = self._active_task
         if task is not None and not task.done():
-            task.cancel()
-            return True
+            if not self._cancel_requested:
+                self._cancel_requested = task.cancel()
+            return self._cancel_requested
         return False
 
 
@@ -245,12 +258,13 @@ class HeadlessProtocolServer:
         writer: Callable[[dict[str, Any]], None],
     ) -> None:
         self.service = service
-        self._write = writer
+        self._write = lambda frame: writer(redact_json_value(frame))
         self._turn_task: asyncio.Task[None] | None = None
         self._active_req_id: Any = None
         self._running = True
         self._pending_permissions: dict[str, asyncio.Future[str]] = {}
         self._perm_seq = 0
+        self.last_turn_ok: bool = True
 
     def _emit_response(self, req_id: Any, *, ok: bool, **extra: Any) -> None:
         payload: dict[str, Any] = {"type": "response", "ok": ok}
@@ -297,21 +311,43 @@ class HeadlessProtocolServer:
     async def _run_turn_task(self, req_id: Any, mode: PlanMode) -> None:
         self._active_req_id = req_id
         turn_cancelled = False
+        turn_failed = False
         terminal = {}
         try:
             async for item in self.service.stream_json_events(mode):
                 self._write({"type": "event", "id": req_id, "event": item})
+                if isinstance(item, dict) and (item.get("error") or item.get("outcome") == "failed"):
+                    turn_failed = True
                 if isinstance(item, dict) and item.get("done"):
                     terminal = {key: item[key] for key in ("outcome", "task_status") if item.get(key)}
                     if item.get("stop_reason") == "cancelled" or item.get("outcome") == "interrupted":
                         turn_cancelled = True
             if turn_cancelled:
+                self.last_turn_ok = False
                 self._emit_response(req_id, ok=False, op="run_turn", error="cancelled", **terminal)
+            elif turn_failed:
+                self.last_turn_ok = False
+                terminal["outcome"] = "failed"
+                self._emit_response(req_id, ok=False, op="run_turn", error="turn_failed", **terminal)
             else:
-                self._emit_response(req_id, ok=True, op="run_turn", **terminal)
+                t_status = str(terminal.get("task_status") or "")
+                outcome = str(terminal.get("outcome") or "")
+                incomplete = (
+                    t_status in {"partial", "blocked"}
+                    or outcome in {"blocked", "needs_input", "interrupted", "failed"}
+                )
+                if incomplete:
+                    self.last_turn_ok = False
+                    reason = t_status if t_status in {"partial", "blocked"} else outcome
+                    self._emit_response(req_id, ok=False, op="run_turn", error=reason, **terminal)
+                else:
+                    self.last_turn_ok = True
+                    self._emit_response(req_id, ok=True, op="run_turn", **terminal)
         except asyncio.CancelledError:
+            self.last_turn_ok = False
             self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
         except Exception as exc:
+            self.last_turn_ok = False
             self._emit_response(req_id, ok=False, op="run_turn", error=f"{type(exc).__name__}: {exc}")
         finally:
             if self._active_req_id == req_id:
@@ -724,136 +760,23 @@ def _build_daemon_service(
     session_id: str | None = None,
     conversation: Conversation | None = None,
     synced: bool = False,
+    runtime_pool: Any = None,
 ) -> tuple[CoreSessionService, Callable[[], Any]]:
-    from typing import cast
+    from ..session.runtime_pool import SessionBuildSpec, build_session_service
 
-    from ..config import load_effective
-    from ..hook import load_with_pending as load_hooks_with_pending
-    from ..llm import new_provider, summary_provider_for
-    from ..memory.context_trust import prompt_instructions
-    from ..memory.manager import MemoryManager
-    from ..permission import PermissionEngine
-    from ..permission.models import PermissionMode
-    from ..prompt import build_system_prompt, render_skills_catalog
-    from ..runtime_services import close_provider
-    from ..session.controller import SessionController
-    from ..skills import ActiveSkills, load_catalog_with_pending
-    from ..tool import LoadSkillTool, new_default_registry
-    from .runner import make_hook_subagent_runner
-    from .types import AgentOptions, AgentRuntime, MAX_ITERATIONS
-
-    providers = load_effective(cwd).providers
-    if not providers:
-        raise RuntimeError("尚未配置任何模型提供商")
-    if model:
-        needle = model.strip()
-        selected = next(
-            (p for p in providers if p.name == needle or p.model == needle),
-            None,
-        ) or next(
-            (p for p in providers if p.name.casefold() == needle.casefold() or p.model.casefold() == needle.casefold()),
-            None,
-        )
-        if selected is None:
-            available = ", ".join(f"{item.name}({item.model})" for item in providers)
-            raise ValueError(f"未找到模型 {model!r}；可用配置：{available}")
-    else:
-        selected = providers[0]
-    provider = new_provider(selected)
-    summary_provider = None
-    controller: SessionController | None = None
-    try:
-        summary_provider = summary_provider_for(selected)
-        registry = new_default_registry(cwd)
-        active_skills = ActiveSkills()
-        skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
-        registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
-        hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
-        normalized_mode: PermissionMode = (
-            cast(PermissionMode, permission_mode)
-            if permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions"}
-            else "default"
-        )
-        engine = PermissionEngine(cwd, mode=normalized_mode, sandbox=registry.sandbox)
-        system = build_system_prompt(
-            instructions=prompt_instructions(cwd),
-            memory=MemoryManager(cwd).build_system_reminder(),
-            skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
-        )
-        if hook_engine is not None and hasattr(hook_engine, "set_subagent_runner"):
-            hook_engine.set_subagent_runner(make_hook_subagent_runner(
-                cwd=cwd,
-                provider=provider,
-                registry=registry,
-                system_prompt=system,
-                permission_engine=engine,
-                summary_provider=summary_provider,
-            ))
-        controller = SessionController(cwd)
-        conv = conversation if conversation is not None else Conversation()
-        controller.bind(
-            cwd,
-            conv,
-            session_id=session_id,
-            active_skills=active_skills,
-            hook_engine=hook_engine,
-            synced=synced,
-        )
-
-        async def _deny_prompt(_request: Any) -> str:
-            return "deny"
-
-        agent_options = AgentOptions(
-            cwd=str(cwd),
-            max_iterations=max_turns if max_turns is not None and max_turns > 0 else MAX_ITERATIONS,
-            allowed_tools=allowed_tools,
-            denied_tools=["ask_user"],
-        )
-        agent_runtime = AgentRuntime(
-            permission_engine=engine,
-            permission_prompt=permission_prompt or _deny_prompt,
-            active_skills=active_skills,
-            hook_engine=hook_engine,
-            summary_provider=summary_provider,
-        )
-        agent = controller.create_agent(
-            provider,
-            registry,
-            system,
-            options=agent_options,
-            runtime=agent_runtime,
-        )
-        service = CoreSessionService(agent, conv)
-    except BaseException:
-        if controller is not None:
-            controller.close(close_journals=True)
-        for res in (summary_provider, provider):
-            if res is not None:
-                try:
-                    asyncio.get_running_loop().create_task(close_provider(res))
-                except RuntimeError:
-                    close_sync = getattr(res, "close", None)
-                    if callable(close_sync):
-                        try:
-                            close_sync()
-                        except Exception:
-                            pass
-        raise
-
-    async def _cleanup() -> None:
-        if controller.writer is not None or controller.persistence_error is not None:
-            try:
-                await asyncio.to_thread(controller.save, model=selected.model, provider=selected.name)
-            except Exception:
-                pass
-        await asyncio.gather(
-            close_provider(summary_provider),
-            close_provider(provider),
-            return_exceptions=True,
-        )
-        controller.close(close_journals=True)
-
-    return service, _cleanup
+    spec = SessionBuildSpec(
+        cwd=cwd,
+        model=model,
+        permission_mode=permission_mode,
+        permission_prompt=permission_prompt,
+        max_turns=max_turns,
+        allowed_tools=allowed_tools,
+        session_id=session_id,
+        conversation=conversation,
+        synced=synced,
+        runtime_pool=runtime_pool,
+    )
+    return build_session_service(spec)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -891,9 +814,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             def unsteer(self, identity: str) -> bool:
                 return False
 
+        echo_holder: list[HeadlessProtocolServer] = []
         service = CoreSessionService(_ProbeAgent(cwd), Conversation())
-        asyncio.run(serve_jsonl(service, sys.stdin, sys.stdout))
-        return 0
+        asyncio.run(serve_jsonl(service, sys.stdin, sys.stdout, on_server=echo_holder.append))
+        return 0 if (not echo_holder or echo_holder[-1].last_turn_ok) else 1
 
     server_holder: list[HeadlessProtocolServer] = []
 
@@ -923,7 +847,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 await asyncio.to_thread(background_hub().kill_all, budget=2.0)
 
     asyncio.run(_serve())
-    return 0
+    return 0 if (not server_holder or server_holder[-1].last_turn_ok) else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

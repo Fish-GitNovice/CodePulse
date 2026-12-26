@@ -24,7 +24,10 @@ class ReplacementState:
     replacement_meta: dict[str, tuple[str, str]] = field(default_factory=dict, repr=False)
     archive_hashes: dict[str, str] = field(default_factory=dict, repr=False)
     archive_reads: Counter[str] = field(default_factory=Counter)
+    projection_counts: Counter[str] = field(default_factory=Counter)
     mutations_elided: bool = False
+    elided_image_ids: set[str] = field(default_factory=set)
+    image_elide_watermark: int = 0
     elided_messages: dict[tuple[int, str, tuple[tuple[str, str], ...]], tuple[Any, Any]] = field(
         default_factory=dict, repr=False
     )
@@ -115,6 +118,10 @@ class SessionRuntime:
     # L2 初始归档阈值配置；可在运行期按实际 Token 消耗动态调整。
     single_result_chars: int = SINGLE_RESULT_CHARS
     message_result_chars: int = MESSAGE_RESULT_CHARS
+    # 会话级自动压缩开关（None 时回退进程默认开关，避免跨会话全局污染）。
+    auto_compact_enabled: bool | None = None
+    # 归档回读内联上限（窄窗口或压缩后自动收窄，防止溢出→回读→再压缩抖动）。
+    archive_reread_chars: int = 8_000
 
     preview_only: bool = False
 
@@ -129,6 +136,8 @@ class SessionRuntime:
                 archive_hashes=ledger.archive_hashes.copy(),
                 archive_reads=ledger.archive_reads.copy(),
                 mutations_elided=ledger.mutations_elided,
+                elided_image_ids=ledger.elided_image_ids.copy(),
+                image_elide_watermark=ledger.image_elide_watermark,
             )
         return replace(self, replacements=snapshot, preview_only=True)
 

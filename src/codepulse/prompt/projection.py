@@ -16,7 +16,7 @@ from .modules import fixed_modules, render_tool_notes
 
 # 会随本轮工具集增减、必须移出稳定前缀的模块。其余模块与会话级指令/记忆/角色后缀
 # 一起构成逐轮不变的缓存前缀。
-TOOL_SCOPED_MODULES = frozenset({"external_tools", "tools", "editing", "research"})
+TOOL_SCOPED_MODULES = frozenset({"external_tools", "tools", "editing", "document_scope", "research"})
 
 
 def _project_modules(names: frozenset[str]) -> list:
@@ -30,6 +30,8 @@ def _project_modules(names: frozenset[str]) -> list:
         if module.name == "external_tools" and not any(name.startswith("mcp__") for name in names):
             continue
         if module.name == "editing" and not names & {"edit", "write", "run"}:
+            continue
+        if module.name == "document_scope" and not names & {"write", "edit", "apply_patch", "deliver", "validate_file", "read_document_image"}:
             continue
         if module.name == "tools":
             content = render_tool_notes(names)

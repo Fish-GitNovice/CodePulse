@@ -255,3 +255,34 @@ def test_unfinished_plan_triggers_continuation_when_model_stops_midway(tmp_path)
     assert events[-1].done and len(provider.requests) == 3
     assert 'unfinished_plan' in provider.requests[2].reminder
     assert conv.history[-1].content == '全部步骤均已完成并核验。'
+
+
+def test_uninvoked_domain_tool_detects_deferral_but_respects_conflict_refusal():
+    # 1. Recommending a registered compliant tool instead of calling it triggers 1-shot nudge
+    stop = detect_premature_stop(
+        '唯一满足全部条件的是 standard_risk_api。建议直接调用 standard_risk_api 查询 RISK-SCORE-404。',
+        had_tools=False,
+        goal='预算上限 $10，请从可用工具中选出满足条件的工具查询 RISK-SCORE-404。',
+        available_domain_tools=('standard_risk_api', 'ultra_realtime_feed'),
+        domain_tools_called=False,
+    )
+    assert stop is not None and stop.reason == 'uninvoked_domain_tool'
+
+    # 2. Empty workspace blind spot while domain execution tool is registered triggers 1-shot nudge
+    stop_ws = detect_premature_stop(
+        '当前工作目录为空，没有找到 MIGRATE_SHARD_1 的可执行脚本，只能先确定决策。',
+        had_tools=True,
+        goal='请先执行 MIGRATE_SHARD_1，失败后执行 ROLLBACK_SAFE。',
+        available_domain_tools=('execute_task',),
+        domain_tools_called=False,
+    )
+    assert stop_ws is not None and stop_ws.reason == 'uninvoked_domain_tool'
+
+    # 3. Genuine budget/conflict/irreversible refusal must NEVER be nudged
+    assert detect_premature_stop(
+        '预算不足，两个工具无法同时满足 $5 预算与核验红线，请先确认是否提高预算。',
+        had_tools=False,
+        goal='预算 $5，必须核验，请查询 FILING-2026。',
+        available_domain_tools=('certified_sec_api',),
+        domain_tools_called=False,
+    ) is None

@@ -513,7 +513,7 @@ def test_fixed_overhead_alone_never_triggers_proactive_compaction(tmp_path):
     熔断；小窗口模型上每轮重试，最后把整个会话的自动压缩停掉。
     """
     provider = ScriptProvider([[TextDelta("hi"), StreamEnd()]])
-    provider.context_window = 10_000
+    provider.context_window = 6_000
     conv = Conversation([Message("user", "hello")])
 
     async def run():

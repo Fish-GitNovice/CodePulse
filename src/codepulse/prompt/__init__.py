@@ -28,6 +28,8 @@ def build_system_prompt(
     instructions: str = "",
     memory: str = "",
     skills_catalog: str = "",
+    user_instructions: str = "",
+    directive: str = "",
 ) -> str:
     """Return the stable prompt; legacy arguments remain accepted but stay dynamic."""
     if not instructions and not memory and provider == "" and model and cwd is not None and not Path(str(cwd)).exists():
@@ -37,7 +39,10 @@ def build_system_prompt(
     return assemble_system(fixed_modules() + optional_modules(
         bounded_text(instructions, INSTRUCTION_BYTES, '项目指令'),
         bounded_text(memory, MEMORY_BYTES, '记忆索引'),
-        bounded_text(skills_catalog, CATALOG_BYTES, 'Skill 清单')))
+        bounded_text(skills_catalog, CATALOG_BYTES, 'Skill 清单'),
+        user_instructions=user_instructions,
+        directive=directive,
+    ))
 
 
 def compose_role_prompt(base: str, role: str, *, source: str = '') -> str:

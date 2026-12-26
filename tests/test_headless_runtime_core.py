@@ -139,8 +139,10 @@ def test_headless_protocol_server_turn_permissions_cancel_and_serve_jsonl():
         await server.handle_line(json.dumps({"id": 7, "op": "permission_reply", "permission_id": perm_req["permission_id"], "decision": "allow_once"}))
         await server.wait_pending_turn()
         done_resp = next(f for f in frames if f.get("type") == "response" and f.get("id") == 4)
-        assert done_resp["ok"] is True
+        assert done_resp["ok"] is False
+        assert done_resp["error"] == "partial"
         assert (done_resp["outcome"], done_resp["task_status"]) == ("answered", "partial")
+        assert server.last_turn_ok is False
 
         await server.handle_line(json.dumps({"id": 8, "op": "unknown_thing"}))
         assert "unknown_op" in frames[-1]["error"]

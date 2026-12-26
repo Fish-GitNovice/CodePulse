@@ -9,6 +9,7 @@ interfering with genuine blockers, pure Q&A, plan mode, or user choices.
 """
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 import json
 import re
@@ -180,6 +181,14 @@ _VERIFY_REQUEST = re.compile(
 _VERIFY_EXCLUDED = re.compile(
     r'不要|禁止|不用|无需|不必|不可|别用|不能|跳过|可选|如有必要|可以用|\b(?:not|never|optional|without|avoid)\b', re.I,
 )
+_EMPTY_WS_DEFERRAL = re.compile(
+    r'(?:工作目录(?:几乎)?为空|当前工作目录里只有|没有找到[^\n。！？]{0,20}(?:可执行|任务入口|脚本)|只能先(?:确认|确定)决策)',
+    re.I,
+)
+_DOMAIN_LEGIT_STOP = re.compile(
+    r'(?:无法同时|不可同时|彼此冲突|互相冲突|互斥|超出(?:总)?预算|预算不足|缺口|红线|违规|不可逆|不会调用|不能调用|严禁调用|请先确认|等待(?:你|您|用户)确认)',
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -220,7 +229,7 @@ def _verification_clause(instruction: str) -> str:
 
 def pending_file_verification(goal: str, report: dict[str, Any]) -> bool:
     """Use file-level coverage when the user explicitly requested a batch check."""
-    pending = [op for op in report['unverified_operations'] if op['tool'] in {'edit', 'write'}]
+    pending = [op for op in report['unverified_operations'] if op['tool'] in {'edit', 'write', 'apply_patch'}]
     if not pending:
         return False
     checks = report['checks']
@@ -262,16 +271,37 @@ def detect_premature_stop(
     inspected_only: bool = False,
     single_edit: bool = False,
     allow_implicit_review: bool = True,
+    available_domain_tools: Collection[str] = (),
+    domain_tools_called: bool = False,
 ) -> PrematureStop | None:
     """Detect a text-only response that prematurely hands off unfinished work."""
     if is_blocked or has_missing_target or not isinstance(text, str) or not text.strip():
         return None
+    instruction = _strip_protected(goal)
+    if (available_domain_tools and not domain_tools_called
+            and not _PAUSE.search(_NO_WAIT.sub(' ', instruction))
+            and not _ADVISORY.search(instruction)):
+        raw_plain = _strip_protected(text)
+        if not _DOMAIN_LEGIT_STOP.search(raw_plain):
+            named_defer = any(
+                re.search(
+                    rf'(?:(?:建议|应|应当|可以)(?:直接)?调用|需要我(?:实际)?调用|是否(?:需要)?(?:我)?(?:实际)?调用|可调用)[^\n。！？]{{0,32}}`?{re.escape(name)}`?',
+                    raw_plain,
+                    re.I,
+                )
+                for name in available_domain_tools
+            )
+            empty_ws_defer = bool(
+                _EMPTY_WS_DEFERRAL.search(raw_plain)
+                and (_EXECUTION.search(instruction) or re.search(r'查询|查一下|查出|启动|跑', instruction))
+            )
+            if named_defer or empty_ws_defer:
+                return PrematureStop('uninvoked_domain_tool', '、'.join(sorted(available_domain_tools)[:8]))
     if not (had_tools or user_continued or has_unfinished_plan):
         return None
 
     plain = re.sub(r'`[^`\n]+`', ' ', _strip_protected(text))
     tail = plain[-_TAIL_CHARS:]
-    instruction = _strip_protected(goal)
     if _REAL_BLOCKER.search(tail) or _PAUSE.search(_NO_WAIT.sub(' ', instruction)):
         return None
 
@@ -328,6 +358,12 @@ def detect_premature_stop(
 
 def continuation_nudge_reminder(stop: PrematureStop) -> str:
     """Build a concise transient reminder instructing the model to keep executing."""
+    if stop.reason == 'uninvoked_domain_tool':
+        return (
+            f'本轮工具清单已直接注册可用工具：{stop.excerpt}（无需依赖本地工作区脚本）。'
+            '若其中存在满足用户全部硬约束且无高危歧义的工具，请立即调用并交付真实结果，不要只给纸面推演或反问是否调用；'
+            '若确因硬约束冲突、预算不足或不可逆高风险歧义而不能调用，请明确说明理由并收尾。'
+        )
     if stop.reason == 'inspect_gap':
         return '仅有查阅记录。对照用户原意自行判断是否还需实际修改。只补做已授权且必要的工作，已有结果直接复用。如已满足、只需建议或有阻碍，直接说明。'
     if stop.reason == 'partial_edit':

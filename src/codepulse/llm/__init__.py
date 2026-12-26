@@ -117,6 +117,8 @@ class Message:
     # Local acceptance/delivery record; never included in provider payloads.
     completion_report: dict[str, Any] = field(default_factory=dict, compare=False)
     steering_id: str = field(default='', compare=False)
+    # Durable execution journal pointer for crash/recovery reconciliation.
+    execution_id: str = field(default='', compare=False)
 
 
 # ───────── 流式事件族 ─────────
@@ -322,13 +324,42 @@ def stream_request(
         # Legacy providers only accept one system string. Preserve transient
         # application context there, without adding synthetic history turns.
         system = '\n\n'.join(part for part in (request.system.stable, request_context(request)) if part)
-        return cast(AsyncGenerator[StreamEvent, None], stream(
+        raw = cast(AsyncGenerator[StreamEvent, None], stream(
             Conversation(request.messages), system=system,
             tools=request.tools if tools is None else tools,
         ))
-    if tools is not None and tools != request.tools:
-        request = replace(request, tools=tools)
-    return cast(AsyncGenerator[StreamEvent, None], provider.stream(request))
+    else:
+        if tools is not None and tools != request.tools:
+            request = replace(request, tools=tools)
+        raw = cast(AsyncGenerator[StreamEvent, None], provider.stream(request))
+
+    from .concurrency import _provider_gate_key, provider_slot
+
+    if _provider_gate_key(provider) is None:
+        return raw
+
+    async def _gated() -> AsyncGenerator[StreamEvent, None]:
+        end = None
+        async with provider_slot(provider):
+            try:
+                async for item in raw:
+                    if isinstance(item, StreamEnd):
+                        end = item
+                        break
+                    yield item
+            finally:
+                aclose = getattr(raw, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+
+        # Release the slot on the normal path before consumers close at End.
+        if end is not None:
+            yield end
+
+    return _gated()
 
 
 def disable_redirects(sdk_client: Any) -> Any:
@@ -349,6 +380,16 @@ def safe_error_text(exc: BaseException, limit: int = 500) -> str:
     return text
 
 
+def is_loopback_base_url(base_url: str | None) -> bool:
+    """Return True when ``base_url`` targets loopback (bypassing OS HTTP proxies)."""
+    if not base_url:
+        return False
+    from urllib.parse import urlsplit
+
+    host = (urlsplit(base_url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 def client_options(cfg: ProviderConfig) -> dict[str, Any]:
     """ProviderConfig 里与 **SDK 客户端构造**相关的字段 → 一份 kwargs。
 
@@ -363,6 +404,13 @@ def client_options(cfg: ProviderConfig) -> dict[str, Any]:
         options["max_retries"] = cfg.max_retries
     if cfg.headers:
         options["default_headers"] = dict(cfg.headers)
+    if is_loopback_base_url(cfg.base_url):
+        import httpx
+
+        http_timeout = cfg.timeout if cfg.timeout is not None else httpx.Timeout(600.0, connect=5.0)
+        http_client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=http_timeout)
+        setattr(http_client, "_codepulse_owned", True)
+        options["http_client"] = http_client
     return options
 
 
@@ -377,6 +425,18 @@ def stream_client(client: Any, request: Request, configured_retries: int | None)
             and getattr(client, 'max_retries', None) != 0 and callable(options)):
         return options(max_retries=0)
     return client
+
+
+def configured_max_concurrency(cfg: ProviderConfig) -> int | None:
+    """Extract optional client-side per-provider ``params.max_concurrency`` setting."""
+    raw = cfg.params.get("max_concurrency") if isinstance(cfg.params, dict) else None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return max(0, val)
 
 
 def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = None, routine: bool = False) -> dict[str, Any]:
@@ -394,7 +454,8 @@ def generation_options(cfg: ProviderConfig, *, allow_sampling: bool | None = Non
     # override there could silently replace the image-bearing request even
     # though the adapter and its integrity check see the correct history.
     owned = {'model', 'messages', 'input', 'system', 'instructions', 'tools',
-             'stream', 'max_tokens', 'max_output_tokens', 'extra_headers', 'extra_query', 'timeout'}
+             'stream', 'max_tokens', 'max_output_tokens', 'extra_headers', 'extra_query',
+             'timeout', 'max_concurrency'}
     for field_name in owned:
         options.pop(field_name, None)
     extra = options.get('extra_body')

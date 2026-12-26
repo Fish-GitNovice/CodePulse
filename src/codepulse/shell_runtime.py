@@ -151,14 +151,66 @@ def extension_argv(command: str, args: Sequence[str], *, base_dir: Path, path: s
     return argv
 
 
+def is_wsl_bash_stub(path: str | Path | None) -> bool:
+    """Return True when *path* is a Windows WSL launcher stub rather than native Windows bash."""
+    if os.name != "nt" or not path:
+        return False
+    norm = os.path.normcase(os.path.normpath(str(path))).replace("/", "\\")
+    if not norm.endswith("\\bash.exe"):
+        return False
+    sys_root = os.path.normcase(os.path.normpath(os.environ.get("SystemRoot", r"C:\Windows"))).replace("/", "\\")
+    wsl_dirs = (
+        f"{sys_root}\\system32\\bash.exe",
+        f"{sys_root}\\sysnative\\bash.exe",
+        f"{sys_root}\\syswow64\\bash.exe",
+    )
+    if norm in wsl_dirs:
+        return True
+    return "\\microsoft\\windowsapps\\bash.exe" in norm
+
+
+def which_shell(name: str, path: str | None = None, *, exclude_wsl_stub: bool = False) -> str | None:
+    """Resolve a shell executable, preferring native Windows bash over the WSL stub."""
+    if shutil.which is not _REAL_SHUTIL_WHICH:
+        found = which_without_cwd(name, path=path)
+        if exclude_wsl_stub and is_wsl_bash_stub(found):
+            return None
+        return found
+    if os.name != "nt" or name not in {"bash", "sh"} or os.path.dirname(name) or ":" in name:
+        found = which_without_cwd(name, path=path)
+        if exclude_wsl_stub and is_wsl_bash_stub(found):
+            return None
+        return found
+    search_path = os.environ.get("PATH", "") if path is None else path
+    if not search_path:
+        return None
+    dirs = [entry for entry in search_path.split(os.pathsep) if entry and entry != "."]
+    pathext = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+    _, has_ext = os.path.splitext(name)
+    candidates = [name] if has_ext else [name + ext for ext in pathext]
+    wsl_fallback: str | None = None
+    for directory in dirs:
+        for candidate in candidates:
+            full = os.path.join(directory, candidate)
+            if os.path.isfile(full):
+                if is_wsl_bash_stub(full):
+                    if wsl_fallback is None:
+                        wsl_fallback = full
+                    continue
+                return full
+    return None if exclude_wsl_stub else wsl_fallback
+
+
 def shell_argv(command: str, shell: str | None = None) -> tuple[str, list[str]]:
     name = shell or native_shell()
     if name not in SHELL_NAMES:
         raise ValueError(f"未知 Shell：{name}")
-    executable = _shell_paths.get(name)
+    use_cache = shutil.which is _REAL_SHUTIL_WHICH
+    executable = _shell_paths.get(name) if use_cache else None
     if executable is None:
-        executable = which_without_cwd(name) or ''
-        _shell_paths[name] = executable
+        executable = which_shell(name) or ''
+        if use_cache:
+            _shell_paths[name] = executable
     if not executable:
         raise FileNotFoundError(f"找不到 Shell：{name}；请使用运行环境中已提供的 Shell")
     if name == "cmd":

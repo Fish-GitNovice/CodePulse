@@ -263,9 +263,12 @@ def test_reading_new_code_uses_full_reasoning_after_successful_edit(tmp_path):
     ('openai', 'gpt-5.5', '', 'auto', 'reasoning', True),
     ('anthropic', 'claude-opus-4-6', '', 'auto', 'output_config', True),
 ])
+@pytest.mark.parametrize('profile', ['legacy', 'slim'])
 def test_actual_transport_lowers_only_routine_requests_and_restores_selected_effort(
-    protocol, model, provider_name, prompt_cache, key, expect_lower,
+    protocol, model, provider_name, prompt_cache, key, expect_lower, profile, monkeypatch,
 ):
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', profile)
+    expect_lower = expect_lower and profile == 'legacy'
     cfg = with_reasoning_level(ProviderConfig('offline', protocol, 'offline-key', model,
                                             provider=provider_name, prompt_cache=prompt_cache, thinking=True), 'high')
     original = deepcopy(cfg)
@@ -307,7 +310,8 @@ def test_actual_transport_lowers_only_routine_requests_and_restores_selected_eff
         expected = ['high', 'low', 'high'] if expect_lower else ['high', 'high', 'high']
         assert [item['reasoning_effort'] for item in actual] == expected
     else:
-        assert [item[key]['effort'] for item in actual] == ['high', 'low', 'high']
+        expected = ['high', 'low', 'high'] if expect_lower else ['high', 'high', 'high']
+        assert [item[key]['effort'] for item in actual] == expected
     assert cfg == original
     assert all(item.get('max_tokens', item.get('max_output_tokens')) == provider._max_output_tokens for item in actual)
 

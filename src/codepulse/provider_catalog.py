@@ -342,6 +342,13 @@ PROVIDERS: dict[str, ProviderPreset] = {
         icon="zhipu",
         vendor="Zhipu",
         name_prefix="智谱",
+        models={
+            "glm-5.3-flash": ModelPreset(
+                context_window=1_000_000,
+                capabilities=frozenset({CAP_VISION}),
+                display_name="GLM-5.3-Flash",
+            ),
+        },
     ),
     "siliconflow": ProviderPreset(
         key="siliconflow",

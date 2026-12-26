@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..permission.sandbox import PathSandbox
 from ..tool import with_cwd
 from ..worktree import Manager, Worktree
 
@@ -30,12 +31,38 @@ WORKTREE_NOTICE_TEMPLATE = """<worktree-context>
 - 你的工作目录: {worktree_path}
 - 父 Agent 提到的绝对路径基于父目录，你需要把前缀替换成本地工作目录后再读写
 - 编辑文件前，必须先在本地 Worktree 重新 read 一次，避免使用过时内容
-- 完成后按任务要求提交改动；是否合并回主分支由父 Agent 决定
+{constraints}
 </worktree-context>"""
 
 
-def build_worktree_notice(parent_cwd: str, worktree_path: str) -> str:
-    return WORKTREE_NOTICE_TEMPLATE.format(parent_cwd=parent_cwd, worktree_path=worktree_path)
+def build_worktree_notice(
+    parent_cwd: str,
+    worktree_path: str,
+    *,
+    sandbox: PathSandbox | None = None,
+) -> str:
+    effective_sandbox = sandbox
+    if effective_sandbox is None:
+        effective_sandbox = PathSandbox(worktree_path)
+        effective_sandbox.root_only = True
+    lines: list[str] = []
+    if effective_sandbox.worktree_execution_error("git_commit"):
+        lines.append(
+            "- 当前隔离 Worktree 禁止写类 Git 操作（如 git_commit/git_stage/git_switch）；"
+            "请直接把改动保留在 Worktree 工作区，并在最终汇报中列出修改的文件路径与摘要，交由父 Agent 审阅并提交"
+        )
+    else:
+        lines.append("- 完成后按任务要求提交改动；是否合并回主分支由父 Agent 决定")
+    if effective_sandbox.worktree_execution_error("run"):
+        lines.append(
+            "- 当前平台/沙箱模式在隔离 Worktree 内不支持执行 shell 命令（run 已被禁用）；"
+            "请勿尝试调用 run，仅使用文件读写与搜索工具完成修改，并在汇报中给出建议由父 Agent 执行的验证命令"
+        )
+    return WORKTREE_NOTICE_TEMPLATE.format(
+        parent_cwd=parent_cwd,
+        worktree_path=worktree_path,
+        constraints="\n".join(lines),
+    )
 
 
 async def run_in_worktree(
@@ -55,7 +82,8 @@ async def run_in_worktree(
     让主 Agent 知道去哪里 review。失败路径也走清理——但保留的 Worktree 路径会写进
     错误信息，子 Agent 做了一半的工作不会因为报错就找不到了。
     """
-    notice = build_worktree_notice(parent_cwd or str(Path.cwd()), worktree.path)
+    sandbox = getattr(getattr(sub_agent, "registry", None), "sandbox", None)
+    notice = build_worktree_notice(parent_cwd or str(Path.cwd()), worktree.path, sandbox=sandbox)
     task_text = f"{notice}\n\n{prompt}"
     final_text = ""
     failure: BaseException | None = None

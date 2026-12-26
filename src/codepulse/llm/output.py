@@ -89,15 +89,30 @@ class OutputContract:
         return value
 
 
+def _direct_instructions(text: str) -> str:
+    instructions = re.sub(r'```.*?```', '', text, flags=re.DOTALL)
+    instructions = re.sub(r'''"[^"\n]*"|'[^'\n]*'|“[^”]*”|「[^」]*」|`[^`]*`''', '', instructions)
+    return '\n'.join(line for line in instructions.splitlines() if not line.lstrip().startswith('>'))
+
+
+def updated_output_contract(previous: OutputContract | None, text: str) -> OutputContract | None:
+    replacement = infer_output_contract(text)
+    if replacement is not None:
+        return replacement
+    if re.search(r'(?:取消|不要|不再|不用|无需)(?:输出|返回|使用)?\s*JSON|(?:只输出|改为|改成|只返回)纯文本'
+                 r'|\b(?:cancel|drop|no longer|do not use)\s+(?:the\s+)?JSON\b|\bplain text only\b',
+                 _direct_instructions(text), re.I):
+        return None
+    return previous
+
+
 def infer_output_contract(text: str) -> OutputContract | None:
     """Conservative opt-in from direct instructions, never from tool results.
 
     Quoted material and code examples are data. Do not infer schemas or alter
     normal prose, requests for code blocks, or explanations of JSON itself.
     """
-    instructions = re.sub(r'```.*?```', '', text, flags=re.DOTALL)
-    instructions = re.sub(r'''"[^"\n]*"|'[^'\n]*'|“[^”]*”|「[^」]*」|`[^`]*`''', '', instructions)
-    instructions = '\n'.join(line for line in instructions.splitlines() if not line.lstrip().startswith('>'))
+    instructions = _direct_instructions(text)
     for clause in re.split(r'[。！？!?;；\n]', instructions):
         exclusion = re.sub(r'(?:不加|不要|不使用|不用|没有|no|without)\s*(?:Markdown\s*)?(?:代码块|代码围栏|code fences?)', '', clause, flags=re.I)
         if re.search(r'代码块|代码围栏|示例|解释\s*JSON|翻译|举例|比如|例如|如果|\b(?:example|explain|translate|if)\b', exclusion, re.I):

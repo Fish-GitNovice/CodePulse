@@ -73,6 +73,7 @@ class PlanStore:
     def __init__(self, root: str | Path, session: str) -> None:
         if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', session):
             raise ValueError('计划会话标识无效。')
+        self.session = session
         self.sandbox = PathSandbox(root)
         self.relative = f'.codepulse/plans/{session}.json'
 

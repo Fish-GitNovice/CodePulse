@@ -213,7 +213,7 @@ def build_tool_definitions(definitions: list[dict[str, Any]], protocol: str, *, 
                 except ValueError:
                     use_strict = False
             function: dict[str, Any] = {"name": definition["name"], "description": definition["description"], "parameters": parameters}
-            if use_strict or protocol == "openai":
+            if strict or protocol == "openai":
                 function["strict"] = use_strict
             if protocol == "openai":
                 result.append({"type": "function", **function})

@@ -8,7 +8,7 @@ import pytest
 from codepulse.agent.progress import ToolProgress
 from codepulse.agent.steering import SteeringInbox
 from codepulse.conversation import Conversation
-from codepulse.execution import ExecutionJournal, encoded
+from codepulse.execution import ExecutionJournal
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete, ToolResultBlock
 from codepulse.memory.extractor import MemoryExtractor
@@ -16,6 +16,19 @@ from codepulse.memory.manager import MemoryManager
 from codepulse.tool import Result
 from codepulse.verification import CompletionTracker
 from test_backend_chain import Provider, agent_for
+
+
+def seed_recovery(agent, root, name, arguments, result):
+    journal = agent.execution_journal = ExecutionJournal(root)
+    conv = Conversation()
+    conv.add_user('原任务')
+    rid = journal.begin(conv.messages(), {})
+    call = ToolCallComplete('original', name, arguments)
+    assert journal.intent(rid, call, False)
+    journal.complete(rid, call, result)
+    journal.checkpoint(rid, conv.messages(), status='interrupted')
+    agent.resume_execution_id = rid
+    return journal
 
 
 def collect(agent, conv):
@@ -123,16 +136,18 @@ def test_resume_never_replays_or_claims_stale_write(tmp_path, monkeypatch, conte
     provider = Provider([[ToolCallComplete('retry', 'write', arguments), StreamEnd(stop_reason='tool_calls')],
                          [TextDelta('文件状态需要重新核对。'), StreamEnd()]])
     agent = agent_for(tmp_path, provider)
-    key = hashlib.sha256(encoded(['write', arguments]).encode()).hexdigest()
-    agent._recovered_results[key] = {'content': 'saved', 'is_error': False, 'code': 'ok',
-                                    'verification': {'status': 'passed', 'scope': 'written_content',
-                                                     'sha256': hashlib.sha256(b'original').hexdigest()}}
+    journal = seed_recovery(agent, tmp_path, 'write', arguments, Result('saved', verification={
+        'status': 'passed', 'scope': 'written_content', 'sha256': hashlib.sha256(b'original').hexdigest(),
+    }))
     async def forbidden(args):
         pytest.fail('recovery overwrote current file')
     monkeypatch.setattr(agent.registry.get('write'), 'execute', forbidden)
     conv = Conversation()
     conv.add_user('继续原任务')
-    events = collect(agent, conv)
+    try:
+        events = collect(agent, conv)
+    finally:
+        journal.close()
     result = next(event.tool.result for event in events if event.tool and event.tool.result)
     assert result.code == 'local_state_changed'
     assert agent.completion_report['status'] == 'needs_attention'
@@ -311,7 +326,6 @@ def test_turn_error_redacts_secrets_in_history(tmp_path):
 
 def test_resume_cached_run_warns_instead_of_stale_ok_and_runs_after_write(tmp_path):
     cmd_args = {'command': 'echo fresh-run'}
-    key = hashlib.sha256(encoded(['run', cmd_args]).encode()).hexdigest()
 
     # Without any workspace edit, hitting _recovered_results must not silently return OLD CACHED OUTPUT.
     provider1 = Provider([
@@ -319,7 +333,7 @@ def test_resume_cached_run_warns_instead_of_stale_ok_and_runs_after_write(tmp_pa
         [TextDelta('需先核对'), StreamEnd()],
     ])
     agent1 = agent_for(tmp_path, provider1)
-    agent1._recovered_results[key] = {'content': 'OLD CACHED OUTPUT', 'is_error': False, 'code': 'ok'}
+    journal = seed_recovery(agent1, tmp_path, 'run', cmd_args, Result('OLD CACHED OUTPUT'))
     executed1 = []
 
     async def exec_run1(args):
@@ -329,7 +343,10 @@ def test_resume_cached_run_warns_instead_of_stale_ok_and_runs_after_write(tmp_pa
     agent1.registry.get('run').execute = exec_run1
     conv1 = Conversation()
     conv1.add_user('继续')
-    events1 = collect(agent1, conv1)
+    try:
+        events1 = collect(agent1, conv1)
+    finally:
+        journal.close()
     res1 = next(ev.tool.result for ev in events1 if ev.tool and ev.tool.result)
     assert not executed1
     assert res1.is_error and res1.code == 'already_executed'
@@ -342,7 +359,7 @@ def test_resume_cached_run_warns_instead_of_stale_ok_and_runs_after_write(tmp_pa
         [TextDelta('已重跑'), StreamEnd()],
     ])
     agent2 = agent_for(tmp_path, provider2)
-    agent2._recovered_results[key] = {'content': 'OLD CACHED OUTPUT', 'is_error': False, 'code': 'ok'}
+    journal = seed_recovery(agent2, tmp_path, 'run', cmd_args, Result('OLD CACHED OUTPUT'))
     executed2 = []
 
     async def exec_run2(args):
@@ -352,7 +369,10 @@ def test_resume_cached_run_warns_instead_of_stale_ok_and_runs_after_write(tmp_pa
     agent2.registry.get('run').execute = exec_run2
     conv2 = Conversation()
     conv2.add_user('改完重跑')
-    events2 = collect(agent2, conv2)
+    try:
+        events2 = collect(agent2, conv2)
+    finally:
+        journal.close()
     run_res2 = [ev.tool.result for ev in events2 if ev.tool and ev.tool.result and ev.tool.name == 'run'][0]
     assert len(executed2) == 1
     assert not run_res2.is_error and run_res2.content == 'NEW OUTPUT'

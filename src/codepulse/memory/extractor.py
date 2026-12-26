@@ -30,6 +30,24 @@ MEMORY_UPDATE_SYSTEM_PROMPT += '''
 纠正时更新现有同主题文件，不另建一份相反记忆；evidence 引用最新的纠正原文。'''
 
 
+_NEGATED = re.compile(
+    r'不要|禁止|不允许|不得|不应|不可|不用|拒绝|别再|无需|\b(?:never|no longer|do not|don.t|must not|without)\b', re.I)
+_LANGUAGE = re.compile(
+    r'中文|汉语|英语|英文|日语|日文|法语|法文|德语|西班牙语|俄语|韩语|English|French|Chinese|Japanese|German|Spanish', re.I)
+
+
+def _consistent_preference(quote: str, content: object) -> bool:
+    """Reject detectable reversals before either create or update."""
+    if not isinstance(content, str):
+        return True
+    if bool(_NEGATED.search(quote)) != bool(_NEGATED.search(content)):
+        return False
+    if re.search(r'回复|回答|语言|reply|respond|language', content + quote, re.I):
+        original = set(_LANGUAGE.findall(quote.casefold()))
+        return set(_LANGUAGE.findall(content.casefold())).issubset(original)
+    return True
+
+
 def is_memory_source(message) -> bool:
     content = getattr(message, "content", "")
     return (isinstance(content, str) and bool(content)
@@ -40,8 +58,11 @@ def is_memory_source(message) -> bool:
 
 
 class MemoryExtractor:
-    def __init__(self, provider, manager: MemoryManager) -> None:
+    def __init__(self, provider, manager: MemoryManager, *, trace_dir=None, metrics_dir=None, turn_id: str = "") -> None:
         self.provider, self.manager = provider, manager
+        self.trace_dir = trace_dir
+        self.metrics_dir = metrics_dir
+        self.turn_id = turn_id
         self.in_progress = False
         self.pending_context: str | None = None
 
@@ -103,22 +124,70 @@ class MemoryExtractor:
         notes, manifest = await asyncio.to_thread(self._manifest)
         payload = "现有记忆清单：\n" + manifest + "\n近期对话数据：\n" + context
         request = Request(messages=[Message("user", payload)], tools=[], system=System(stable=MEMORY_UPDATE_SYSTEM_PROMPT))
+        from ..request_trace import TurnTrace, begin_auxiliary_trace, current_trace, record_stream_end
+
+        trace = current_trace()
+        owned_trace = None
+        provider_model = str(getattr(self.provider, "model", "") or "")
+        provider_name = str(getattr(self.provider, "name", "") or "")
+        if trace is None and self.trace_dir is not None:
+            owned_trace = TurnTrace(
+                self.trace_dir,
+                turn_id=self.turn_id,
+                provider=provider_name,
+                model=provider_model,
+                origin="memory",
+                metrics_directory=self.metrics_dir,
+            )
+            trace = owned_trace
+        record = begin_auxiliary_trace(
+            trace,
+            request,
+            0,
+            purpose="memory",
+            model=provider_model,
+            provider=provider_name,
+        )
         events = stream_request(self.provider, request, tools=[])
         output: list[str] = []
         output_length = 0
         complete = False
-        async with aclosing(events):
-            async for event in events:
-                if isinstance(event, TextDelta):
-                    output.append(event.text)
-                    output_length += len(event.text)
-                    if output_length > 200_000:
-                        raise ValueError("memory response too large")
-                elif isinstance(event, (ToolCallStart, ToolCallComplete)):
-                    raise ValueError("记忆提取不能调用工具")
-                elif isinstance(event, StreamEnd):
-                    complete = event.stop_reason in {"end_turn", "stop", "stop_sequence"}
-                    break
+        end_event = None
+        try:
+            async with aclosing(events):
+                async for event in events:
+                    if isinstance(event, TextDelta):
+                        output.append(event.text)
+                        output_length += len(event.text)
+                        if output_length > 200_000:
+                            raise ValueError("memory response too large")
+                    elif isinstance(event, (ToolCallStart, ToolCallComplete)):
+                        raise ValueError("记忆提取不能调用工具")
+                    elif isinstance(event, StreamEnd):
+                        end_event = event
+                        if record is not None:
+                            record_stream_end(
+                                record,
+                                event,
+                                purpose="memory",
+                                model=provider_model,
+                                provider=provider_name,
+                            )
+                        complete = event.stop_reason in {"end_turn", "stop", "stop_sequence"}
+                        break
+        except BaseException as exc:
+            if record is not None and end_event is None and isinstance(exc, Exception):
+                record(
+                    "request_error",
+                    error_type=type(exc).__name__,
+                    purpose="memory",
+                    model=provider_model,
+                    provider=provider_name,
+                )
+            raise
+        finally:
+            if owned_trace is not None:
+                owned_trace.close()
         if not complete:
             return []
         text = "".join(output).strip()
@@ -163,6 +232,8 @@ class MemoryExtractor:
             if len(quote.strip()) < 4 and (action.get("action") == "delete" or quote.strip() != source.strip()):
                 continue
             if re.fullmatch(r"(?:好的?|嗯+|谢谢你?|多谢|可以|是的?|ok|thanks?)[。！!,.，\s]*", source.strip(), re.I):
+                continue
+            if not _consistent_preference(quote, action.get('content')):
                 continue
             grounded.append((position, {**action, 'provenance': {
                 'role': 'user', 'quote': quote,

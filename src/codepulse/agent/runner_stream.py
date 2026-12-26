@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .budget import TurnBudget
 
-from ..capability import grow_output_budget
+from ..capability import ARTIFACT_OUTPUT_FLOOR, OUTPUT_BUDGET_CEILING, grow_output_budget
 from ..compact.budget import safety_margin
 from ..compact.token import estimate_request
 from ..conversation import Conversation, text_units
@@ -47,6 +47,7 @@ from .events import ToolEvent, ToolPhase
 from .reply_review import streaming_boundary, verbatim_reply
 from .runner_helpers import _TurnRunState, pkg_symbol
 from .types import (
+    EMPTY_REPLY_MAX_RETRIES,
     MALFORMED_TOOL_CALL_MAX_RETRIES,
     STEERING_STREAM_GRACE,
     STREAM_MAX_RETRIES,
@@ -81,11 +82,20 @@ _DSML_CLOSE_RE = re.compile(
     rf"</\s*{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(calls|function_calls|invoke|parameter)\s*>",
     re.IGNORECASE,
 )
+_DSML_CLOSED_BLOCK_RE = re.compile(
+    rf"<\s*{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*(calls|function_calls|invoke|parameter)\b[^>]*>"
+    rf"[\s\S]*?"
+    rf"</\s*{_DSML_BAR}\s*DSML\s*{_DSML_BAR}\s*\1\s*>",
+    re.IGNORECASE,
+)
 _DSML_NAME_ATTR_RE = re.compile(r"""\bname\s*=\s*(?:"([^"]+)"|'([^']+)')""", re.IGNORECASE)
 _LEAKED_TOOL_CALL_GUIDANCE = (
     "上一条回复把工具调用输出成了未解析的原始标记文本（例如 DSML），未实际执行。"
     "若需要执行操作，请通过标准结构化 tool_calls 接口重新发起工具调用，"
     "不要在正文中输出任何 DSML/XML 调用标记；若只需回答用户问题，请直接作答。"
+)
+_EMPTY_REPLY_GUIDANCE = (
+    "上一条响应未返回任何正文或工具调用。请直接给出完整答复，或通过标准工具调用继续执行任务。"
 )
 
 
@@ -127,6 +137,66 @@ def detect_leaked_tool_markup(
         ):
             return "dsml"
     return None
+
+
+def strip_leaked_tool_markup(text: str) -> str:
+    """Strip raw leaked DSML tool-call markup outside Markdown code fences and inline code.
+
+    Intended as a last-resort sanitizer on final / no-tool wrap-up turns where
+    retrying with structured tool calls is impossible. Preserves legitimate
+    prose and fenced/inline code examples discussing DSML.
+    """
+    if not text or detect_leaked_tool_markup(text) is None:
+        return text
+    protected: list[tuple[int, int]] = []
+    for pat in (_FENCED_CODE_RE, _INLINE_CODE_RE):
+        for match in pat.finditer(text):
+            protected.append((match.start(), match.end()))
+    protected.sort()
+
+    def _pos_in_protected(pos: int) -> bool:
+        for lo, hi in protected:
+            if hi <= pos:
+                continue
+            if lo > pos:
+                break
+            return True
+        return False
+
+    cuts: list[tuple[int, int]] = []
+    for match in _DSML_CLOSED_BLOCK_RE.finditer(text):
+        # Check only whether the opening DSML tag itself is inside a code fence/inline code;
+        # interior parameter payloads (e.g. Python docstrings or Markdown) often contain backticks.
+        if not _pos_in_protected(match.start()):
+            cuts.append((match.start(), match.end()))
+
+    def _in_cuts(pos: int) -> bool:
+        return any(lo <= pos < hi for lo, hi in cuts)
+
+    # Also strip truncated/unclosed leaked DSML blocks running to the end of the turn.
+    for match in _DSML_OPEN_RE.finditer(text):
+        if _in_cuts(match.start()) or _pos_in_protected(match.start()):
+            continue
+        cuts.append((match.start(), len(text)))
+        break
+
+    if not cuts:
+        return text
+    cuts.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in cuts:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    parts: list[str] = []
+    cursor = 0
+    for lo, hi in merged:
+        parts.append(text[cursor:lo])
+        cursor = hi
+    parts.append(text[cursor:])
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
+    return cleaned
 
 
 def _remaining_backoff(delay: float, elapsed: float, error: Exception, emitted: bool) -> float:
@@ -220,6 +290,7 @@ class _AgentStreamMixin:
         finished_raws: set[str] = set()
         seen_assigned: set[str] = set()
         assigned_seq: dict[str, list[str]] = {}
+        mutation_slots: set[tuple[str, str, str]] = set()
 
         def _fresh_tool_id(raw_id: str, marker: str) -> str:
             suffix = max(1, self._trace_iteration) if marker == 'r' else 2
@@ -412,6 +483,15 @@ class _AgentStreamMixin:
                             ttft_ms=ttft_ms,
                         )
                 elif isinstance(event, ToolCallComplete):
+                    # Preserve the protocol pair for a repeated slot, but
+                    # never dispatch the same mutation twice under a fresh ID.
+                    if not event.error and (event.tool_name.startswith('mcp__')
+                                            or not self.registry.is_read_only(event.tool_name)):
+                        from ..execution import encoded
+                        slot = (event.tool_id, event.tool_name, encoded(event.arguments))
+                        if slot in mutation_slots:
+                            event = replace(event, error='同一响应内的重复变更已拦截，请核对首次调用的结果。')
+                        mutation_slots.add(slot)
                     mapped_id = _unique_tool_id(event.tool_id, 'complete')
                     if mapped_id != event.tool_id:
                         event = replace(event, tool_id=mapped_id)
@@ -695,6 +775,7 @@ class _AgentStreamMixin:
         truncated = 0
         truncation_elapsed = 0.0
         malformed_tool_retries = 0
+        empty_reply_retries = 0
         consecutive_retries = 0
         failed_seconds = 0.0
         rate_limits = 0
@@ -728,6 +809,40 @@ class _AgentStreamMixin:
                     else None
                 )
                 if leaked_markup is None:
+                    empty_reply = (
+                        not state.active_response.text.strip()
+                        and not state.active_response.calls
+                        and not self._steering_cut_stream
+                        and request.output_contract is None
+                        and state.active_response.end is not None
+                        and state.active_response.end.stop_reason in {"stop", "end_turn", "stop_sequence"}
+                    )
+                    if empty_reply and self.steering.pending and not final_round:
+                        self._steering_cut_stream = True
+                        break
+                    if empty_reply and empty_reply_retries < EMPTY_REPLY_MAX_RETRIES:
+                        empty_reply_retries += 1
+                        state.total_retries += 1
+                        if getattr(self, '_trace', None) is not None:
+                            self._trace.write(
+                                'empty_reply_retry',
+                                iteration=self._trace_iteration,
+                                attempt=empty_reply_retries,
+                            )
+                        yield Event(reset_text=True)
+                        state.active_response = _Response()
+                        yield Event(
+                            notice=(
+                                f"模型返回了空内容，正在自动重试"
+                                f"（第 {empty_reply_retries}/{EMPTY_REPLY_MAX_RETRIES} 次）…"
+                            ),
+                            notice_kind="retry",
+                        )
+                        if _EMPTY_REPLY_GUIDANCE not in base_reminder:
+                            request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(
+                                _EMPTY_REPLY_GUIDANCE
+                            )
+                        continue
                     break
                 if malformed_tool_retries >= MALFORMED_TOOL_CALL_MAX_RETRIES:
                     if getattr(self, '_trace', None) is not None:
@@ -763,10 +878,10 @@ class _AgentStreamMixin:
                     ),
                     notice_kind="retry",
                 )
-                request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(
-                    _LEAKED_TOOL_CALL_GUIDANCE
-                )
-                base_reminder = request.reminder
+                if _LEAKED_TOOL_CALL_GUIDANCE not in base_reminder:
+                    request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(
+                        _LEAKED_TOOL_CALL_GUIDANCE
+                    )
                 continue
             except PromptTooLongError as exc:
                 if emergency_compacted:
@@ -804,17 +919,32 @@ class _AgentStreamMixin:
                 # 在未手动钉死 max_output_tokens 且窗口足够时，直接跃迁到安全思考基线（65,536）
                 # 只在本轮保留提高后的预算，避免影响复用同一模型的并行会话。
                 explicit_cap = bool(getattr(self.provider, '_explicit_output_budget', False))
+                provider_base_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
                 if (
                     cause == 'thinking_exhausted'
-                    and not explicit_cap
                     and truncated == 1
-                    and self.context_manager.context_window >= 128_000
                     and state.output_budget < DISCOVERED_THINKING_OUTPUT_BUDGET
                 ):
-                    discovered = min(DISCOVERED_THINKING_OUTPUT_BUDGET, max(0, int(available)))
-                    if discovered > grown and discovered > state.output_budget:
-                        grown = discovered
-                        self._turn_output_floor = max(getattr(self, '_turn_output_floor', 0), discovered)
+                    if (
+                        not explicit_cap
+                        and self.context_manager.context_window >= 128_000
+                    ):
+                        discovered = min(DISCOVERED_THINKING_OUTPUT_BUDGET, max(0, int(available)))
+                        if discovered > grown and discovered > state.output_budget:
+                            grown = discovered
+                            self._turn_output_floor = max(getattr(self, '_turn_output_floor', 0), discovered)
+                    elif (
+                        explicit_cap
+                        and provider_base_budget >= ARTIFACT_OUTPUT_FLOOR
+                        and state.output_budget <= 16_384
+                        and self.context_manager.context_window >= 64_000
+                    ):
+                        # 常规配置了 8,192 / 16,384 上限的思考模型首轮被思考耗尽时，
+                        # 仅倍增至 16,384 仍易在长方案题中再次空输出崩溃；允许本轮单次跃迁至 32,768。
+                        thinking_jump = min(OUTPUT_BUDGET_CEILING, max(0, int(available)))
+                        if thinking_jump > grown and thinking_jump > state.output_budget:
+                            grown = thinking_jump
+                            self._turn_output_floor = max(getattr(self, '_turn_output_floor', 0), thinking_jump)
                 for tool_id, (name, arguments) in state.pending_tools.items():
                     yield Event(tool=ToolEvent(
                         tool_id, name, arguments, ToolPhase.END,
@@ -929,9 +1059,17 @@ class _AgentStreamMixin:
                         raise _retry_too_long(exc, server_delay, retry_after_cap) from exc
                     delay = max(0.5, float(server_delay))
                 else:
+                    # Without Retry-After, 429 on high-latency endpoints needs a wider
+                    # backoff span than generic transport glitches so queued callers do
+                    # not burn all retries before in-flight upstream requests finish.
+                    effective_base = (
+                        max(2.0, retry_base * 2.0)
+                        if isinstance(exc, RateLimitError) and retry_base >= 1.0
+                        else retry_base
+                    )
                     delay = _compute_retry_delay(
                         consecutive_retries,
-                        base_delay=retry_base,
+                        base_delay=effective_base,
                         max_delay=retry_max_delay,
                         jitter=retry_jitter,
                     )

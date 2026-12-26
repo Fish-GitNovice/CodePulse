@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import time
 import tomllib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
@@ -59,6 +60,77 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 MAX_SYNTAX_CHECK_BYTES = 2 * 1024 * 1024
+_WORKSPACE_STAMP_SKIP_DIRS = frozenset({
+    '.git', '.hg', '.svn', '.venv', 'venv', 'node_modules', '__pycache__',
+    '.mypy_cache', '.pytest_cache', '.ruff_cache', '.codepulse',
+    'dist', 'build', '.tox', '.eggs', 'target', '.next', '.nuxt',
+})
+_WORKSPACE_STAMP_MAX_FILES = 4000
+_WORKSPACE_STAMP_MAX_DEPTH = 8
+_NON_WORKSPACE_MUTATION_TOOLS = frozenset({
+    'ask_user', 'update_plan', 'deliver', 'load_skill', 'install_skill',
+    'schedule', 'browser', 'open_preview', 'start_preview', 'kill_process',
+    'TeamCreate', 'TeamDelete', 'SpawnTeammate', 'TaskCreate', 'TaskUpdate',
+    'SendMessage', 'Agent',
+})
+
+
+def _snapshot_workspace_mtimes(root: Path) -> dict[str, tuple[int, int]] | None:
+    """Bounded (size, mtime_ns) snapshot of regular workspace files for mutation detection."""
+    if not root.is_dir():
+        return None
+    snapshot: dict[str, tuple[int, int]] = {}
+    queue: list[tuple[Path, int]] = [(root, 0)]
+    count = 0
+    while queue:
+        current, depth = queue.pop(0)
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if depth < _WORKSPACE_STAMP_MAX_DEPTH and name not in _WORKSPACE_STAMP_SKIP_DIRS:
+                        queue.append((Path(entry.path), depth + 1))
+                elif entry.is_file(follow_symlinks=False):
+                    count += 1
+                    if count > _WORKSPACE_STAMP_MAX_FILES:
+                        return None
+                    st = entry.stat(follow_symlinks=False)
+                    rel = Path(entry.path).relative_to(root).as_posix()
+                    snapshot[rel] = (st.st_size, st.st_mtime_ns)
+            except (OSError, ValueError):
+                continue
+    return snapshot
+
+
+def _collect_arg_strings(value: Any, *, max_depth: int = 4, limit: int = 32) -> list[str]:
+    """Collect bounded string scalars from structured tool arguments."""
+    out: list[str] = []
+
+    def _walk(item: Any, depth: int) -> None:
+        if len(out) >= limit or depth > max_depth:
+            return
+        if isinstance(item, str):
+            text = item.strip()
+            if text and len(text) <= 4096:
+                out.append(text)
+        elif isinstance(item, dict):
+            for v in item.values():
+                _walk(v, depth + 1)
+                if len(out) >= limit:
+                    return
+        elif isinstance(item, (list, tuple)):
+            for v in item:
+                _walk(v, depth + 1)
+                if len(out) >= limit:
+                    return
+
+    _walk(value, 0)
+    return out
 
 
 def _syntax_check_note(path: Path, raw: bytes) -> str:
@@ -140,6 +212,8 @@ class _AgentToolsMixin:
         _recovered_results: dict[str, dict[str, Any]]
         _execute_accepts_validate: tuple[Any, bool] | None
         _nonzero_exit_runs: set[str]
+        _nonzero_exit_workspace_snapshot: dict[str, tuple[int, int]] | None
+        _retryable_tool_errors: set[str]
         _uncertain_browser_opens: set[str]
         _workspace_mutated: bool
         approval_upgrader: ApprovalUpgrader | None
@@ -151,16 +225,23 @@ class _AgentToolsMixin:
         max_parallel_tools: int
         _steering_interrupted: list[str]
 
+        def _run_capability_allowed(self) -> bool: ...
         def _tool_allowed(self, name: str) -> bool: ...
         def _discovery_allowed(self) -> bool: ...
         async def _dispatch_hook(self, event: HookEvent, **kwargs: Any) -> Any: ...
         def _tool_is_read_only(self, name: str) -> bool: ...
         def _available_tool_definitions(self, mode: PlanMode) -> list[dict[str, Any]]: ...
 
-    def _clear_read_cache(self) -> None:
+    def _clear_read_cache(self, conv: Conversation | None = None) -> None:
         reader = self.registry.get("read")
         clear = getattr(reader, "clear_read_cache", None)
         if callable(clear):
+            if conv is not None:
+                try:
+                    clear(conversation=conv)
+                    return
+                except TypeError:
+                    pass
             clear()
 
     def _image_generation_ready(self) -> bool:
@@ -251,10 +332,17 @@ class _AgentToolsMixin:
                 "vision_unavailable",
             )
         if not self._tool_allowed(call.tool_name):
+            if call.tool_name == "terminal_screenshot" and not self._run_capability_allowed():
+                return Result(
+                    "当前环境已禁用或限制命令执行（run），terminal_screenshot 同步禁用，不得作为命令旁路使用。",
+                    True,
+                    "tool_filtered",
+                )
             return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
         if self.tool_filter is not None and not self.tool_filter(call.tool_name):
             return Result("该工具在当前团队或协调模式中不可用", True, "tool_filtered")
-        if (call.tool_name in FILE_TOOLS and isinstance(call.arguments.get('path'), str)
+        if (self.registry.is_builtin_tool(call.tool_name)
+                and call.tool_name in FILE_TOOLS and isinstance(call.arguments.get('path'), str)
                 and '\x00' in call.arguments['path']):
             return Result("文件路径包含无效字符，未执行操作。", True, "invalid_path")
         tool = self.registry.get(call.tool_name)
@@ -270,6 +358,7 @@ class _AgentToolsMixin:
         ):
             pre_decision = self.permission_engine.check(call.tool_name, call.arguments)
             if pre_decision.effect == "deny" and pre_decision.code != "invalid_arguments":
+                self.permission_engine.record_denied_path(call.tool_name, call.arguments, decision=pre_decision)
                 return Result(f"权限拒绝：{pre_decision.reason}", True, pre_decision.code)
         hook_rules = getattr(getattr(self, "hook_engine", None), "rules", ()) or ()
         has_deferred_pre = any(
@@ -324,9 +413,10 @@ class _AgentToolsMixin:
             for sibling in _TEAM_SIBLING_TOOLS:
                 if self.registry.get(sibling) is not None:
                     self._tool_loading.loaded.add(sibling)
-        if call.tool_name == 'read' and not result.is_error and result.file_snapshot is not None:
+        is_builtin_call = self.registry.is_builtin_tool(call.tool_name)
+        if is_builtin_call and call.tool_name == 'read' and not result.is_error and result.file_snapshot is not None:
             self._repair_guard.observe(result.file_snapshot)
-        if call.tool_name == 'read' and isinstance(call.arguments.get('path'), str):
+        if is_builtin_call and call.tool_name == 'read' and isinstance(call.arguments.get('path'), str):
             try:
                 path = str((Path(self.cwd) / call.arguments['path']).resolve())
             except (OSError, RuntimeError, ValueError):
@@ -342,9 +432,39 @@ class _AgentToolsMixin:
                     if (self._input_failures.get(path) not in {'non_numeric_column', 'size_limit'}
                             or call.arguments.get('stat') or call.arguments.get('count_rows')):
                         self._input_failures.pop(path, None)
+        elif not is_builtin_call and self._tool_is_read_only(call.tool_name) and self._repair_guard.files:
+            # Allow custom/external/MCP read tools to satisfy RepairGuard evidence checks
+            # when built-in `read` is replaced, while preserving sandbox & secret guards.
+            tracked_files = self._repair_guard.files
+            sandbox = getattr(self.registry, 'sandbox', None)
+            root_path = Path(self.cwd).resolve()
+            for raw_candidate in _collect_arg_strings(call.arguments):
+                if '\0' in raw_candidate or '\n' in raw_candidate:
+                    continue
+                try:
+                    resolved = (root_path / raw_candidate).resolve()
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if resolved not in tracked_files:
+                    continue
+                if not result.is_error and resolved.is_file() and (sandbox is None or sandbox.contains_resolved(resolved)):
+                    try:
+                        if sandbox is not None:
+                            from ..safe_paths import open_verified_read
+                            with open_verified_read(resolved, sandbox, tool='read', check_secret=True) as fh:
+                                raw_bytes = fh.read(1_048_577)
+                        else:
+                            raw_bytes = resolved.read_bytes()[:1_048_577]
+                        if len(raw_bytes) <= 1_048_576:
+                            self._repair_guard.observe((str(resolved), raw_bytes.decode('utf-8-sig')))
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        pass
+                elif result.is_error and result.code in {'file_not_found', 'not_found'} and not resolved.exists():
+                    self._repair_guard.observe_missing(str(resolved))
         if (not result.is_error and result.content
                 and (call.tool_name in {'read', 'search', 'run', 'web_fetch', 'web_search'}
-                     or call.tool_name.startswith('mcp__'))
+                     or call.tool_name.startswith('mcp__')
+                     or not is_builtin_call)
                 and _DIRECTIVE_SPOOF.search(result.content)):
             self._untrusted_directive_seen = True
         if on_complete is not None:
@@ -373,8 +493,19 @@ class _AgentToolsMixin:
         deferred_pre_hook: bool = False,
         pre_hook_state: list[bool] | None = None,
     ) -> Result:
-        # 工具执行期间声明「谁在调用」：Agent 工具靠它拦下子 Agent 的嵌套调用。
-        with active_agent(cast(Any, self), conv):
+        # 工具执行期间声明「谁在调用」与当前 TurnTrace：Agent 工具靠 active_agent 拦嵌套，
+        # 内部触发辅助模型调用的工具（如 review_ui）靠 active_trace 把用量写入同一份 requests.jsonl。
+        from contextlib import nullcontext
+        from ..request_trace import active_trace
+
+        backend = getattr(self, "_project_backend", None)
+        subagent_host = getattr(self, "_subagent_host", None)
+        host_ctx = (
+            backend.bind_host(subagent_host)
+            if backend is not None and subagent_host is not None and hasattr(backend, "bind_host")
+            else nullcontext()
+        )
+        with active_agent(cast(Any, self), conv), active_trace(getattr(self, '_trace', None)), host_ctx:
             return await self._execute_guarded(
                 call,
                 mode,
@@ -458,6 +589,12 @@ class _AgentToolsMixin:
         if call.error:
             return Result(call.error, True, "invalid_arguments")
         if not self._tool_allowed(call.tool_name):
+            if call.tool_name == "terminal_screenshot" and not self._run_capability_allowed():
+                return Result(
+                    "当前环境已禁用或限制命令执行（run），terminal_screenshot 同步禁用，不得作为命令旁路使用。",
+                    True,
+                    "tool_filtered",
+                )
             return Result("该工具不在当前 Agent 的允许工具范围内", True, "tool_filtered")
         if self.tool_filter is not None and not self.tool_filter(call.tool_name):
             return Result("该工具在当前团队或协调模式中不可用", True, "tool_filtered")
@@ -516,16 +653,19 @@ class _AgentToolsMixin:
                     invalid.code,
                 )
             return invalid
-        if mode is PlanMode.PLAN and not self.registry.is_read_only(call.tool_name):
-            if self.permission_engine is None or self.permission_engine.check(call.tool_name, call.arguments).code != "plan_file":
-                return Result("规划模式只允许只读工具或写入 .codepulse/plans 规划文件；该操作未执行。", True, "plan_mode_blocked")
+        decision = None
         if self.permission_engine is not None:
             decision = (
                 pre_decision
                 if pre_decision is not None and pre_decision.code != "invalid_arguments"
                 else self.permission_engine.check(call.tool_name, call.arguments)
             )
+        if mode is PlanMode.PLAN and not self.registry.is_read_only(call.tool_name):
+            if decision is None or decision.code != "plan_file":
+                return Result("规划模式只允许只读工具或写入 .codepulse/plans 规划文件；该操作未执行。", True, "plan_mode_blocked")
+        if self.permission_engine is not None and decision is not None:
             if decision.effect == "deny":
+                self.permission_engine.record_denied_path(call.tool_name, call.arguments, decision=decision)
                 return Result(f"权限拒绝：{decision.reason}", True, decision.code)
             if decision.effect == "allow" and decision.code == "legacy_broad_rule":
                 self._emit_approval_state(
@@ -549,6 +689,21 @@ class _AgentToolsMixin:
                     ttl = getattr(self, 'approval_ttl_seconds', APPROVAL_TTL_SECONDS)
                     return Result(f"审批超时（{ttl:g}s 内未收到答复），本次操作未执行。", True, "approval_expired")
                 if answer == DECISION_UNAVAILABLE:
+                    self.permission_engine.record_denied_path(call.tool_name, call.arguments, decision=decision)
+                    if decision.code == "task_scope":
+                        hint = (
+                            "（替代方案：不要在工作区创建临时脚本文件；如需用 Python 核算数据或生成 "
+                            ".xlsx/.docx/.pptx/.pdf，请改用 run 通过内联命令或标准输入 python - 执行。）"
+                            if call.tool_name in {"write", "edit"}
+                            else ""
+                        )
+                        return Result(
+                            f"权限需要确认，但当前界面无法询问：{decision.reason}",
+                            True,
+                            "permission_denied",
+                            verification={"scope": "task_scope_rejected", "status": "rejected"},
+                            model_content=(f"权限需要确认，但当前界面无法询问：{decision.reason}{hint}" if hint else None),
+                        )
                     return Result(f"权限需要确认，但当前界面无法询问：{decision.reason}", True, "permission_denied")
                 if answer == "allow_always":
                     try:
@@ -557,10 +712,27 @@ class _AgentToolsMixin:
                         return Result(f"无法保存永久授权，本次操作未执行；可改选本次允许。{exc}", True, "permission_persist_error")
                 elif answer == "allow_session":
                     self.permission_engine.allow_for_session(call.tool_name, call.arguments)
+                    if decision.code == "task_scope":
+                        self.permission_engine.unlock_scope_for_session()
                 elif answer in {"allow_once", "allow", DECISION_REUSE}:
                     if answer != DECISION_REUSE:
                         self.permission_engine.allow_once(call.tool_name, call.arguments)
                 else:
+                    self.permission_engine.record_denied_path(call.tool_name, call.arguments, decision=decision)
+                    if decision.code == "task_scope":
+                        hint = (
+                            "（替代方案：不要在工作区创建临时脚本文件；如需用 Python 核算数据或生成 "
+                            ".xlsx/.docx/.pptx/.pdf，请改用 run 通过内联命令或标准输入 python - 执行。）"
+                            if call.tool_name in {"write", "edit"}
+                            else ""
+                        )
+                        return Result(
+                            f"用户拒绝了权限请求：{decision.reason}",
+                            True,
+                            "permission_denied",
+                            verification={"scope": "task_scope_rejected", "status": "rejected"},
+                            model_content=(f"用户拒绝了权限请求：{decision.reason}{hint}" if hint else None),
+                        )
                     return Result(f"用户拒绝了权限请求：{decision.reason}", True, "permission_denied")
             if deferred_pre_hook:
                 post_approval_hook = await self._dispatch_hook(
@@ -594,7 +766,8 @@ class _AgentToolsMixin:
             return Result('用户有新的补充要求，此步骤尚未执行；先处理新消息再决定操作。',
                           True, 'user_steering_pending')
         path = call.arguments.get('path')
-        if call.tool_name in FILE_TOOLS and isinstance(path, str) and path.strip():
+        is_builtin = self.registry.is_builtin_tool(call.tool_name)
+        if is_builtin and call.tool_name in FILE_TOOLS and isinstance(path, str) and path.strip():
             try:
                 entry = await asyncio.to_thread(
                     self._project_rules.load, path, strict=not self.registry.is_read_only(call.tool_name),
@@ -605,7 +778,7 @@ class _AgentToolsMixin:
             if unseen and not self.registry.is_read_only(call.tool_name):
                 return Result('已加载目标目录的项目规范，本次修改尚未执行。请先核对下一次请求中的适用目录规范，再提交修改。',
                               True, 'project_instructions_required')
-        from ..execution import encoded, mutation_uncertain
+        from ..execution import encoded, is_query_action, is_retryable_tool_error, mutation_uncertain
         import hashlib
         journal = self.execution_journal
         fingerprint = hashlib.sha256(encoded([call.tool_name, call.arguments]).encode()).hexdigest()
@@ -613,6 +786,7 @@ class _AgentToolsMixin:
         browser_close = (call.tool_name == 'browser' and call.arguments.get('action') == 'close'
                          and not call.arguments.get('page_id'))
         idempotent = call.tool_name == 'start_preview' or browser_close
+        query_action = is_query_action(call.arguments)
         if fingerprint in self._uncertain_calls and not idempotent:
             return Result('此前相同操作的结果尚未确认，未再次提交；请先核对实际状态。', True, 'recovery_required')
         if journal is not None and self.execution_id:
@@ -622,7 +796,7 @@ class _AgentToolsMixin:
                 call,
                 self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__'),
             )
-            if not claimed and not idempotent and self._recovered_results.get(fingerprint) is None:
+            if not claimed:
                 return Result(
                     '此前相同步骤已记录执行结果或状态待核对，未重复执行；请先核对实际状态。',
                     True,
@@ -630,13 +804,15 @@ class _AgentToolsMixin:
                 )
         # Preview URLs belong to this process; after restart the old port may
         # be gone. Starting this idempotent local service must probe again.
-        cached = (None if idempotent
+        # Query actions on multi-action tools (e.g. list/status/get/snapshot)
+        # must always inspect live state instead of replaying a stale receipt.
+        cached = (None if idempotent or query_action
                   or (browser_open and self._browser_was_closed)
                   or (call.tool_name == 'run' and self._workspace_mutated)
                   else self._recovered_results.get(fingerprint))
         if cached is not None:
             result = Result(**cached)
-            if call.tool_name in {'write', 'edit'}:
+            if is_builtin and call.tool_name in {'write', 'edit'}:
                 # A durable receipt is evidence of the old effect, not consent
                 # to overwrite a file changed since that receipt.
                 try:
@@ -659,7 +835,13 @@ class _AgentToolsMixin:
                     result = Result('先前操作已完成，但当前文件与旧结果不一致；未覆盖或重放。'
                                     '请先读取当前文件，依据用户目标和已有授权决定后续修改。',
                                     True, 'local_state_changed')
-            elif call.tool_name == 'run':
+            elif is_builtin and call.tool_name == 'apply_patch':
+                from ..verification import postimage_matches
+                images = (result.verification or {}).get('postimage')
+                if not images or not await asyncio.to_thread(postimage_matches, images, self.registry.sandbox):
+                    result = Result('补丁目标已变化或没有完整回执，请重新检查，未重放补丁。',
+                                    True, 'local_state_changed')
+            elif is_builtin and call.tool_name == 'run':
                 prior_summary = str(cached.get('content') or '').strip()
                 if len(prior_summary) > 300:
                     prior_summary = prior_summary[:300] + '…'
@@ -767,6 +949,7 @@ class _AgentToolsMixin:
                     # re-running a previously failing test/command is a fresh check.
                     self._uncertain_calls.difference_update(self._nonzero_exit_runs)
                     self._nonzero_exit_runs.clear()
+                    self._nonzero_exit_workspace_snapshot = None
                     self._workspace_mutated = True
                     if self.permission_engine is not None:
                         from ..permission.task_trust import exec_config_reason
@@ -775,14 +958,71 @@ class _AgentToolsMixin:
                             self.permission_engine.mark_exec_config_dirty()
             except (OSError, ValueError, UnicodeError, KeyError, RuntimeError) as exc:
                 result = Result(f'写入后的文件核验失败：{exc}', True, 'verification_failed')
+        elif not result.is_error and call.tool_name == 'apply_patch':
+            self._uncertain_calls.difference_update(self._nonzero_exit_runs)
+            self._nonzero_exit_runs.clear()
+            self._nonzero_exit_workspace_snapshot = None
+            self._workspace_mutated = True
+            if self.permission_engine is not None:
+                from ..permission.task_trust import exec_config_reason
+                from ..tool.apply_patch import PatchError, extract_patch_targets
+                try:
+                    for _op, target_path in extract_patch_targets(str(call.arguments.get('patch', ''))):
+                        if exec_config_reason(target_path):
+                            self.permission_engine.mark_exec_config_dirty()
+                            break
+                except PatchError:
+                    pass
+        elif cached is None and not result.is_error and not self._tool_is_read_only(call.tool_name):
+            # Release prior `nonzero_exit` command locks when a custom/external/MCP mutating
+            # tool succeeds or when workspace file metadata (size/mtime) actually changed.
+            # Never clears timeout, MCP, or browser-open locks (only `_nonzero_exit_runs`).
+            prior_snapshot = self._nonzero_exit_workspace_snapshot
+            changed_files: set[str] = set()
+            if prior_snapshot is not None:
+                after_snapshot = await asyncio.to_thread(_snapshot_workspace_mtimes, Path(self.cwd))
+                if after_snapshot is not None and after_snapshot != prior_snapshot:
+                    changed_files = (
+                        {p for p, meta in after_snapshot.items() if prior_snapshot.get(p) != meta}
+                        | {p for p in prior_snapshot if p not in after_snapshot}
+                    )
+            custom_mutated = (not is_builtin) and (call.tool_name not in _NON_WORKSPACE_MUTATION_TOOLS)
+            if custom_mutated or changed_files:
+                self._uncertain_calls.difference_update(self._nonzero_exit_runs)
+                self._nonzero_exit_runs.clear()
+                self._nonzero_exit_workspace_snapshot = None
+                self._workspace_mutated = True
+                if self.permission_engine is not None:
+                    from ..permission.task_trust import exec_config_reason
+                    candidates = changed_files or _collect_arg_strings(call.arguments)
+                    if any(exec_config_reason(item) for item in candidates):
+                        self.permission_engine.mark_exec_config_dirty()
         if journal is not None and self.execution_id:
             await asyncio.to_thread(journal.complete, self.execution_id, call, result)
+        retryable_errors = getattr(self, '_retryable_tool_errors', None)
+        if (cached is None and not result.is_error
+                and retryable_errors
+                and not self.registry.is_read_only(call.tool_name)
+                and not call.tool_name.startswith('mcp__')):
+            # Only release prior generic external `tool_error` locks once another
+            # mutating tool succeeds and advances state; never clear timeouts,
+            # MCP errors, shell nonzero_exit locks, or browser-open locks here.
+            stale = {fp for fp in retryable_errors if fp != fingerprint}
+            self._uncertain_calls.difference_update(stale)
+            retryable_errors.difference_update(stale)
         if mutation_uncertain(result, self.registry.is_read_only(call.tool_name) and not call.tool_name.startswith('mcp__')):
             self._uncertain_calls.add(fingerprint)
             if browser_open:
                 self._uncertain_browser_opens.add(fingerprint)
             elif call.tool_name == 'run' and result.code == 'nonzero_exit':
                 self._nonzero_exit_runs.add(fingerprint)
+                self._nonzero_exit_workspace_snapshot = await asyncio.to_thread(
+                    _snapshot_workspace_mtimes, Path(self.cwd),
+                )
+            elif (not is_builtin and not call.tool_name.startswith('mcp__')
+                  and retryable_errors is not None
+                  and is_retryable_tool_error(result)):
+                retryable_errors.add(fingerprint)
         if (browser_close and not result.is_error
                 and (result.verification or {}).get('scope') == 'browser_closed'):
             # A confirmed full close reconciles opening pages, never a click,
@@ -1026,7 +1266,9 @@ class _AgentToolsMixin:
                         if running is not None and running.cancelling():
                             queue.put_nowait((call, asyncio.CancelledError()))
                             return
-                    except (asyncio.CancelledError, Exception) as exc:
+                    except BaseException as exc:
+                        # Forward even a plugin's non-Exception exit. The
+                        # consumer re-raises it and drains sibling workers.
                         queue.put_nowait((call, exc))
                         return
 
@@ -1066,6 +1308,7 @@ class _AgentToolsMixin:
                                 continue
                             wait_get = asyncio.create_task(queue.get())
                             wait_steer = asyncio.create_task(steer_event.wait())
+                            dequeued = False
                             try:
                                 done_tasks, _ = await asyncio.wait(
                                     (wait_get, wait_steer),
@@ -1073,10 +1316,15 @@ class _AgentToolsMixin:
                                 )
                                 if wait_get in done_tasks:
                                     call, queued_result = wait_get.result()
+                                    dequeued = True
                                 else:
                                     wait_get.cancel()
                                     await asyncio.gather(wait_get, return_exceptions=True)
-                                    continue
+                                    # If queue.get() completed in the tick before cancel() took effect,
+                                    # keep the dequeued item instead of silently losing it and stalling.
+                                    if not wait_get.cancelled() and wait_get.exception() is None:
+                                        call, queued_result = wait_get.result()
+                                        dequeued = True
                             finally:
                                 if not wait_steer.done():
                                     wait_steer.cancel()
@@ -1084,6 +1332,8 @@ class _AgentToolsMixin:
                                 if not wait_get.done():
                                     wait_get.cancel()
                                     await asyncio.gather(wait_get, return_exceptions=True)
+                            if not dequeued:
+                                continue
                     if isinstance(queued_result, BaseException):
                         raise queued_result
                     if queued_result is None:

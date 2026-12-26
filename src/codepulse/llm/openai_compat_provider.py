@@ -32,6 +32,7 @@ from . import (
     ToolCallStart,
     ToolCallDelta,
     client_options,
+    configured_max_concurrency,
     disable_redirects,
     generation_options,
     normalize_request,
@@ -67,6 +68,7 @@ class OpenAICompatProvider:
             api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
         ))
         self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.openai.com"
+        self._max_concurrency = configured_max_concurrency(cfg)
         self._default_openai_endpoint = not bool(cfg.base_url)
         self._model = cfg.model
         self._configured_retries = cfg.max_retries
@@ -206,7 +208,14 @@ class OpenAICompatProvider:
             async with stream:
                 from ..quota_feature import record_stream_completed_if_enabled, record_stream_headers_if_enabled
                 record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
+                response_id = response_model = ""
                 async for chunk in stream:
+                    chunk_id = getattr(chunk, "id", None)
+                    if not response_id and isinstance(chunk_id, str) and chunk_id.strip():
+                        response_id = chunk_id
+                    model = getattr(chunk, "model", None)
+                    if isinstance(model, str) and model:
+                        response_model = model
                     usage = getattr(chunk, "usage", None)
                     if usage is not None:
                         usage_available = True
@@ -345,6 +354,8 @@ class OpenAICompatProvider:
                 yield complete_tool_call(call_id, call["name"], full_args)
             yield StreamEnd(
                 stop_reason=stop_reason,
+                response_id=response_id,
+                response_model=response_model,
                 input_tokens=usage_in,
                 output_tokens=usage_out,
                 cache_read=cache_read,
@@ -408,4 +419,8 @@ class OpenAICompatProvider:
         except httpx.HTTPError as e:
             raise NetworkError(
                 f"兼容接口流式传输中断（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
+        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError) as e:
+            raise UpstreamError(
+                f"兼容接口流式响应解析异常（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e

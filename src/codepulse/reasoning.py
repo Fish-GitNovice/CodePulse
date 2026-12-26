@@ -490,8 +490,7 @@ def reasoning_level_hint(config, level="") -> str:
     api_value = dict(reasoning_options(config)).get(level, "")
     if not api_value or api_value == level:
         return ""
-    title = reasoning_title(config, level)
-    return f"{title} 档位实际按接口 {api_value} 发送"
+    return f"接口值：{api_value}"
 
 
 def effective_reasoning_level(config, requested=""):

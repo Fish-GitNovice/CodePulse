@@ -14,7 +14,7 @@ from typing import Any, TYPE_CHECKING
 from ..llm import Message, ToolResultBlock, ToolUseBlock
 from ..mutations import atomic_write_bytes, win_long_path
 from .const import MESSAGE_RESULT_CHARS, PREVIEW_HEAD_CHARS, PREVIEW_TAIL_CHARS, PREVIEW_LINE_LIMIT, SINGLE_RESULT_CHARS
-from .state import SessionRuntime
+from .state import ReplacementState, SessionRuntime
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -30,7 +30,7 @@ _SAFE_READ_ONLY_TOOLS = REPEAT_READ_TOOLS | frozenset({
     'discover_tools',
 })
 _MIDDLE_ERROR_RE = re.compile(
-    r'(?:Traceback\s*\(most recent call last\)|(?:^|\b)(?:[A-Z]\w*Error|Exception|FATAL|FAILED|FAIL|panic)\s*[:\]]|"is_error"\s*:\s*true)',
+    r'(?:Traceback\s*\(most recent call last\)|(?:^|\b)(?:[A-Z]\w*Error|Exception|FATAL|FAILED|FAIL|panic)\s*[:\]]|(?:^|\s)(?:CRITICAL|ERROR|FATAL)\s+\S|"is_error"\s*:\s*true)',
     re.I,
 )
 # 归档回读的护栏：读的是 tool-results/ 里已经落盘的那份，再归档一次就是"归档的归档"，
@@ -50,6 +50,10 @@ EDIT_ELIDE_KEEP_RECENT = 3
 # 剥离 base64（仅保留最近 2 张跨轮上下文与文本路径指针，永不删用户自带参考图 Message.images）。
 TOOL_IMAGE_KEEP_RECENT = 2
 CURRENT_TURN_IMAGE_KEEP = 8
+# 双水位单向锁存阈值：低水位以下保持历史图片原样不破坏 prompt cache，
+# 触发高水位或上下文压力时批量清理并把被省略的 tool_use_id 锁存进 ReplacementState。
+IMAGE_ELIDE_TRIGGER_COUNT = 6
+IMAGE_ELIDE_TRIGGER_BYTES = 12 * 1024 * 1024
 
 
 def _is_targeted_archive_read(call: ToolUseBlock | None) -> bool:
@@ -110,11 +114,19 @@ def _verify_archive_file(path: Path, expected_hash: str = '') -> bool:
         return False
 
 
-def _archive_excerpt(content: str, path: Path, attempt: int, *, targeted: bool = False) -> str:
+def _archive_excerpt(
+    content: str,
+    path: Path,
+    attempt: int,
+    *,
+    targeted: bool = False,
+    limit_chars: int = ARCHIVE_REREAD_CHARS,
+) -> str:
+    cap = max(1_024, int(limit_chars or ARCHIVE_REREAD_CHARS))
     if targeted:
-        window = content[:ARCHIVE_REREAD_CHARS].rstrip()
-        suffix = '' if len(content) <= ARCHIVE_REREAD_CHARS else (
-            f"\n[…单次定向读取返回过长，已截取前 {ARCHIVE_REREAD_CHARS} 字符；共 {len(content):,} 字符。"
+        window = content[:cap].rstrip()
+        suffix = '' if len(content) <= cap else (
+            f"\n[…单次定向读取返回过长，已截取前 {cap} 字符；共 {len(content):,} 字符。"
             f"请缩小 read 的 limit 分段继续查看 {path}。]")
         return (
             f"<persisted-output>\n本次定向读取归档 {path} 的片段，不再生成新的归档副本。\n"
@@ -126,9 +138,9 @@ def _archive_excerpt(content: str, path: Path, attempt: int, *, targeted: bool =
             "同一份归档反复整段读取不会得到新信息：请按需要的行号用 read 的 offset/limit 定向读取，"
             "或直接从片段里引用已确认的那几行。\n</persisted-output>"
         )
-    window = content[:ARCHIVE_REREAD_CHARS].rstrip()
-    suffix = '' if len(content) <= ARCHIVE_REREAD_CHARS else (
-        f"\n[…本次只回传前 {ARCHIVE_REREAD_CHARS} 字符；共 {len(content):,} 字符。"
+    window = content[:cap].rstrip()
+    suffix = '' if len(content) <= cap else (
+        f"\n[…本次只回传前 {cap} 字符；共 {len(content):,} 字符。"
         f"剩余部分用 read 的 offset/limit 按行定向读取，不要整段重读。]")
     return (
         f"<persisted-output>\n本次读取的是会话归档 {path} 的片段（第 {attempt} 次），"
@@ -192,7 +204,7 @@ def _repeat_references(messages: list[Message], *, runtime: SessionRuntime | Non
             if call.name not in _SAFE_READ_ONLY_TOOLS and not call.name.startswith('git_'):
                 inp = call.input if isinstance(call.input, dict) else {}
                 target = _norm_target_path(inp.get('path') or inp.get('file_path'))
-                if call.name in {'write', 'edit'} and target:
+                if call.name in {'write', 'edit', 'apply_patch'} and target:
                     path_epochs[target] += 1
                 else:
                     global_epoch += 1
@@ -277,10 +289,10 @@ def deduplicate_results(messages: list[Message], *, runtime: SessionRuntime | No
 
 
 def _preview_head_tail(content: str) -> str:
-    """Bound both ends of logs: the final status often follows the noisy body."""
-    if len(content) <= PREVIEW_HEAD_CHARS + PREVIEW_TAIL_CHARS and len(content.splitlines()) <= PREVIEW_LINE_LIMIT:
+    """Bound both ends of logs while reporting exact omitted line numbers for targeted reads."""
+    total_lines = content.count('\n') + (1 if content and not content.endswith('\n') else 0)
+    if len(content) <= PREVIEW_HEAD_CHARS + PREVIEW_TAIL_CHARS and total_lines <= PREVIEW_LINE_LIMIT:
         return content
-    separator = '\n[…中间内容已省略，完整原文见归档…]\n'
     head = content[:PREVIEW_HEAD_CHARS]
     cut = head.rfind('\n')
     if cut > PREVIEW_HEAD_CHARS // 2:
@@ -291,8 +303,21 @@ def _preview_head_tail(content: str) -> str:
         tail = tail[start + 1:]
     head_lines = PREVIEW_LINE_LIMIT * 4 // 5
     tail_lines = PREVIEW_LINE_LIMIT - head_lines - 1
-    head = ''.join(head.splitlines(keepends=True)[:head_lines]).rstrip('\r\n')
-    tail = ''.join(tail.splitlines(keepends=True)[-tail_lines:]).rstrip('\r\n')
+    head_seq = head.splitlines(keepends=True)[:head_lines]
+    tail_seq = tail.splitlines(keepends=True)[-tail_lines:]
+    head = ''.join(head_seq).rstrip('\r\n')
+    tail = ''.join(tail_seq).rstrip('\r\n')
+    shown_head = len(head_seq)
+    shown_tail = len(tail_seq)
+    omitted_start = shown_head + 1
+    omitted_end = total_lines - shown_tail
+    if total_lines > 0 and omitted_start <= omitted_end:
+        separator = (
+            f'\n[…共 {total_lines:,} 行，已省略第 {omitted_start:,}–{omitted_end:,} 行；'
+            f'完整原文见归档，可用 search 检索或 read(offset={omitted_start}, limit=...) 分段查看…]\n'
+        )
+    else:
+        separator = '\n[…中间内容已省略，完整原文见归档…]\n'
     return head + separator + tail
 
 
@@ -346,7 +371,7 @@ def _extract_middle_error_excerpt(content: str, preview: str) -> str:
     return '\n\n关键错误信息摘录：\n' + '\n'.join(hits)
 
 
-def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> tuple[str, str] | None:
+def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> tuple[str, str, str] | None:
     try:
         path = _result_path(runtime.tool_results_dir, tool_use_id)
         if '<persisted-output>' in content and f'完整内容已保存到：{path}' in content.splitlines():
@@ -359,8 +384,12 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> tuple[str
             # instead of returning None and leaving giant output un-truncated.
             path = _result_path(runtime.tool_results_dir, f"{tool_use_id}-{digest[:16]}")
             target = win_long_path(path)
-        if not target.exists() and not runtime.preview_only:
+            if target.exists() and target.read_bytes() != encoded:
+                return None
+        projection = 'archive_reused' if target.exists() else 'archive_preview'
+        if projection == 'archive_preview' and not runtime.preview_only:
             atomic_write_bytes(path, encoded)
+            projection = 'archive_created'
             verified = target.read_bytes()
             if hashlib.sha256(verified).hexdigest() != digest or verified != encoded:
                 target.unlink(missing_ok=True)
@@ -371,31 +400,39 @@ def _spill(content: str, tool_use_id: str, runtime: SessionRuntime) -> tuple[str
         return (
             f"<persisted-output>\n原始内容：{len(content)} 字符。\n"
             f"完整内容已保存到：{path}\n\n首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行，首 {PREVIEW_HEAD_CHARS} / 尾 {PREVIEW_TAIL_CHARS} 字符）：\n"
-            f"{preview}{middle_errors}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>",
-            str(path),
+            f"{preview}{middle_errors}\n\n如需完整内容，请使用 search 检索关键词或用 read 的 offset/limit 分段读取该路径。\n</persisted-output>",
+            str(path), projection,
         )
     except OSError:
-        preview = _preview_head_tail(content)
-        middle_errors = _extract_middle_error_excerpt(content, preview)
-        return (
-            f"<persisted-output>\n原始内容：{len(content)} 字符（归档写入失败，仅保留预览）。\n\n"
-            f"首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行，首 {PREVIEW_HEAD_CHARS} / 尾 {PREVIEW_TAIL_CHARS} 字符）：\n"
-            f"{preview}{middle_errors}\n</persisted-output>",
-            "",
-        )
+        # 归档写入失败（如磁盘满/权限受限）时不毒化 seen_ids，保留原文以便恢复后重试（BUG-04）。
+        return None
 
 
-def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_mutations: bool = True) -> tuple[list[Message], int]:
+def offload_and_snip(
+    messages: list[Message],
+    runtime: SessionRuntime,
+    *,
+    elide_mutations: bool = True,
+    image_pressure: bool = False,
+    single_limit: int | None = None,
+    message_limit: int | None = None,
+    rescan_kept: bool = False,
+) -> tuple[list[Message], int]:
     """Read-only projection: clone only messages/blocks whose content changes.
 
+    The count is changed blocks, including inline excerpts and reused files.
+    The replacement ledger separates those from newly created archives.
     Unchanged protocol items, signatures and images are shared, never mutated.
     A consumer that edits other fields must first copy them, as with messages().
     """
     result = list(messages)
     ledger = runtime.replacements
     spilled = 0
-    single_limit = int(getattr(runtime, 'single_result_chars', SINGLE_RESULT_CHARS) or SINGLE_RESULT_CHARS)
-    message_limit = int(getattr(runtime, 'message_result_chars', MESSAGE_RESULT_CHARS) or MESSAGE_RESULT_CHARS)
+    runtime_single = int(getattr(runtime, 'single_result_chars', SINGLE_RESULT_CHARS) or SINGLE_RESULT_CHARS)
+    runtime_message = int(getattr(runtime, 'message_result_chars', MESSAGE_RESULT_CHARS) or MESSAGE_RESULT_CHARS)
+    reread_limit = max(1_024, min(ARCHIVE_REREAD_CHARS, int(getattr(runtime, 'archive_reread_chars', ARCHIVE_REREAD_CHARS) or ARCHIVE_REREAD_CHARS)))
+    single_limit = min(runtime_single, int(single_limit)) if single_limit and single_limit > 0 else runtime_single
+    message_limit = min(runtime_message, int(message_limit)) if message_limit and message_limit > 0 else runtime_message
     try:
         archive_root: Path | None = runtime.tool_results_dir
     except OSError:
@@ -417,8 +454,11 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                     if cached is not None and cached != block.content:
                         meta = ledger.replacement_meta.get(block.tool_use_id, ('', ''))
                         blocks[block_index] = replace(block, content=cached, raw_hash=meta[0], archive_path=meta[1])
-                    total += len(blocks[block_index].content)
-                    continue
+                        total += len(blocks[block_index].content)
+                        continue
+                    if not rescan_kept or cached is not None:
+                        total += len(blocks[block_index].content)
+                        continue
                 size = len(block.content)
                 total += size
                 candidates.append((size, block_index, block))
@@ -427,24 +467,28 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                 # Below all three limits ordinary, targeted and full archive
                 # reads take the same path. Avoid resolving both paths while
                 # holding the ledger lock when that decision cannot change.
-                if size <= single_limit and total <= message_limit and size <= ARCHIVE_REREAD_CHARS:
+                if size <= single_limit and total <= message_limit and size <= reread_limit:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
                 call = by_id.get(block.tool_use_id)
                 archive = _archive_target(call, archive_root, runtime.root) if archive_root else None
                 spilled_path = ''
+                projection = 'inline_excerpt'
                 replacement: str | None = None
                 if archive is not None:
                     if _is_targeted_archive_read(call):
-                        if size <= single_limit and total <= message_limit:
+                        # A bounded slice is already a targeted projection. Preserve
+                        # its middle unless a real window or message budget binds.
+                        target_limit = single_limit if reread_limit == ARCHIVE_REREAD_CHARS else min(single_limit, reread_limit)
+                        if size <= target_limit and total <= message_limit:
                             ledger.seen_ids.add(block.tool_use_id)
                             continue
                         # 定向读取超大窗口时仅做本次内联截断，不计入整段重读禁读计数。
-                        replacement = _archive_excerpt(block.content, archive, 1, targeted=True)
-                    elif size > ARCHIVE_REREAD_CHARS:
+                        replacement = _archive_excerpt(block.content, archive, 1, targeted=True, limit_chars=reread_limit)
+                    elif size > reread_limit:
                         # 整段回读归档：内联截断，不再落新归档（否则每轮都会产生新文件和新预览）。
                         archive_reads[str(archive)] += 1
-                        replacement = _archive_excerpt(block.content, archive, archive_reads[str(archive)])
+                        replacement = _archive_excerpt(block.content, archive, archive_reads[str(archive)], limit_chars=reread_limit)
                     else:
                         ledger.seen_ids.add(block.tool_use_id)
                         continue
@@ -462,11 +506,13 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                             f"完整内容已保存到：{existing_archive}\n\n首尾预览（正文最多 {PREVIEW_LINE_LIMIT} 行，首 {PREVIEW_HEAD_CHARS} / 尾 {PREVIEW_TAIL_CHARS} 字符）：\n"
                             f"{preview}{middle_errors}\n\n如需完整内容，请使用 read 的 offset/limit 分段读取该路径。\n</persisted-output>"
                         )
+                        projection = 'archive_reused'
                         spilled_path = str(existing_archive)
                         ledger.archive_hashes[spilled_path] = digest
                     else:
                         spilled_item = _spill(block.content, block.tool_use_id, runtime)
-                        replacement, spilled_path = spilled_item if spilled_item is not None else (None, '')
+                        if spilled_item is not None:
+                            replacement, spilled_path, projection = spilled_item
                 if replacement is None:
                     continue
                 if len(replacement) >= size:
@@ -479,13 +525,14 @@ def offload_and_snip(messages: list[Message], runtime: SessionRuntime, *, elide_
                     ledger.replacement_meta[block.tool_use_id] = (raw_hash, spilled_path)
                 ledger.seen_ids.add(block.tool_use_id)
                 total += len(replacement) - size
+                ledger.projection_counts[projection] += 1
                 spilled += 1
             if any(old is not new for old, new in zip(message.tool_results, blocks)):
                 result[message_index] = replace(message, tool_results=blocks)
         if elide_mutations:
             result = _elide_write_payloads(result, cache=ledger.elided_messages)
             result = _elide_edit_payloads(result, cache=ledger.elided_messages)
-        result = _elide_stale_tool_images(result)
+        result = _elide_stale_tool_images(result, ledger=ledger, pressure=image_pressure)
     return result, spilled
 
 
@@ -497,6 +544,7 @@ def meter_history(conversation: Conversation, runtime: SessionRuntime | None, *,
     with ledger.lock:
         previews = dict(ledger.replacements)
         elide = ledger.mutations_elided
+        latched_images = frozenset(ledger.elided_image_ids)
     if threshold and conversation.estimate_tokens() >= threshold // 2:
         elide = True
     single_limit = getattr(runtime, 'single_result_chars', SINGLE_RESULT_CHARS)
@@ -520,7 +568,7 @@ def meter_history(conversation: Conversation, runtime: SessionRuntime | None, *,
             projected[idx] = replace(msg, tool_results=blocks)
     if elide:
         projected = _elide_edit_payloads(_elide_write_payloads(projected))
-    projected = _elide_stale_tool_images(projected)
+    projected = _elide_stale_tool_images(projected, latched_ids=latched_images, pressure=elide)
     if all(a is b for a, b in zip(projected, conversation.history)):
         return None
     return projected
@@ -716,13 +764,21 @@ _REF_IMAGE_PATH = re.compile(r'(?:^|[\\/._-])(?:ref|reference|orig|original|targ
 _REF_IMAGE_PIN_MAX = 2
 
 
-def _elide_stale_tool_images(messages: list[Message]) -> list[Message]:
-    """在请求投影中剥离较早轮次的工具返回图片像素，保留当前活跃轮次与最近参考。
+def _elide_stale_tool_images(
+    messages: list[Message],
+    *,
+    ledger: ReplacementState | None = None,
+    latched_ids: frozenset[str] = frozenset(),
+    pressure: bool = False,
+) -> list[Message]:
+    """在请求投影中按双水位单向锁存策略剥离较早轮次的工具返回图片像素。
 
-    - 当前活跃轮次（最后一条真实用户消息之后）的截图保留最多 CURRENT_TURN_IMAGE_KEEP 张，
-      保证同一回合内桌面/窄屏/多状态多张 read_image 对照不受影响；
-    - 当前轮次中读取的参考图（路径含 ref/reference/orig 等）优先钉住最多 2 张，不被后续验收截图挤掉；
-    - 更早轮次的旧版截图在总计超出 TOOL_IMAGE_KEEP_RECENT 后剥离 base64，改留路径指针；
+    - 已锁存进 ``ledger.elided_image_ids`` 的旧截图永远保持已省略状态（单向锁存，不来回抖动）；
+    - 低压力且未越过高水位（总活图 <= IMAGE_ELIDE_TRIGGER_COUNT、总 base64 字节 <= IMAGE_ELIDE_TRIGGER_BYTES、
+      当前轮 <= CURRENT_TURN_IMAGE_KEEP 且历史轮 <= TOOL_IMAGE_KEEP_RECENT）时，
+      不新改写任何历史消息，以保持 KV prompt cache 稳定命中；
+    - 越过高水位或处于上下文压力态时，批量清理旧截图（保留当前轮最多 CURRENT_TURN_IMAGE_KEEP 张、
+      钉住最多 2 张参考图、并保留最近 1 张上一轮对比图），同时把新省略的 ``tool_use_id`` 写回锁存集合；
     - 用户直接附带的参考图（Message.images）始终保留；已存储的 conv.history 永不被修改。
     """
     last_user_index = -1
@@ -732,36 +788,61 @@ def _elide_stale_tool_images(messages: list[Message]) -> list[Message]:
             last_user_index = idx
             break
     by_id = {call.tool_use_id: call for message in messages for call in message.tool_uses}
+    existing_latched: set[str] | frozenset[str] = (
+        ledger.elided_image_ids if ledger is not None else latched_ids
+    )
+    drop: set[tuple[int, int]] = set()
     current_locs: list[tuple[int, int]] = []
     earlier_locs: list[tuple[int, int]] = []
     pinned_refs: list[tuple[int, int]] = []
+    live_bytes = 0
     for message_index, message in enumerate(messages):
         for block_index, block in enumerate(message.tool_results):
             if block.image is not None and not block.is_error:
+                loc = (message_index, block_index)
+                if block.tool_use_id and block.tool_use_id in existing_latched:
+                    drop.add(loc)
+                    continue
+                live_bytes += len(block.image.data)
                 if message_index > last_user_index:
-                    loc = (message_index, block_index)
                     current_locs.append(loc)
                     call = by_id.get(block.tool_use_id)
                     path = str((call.input or {}).get('path', '') if (call and isinstance(call.input, dict)) else '')
                     if path and _REF_IMAGE_PATH.search(path):
                         pinned_refs.append(loc)
                 else:
-                    earlier_locs.append((message_index, block_index))
-    drop: set[tuple[int, int]] = set()
-    if len(current_locs) > CURRENT_TURN_IMAGE_KEEP:
-        keep_set = set(pinned_refs[-_REF_IMAGE_PIN_MAX:])
-        for loc in reversed(current_locs):
-            if len(keep_set) >= CURRENT_TURN_IMAGE_KEEP:
-                break
-            keep_set.add(loc)
-        drop.update(loc for loc in current_locs if loc not in keep_set)
-    # 保留最近 1 张上一轮截图用于相邻轮“改前/改后”直观对照（当前轮图不多于 4 张时），
-    # 更早轮次的历史截图一律剥离 base64 改留路径指针。
-    earlier_keep = 1 if (earlier_locs and len(current_locs) <= 4) else max(0, TOOL_IMAGE_KEEP_RECENT - len(current_locs))
-    if not current_locs:
-        earlier_keep = TOOL_IMAGE_KEEP_RECENT
-    if len(earlier_locs) > earlier_keep:
-        drop.update(earlier_locs[:len(earlier_locs) - earlier_keep])
+                    earlier_locs.append(loc)
+    live_count = len(current_locs) + len(earlier_locs)
+    trigger = (
+        pressure
+        or live_count > IMAGE_ELIDE_TRIGGER_COUNT
+        or live_bytes > IMAGE_ELIDE_TRIGGER_BYTES
+        or len(current_locs) > CURRENT_TURN_IMAGE_KEEP
+        or len(earlier_locs) > TOOL_IMAGE_KEEP_RECENT
+    )
+    newly_dropped: set[tuple[int, int]] = set()
+    if trigger:
+        if len(current_locs) > CURRENT_TURN_IMAGE_KEEP:
+            keep_set = set(pinned_refs[-_REF_IMAGE_PIN_MAX:])
+            for loc in reversed(current_locs):
+                if len(keep_set) >= CURRENT_TURN_IMAGE_KEEP:
+                    break
+                keep_set.add(loc)
+            newly_dropped.update(loc for loc in current_locs if loc not in keep_set)
+        # 保留最近 1 张上一轮截图用于相邻轮“改前/改后”直观对照（当前轮图不多于 4 张时），
+        # 更早轮次的历史截图在触发水位后批量剥离 base64 改留路径指针并单向锁存。
+        earlier_keep = 1 if (earlier_locs and len(current_locs) <= 4) else max(0, TOOL_IMAGE_KEEP_RECENT - len(current_locs))
+        if not current_locs:
+            earlier_keep = TOOL_IMAGE_KEEP_RECENT
+        if len(earlier_locs) > earlier_keep:
+            newly_dropped.update(earlier_locs[:len(earlier_locs) - earlier_keep])
+        drop.update(newly_dropped)
+        if ledger is not None and newly_dropped:
+            for mi, bi in newly_dropped:
+                tid = messages[mi].tool_results[bi].tool_use_id
+                if tid:
+                    ledger.elided_image_ids.add(tid)
+            ledger.image_elide_watermark = max(ledger.image_elide_watermark, last_user_index + 1)
     if not drop:
         return messages
     result = list(messages)
