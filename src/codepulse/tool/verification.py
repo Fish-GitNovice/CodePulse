@@ -1,7 +1,10 @@
 """Task acceptance checks read actual files/pages/tool evidence."""
 from __future__ import annotations
 
+import asyncio
 import json
+import re
+import math
 
 from .base import BaseTool, Result, SandboxViolation
 from .background import _background
@@ -11,12 +14,74 @@ from pathlib import Path
 from ..automation.specs import BROWSER_READ_SCHEMA
 
 
+def _json_values_equal(actual: Any, expected: Any) -> bool:
+    """Compare JSON values with RFC 8259 semantics (4020 == 4020.0, bool != int, reject NaN/Inf)."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is bool and type(expected) is bool and actual == expected
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        if not (math.isfinite(actual) and math.isfinite(expected)):
+            raise ValueError('JSON 包含非标准数值常量')
+        return actual == expected
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _json_values_equal(a, b) for a, b in zip(actual, expected)
+        )
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _json_values_equal(actual[k], expected[k]) for k in actual
+        )
+    return type(actual) is type(expected) and actual == expected
+
+
+def _has_alternative_read_tool(agent: Any) -> bool:
+    """Return True when an authorized non-builtin read-only tool replaces built-in ``read``."""
+    registry = getattr(agent, 'registry', None)
+    if registry is None:
+        return False
+    tool_filter = getattr(agent, 'tool_filter', None)
+    for tool_name in registry.names():
+        if registry.tool_origin(tool_name) not in {'external', 'mcp', 'skill'}:
+            continue
+        if not registry.is_read_only(tool_name):
+            continue
+        if not agent._tool_allowed(tool_name):
+            continue
+        if tool_filter and not tool_filter(tool_name):
+            continue
+        return True
+    return False
+
+
+def _ensure_file_verify_access(
+    agent: Any,
+    path: Path,
+    sandbox: Any,
+    *,
+    tool_name: str,
+    denied_message: str = '当前工具或权限范围不允许读取这个文件',
+) -> None:
+    """Authorize file verification without hard-coupling in-sandbox checks to built-in ``read``."""
+    if agent.permission_engine.check(tool_name, {'path': str(path)}).effect != 'allow':
+        raise SandboxViolation(denied_message)
+    builtin_ok = (
+        agent.registry.get(tool_name) is not None
+        and agent._tool_allowed(tool_name)
+        and (not agent.tool_filter or agent.tool_filter(tool_name))
+    )
+    if builtin_ok:
+        return
+    if tool_name == 'read' and sandbox.contains_resolved(path) and _has_alternative_read_tool(agent):
+        return
+    raise SandboxViolation(f'{denied_message}（当前环境未启用文件读取工具，无需更换路径重试）')
+
+
 class VerifyTask(BaseTool):
     name = 'verify_task'
     read_only = True
     timeout = 150
     description = ('按用户目标执行验收检查，而非仅声明完成。支持 file 格式校验、file_contains 文件文字、'
-                   'json_value 指定字段值、browser 当前页面状态、tool_result 已执行工具的实际结果（必填 tool_id 与非空 contains）、'
+                   'json_value 指定字段值、browser 当前页面状态、tool_result 已执行工具的实际结果'
+                   '（必填 tool_id 与非空 contains；校验 run 时 contains 仅匹配解包后的 stdout/stderr 文本，不要写外层 JSON 字段如 "stdout": 或 "exit_code":）、'
                    'ui 已成功 run 输出的 CODEPULSE_UI_TEST 浏览器测试回执（需 tool_id，桌面与窄屏断言和截图）。'
                    'presentation 使用 rules 验收 PPTX 页数、标题占位符/显式字号、正文要点上限、备注、真表格和图表；slide 从 1 开始，省略则检查全部页面。'
                    'checks 必须对应用户要求；不能用文件存在或无关成功代替内容/提交结果验收。')
@@ -33,7 +98,7 @@ class VerifyTask(BaseTool):
                 }},
                 'path': {'type': 'string', 'maxLength': 4096},
                 'contains': {'type': 'string', 'minLength': 1, 'maxLength': 8000,
-                             'description': '预期包含的非空子串（file_contains 与 tool_result 必填）'},
+                             'description': '预期包含的非空子串（file_contains 与 tool_result 必填；tool_result 校验 run 时填 stdout/stderr 解包后的实际输出文本，不带外层 JSON 键名如 "stdout":）'},
                 'key': {'type': 'string', 'description': 'JSON 对象中用点分隔的字段路径'},
                 'expected': {'description': 'JSON 字段必须等于的值'},
                 'page_id': {'type': 'string'}, 'url': {'type': 'string'},
@@ -63,6 +128,7 @@ class VerifyTask(BaseTool):
         from ..secret_guard import redact_json_value
         reports = []
         for check in args['checks']:
+            revision = None
             kind = check['kind']
             condition = dict(check)
             if kind == 'json_value' and 'expected' in check:
@@ -85,16 +151,21 @@ class VerifyTask(BaseTool):
                     if caller is not None:
                         agent = caller[0]
                         name = 'validate_file' if kind == 'file' else 'read'
-                        if (agent.registry.get(name) is None or not agent._tool_allowed(name)
-                                or (agent.tool_filter and not agent.tool_filter(name))
-                                or agent.permission_engine.check(name, {'path': str(path)}).effect != 'allow'):
-                            raise SandboxViolation('当前工具或权限范围不允许读取这个文件')
+                        _ensure_file_verify_access(
+                            agent,
+                            path,
+                            self.sandbox,
+                            tool_name=name,
+                            denied_message='当前工具或权限范围不允许读取这个文件',
+                        )
                     else:
                         path = self.path(check['path'])
                     def inspect_file(cancelled: Event) -> Any:
+                        nonlocal revision
+                        from ..verification import file_revision
                         from ..safe_paths import open_verified_read
                         with open_verified_read(path, self.sandbox, tool='read', check_secret=True):
-                            pass
+                            revision = file_revision(path)
                         if kind == 'presentation':
                             from ..documents.presentation_validation import check_presentation
                             return check_presentation(path, check.get('rules'), check.get('slide'), cancelled)
@@ -114,7 +185,9 @@ class VerifyTask(BaseTool):
                             else:
                                 with open_verified_read(path, self.sandbox, tool='read', check_secret=True) as fh:
                                     text = fh.read(32_000_001).decode('utf-8-sig')
-                            return check['contains'] in text, {'path': str(path), 'contains': check['contains']}
+                            norm_text = text.replace('\r\n', '\n').replace('\r', '\n')
+                            norm_contains = str(check['contains']).replace('\r\n', '\n').replace('\r', '\n')
+                            return norm_contains in norm_text, {'path': str(path), 'contains': check['contains']}
                         if 'expected' not in check or not check.get('key'):
                             raise ValueError('需要 key 和 expected')
                         def reject_constant(token: str) -> None:
@@ -124,11 +197,20 @@ class VerifyTask(BaseTool):
                         value = json.loads(raw_json, parse_constant=reject_constant)
                         for part in check['key'].split('.'):
                             value = value[int(part)] if isinstance(value, list) else value[part]
-                        passed = json.dumps(value, sort_keys=True, allow_nan=False) == json.dumps(
-                            check['expected'], sort_keys=True, allow_nan=False)
+                        # Reject NaN/Infinity in expected as well as actual values.
+                        json.dumps(value, sort_keys=True, allow_nan=False)
+                        json.dumps(check['expected'], sort_keys=True, allow_nan=False)
+                        passed = _json_values_equal(value, check['expected'])
                         redacted_actual = redact_json_value(value, key=check["key"].split(".")[-1])
                         return passed, {'path': str(path), 'key': check['key'], 'actual': redacted_actual}
-                    passed, evidence = await _background(inspect_file)
+                    if caller is not None and not self.sandbox.contains_resolved(path):
+                        # Propagate the exact approved target through the handle
+                        # check. Never grant its parent or change trusted roots.
+                        from ..permission.sandbox import call_grants
+                        with call_grants([path]):
+                            passed, evidence = await _background(inspect_file)
+                    else:
+                        passed, evidence = await _background(inspect_file)
                 elif kind == 'browser':
                     if caller is None or not caller[0]._tool_allowed('browser_snapshot'):
                         raise ValueError('当前执行环境不能读取浏览器状态')
@@ -163,9 +245,13 @@ class VerifyTask(BaseTool):
                     def resolve_screenshot(value: str) -> Path:
                         path = self.sandbox.resolve(resolve_path(value))
                         agent = caller[0]
-                        if (not agent._tool_allowed('read') or (agent.tool_filter and not agent.tool_filter('read'))
-                                or agent.permission_engine.check('read', {'path': str(path)}).effect != 'allow'):
-                            raise SandboxViolation('当前权限不允许读取测试截图')
+                        _ensure_file_verify_access(
+                            agent,
+                            path,
+                            self.sandbox,
+                            tool_name='read',
+                            denied_message='当前权限不允许读取测试截图',
+                        )
                         return path
                     evidence = await _background(lambda cancelled: ui_test_evidence(record, resolve_screenshot))
                     passed = True
@@ -183,9 +269,19 @@ class VerifyTask(BaseTool):
                         # show execution status; acceptance needs actual output.
                         content = '\n'.join(value for key in ('stdout', 'stderr')
                                             if isinstance(value := payload.get(key), str))
-                    passed = not record.is_error and check['contains'] in content
+                    norm_content = content.replace('\r\n', '\n').replace('\r', '\n')
+                    norm_contains = str(check['contains']).replace('\r\n', '\n').replace('\r', '\n')
+                    passed = not record.is_error and norm_contains in norm_content
                     evidence = {'tool_id': check['tool_id'], 'is_error': record.is_error,
                                 'scope': 'command_output' if command_output else 'recorded_result'}
+                    if command_output and not passed and re.search(
+                        r'"(?:stdout|stderr|exit_code|shell|cwd|output_complete|output_truncated|exit_code_accepted)"\s*:',
+                        str(check['contains']),
+                    ):
+                        evidence['hint'] = (
+                            'tool_result 校验 run 时只匹配解包后的 stdout/stderr 原文（scope=command_output），'
+                            '不包含外层 JSON 字段名；请直接填写实际输出中的子串。'
+                        )
                 if record is not None:
                     evidence['tool_id'] = check['tool_id']
                 raw = json.dumps(evidence, ensure_ascii=False)
@@ -195,7 +291,14 @@ class VerifyTask(BaseTool):
                     evidence = {'path': evidence.get('path'), 'status': evidence.get('status'), 'tool_id': evidence.get('tool_id'),
                                 'details_truncated': True, 'sha256': hashlib.sha256(raw.encode()).hexdigest(),
                                 'preview': redact(raw)[0][:4000]}
-                reports.append({'kind': kind, 'passed': bool(passed), 'evidence': evidence, 'condition': condition})
+                item = {'kind': kind, 'passed': bool(passed), 'evidence': evidence, 'condition': condition}
+                if revision is not None:
+                    from ..verification import file_revision
+                    if revision != await asyncio.to_thread(file_revision, path):
+                        raise ValueError('文件在验收过程中发生变化')
+                    item['file_revision'] = revision
+                    evidence['path'] = str(path)
+                reports.append(item)
             except (ValueError, OSError, PermissionError, KeyError, IndexError, TypeError) as exc:
                 reports.append({'kind': kind, 'passed': False, 'error': str(exc)[:500], 'condition': condition})
         passed = all(report['passed'] for report in reports)

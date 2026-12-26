@@ -155,29 +155,73 @@ class ReviewUI(BaseTool):
                 messages=[Message('user', goal, images=pictures)],
                 managed_retries=True)
             started = time.monotonic()
+            from ..request_trace import begin_auxiliary_trace, current_trace, record_stream_end
+
+            trace = current_trace()
+            if trace is None:
+                from ..agent.context import current_caller
+
+                caller = current_caller()
+                if caller is not None:
+                    trace = getattr(caller[0], '_trace', None)
             try:
                 async with asyncio.timeout(65):
                     for attempt in range(2):
                         parts.clear()
                         finished, size = False, 0
+                        end_event: StreamEnd | None = None
+                        record = begin_auxiliary_trace(
+                            trace,
+                            request,
+                            0,
+                            purpose='ui_review',
+                            model=str(review_cfg.model or ''),
+                            provider=str(review_cfg.name or ''),
+                        )
                         try:
                             async for event in provider.stream(request):
                                 if isinstance(event, TextDelta):
                                     parts.append(event.text)
                                     size += len(event.text)
                                     if size > 16000:
+                                        if record is not None:
+                                            record('request_error', error_type='OutputLimitError', purpose='ui_review')
                                         return Result('视觉审查输出超过上限，未采纳为验收证据。', True, 'review_output_limit')
                                 elif isinstance(event, StreamEnd):
+                                    end_event = event
+                                    if record is not None:
+                                        record_stream_end(
+                                            record,
+                                            event,
+                                            purpose='ui_review',
+                                            model=str(review_cfg.model or ''),
+                                            provider=str(review_cfg.name or ''),
+                                        )
                                     finished = event.stop_reason in {'stop', 'end_turn', 'completed'}
                             break
                         except (RateLimitError, NetworkError) as exc:
+                            if record is not None and end_event is None:
+                                record('request_error', error_type=type(exc).__name__, purpose='ui_review')
                             if parts or attempt:
                                 return Result(f'视觉审查模型请求失败：{exc}', True, 'vision_review_request_failed')
                             delay = min(10.0, max(0.5, float(getattr(exc, 'retry_after', None) or 1.0)))
                             if 65 - (time.monotonic() - started) < delay + 5.0:
                                 return Result(f'视觉审查模型请求失败：{exc}', True, 'vision_review_request_failed')
                             await asyncio.sleep(delay)
+                        except LLMError as exc:
+                            if record is not None and end_event is None:
+                                record('request_error', error_type=type(exc).__name__, purpose='ui_review')
+                            raise
             except TimeoutError:
+                if trace is not None:
+                    trace.write(
+                        'request_error',
+                        error_type='TimeoutError',
+                        purpose='ui_review',
+                        model=str(review_cfg.model or ''),
+                        provider=str(review_cfg.name or ''),
+                        elapsed_ms=round((time.monotonic() - started) * 1000, 3),
+                    )
                 return Result('视觉审查模型请求超时，未能完成看图。', True, 'vision_review_timeout')
             except LLMError as exc:
                 return Result(f'视觉审查模型请求失败：{exc}', True, 'vision_review_request_failed')

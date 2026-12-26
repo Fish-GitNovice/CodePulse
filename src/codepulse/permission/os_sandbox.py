@@ -20,6 +20,7 @@ from ..shell_runtime import which_without_cwd
 from .sandbox import PathSandbox
 
 OS_SANDBOX_ENV = "CODEPULSE_OS_SANDBOX"
+OS_SANDBOX_NET_ENV = "CODEPULSE_OS_SANDBOX_NET"
 
 # JobObjectBasicUIRestrictions (class 4)
 _JOB_OBJECT_BASIC_UI_RESTRICTIONS = 4
@@ -65,12 +66,19 @@ def _is_nt() -> bool:
 
 
 _OS_SANDBOX_OVERRIDE: bool | None = None
+_OS_SANDBOX_NET_OVERRIDE: bool | None = None
 
 
 def set_os_sandbox_enabled(enabled: bool | None) -> None:
     """更新系统级命令沙箱的用户默认偏好（未设置环境变量时生效）。"""
     global _OS_SANDBOX_OVERRIDE
     _OS_SANDBOX_OVERRIDE = None if enabled is None else bool(enabled)
+
+
+def set_os_sandbox_network_allowed(allowed: bool | None) -> None:
+    """更新 POSIX 命令沙箱的网络放行偏好（默认 fail-closed 断网）。"""
+    global _OS_SANDBOX_NET_OVERRIDE
+    _OS_SANDBOX_NET_OVERRIDE = None if allowed is None else bool(allowed)
 
 
 def sandbox_enabled() -> bool:
@@ -80,6 +88,27 @@ def sandbox_enabled() -> bool:
     if _OS_SANDBOX_OVERRIDE is not None:
         return _OS_SANDBOX_OVERRIDE
     return True
+
+
+def sandbox_network_allowed(*, allow_network: bool | None = None) -> bool:
+    """Return whether POSIX OS sandboxing allows outbound network access.
+
+    Defaults strictly to ``False`` (fail-closed: ``--unshare-net`` / ``(deny network*)``).
+    Set ``CODEPULSE_OS_SANDBOX_NET=allow`` (or pass ``allow_network=True``) to permit
+    network-dependent toolchains (pip/npm/git push) while preserving full filesystem isolation.
+    """
+    if allow_network is not None:
+        return bool(allow_network)
+    raw = os.environ.get(OS_SANDBOX_NET_ENV)
+    if raw is not None and raw.strip():
+        val = raw.strip().lower()
+        if val in {"allow", "1", "true", "on", "yes"}:
+            return True
+        if val in {"deny", "0", "false", "off", "no"}:
+            return False
+    if _OS_SANDBOX_NET_OVERRIDE is not None:
+        return _OS_SANDBOX_NET_OVERRIDE
+    return False
 
 
 class WindowsRunJob:
@@ -280,19 +309,21 @@ def wrap_posix_command(
     read_only: bool = False,
     runtime_roots: tuple[Path, ...] = (),
     required: bool = False,
+    allow_network: bool | None = None,
 ) -> list[str]:
     """Wrap POSIX command argv in bwrap (Linux) or sandbox-exec (macOS) when usable."""
     if _is_nt() or not argv or (not required and not sandbox_enabled()):
         return argv
     roots = _allowed_roots(sandbox, cwd)
+    net_allowed = sandbox_network_allowed(allow_network=allow_network)
     if sys.platform.startswith("linux"):
         bwrap = _bwrap_available()
         if not bwrap:
             raise PermissionError("系统命令沙箱不可用，无法启动 bubblewrap")
-        wrapped: list[str] = [
-            bwrap, "--die-with-parent", "--unshare-pid", "--unshare-net", "--unshare-ipc",
-            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-        ]
+        wrapped: list[str] = [bwrap, "--die-with-parent", "--unshare-pid"]
+        if not net_allowed:
+            wrapped.append("--unshare-net")
+        wrapped.extend(["--unshare-ipc", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
         # Mount the runtime, not the host filesystem or the user's home.
         for name in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache",
                      "/etc/alternatives", "/etc/passwd", "/etc/group", "/etc/localtime", "/etc/ssl/certs",
@@ -305,7 +336,8 @@ def wrap_posix_command(
         wrapped.extend(argv)
         return wrapped
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file():
-        rules = ["(version 1)", "(allow default)", "(deny file-write*)", "(deny file-read*)", "(deny network*)"]
+        net_rule = "(allow network*)" if net_allowed else "(deny network*)"
+        rules = ["(version 1)", "(allow default)", "(deny file-write*)", "(deny file-read*)", net_rule]
         for allowed in ["/System", "/usr", "/bin", "/sbin", "/dev", "/private/etc", "/Library/Frameworks",
                         "/private/tmp", "/tmp", *map(str, runtime_roots), *map(str, roots)]:
             rules.append(f'(allow file-read* (subpath "{_sbpl_quote(allowed)}"))')

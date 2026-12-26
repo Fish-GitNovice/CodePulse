@@ -51,6 +51,18 @@ class TerminalScreenshot(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         validate_terminal(args)
+        from ..agent.context import current_caller
+
+        caller = current_caller()
+        if caller is not None:
+            agent = caller[0]
+            run_allowed = getattr(agent, '_run_capability_allowed', None)
+            if callable(run_allowed) and not run_allowed():
+                return Result(
+                    '当前环境已禁用或限制命令执行（run），terminal_screenshot 同步禁用，不得作为命令旁路使用。',
+                    True,
+                    'tool_filtered',
+                )
         target = self.path(args['path'])
         if target.exists():
             return Result('截图目标已存在，请选择新的 PNG 路径；命令尚未执行。', True, 'file_exists')

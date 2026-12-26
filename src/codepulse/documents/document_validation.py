@@ -262,7 +262,14 @@ def _validate_file(path, cancelled=None):
             image = load_image(path)
             report['decoded_size'] = list(image.size)
             report['checks'].append('图片像素实际解码')
-        elif suffix in {'.json', '.csv', '.tsv', '.txt', '.md', '.py', '.html', '.css', '.js', '.java'}:
+        elif suffix in {
+            '.json', '.jsonl', '.ndjson', '.csv', '.tsv',
+            '.txt', '.log', '.md', '.rst', '.tex',
+            '.yaml', '.yml', '.toml', '.xml', '.ini', '.cfg', '.conf',
+            '.py', '.pyi', '.html', '.htm', '.css', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx',
+            '.java', '.kt', '.go', '.rs', '.c', '.h', '.cpp', '.hpp', '.cs', '.rb', '.php', '.swift',
+            '.sql', '.sh', '.bash', '.ps1', '.bat', '.cmd',
+        }:
             try:
                 raw = path.read_text(encoding='utf-8-sig')
             except UnicodeDecodeError:
@@ -273,6 +280,24 @@ def _validate_file(path, cancelled=None):
                 raise ValueError('不是有效文本文件')
             if suffix == '.json':
                 json.loads(raw)
+            elif suffix in {'.jsonl', '.ndjson'}:
+                line_count = 0
+                for line_no, line in enumerate(raw.splitlines(), 1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        json.loads(stripped)
+                    except ValueError as exc:
+                        raise ValueError(f'第 {line_no} 行不是合法 JSON：{exc}') from exc
+                    line_count += 1
+                report['rows'] = line_count
+            elif suffix in {'.yaml', '.yml'}:
+                from codepulse import bounded_yaml
+                bounded_yaml.loads(raw)
+            elif suffix == '.toml':
+                import tomllib
+                tomllib.loads(raw)
             elif suffix in {'.csv', '.tsv'}:
                 rows = csv.reader(raw.splitlines(), delimiter='\t' if suffix == '.tsv' else ',')
                 report['rows'] = sum(1 for _ in rows)

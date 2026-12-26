@@ -1,15 +1,27 @@
 """Git is exposed as bounded argv tools, not shell fragments."""
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
 from ..git_specs import GIT_READ_TOOLS, GIT_SCHEMAS, GIT_TITLES, GIT_TOOL_NAMES
 from ..secret_guard import redact_with_notice
-from .base import BaseTool, Result, MAX_CONTENT
+from .base import BaseTool, Result, MAX_CONTENT, archive_redacted_text
 from .ctx import cwd_from_ctx
 from ..permission.sandbox import PathSandbox
+
+_GIT_PREVIEW_HEAD = 4_000
+_GIT_PREVIEW_TAIL = 2_000
+
+
+def _bound_git_field(text: str) -> str:
+    limit = _GIT_PREVIEW_HEAD + _GIT_PREVIEW_TAIL
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return f"{text[:_GIT_PREVIEW_HEAD]}\n...[omitted {omitted} chars; full output archived]...\n{text[-_GIT_PREVIEW_TAIL:]}"
 
 _GUIDANCE = {
     'git_diff': 'staged=true 查看暂存区；默认查看未暂存差异；未跟踪文件先 read 查看。',
@@ -69,18 +81,27 @@ class GitTool(BaseTool):
         encoded = json.dumps(payload, ensure_ascii=False)
         raw_len = len(encoded)
         was_truncated = bool(payload.get('output_truncated'))
+        archive = ""
         if raw_len > MAX_CONTENT:
-            # Do not let BaseTool cut a JSON object in half. A mutation may
-            # already have succeeded, so preserve its exit status and state.
+            # Archive the complete redacted JSON payload to the active session before
+            # bounding inline preview fields so no diff/log evidence is silently lost.
+            archive = await asyncio.to_thread(archive_redacted_text, encoded)
             for key in ('stdout', 'stderr', 'patch'):
                 if isinstance(payload.get(key), str):
-                    payload[key] = payload[key][:4000]
+                    payload[key] = _bound_git_field(payload[key])
+            if isinstance(payload.get('commits'), list) and len(payload['commits']) > 50:
+                payload['commits'] = payload['commits'][:50]
             payload['output_truncated'] = True
             payload['output_complete'] = False
+            if archive:
+                payload['archive_path'] = archive
+                payload['how_to_read'] = (
+                    '完整 Git 输出已归档；如需查看被省略部分，请用 read(path=archive_path, offset=..., limit=...) 分段读取。'
+                )
             was_truncated = True
             encoded = json.dumps(payload, ensure_ascii=False)
             if len(encoded) > MAX_CONTENT:
-                fallback = {
+                fallback: dict[str, Any] = {
                     'exit_code': payload.get('exit_code'),
                     'code': code,
                     'timed_out': bool(payload.get('timed_out')),
@@ -89,9 +110,30 @@ class GitTool(BaseTool):
                     'original_size': raw_len,
                     'hint': 'Git 输出超过限制，请缩小路径、commit 数量或历史范围。',
                 }
+                if archive:
+                    fallback['archive_path'] = archive
+                    fallback['how_to_read'] = (
+                        '完整 Git 输出已归档；如需查看被省略部分，请用 read(path=archive_path, offset=..., limit=...) 分段读取。'
+                    )
                 encoded = json.dumps(fallback, ensure_ascii=False)
-                return Result(encoded, code != 'ok', 'git_output_limit', truncated=True, raw_size=raw_len, returned_size=len(encoded))
-        return Result(encoded, code != 'ok', code, truncated=was_truncated, raw_size=raw_len, returned_size=len(encoded))
+                return Result(
+                    encoded,
+                    code != 'ok',
+                    'git_output_limit',
+                    truncated=True,
+                    raw_size=raw_len,
+                    returned_size=len(encoded),
+                    archive_path=archive,
+                )
+        return Result(
+            encoded,
+            code != 'ok',
+            code,
+            truncated=was_truncated,
+            raw_size=raw_len,
+            returned_size=len(encoded),
+            archive_path=archive,
+        )
 
 
 def git_tools(cwd: str | Path, sandbox: PathSandbox | None = None) -> list[GitTool]:

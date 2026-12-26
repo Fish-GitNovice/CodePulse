@@ -23,7 +23,9 @@ def _default_skills_dir() -> Path:
     mod = sys.modules.get("codepulse.skills.install")
     if mod is not None:
         return cast(Path, mod.default_skills_dir())
-    return Path.home() / ".codepulse" / "skills"
+    from .. import userdirs
+
+    return userdirs.path("skills")
 
 
 def _install_from_url(*args: Any, **kwargs: Any) -> Any:

@@ -20,6 +20,7 @@ import locale
 import math
 import os
 import re
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,14 @@ from .base import (
 from .ctx import cwd_from_ctx
 from ..process_runtime import run_process
 from ..process_guard import ProcessProtectionError, check_process_command
-from ..shell_runtime import SHELL_NAMES, native_shell, shell_argv, validate_run_options
+from ..shell_runtime import (
+    SHELL_NAMES,
+    is_wsl_bash_stub,
+    native_shell,
+    shell_argv,
+    validate_run_options,
+    which_without_cwd,
+)
 from ..git_safety import _filter_overrides, _non_interactive_environment, git_executable, inspection_environment
 from ..child_env import filtered_environment
 from ..permission.commands import command_kind
@@ -120,16 +128,12 @@ def _env_timeout() -> float | None:
     return value if value > 0 else None
 
 
-def _decode(buffer: bytes, *, truncated: bool = False) -> str:
-    # Python subprocess 常见为 UTF-8，cmd 内置命令可能使用 OEM 编码；
-    # 混合输出时按行回退，避免整段退化成 OEM 导致 UTF-8 中文乱码。
-    raw = bytes(buffer)
+def _decode_utf8_or_fallback(raw: bytes, *, truncated: bool = False, fallback: str) -> str:
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         if truncated and exc.end == len(raw) and exc.reason == "unexpected end of data":
             return raw[:exc.start].decode("utf-8")
-    fallback = "oem" if os.name == "nt" else locale.getpreferredencoding(False)
     lines = raw.splitlines(keepends=True)
     out: list[str] = []
     for idx, line in enumerate(lines):
@@ -141,6 +145,104 @@ def _decode(buffer: bytes, *, truncated: bool = False) -> str:
             else:
                 out.append(line.decode(fallback, errors="replace"))
     return "".join(out)
+
+
+def _find_aligned_utf16le_eol(raw: bytes, start: int) -> int | None:
+    """Locate the end offset of an aligned UTF-16LE line ending (\\r\\0\\n\\0 or \\n\\0)."""
+    pos = start
+    n = len(raw)
+    while pos + 1 < n:
+        idx = raw.find(b"\n\x00", pos)
+        if idx < 0:
+            return None
+        if (idx - start) % 2 == 0:
+            return idx + 2
+        pos = idx + 1
+    return None
+
+
+def _looks_like_utf16le_text(segment: bytes) -> bool:
+    """Return True when *segment* strongly matches UTF-16LE text (e.g. Windows WSL messages)."""
+    if len(segment) < 4 or len(segment) % 2 != 0:
+        return False
+    odd_nulls = 0
+    even_nulls = 0
+    ascii_pairs = 0
+    for idx in range(0, len(segment), 2):
+        lo = segment[idx]
+        hi = segment[idx + 1]
+        if hi == 0:
+            odd_nulls += 1
+            if lo in (9, 10, 13) or 32 <= lo <= 126:
+                ascii_pairs += 1
+        if lo == 0:
+            even_nulls += 1
+    if odd_nulls < 2 or ascii_pairs < 2 or even_nulls > 0:
+        return False
+    return True
+
+
+def _decode_utf16_mixed(raw: bytes, *, truncated: bool, fallback: str) -> str:
+    """Decode pure or mixed UTF-16LE/UTF-8 shell output (such as Windows wsl.exe stderr)."""
+    if raw.startswith(b"\xfe\xff"):
+        body = raw[2:]
+        if truncated and len(body) % 2 == 1:
+            body = body[:-1]
+        return body.decode("utf-16-be", errors="replace")
+    out: list[str] = []
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        if raw[pos : pos + 2] == b"\xff\xfe":
+            pos += 2
+            if pos >= n:
+                break
+            eol = _find_aligned_utf16le_eol(raw, pos)
+            end = eol if eol is not None else n
+            seg = raw[pos:end]
+            if truncated and end == n and len(seg) % 2 == 1:
+                seg = seg[:-1]
+            try:
+                out.append(seg.decode("utf-16-le"))
+                pos = end
+                continue
+            except UnicodeDecodeError:
+                pass
+        if b"\x00" not in raw[pos:]:
+            out.append(_decode_utf8_or_fallback(raw[pos:], truncated=truncated, fallback=fallback))
+            break
+        eol = _find_aligned_utf16le_eol(raw, pos)
+        cand_end = eol if eol is not None else n
+        cand = raw[pos:cand_end]
+        trimmed = cand[:-1] if (truncated and cand_end == n and len(cand) % 2 == 1) else cand
+        if _looks_like_utf16le_text(trimmed):
+            try:
+                decoded = trimmed.decode("utf-16-le")
+                if "\x00" not in decoded:
+                    out.append(decoded)
+                    pos = cand_end
+                    continue
+            except UnicodeDecodeError:
+                pass
+        nl = raw.find(b"\n", pos)
+        line_end = nl + 1 if nl >= 0 else n
+        out.append(_decode_utf8_or_fallback(
+            raw[pos:line_end],
+            truncated=truncated and line_end == n,
+            fallback=fallback,
+        ))
+        pos = line_end
+    return "".join(out)
+
+
+def _decode(buffer: bytes, *, truncated: bool = False) -> str:
+    # Python subprocess 常见为 UTF-8，cmd 内置命令可能使用 OEM 编码，
+    # Windows WSL 等入口可能输出 UTF-16LE（或 UTF-16LE 告警拼接 UTF-8 正文）。
+    raw = bytes(buffer)
+    fallback = "oem" if os.name == "nt" else locale.getpreferredencoding(False)
+    if b"\x00" in raw or raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return _decode_utf16_mixed(raw, truncated=truncated, fallback=fallback)
+    return _decode_utf8_or_fallback(raw, truncated=truncated, fallback=fallback)
 
 
 def _shell_output(raw: bytes, shell: str, *, truncated: bool = False) -> str:
@@ -164,6 +266,258 @@ def _shell_output(raw: bytes, shell: str, *, truncated: bool = False) -> str:
     return prefix + ''.join(lines) if lines else text
 
 
+_PYTHON_BASENAME_RE = re.compile(r"^python3?(?:\.\d+)?(?:\.exe)?$", re.I)
+_PYTHON_SIMPLE_FLAGS = frozenset({"-u", "-B", "-E", "-I", "-O", "-OO", "-s", "-S", "-q", "-v"})
+_PYTHON_VALUE_FLAGS = frozenset({"-X", "-W"})
+_PYTHON_FLAG_VAL_RE = re.compile(r"^[A-Za-z0-9_.:=,-]+$")
+_POWERSHELL_BASENAME_RE = re.compile(r"^(?:powershell|pwsh)(?:\.exe)?$", re.I)
+_POWERSHELL_SIMPLE_FLAGS = frozenset({"-nologo", "-noprofile", "-noninteractive", "-sta", "-mta"})
+_POWERSHELL_VALUE_FLAGS = frozenset({"-executionpolicy", "-ep", "-windowstyle", "-outputformat", "-inputformat"})
+_CMD_ONLY_IDIOM_RE = re.compile(
+    r"&&|\|\||(?:^|\s)2?>\s*nul\b|(?:^|\s)cd\s+/d\b|%[A-Za-z_][A-Za-z0-9_]*%|<<"
+    r"|^\s*(?:set|dir|copy|del|erase|type|fc|findstr)\s+/",
+    re.I | re.M,
+)
+_POWERSHELL_SYNTAX_RE = re.compile(
+    r"@['\"]\r?\n"
+    r"|^\s*&\s*['\"]"
+    r"|^\s*\$[A-Za-z_][A-Za-z0-9_]*\s*="
+    r"|\$(?:ErrorActionPreference|ProgressPreference|OutputEncoding|LASTEXITCODE)\b"
+    r"|\$env:[A-Za-z_][A-Za-z0-9_]*"
+    r"|\b(?:Get|Set|New|Remove|Select|Where|ForEach|Write|Out|Join|Test|Split|ConvertFrom|ConvertTo|Invoke|Add|Import|Export|Format|Sort|Measure|Group)-[A-Za-z]+\b",
+    re.I | re.M,
+)
+_SINGLE_LINE_POWERSHELL_RE = re.compile(
+    r"^\s*(?:"
+    r"&\s*(?:['\"]|\$)"
+    r"|\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*\s*="
+    r"|(?:Get|Set|New|Remove|Select|Where|ForEach|Write|Out|Join|Test|Split|ConvertFrom|ConvertTo|Invoke|Add|Import|Export|Format|Sort|Measure|Group|Start|Stop|Restart|Copy|Move|Rename|Clear|Resolve|Push|Pop)-[A-Za-z]+\b"
+    r")",
+    re.I,
+)
+_HEREDOC_START_RE = re.compile(r"^\s*-\s*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*$")
+
+
+def _consume_lead_token(text: str, pos: int) -> tuple[str, int] | None:
+    """Consume one quoted or unquoted non-newline token starting at *pos*."""
+    n = len(text)
+    while pos < n and text[pos] in " \t":
+        pos += 1
+    if pos >= n or text[pos] in "\r\n":
+        return None
+    if text[pos] in {'"', "'"}:
+        q = text[pos]
+        end = text.find(q, pos + 1)
+        if end < 0 or "\n" in text[pos + 1:end] or "\r" in text[pos + 1:end]:
+            return None
+        return text[pos + 1:end], end + 1
+    end = pos
+    while end < n and text[end] not in " \t\r\n\"'":
+        end += 1
+    if end == pos:
+        return None
+    return text[pos:end], end
+
+
+def _consume_final_quoted_script(text: str, pos: int) -> str | None:
+    """Parse a single quoted multiline script spanning to the end of *text*."""
+    n = len(text)
+    while pos < n and text[pos] in " \t":
+        pos += 1
+    if pos >= n or text[pos] not in {'"', "'"}:
+        return None
+    quote = text[pos]
+    idx = pos + 1
+    if quote == "'":
+        end = text.find("'", idx)
+        if end < 0 or text[end + 1:].strip():
+            return None
+        return text[idx:end]
+    # Double-quoted argument: apply MSVCRT/cmd backslash-quote escaping while
+    # keeping ordinary backslashes (\n, \t, Windows paths) completely intact.
+    chars: list[str] = []
+    while idx < n:
+        ch = text[idx]
+        if ch == "\\":
+            bs = 0
+            while idx < n and text[idx] == "\\":
+                bs += 1
+                idx += 1
+            if idx < n and text[idx] == '"':
+                chars.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    chars.append('"')
+                    idx += 1
+                else:
+                    if text[idx + 1:].strip():
+                        return None
+                    return "".join(chars)
+            else:
+                chars.append("\\" * bs)
+        elif ch == '"':
+            if text[idx + 1:].strip():
+                return None
+            return "".join(chars)
+        else:
+            chars.append(ch)
+            idx += 1
+    return None
+
+
+def _extract_multiline_python_c(command: str) -> tuple[str, list[str], str] | None:
+    """Detect standalone multiline `python [flags] -c "<script>"` for safe direct argv execution."""
+    text = command.strip()
+    if not text or ("\n" not in text and "\r" not in text):
+        return None
+    start_pos = 0
+    # Strip a leading PowerShell call operator (`& "C:\...\python.exe" -c "..."`),
+    # which is invalid in cmd.exe and unambiguous PowerShell syntax for calling an exe.
+    if text.startswith("&") and len(text) > 1 and text[1] in " \t":
+        start_pos = 1
+    first = _consume_lead_token(text, start_pos)
+    if first is None:
+        return None
+    exe, pos = first
+    base = exe.replace("\\", "/").rsplit("/", 1)[-1]
+    if not _PYTHON_BASENAME_RE.fullmatch(base):
+        return None
+    flags: list[str] = []
+    while True:
+        tok = _consume_lead_token(text, pos)
+        if tok is None:
+            return None
+        arg, pos = tok
+        if arg == "-c":
+            break
+        if arg in _PYTHON_SIMPLE_FLAGS:
+            flags.append(arg)
+            continue
+        if arg in _PYTHON_VALUE_FLAGS:
+            val_tok = _consume_lead_token(text, pos)
+            if val_tok is None or not _PYTHON_FLAG_VAL_RE.fullmatch(val_tok[0]):
+                return None
+            flags.extend((arg, val_tok[0]))
+            pos = val_tok[1]
+            continue
+        return None
+    code = _consume_final_quoted_script(text, pos)
+    if code is None:
+        return None
+    return exe, flags, code
+
+
+def _extract_python_heredoc(command: str) -> tuple[str, list[str], str] | None:
+    """Detect standalone `python [flags] - <<'TAG'\\n<body>\\nTAG` for direct argv execution."""
+    text = command.strip()
+    if not text or ("\n" not in text and "\r" not in text):
+        return None
+    lines = text.splitlines()
+    if len(lines) < 3:
+        return None
+    header = lines[0].strip()
+    start_pos = 1 if header.startswith("&") and len(header) > 1 and header[1] in " \t" else 0
+    first = _consume_lead_token(header, start_pos)
+    if first is None:
+        return None
+    exe, pos = first
+    base = exe.replace("\\", "/").rsplit("/", 1)[-1]
+    if not _PYTHON_BASENAME_RE.fullmatch(base):
+        return None
+    flags: list[str] = []
+    while True:
+        rest = header[pos:]
+        m = _HEREDOC_START_RE.match(rest)
+        if m is not None:
+            tag = m.group(2)
+            break
+        tok = _consume_lead_token(header, pos)
+        if tok is None:
+            return None
+        arg, pos = tok
+        if arg in _PYTHON_SIMPLE_FLAGS:
+            flags.append(arg)
+            continue
+        if arg in _PYTHON_VALUE_FLAGS:
+            val_tok = _consume_lead_token(header, pos)
+            if val_tok is None or not _PYTHON_FLAG_VAL_RE.fullmatch(val_tok[0]):
+                return None
+            flags.extend((arg, val_tok[0]))
+            pos = val_tok[1]
+            continue
+        return None
+    if lines[-1].strip() != tag:
+        return None
+    body = "\n".join(lines[1:-1])
+    if not body.strip():
+        return None
+    return exe, flags, body
+
+
+def _extract_single_line_powershell(command: str) -> tuple[str, str] | None:
+    """Detect unambiguous single-line PowerShell syntax when shell is omitted on Windows."""
+    text = command.strip()
+    if not text or "\n" in text or "\r" in text:
+        return None
+    if _CMD_ONLY_IDIOM_RE.search(text):
+        return None
+    if _SINGLE_LINE_POWERSHELL_RE.match(text):
+        return "powershell", command
+    return None
+
+
+def _extract_multiline_powershell(command: str) -> tuple[str, str] | None:
+    """Detect multiline PowerShell wrappers or native PowerShell syntax when shell is omitted."""
+    text = command.strip()
+    if not text or ("\n" not in text and "\r" not in text):
+        return None
+    first = _consume_lead_token(text, 0)
+    if first is not None:
+        exe, pos = first
+        base = exe.replace("\\", "/").rsplit("/", 1)[-1]
+        if _POWERSHELL_BASENAME_RE.fullmatch(base):
+            target_shell = "pwsh" if base.lower().startswith("pwsh") else "powershell"
+            while True:
+                tok = _consume_lead_token(text, pos)
+                if tok is None:
+                    break
+                arg, pos = tok
+                low = arg.lower()
+                if low in {"-command", "-c"}:
+                    script = _consume_final_quoted_script(text, pos)
+                    if script is not None:
+                        return target_shell, script
+                    break
+                if low in _POWERSHELL_SIMPLE_FLAGS:
+                    continue
+                if low in _POWERSHELL_VALUE_FLAGS:
+                    val_tok = _consume_lead_token(text, pos)
+                    if val_tok is None:
+                        break
+                    pos = val_tok[1]
+                    continue
+                break
+    if _CMD_ONLY_IDIOM_RE.search(text):
+        return None
+    if _POWERSHELL_SYNTAX_RE.search(text):
+        return "powershell", command
+    return None
+
+
+def _resolve_inline_python(exe: str, work_dir: str, path_env: str | None) -> str | None:
+    """Resolve the python executable for direct multiline `-c` execution."""
+    if "/" in exe or "\\" in exe or ":" in exe:
+        candidate = Path(exe)
+        if not candidate.is_absolute():
+            candidate = Path(work_dir) / candidate
+        return str(candidate) if candidate.is_file() else None
+    found = which_without_cwd(exe, path=path_env)
+    if found:
+        return found
+    if sys.executable and Path(sys.executable).is_file():
+        return sys.executable
+    return None
+
+
 def _bound_stream(text: str, limit: int, already_truncated: bool = False) -> str:
     """Keep head + tail so trailing test/build errors survive truncation."""
     if len(text) <= limit:
@@ -181,8 +535,8 @@ class Bash(BaseTool):
     description = (
         "在当前工作目录直接执行适配系统的命令，无需用户复制。"
         "规划模式不可用。"
-        "Windows 默认 cmd，其他系统 sh。"
-        "Windows 多行命令必须设 shell=powershell，cmd 会截断，不嵌套 powershell -Command。"
+        "Windows 默认 cmd（不支持 PowerShell 的 &/$变量 语法和 bash heredoc <<），其他系统 sh。"
+        "Windows 执行 PowerShell 语法（如 & '...'、$var、Get-*）或多行命令请显式设 shell=powershell，勿嵌套 powershell -Command，也勿用 shell=bash 执行 Windows 路径（Windows 的 bash 可能是 WSL 入口）。"
         "每次独立进程，临时变量用 env。"
         "裸 python 优先项目 .venv/venv，再用 Agent Python，env.PATH 可覆盖。"
         "默认仅退出码 0 成功，无匹配也算成功时可设 expected_exit_codes=[0,1]。"
@@ -271,26 +625,79 @@ class Bash(BaseTool):
             boundary = self.sandbox.worktree_execution_error("run")
             if boundary or not self.sandbox.contains(work_dir):
                 return Result(boundary or "当前工作目录超出隔离工作树", True, "worktree_boundary")
-        shell = args.get("shell") or native_shell()
-        if os.name == "nt" and shell == "cmd" and ("\n" in args["command"].strip() or "\r" in args["command"]):
-            return Result(
-                json.dumps(
-                    {
-                        "error": "Windows 默认 cmd 不支持多行命令（换行后内容会被截断丢弃）；"
-                                 "请改用单行命令（可用 && 连接依赖步骤），或指定 shell=\"powershell\" 后再执行；"
-                                 "若需执行多行 Python 代码，也可先 write 临时脚本再用 python 执行。",
-                        "shell": shell,
-                        "cwd": work_dir,
-                    },
-                    ensure_ascii=False,
-                ),
-                True,
-                "multiline_cmd_unsupported",
-            )
-        try:
-            shell, argv = shell_argv(args["command"], shell)
-        except FileNotFoundError as exc:
-            return Result(json.dumps({"error": str(exc), "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_unavailable")
+        explicit_shell = args.get("shell")
+        shell = explicit_shell or native_shell()
+        from ..agent.context import current_caller
+        caller = current_caller()
+        caller_engine = getattr(caller[0], "permission_engine", None) if caller else None
+
+        def _routed_shell_allowed(target_shell: str) -> bool:
+            if caller_engine is None:
+                return True
+            return caller_engine.check("run", {**args, "shell": target_shell}).effect != "deny"
+
+        py_inline: tuple[str, list[str], str] | None = None
+        py_inline_reason = ""
+        ps_auto_script: str | None = None
+        auto_shell_note = ""
+        is_multiline = "\n" in args["command"].strip() or "\r" in args["command"]
+        if os.name == "nt" and shell == "cmd":
+            if is_multiline:
+                if explicit_shell is None:
+                    py_inline = _extract_multiline_python_c(args["command"])
+                    if py_inline is not None:
+                        py_inline_reason = "multiline_python_c"
+                    else:
+                        py_inline = _extract_python_heredoc(args["command"])
+                        if py_inline is not None:
+                            py_inline_reason = "python_heredoc"
+                    if py_inline is None:
+                        ps_auto = _extract_multiline_powershell(args["command"])
+                        if ps_auto is not None and _routed_shell_allowed(ps_auto[0]):
+                            shell, ps_auto_script = ps_auto
+                            auto_shell_note = (
+                                f'检测到多行 PowerShell 语法，已自动改用 shell="{shell}" 执行；'
+                                f'后续多行命令请直接显式传 shell="{shell}"。'
+                            )
+                if py_inline is None and ps_auto_script is None:
+                    return Result(
+                        json.dumps(
+                            {
+                                "error": "Windows 默认 cmd 不支持多行命令或 bash heredoc（<<），换行后内容会被截断丢弃；"
+                                         "请改用单行命令（可用 && 连接依赖步骤），或指定 shell=\"powershell\"（多行文本用 @'...'@）后再执行；"
+                                         "若需执行多行 Python 代码，也可直接用单条 python -c \"...\" 或先 write 临时脚本再用 python 执行。",
+                                "shell": shell,
+                                "cwd": work_dir,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        True,
+                        "multiline_cmd_unsupported",
+                    )
+            elif explicit_shell is None:
+                ps_single = _extract_single_line_powershell(args["command"])
+                if ps_single is not None and _routed_shell_allowed(ps_single[0]):
+                    shell, ps_auto_script = ps_single
+                    auto_shell_note = (
+                        f'检测到 PowerShell 语法（当前默认 shell 为 cmd），已自动改用 shell="{shell}" 执行；'
+                        f'后续 PowerShell 命令请显式传 shell="{shell}"。'
+                    )
+        argv: list[str] = []
+        used_wsl_stub = False
+        if py_inline is None:
+            try:
+                shell, argv = shell_argv(ps_auto_script if ps_auto_script is not None else args["command"], shell)
+            except FileNotFoundError as exc:
+                return Result(json.dumps({"error": str(exc), "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_unavailable")
+            used_wsl_stub = os.name == "nt" and shell in {"bash", "sh"} and bool(argv) and is_wsl_bash_stub(argv[0])
+            if used_wsl_stub:
+                heredoc = _extract_python_heredoc(args["command"])
+                if heredoc is not None:
+                    py_exe = heredoc[0]
+                    if ":" in py_exe or "\\" in py_exe or py_exe.lower().endswith(".exe"):
+                        py_inline = heredoc
+                        py_inline_reason = "wsl_windows_python_heredoc"
+                        used_wsl_stub = False
         # 凭据不外传：子进程拿到的是剔除密钥后的环境。显式 env 参数仍然
         # 可以把它加回来——那条路会显示在确认框里，且已经过了用户批准。
         child_env = filtered_environment()
@@ -314,15 +721,13 @@ class Bash(BaseTool):
         # print containing an emoji must not abort the check it is reporting.
         # Scope this to the child; explicit per-command settings still win.
         if os.name == 'nt':
-            python_keys = {'PYTHONUTF8', 'PYTHONIOENCODING'}
+            python_keys = {'PYTHONUTF8', 'PYTHONIOENCODING', 'WSL_UTF8'}
             child_env = {key: value for key, value in child_env.items() if key.upper() not in python_keys}
+            child_env['WSL_UTF8'] = '1'
         child_env.update({'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'})
         # Never prepend untrusted workspace .venv/venv directories to PATH on
         # auto-allowed read_only commands (e.g. git status / ls / python --version)
         # or untrusted project_task commands.
-        from ..agent.context import current_caller
-        caller = current_caller()
-        caller_engine = getattr(caller[0], "permission_engine", None) if caller else None
         task_user_dir = getattr(getattr(caller_engine, "rules", None), "user_dir", None)
         allow_repo_venv = not is_read_only
         if is_project_task:
@@ -335,13 +740,44 @@ class Bash(BaseTool):
                 overridden = {key.upper() for key in args['env']}
                 child_env = {key: value for key, value in child_env.items() if key.upper() not in overridden}
             child_env.update(args['env'])
+        direct_argv: list[str] | None = None
+        if py_inline is not None:
+            py_exe, py_flags, py_code = py_inline
+            resolved_py = _resolve_inline_python(py_exe, work_dir, child_env.get("PATH"))
+            if resolved_py is None:
+                return Result(
+                    json.dumps(
+                        {"error": f"找不到 Python 解释器：{py_exe}", "shell": shell, "cwd": work_dir},
+                        ensure_ascii=False,
+                    ),
+                    True,
+                    "shell_unavailable",
+                )
+            direct_argv = [resolved_py, *py_flags, "-c", py_code]
+            if py_inline_reason == "wsl_windows_python_heredoc":
+                auto_shell_note = (
+                    '检测到 Windows 的 bash 指向 WSL 入口且目标为 Windows Python 路径，已直接以本机 Python 执行 heredoc 脚本；'
+                    '后续请使用默认 cmd 或 shell="powershell"（或 write 临时脚本）。'
+                )
+            elif py_inline_reason == "python_heredoc":
+                auto_shell_note = (
+                    '检测到 Windows 默认 cmd 中的 Python heredoc（<<）脚本，已直接以 Python 参数执行；'
+                    '后续多行脚本建议显式指定 shell="powershell" 或写入临时脚本文件。'
+                )
+            else:
+                auto_shell_note = (
+                    '检测到 Windows 默认 cmd 中的多行 python -c 脚本，已直接以 Python 参数执行；'
+                    '后续多行脚本建议显式指定 shell="powershell" 或写入临时脚本文件。'
+                )
         if os.name != 'nt':
             try:
                 argv = wrap_posix_command(argv, sandbox=self.sandbox, cwd=work_dir, read_only=is_read_only)
             except PermissionError as exc:
                 return Result(str(exc), True, "sandbox_unavailable")
+        use_cmd_shell = shell == 'cmd' and direct_argv is None
+        effective_argv = direct_argv if direct_argv is not None else argv
         if args.get('run_in_background') is True:
-            return self._start_background(args, shell, argv, work_dir, child_env)
+            return self._start_background(args, shell, effective_argv, work_dir, child_env, use_cmd_shell=use_cmd_shell)
         runtime = getattr(getattr(caller[0], "context_manager", None), "runtime", None) if caller else None
         can_archive = bool(getattr(runtime, "session_id", "")) and not getattr(runtime, "preview_only", False)
         guarded_deliverables: dict[Path, tuple[int, int, str, bytes]] = {}
@@ -358,13 +794,15 @@ class Bash(BaseTool):
                             os.path.normcase(str(k).replace('\\', '/').lstrip('/'))
                             for k in fh.tracked
                         }
-                    guarded_deliverables = snapshot_protected_deliverables(
-                        work_dir, session_id, conversation, current_session_tracked=tracked_keys
+                    guarded_deliverables = await asyncio.to_thread(
+                        snapshot_protected_deliverables,
+                        work_dir, session_id, conversation, current_session_tracked=tracked_keys,
                     )
         try:
             captured = await run_process(
-                command=args['command'] if shell == 'cmd' else None,
-                argv=argv if shell != 'cmd' else None, executable=argv[0] if shell == 'cmd' else None,
+                command=args['command'] if use_cmd_shell else None,
+                argv=effective_argv if not use_cmd_shell else None,
+                executable=effective_argv[0] if use_cmd_shell else None,
                 cwd=work_dir, env=child_env, timeout=limit,
                 output_limit=ARCHIVE_STREAM_BYTES if can_archive else (OUTPUT_LIMIT // 2) * 4,
             )
@@ -375,12 +813,12 @@ class Bash(BaseTool):
         except BaseException:
             if guarded_deliverables:
                 from ..artifacts import restore_violated_deliverables
-                restore_violated_deliverables(guarded_deliverables)
+                await asyncio.to_thread(restore_violated_deliverables, guarded_deliverables)
             raise
         violated_files: list[str] = []
         if guarded_deliverables:
             from ..artifacts import restore_violated_deliverables
-            violated_files = restore_violated_deliverables(guarded_deliverables)
+            violated_files = await asyncio.to_thread(restore_violated_deliverables, guarded_deliverables)
         exit_code = captured.exit_code if captured.exit_code is not None else -1
         # 总输出上限分配给两个流，字段仍是完整的 JSON 结构。
         # Decode and mask before either writing an archive or clipping a preview.
@@ -398,6 +836,8 @@ class Bash(BaseTool):
                     or len(out_text) > OUTPUT_LIMIT // 2 or len(err_text) > OUTPUT_LIMIT // 2}
         if out_hits or err_hits:
             metadata['secrets_redacted'] = out_hits + err_hits
+        if auto_shell_note:
+            metadata['auto_shell_note'] = auto_shell_note
         if not captured.output_complete:
             metadata['output_note'] = '命令进程已结束或已停止等待，输出管道未完整关闭。后台任务请重定向日志并单独验证就绪状态；不要仅因此重跑启动命令。'
         was_truncated = bool(metadata['output_truncated'])
@@ -438,14 +878,29 @@ class Bash(BaseTool):
             return Result(encoded, True, 'timeout', truncated=was_truncated, raw_size=raw_total,
                           returned_size=len(encoded), archive_path=archive)
         accepted = exit_code in args.get('expected_exit_codes', [0])
+        from .diagnostics import parse_command_diagnostics
+        diag = parse_command_diagnostics(out_text, err_text, exit_code)
         payload = {"stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                    **metadata, 'exit_code_accepted': accepted}
+        if not accepted and os.name == "nt":
+            if used_wsl_stub:
+                payload["shell_hint"] = (
+                    '当前 Windows 上的 bash 指向 WSL 入口，无法直接执行 Windows 路径（如 C:\\...\\.exe）或未配置分发；'
+                    '请改用默认 cmd 或显式指定 shell="powershell"。'
+                )
+            elif shell == "cmd" and ("此时不应有 &" in err_text or "& was unexpected at this time" in err_text.lower()):
+                payload["shell_hint"] = (
+                    'cmd.exe 不支持 PowerShell 的 & 调用运算符；'
+                    '若需执行 PowerShell 语法请设 shell="powershell"，或在 cmd 中去掉开头 & 直接用双引号包裹可执行路径。'
+                )
+        if diag is not None:
+            payload["diagnostics"] = diag
         encoded = json.dumps(payload, ensure_ascii=False)
         return Result(encoded, not accepted, "ok" if accepted else "nonzero_exit", truncated=was_truncated,
                       raw_size=raw_total, returned_size=len(encoded), archive_path=archive)
 
     def _start_background(self, args: dict[str, Any], shell: str, argv: list[str],
-                          work_dir: str, child_env: dict[str, str]) -> Result:
+                          work_dir: str, child_env: dict[str, str], *, use_cmd_shell: bool | None = None) -> Result:
         """把命令交给后台注册表，立刻返回 terminal id。
 
         后台任务不在本轮读取退出码，所以这里**不做超时**：它就是用来跑那些
@@ -459,11 +914,12 @@ class Bash(BaseTool):
         except ProcessProtectionError as exc:
             return Result(str(exc), True, 'process_protected')
         description = str(args.get('description') or '').strip()[:120]
+        cmd_mode = (shell == 'cmd') if use_cmd_shell is None else use_cmd_shell
         try:
             view = background_hub().start(
                 args['command'], cwd=work_dir,
-                argv=None if shell == 'cmd' else argv,
-                executable=argv[0] if shell == 'cmd' else None,
+                argv=None if cmd_mode else argv,
+                executable=argv[0] if cmd_mode else None,
                 env=child_env, description=description,
             )
         except OSError as exc:
@@ -473,7 +929,7 @@ class Bash(BaseTool):
             "background": True, "terminal_id": view.terminal_id, "shell": shell, "cwd": work_dir,
             "command": args['command'], "description": description,
             "message": (f"命令已在后台启动（terminal_id: {view.terminal_id}），输出会持续记录到「后台任务」面板。"
-                        "后台启动成功不代表服务已就绪：需要确认时另发一条命令检查进程、端口或日志，"
-                        "不要重复启动同一条命令；取消由用户在后台任务面板里操作。"),
+                        "后台启动成功不代表服务已就绪：可调用 read_process(terminal_id=..., offset=..., wait_seconds=...) "
+                        "增量查看输出与退出状态，或调用 kill_process(terminal_id=...) 终止该后台任务，不要重复启动同一条命令。"),
         }
         return Result(json.dumps(payload, ensure_ascii=False), False, "background_started")

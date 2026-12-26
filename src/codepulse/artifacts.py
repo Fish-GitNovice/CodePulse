@@ -579,7 +579,20 @@ def snapshot_protected_deliverables(
     tracked = current_session_tracked or set()
     candidates: dict[Path, None] = {}
 
-    # 1. All foreign-owned entries in deliverables.json
+    from .session.lease import active_project_lease_count, inspect_session_lease
+
+    active_owner_cache: dict[str, bool] = {}
+    active_peer_files: set[Path] = set()
+
+    def _owner_actively_running(owner_id: str) -> bool:
+        cached = active_owner_cache.get(owner_id)
+        if cached is not None:
+            return cached
+        live = inspect_session_lease(resolved_root, owner_id) is not None
+        active_owner_cache[owner_id] = live
+        return live
+
+    # 1. All foreign-owned entries in deliverables.json (skip actively running peer sessions).
     deliv_index = _deliverables_index_path(resolved_root)
     if win_long_path(deliv_index).is_file():
         try:
@@ -593,10 +606,14 @@ def snapshot_protected_deliverables(
             if not owner or owner == sid or not rel:
                 continue
             cand = (resolved_root / rel).resolve()
-            if cand.is_relative_to(resolved_root):
-                candidates[cand] = None
+            if not cand.is_relative_to(resolved_root):
+                continue
+            if _owner_actively_running(owner):
+                active_peer_files.add(cand)
+                continue
+            candidates[cand] = None
 
-    # 2. Foreign-owned standalone deliverables in file_owners.json
+    # 2. Foreign-owned standalone deliverables in file_owners.json (skip actively running peer sessions).
     owners_index = _file_owners_index_path(resolved_root)
     if win_long_path(owners_index).is_file():
         try:
@@ -610,11 +627,19 @@ def snapshot_protected_deliverables(
             if not owner or owner == sid or not rel:
                 continue
             cand = (resolved_root / rel).resolve()
-            if cand.is_relative_to(resolved_root) and cand.suffix.lower() in STANDALONE_DELIVERABLE_SUFFIXES:
-                candidates[cand] = None
+            if not (cand.is_relative_to(resolved_root) and cand.suffix.lower() in STANDALONE_DELIVERABLE_SUFFIXES):
+                continue
+            if _owner_actively_running(owner):
+                active_peer_files.add(cand)
+                continue
+            candidates[cand] = None
 
-    # 3. Pre-existing root-level standalone deliverables in multi-session workspaces
-    if has_other_workspace_sessions(resolved_root, sid):
+    # 3. Pre-existing root-level standalone deliverables in multi-session workspaces.
+    # When any other peer session is concurrently executing in this project, skip blind
+    # root-level rollback so we never overwrite a peer session's live edits (BUG-14c).
+    own_leases = 1 if inspect_session_lease(resolved_root, sid) is not None else 0
+    other_active_leases = active_project_lease_count(resolved_root) - own_leases
+    if has_other_workspace_sessions(resolved_root, sid) and other_active_leases <= 0:
         try:
             for item in win_long_path(resolved_root).iterdir():
                 if not item.is_file():
@@ -622,6 +647,8 @@ def snapshot_protected_deliverables(
                 if item.suffix.lower() not in STANDALONE_DELIVERABLE_SUFFIXES:
                     continue
                 cand = item.resolve()
+                if cand in active_peer_files:
+                    continue
                 key_pair = _deliverables_key(resolved_root, cand)
                 if key_pair is not None and key_pair[0] not in tracked:
                     candidates[cand] = None

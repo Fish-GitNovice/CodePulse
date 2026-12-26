@@ -12,12 +12,75 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import yaml
 
 from . import bounded_yaml
 from .mutations import atomic_write, file_lock
+
+
+def _is_sentinel_key(project_root: str | Path) -> bool:
+    return isinstance(project_root, str) and project_root.startswith("__") and project_root.endswith("__")
+
+
+def normalize_root(project_root: str | Path) -> str:
+    """Canonical project-root key (Windows drive-letter / case normalized; preserves sentinel keys)."""
+    if _is_sentinel_key(project_root):
+        return project_root
+    return os.path.normcase(str(Path(project_root).resolve()))
+
+
+def _matching_scope(trust: dict[str, dict[str, str]], project_root: str | Path) -> dict[str, str] | None:
+    if _is_sentinel_key(project_root):
+        direct = trust.get(str(project_root))
+        return direct if isinstance(direct, dict) else None
+    norm = normalize_root(project_root)
+    direct = trust.get(norm)
+    if isinstance(direct, dict):
+        return direct
+    raw = str(project_root)
+    if raw in trust and isinstance(trust[raw], dict):
+        return trust[raw]
+    for key, entries in trust.items():
+        if not isinstance(entries, dict) or _is_sentinel_key(key):
+            continue
+        try:
+            if os.path.normcase(str(Path(key).resolve())) == norm or os.path.normcase(key) == norm:
+                return entries
+        except (OSError, ValueError):
+            if os.path.normcase(key) == norm:
+                return entries
+    return None
+
+
+def _consolidate_root(trust: dict[str, dict[str, str]], project_root: str | Path) -> str:
+    """Migrate any legacy differently-cased aliases for ``project_root`` into the canonical key."""
+    if _is_sentinel_key(project_root):
+        return str(project_root)
+    norm = normalize_root(project_root)
+    merged: dict[str, str] = {}
+    legacy_keys: list[str] = []
+    for key, entries in list(trust.items()):
+        if key == norm or _is_sentinel_key(key):
+            continue
+        try:
+            same = os.path.normcase(str(Path(key).resolve())) == norm or os.path.normcase(key) == norm
+        except (OSError, ValueError):
+            same = os.path.normcase(key) == norm
+        if same:
+            if isinstance(entries, dict):
+                merged.update(entries)
+            legacy_keys.append(key)
+    for key in legacy_keys:
+        trust.pop(key, None)
+    existing = trust.get(norm)
+    if isinstance(existing, dict):
+        merged.update(existing)
+    if merged or legacy_keys:
+        trust[norm] = merged
+    return norm
 
 
 def load(path: str | Path, *, strict: bool = False) -> dict[str, dict[str, str]]:
@@ -41,42 +104,46 @@ def load(path: str | Path, *, strict: bool = False) -> dict[str, dict[str, str]]
     return {str(root): dict(entries) for root, entries in data.items() if isinstance(entries, dict)}
 
 
-def is_trusted(trust: dict[str, dict[str, str]], project_root: str, name: str, fingerprint: str) -> bool:
-    return trust.get(project_root, {}).get(name) == fingerprint
+def is_trusted(trust: dict[str, dict[str, str]], project_root: str | Path, name: str, fingerprint: str) -> bool:
+    scope = _matching_scope(trust, project_root)
+    return bool(scope is not None and scope.get(name) == fingerprint)
 
 
-def remember(path: str | Path, project_root: str, name: str, fingerprint: str) -> None:
+def remember(path: str | Path, project_root: str | Path, name: str, fingerprint: str) -> None:
     """记录一条信任：加文件锁并原子替换写入，避免并发丢数据或半截文件。"""
     remember_many(path, project_root, {name: fingerprint})
 
 
-def remember_many(path: str | Path, project_root: str, fingerprints: dict[str, str]) -> None:
+def remember_many(path: str | Path, project_root: str | Path, fingerprints: dict[str, str]) -> None:
     trust_path = Path(path)
     with file_lock(trust_path):
         trust = load(trust_path, strict=True)
-        trust.setdefault(project_root, {}).update(fingerprints)
+        norm = _consolidate_root(trust, project_root)
+        trust.setdefault(norm, {}).update(fingerprints)
         atomic_write(trust_path, bounded_yaml.dump(trust), mode=0o600)
 
 
-def revoke(path: str | Path, project_root: str, name: str) -> bool:
+def revoke(path: str | Path, project_root: str | Path, name: str) -> bool:
     """撤回单条资产信任记录（如插件卸载后不再保留旧指纹信任）。"""
     trust_path = Path(path)
     with file_lock(trust_path):
         trust = load(trust_path, strict=False)
-        scope = trust.get(project_root)
+        norm = _consolidate_root(trust, project_root)
+        scope = trust.get(norm)
         if not isinstance(scope, dict) or name not in scope:
             return False
         scope.pop(name, None)
         if not scope:
-            trust.pop(project_root, None)
+            trust.pop(norm, None)
         atomic_write(trust_path, bounded_yaml.dump(trust), mode=0o600)
         return True
 
 
-def forget(path: str | Path, project_root: str) -> None:
+def forget(path: str | Path, project_root: str | Path) -> None:
     """项目被删除/迁移时可以调用；未提供调用方时保留（记录体积可忽略）。"""
     trust_path = Path(path)
     with file_lock(trust_path):
         trust = load(trust_path, strict=True)
-        if trust.pop(project_root, None) is not None:
+        norm = _consolidate_root(trust, project_root)
+        if trust.pop(norm, None) is not None:
             atomic_write(trust_path, bounded_yaml.dump(trust), mode=0o600)

@@ -5,14 +5,14 @@ import hashlib
 import json
 import os
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from pathlib import Path
-import tempfile
 from typing import Any
 
 import yaml
-from filelock import FileLock
 
 from .. import bounded_yaml, userdirs
+from ..mutations import atomic_write, file_lock
 
 DEFAULT_TRUST_PATH = userdirs.path("permission_trust.yaml")
 
@@ -52,9 +52,8 @@ class PolicyTrust:
         root = self._load().get(self.root, {})
         return root if isinstance(root, dict) else {}
 
-    def _file_lock(self) -> FileLock:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        return FileLock(str(self.path) + ".lock", thread_local=False)
+    def _file_lock(self) -> AbstractContextManager[None]:
+        return file_lock(self.path)
 
     def remember(self, scope: str, *, fingerprint: str | None = None, entries: Iterable[str] = ()) -> None:
         with self._file_lock():
@@ -97,16 +96,4 @@ class PolicyTrust:
             self._write(data)
 
     def _write(self, data: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
-                                             prefix="permission-trust-", suffix=".tmp", delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(bounded_yaml.dump(data))
-                stream.flush()
-                os.fsync(stream.fileno())
-            temporary.replace(self.path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        atomic_write(self.path, bounded_yaml.dump(data), mode=0o600)

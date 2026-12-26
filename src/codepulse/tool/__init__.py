@@ -11,9 +11,11 @@ from typing import Any
 from ..permission.sandbox import PathSandbox
 from .base import BaseTool, DEFAULT_BASH_TIMEOUT, DEFAULT_TIMEOUT, MAX_BASH_TIMEOUT, Result, Tool
 from .bash import Bash
+from .processes import KillProcess, ReadProcess
 from .ctx import cwd_from_ctx, resolve_path, with_cwd
 from .deliver import Deliver
 from .files import EditFile, ReadFile, WriteFile
+from .apply_patch import ApplyPatch
 from .load_skill import LoadSkillTool
 from .search import Glob, Grep
 from .skill_tool import SkillTool
@@ -142,9 +144,22 @@ class Registry:
             if not same_skill and not same_system:
                 raise ValueError(f"工具名称已被其他工具占用：{tool.name}")
 
+    def _terminal_screenshot_blocked_by_run(self, tool: Tool) -> bool:
+        """Disable built-in terminal_screenshot whenever built-in run is disabled."""
+        return (
+            tool.name == "terminal_screenshot"
+            and "run" in self._disabled
+            and self.tool_origin("terminal_screenshot") == "builtin"
+        )
+
     def get(self, name: str) -> Tool | None:
         with self._skill_lock:
-            return None if name in self._disabled else self._tools.get(name)
+            if name in self._disabled:
+                return None
+            tool = self._tools.get(name)
+            if tool is not None and self._terminal_screenshot_blocked_by_run(tool):
+                return None
+            return tool
 
     def unregister_skill_tool(self, name: str) -> bool:
         """Withdraw a Skill's tool when that Skill is deactivated.
@@ -190,6 +205,15 @@ class Registry:
                 if name.startswith("mcp__")
             }
 
+    def skill_tool_names(self) -> frozenset[str]:
+        """Return currently enabled SkillTool names for subagent tool filtering."""
+        with self._skill_lock:
+            return frozenset(
+                name
+                for name, tool in self._tools.items()
+                if name not in self._disabled and isinstance(tool, SkillTool)
+            )
+
     def enable(self, name: str) -> None:
         with self._skill_lock:
             if name not in self._tools:
@@ -207,7 +231,11 @@ class Registry:
             tool.name, extension=isinstance(tool, SkillTool) or tool.name.startswith("mcp__"))
 
     def _visible(self, tool: Tool) -> bool:
-        return tool.name not in self._disabled and (not self.sandbox.root_only or not self._worktree_error(tool))
+        return (
+            tool.name not in self._disabled
+            and not self._terminal_screenshot_blocked_by_run(tool)
+            and (not self.sandbox.root_only or not self._worktree_error(tool))
+        )
 
     def definitions(self, *, read_only_only: bool = False) -> list[dict[str, Any]]:
         # 返回的 schema 是独立深拷贝：调用方（compact 估算、strict 清理、测试）允许
@@ -245,6 +273,30 @@ class Registry:
         with self._skill_lock:
             tool = self._tools.get(name)
             return bool(tool is not None and getattr(tool, "is_system", False))
+
+    def tool_origin(self, name: str) -> str:
+        """Return provenance of a registered tool: 'builtin', 'mcp', 'skill', 'agent', or 'external'."""
+        with self._skill_lock:
+            tool = self._tools.get(name)
+        if tool is None:
+            return "unknown"
+        explicit = str(getattr(tool, "origin", "") or "").strip().lower()
+        if name.startswith("mcp__") or explicit == "mcp":
+            return "mcp"
+        if isinstance(tool, SkillTool) or explicit == "skill":
+            return "skill"
+        mod = getattr(type(tool), "__module__", "") or ""
+        if mod.startswith(("codepulse.agent.", "codepulse.team.", "codepulse.task.")) or explicit == "agent":
+            return "agent"
+        if mod.startswith("codepulse.tool.") and explicit not in {"external", "skill", "mcp", "agent"}:
+            return "builtin"
+        if explicit == "builtin":
+            return "builtin"
+        return "external"
+
+    def is_builtin_tool(self, name: str) -> bool:
+        """True only when the registered tool instance originates from CodePulse's built-in tool package."""
+        return self.tool_origin(name) == "builtin"
 
     def validate_arguments(self, name: str, args: dict[str, Any]) -> Result | None:
         if not isinstance(args, dict):
@@ -347,7 +399,7 @@ def new_default_registry(
     from .terminal import TerminalScreenshot
     from .git import git_tools
 
-    for cls in (ReadFile, ReadImage, ReviewUI, ReadDocumentImage, ValidateFile, WriteFile, EditFile):
+    for cls in (ReadFile, ReadImage, ReviewUI, ReadDocumentImage, ValidateFile, WriteFile, EditFile, ApplyPatch):
         registry.register(cls(root, sandbox=registry.sandbox))
     registry.register(Deliver(root, sandbox=registry.sandbox))
     registry.register(StartPreview(root, sandbox=registry.sandbox))
@@ -359,6 +411,8 @@ def new_default_registry(
         registry.register(GenerateImage(root, sandbox=registry.sandbox))
         registry.register(GenerateVideo(root, sandbox=registry.sandbox))
     registry.register(Bash(root, sandbox=registry.sandbox, timeout=bash_timeout))
+    registry.register(ReadProcess(root, sandbox=registry.sandbox))
+    registry.register(KillProcess(root, sandbox=registry.sandbox))
     registry.register(TerminalScreenshot(root, sandbox=registry.sandbox))
     for tool in git_tools(root, registry.sandbox):
         registry.register(tool)

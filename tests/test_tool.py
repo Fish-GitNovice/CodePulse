@@ -19,7 +19,7 @@ def run(registry, name, args, timeout=30):
 
 def test_registry_definitions_and_enable_disable(tmp_path):
     registry = new_default_registry(tmp_path)
-    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'review_ui', 'read_document_image', 'validate_file', 'write', 'edit', 'deliver', 'start_preview', 'verify_task', 'task_executions', 'continue_task', 'generate_image', 'generate_video', 'run', 'terminal_screenshot', *GIT_TOOL_NAMES, 'find', 'search', 'ask_user', 'update_plan', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
+    assert [d['name'] for d in registry.definitions()] == ['read', 'read_image', 'review_ui', 'read_document_image', 'validate_file', 'write', 'edit', 'apply_patch', 'deliver', 'start_preview', 'verify_task', 'task_executions', 'continue_task', 'generate_image', 'generate_video', 'run', 'read_process', 'kill_process', 'terminal_screenshot', *GIT_TOOL_NAMES, 'find', 'search', 'ask_user', 'update_plan', 'web_search', 'web_fetch', 'get_weather', 'browser', 'browser_snapshot', 'schedule', 'schedule_list']
     definitions = registry.definitions()
     definitions[0]['input_schema']['properties'].clear()
     assert registry.definitions()[0]['input_schema']['properties']
@@ -238,7 +238,8 @@ def test_search_root_nested_filter_and_empty(tmp_path):
     assert not run(registry, 'search', {'pattern': 'absent'}).is_error
     assert run(registry, 'search', {'pattern': '['}).code == 'invalid_regex'
     missing = run(registry, 'find', {'pattern': '*', 'path': 'missing'})
-    assert not missing.is_error and '不存在' in missing.content and '继续' in missing.content
+    assert missing.is_error and missing.code == 'file_not_found'
+    assert '不存在' in missing.content and '继续' in missing.content
 
 
 def test_tool_argument_preview_tolerates_incomplete_json():

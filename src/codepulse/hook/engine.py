@@ -40,6 +40,12 @@ class Engine:
         # async 动作的结果没有调用方在等，先攒起来，下一次 dispatch 时一起交出去。
         self._deferred_prompts: list[str] = []
 
+    def for_session(self) -> Engine:
+        """Share immutable rule definitions only; each concurrent session owns its executor and state."""
+        child = Engine(self.rules, self.sources)
+        child._isolated_worktree = self._isolated_worktree
+        return child
+
     def for_worktree(self) -> Engine:
         """Share rule definitions only. Pending tasks, prompts and once flags belong to one session."""
         child = Engine(self.rules, self.sources)

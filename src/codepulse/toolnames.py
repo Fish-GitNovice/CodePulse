@@ -27,8 +27,8 @@ LEGACY_TOOL_NAMES: dict[str, str] = {
 # 权限语义分组与元工具名单：全局唯一来源，permission.engine / agent.types 共用。
 PATH_READ_TOOLS = frozenset({"read", "read_image", "review_ui", "read_document_image", "validate_file"})
 READ_TOOLS = PATH_READ_TOOLS | frozenset({"find", "search", "load_skill"})
-WRITE_TOOLS = frozenset({"write", "edit", "generate_image", "generate_video"})
-COMMAND_TOOLS = frozenset({"run", "terminal_screenshot", *GIT_TOOL_NAMES})
+WRITE_TOOLS = frozenset({"write", "edit", "apply_patch", "generate_image", "generate_video"})
+COMMAND_TOOLS = frozenset({"run", "read_process", "kill_process", "terminal_screenshot", *GIT_TOOL_NAMES})
 NETWORK_TOOLS = frozenset({"web_search", "web_fetch", "get_weather"})
 AUTOMATION_TOOLS = frozenset({"browser", "browser_snapshot", "open_preview", "start_preview", "schedule", "schedule_list"})
 SKILL_TOOLS = frozenset({"load_skill", "install_skill"})

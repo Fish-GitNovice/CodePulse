@@ -213,9 +213,12 @@ def commit_backup(history, token) -> None:
         history.commit_edit(token)
 
 
+_LOCK_BUCKETS = 256
+
+
 @contextmanager
 def file_lock(path, operation=None, *, timeout: float = 30.0):
-    """The lock file stays in place: unlinking it would race other processes."""
+    """Cross-process file lock over a bounded 256-bucket lock pool (zero lock-file leaks)."""
     norm_key = os.path.normcase(str(Path(path).resolve()))
     with _path_lock_for_key(norm_key):
         key = hashlib.sha256(norm_key.encode()).hexdigest()
@@ -225,6 +228,24 @@ def file_lock(path, operation=None, *, timeout: float = 30.0):
             _thread_file_locks.held = held
         if key in held:
             yield
+            return
+        bucket = int(key[:8], 16) % _LOCK_BUCKETS
+        held_buckets = getattr(_thread_file_locks, "held_buckets", None)
+        if held_buckets is None:
+            held_buckets = {}
+            _thread_file_locks.held_buckets = held_buckets
+        # Same thread nesting a different path that hashed to the same OS bucket
+        # already owns the process lock for this bucket; refcount to avoid self-deadlock.
+        if held_buckets.get(bucket, 0) > 0:
+            held.add(key)
+            held_buckets[bucket] += 1
+            try:
+                yield
+            finally:
+                held.discard(key)
+                held_buckets[bucket] -= 1
+                if held_buckets[bucket] <= 0:
+                    held_buckets.pop(bucket, None)
             return
         uid_suffix = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
         directory = Path(tempfile.gettempdir()) / f"codepulse-file-locks{uid_suffix}"
@@ -238,14 +259,10 @@ def file_lock(path, operation=None, *, timeout: float = 30.0):
         elif not directory.is_dir():
             directory.mkdir(exist_ok=True)
         deadline = time.monotonic() + timeout
-        lock_file = directory / key
+        lock_file = directory / f"bucket-{bucket:03d}.lock"
         if os.name != "nt" and lock_file.is_symlink():
             raise PermissionError(f"锁文件为符号链接，已拒绝：{lock_file}")
         with lock_file.open("a+b") as handle:
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
             while True:
                 if operation is not None:
                     operation.check()
@@ -263,10 +280,12 @@ def file_lock(path, operation=None, *, timeout: float = 30.0):
                         raise TimeoutError(f"等待文件锁超时：{path}") from exc
                     time.sleep(.02)
             held.add(key)
+            held_buckets[bucket] = 1
             try:
                 yield
             finally:
                 held.discard(key)
+                held_buckets.pop(bucket, None)
                 if os.name == "nt":
                     import msvcrt
                     handle.seek(0)

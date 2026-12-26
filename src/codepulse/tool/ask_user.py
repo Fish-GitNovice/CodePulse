@@ -35,7 +35,15 @@ def asked_in_chain(history: Sequence[Message]) -> list[str]:
     两件事——`ask_user` 的调用挂在**工具轮**那条 assistant 消息上（`turn_status`
     是空的），问题文本单独存进紧随其后的 `needs_input` 消息；本次调用自己的
     那条消息在这之前已经写入 `history[-1]`，不能算进"已经问过"。
+    因参数校验失败、权限拒绝等原因未真正呈递给用户的出错调用也不计入已提问。
     """
+    scan = history[-_CHAIN_SCAN_LIMIT:]
+    errored_ids = {
+        result.tool_use_id
+        for message in scan
+        for result in message.tool_results
+        if result.is_error and result.tool_use_id
+    }
     asked = []
     for message in reversed(history[-_CHAIN_SCAN_LIMIT:-1]):
         if message.role != 'assistant':
@@ -44,6 +52,8 @@ def asked_in_chain(history: Sequence[Message]) -> list[str]:
             break
         for call in message.tool_uses:
             if call.name == 'ask_user' and isinstance(call.input, dict):
+                if call.tool_use_id and call.tool_use_id in errored_ids:
+                    continue
                 items = call.input.get('questions')
                 if isinstance(items, list):
                     for item in items:
@@ -55,12 +65,20 @@ def asked_in_chain(history: Sequence[Message]) -> list[str]:
 
 
 _QUESTION_ITEM_PROPERTIES = {
-    'question': {'type': 'string', 'description':
-                 '给用户的一句话问题，尽量不超过 40 字，只写需要用户决定的那一句；'
-                 '背景、解释和"为什么问你"放 reason（界面折叠在提示里），不要写进 question。'},
-    'missing_information': {'type': 'string', 'description': '具体缺少哪个必要信息'},
-    'reason': {'type': 'string', 'description': '为何会影响下一步，已有上下文/查询为何无法确定'},
-    'options': {'type': 'array', 'maxItems': 3, 'description': '优先提供3个清晰、可区分的选项；仅有2个真实候选时提供2个，无合理选项时省略。自由说明由界面提供，不占选项。', 'items': {
+    'question': {'type': 'string', 'description': '一句话问题（≤40字），只写需用户决定的内容；背景放 reason。'},
+    'missing_information': {'type': 'string', 'description': '缺少的必要信息'},
+    'reason': {'type': 'string', 'description': '为何影响下一步且无法推断'},
+    'options': {'type': 'array', 'maxItems': 3, 'description': '2–3 个真实选项，首项标推荐；无合理候选可省略（界面自带自由输入）。', 'items': {
+        'type': 'object', 'additionalProperties': False,
+        'properties': {'label': {'type': 'string'}, 'value': {'type': 'string'}},
+        'required': ['label', 'value']}},
+}
+
+_COMPACT_ITEM_PROPERTIES = {
+    'question': {'type': 'string', 'description': '同顶层 question'},
+    'missing_information': {'type': 'string', 'description': '同顶层 missing_information'},
+    'reason': {'type': 'string', 'description': '同顶层 reason'},
+    'options': {'type': 'array', 'maxItems': 3, 'items': {
         'type': 'object', 'additionalProperties': False,
         'properties': {'label': {'type': 'string'}, 'value': {'type': 'string'}},
         'required': ['label', 'value']}},
@@ -70,17 +88,9 @@ _QUESTION_ITEM_PROPERTIES = {
 class AskUser:
     name = 'ask_user'
     description = (
-        "仅当上下文无法推断、猜错代价高且无合理默认时追问，说明缺失项和原因。"
-        "已给信息不再问，不因近音或相似拼写制造歧义。"
-        "偏好与可逆技术选择自行决定并说明假设，配置、路径、依赖、版本和运行结果用工具查。"
-        "唯一修复路径直接说明。"
-        "每题只问一次，连续追问不超过两次，之后据已有信息决定。"
-        "2–4 个独立问题用 questions 一次提交。"
-        "优先给3个真实选项，不凑数，首项 label 标推荐，界面另有自由输入。"
-        "value 用准确原名，真同名可重复，label 补充区分信息。"
-        "必须由用户登录、二次验证、系统授权或人工核对时也用此工具交接，提供「我已完成，继续」等选项，进入等待态，用户提交后再继续原任务，不能只发正文后结束。"
-        "凭据、密码和验证码仅由用户在浏览器或系统窗口输入，绝不索取或写入对话。"
-        "不能用于绕过操作审批。"
+        "仅当上下文无法推断、猜错代价高且无合理默认时追问；可查证的配置/路径/依赖先用工具查，已给信息不再问，连续追问≤2次。"
+        "2–4 个独立问题用 questions 一次提交；优先给 2–3 个真实选项（首项标推荐，value 用原名）。"
+        "需用户登录、验证码、2FA、系统授权或人工核对时也用此工具交接进入等待态（勿索取凭据或用于绕过审批）。"
     )
     parameters = {
         'type': 'object', 'additionalProperties': False,
@@ -90,11 +100,11 @@ class AskUser:
                 'type': 'array',
                 'minItems': 2,
                 'maxItems': 4,
-                'description': '一次提出多个互不依赖的问题（2–4 个）时使用此字段；与单题字段二选一，不要混用。',
+                'description': '一次提交 2–4 个独立问题（与单题字段二选一）。',
                 'items': {
                     'type': 'object',
                     'additionalProperties': False,
-                    'properties': _QUESTION_ITEM_PROPERTIES,
+                    'properties': _COMPACT_ITEM_PROPERTIES,
                     'required': ['question', 'missing_information', 'reason'],
                 },
             },

@@ -5,6 +5,7 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +388,123 @@ def _extract_brace_symbols(suffix: str, text: str) -> list[CodeSymbol]:
     return symbols
 
 
+_TREE_SITTER_LANG_BY_SUFFIX: dict[str, str] = {
+    ".ts": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".c": "c",
+    ".h": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hh": "cpp",
+    ".hpp": "cpp",
+}
+
+_TREE_SITTER_NODE_KIND: dict[str, str] = {
+    "class_declaration": "class",
+    "abstract_class_declaration": "class",
+    "interface_declaration": "interface",
+    "type_alias_declaration": "type",
+    "enum_declaration": "enum",
+    "function_declaration": "function",
+    "generator_function_declaration": "function",
+    "method_definition": "method",
+    "method_declaration": "method",
+    "struct_item": "struct",
+    "enum_item": "enum",
+    "trait_item": "trait",
+    "impl_item": "impl",
+    "function_item": "function",
+    "type_spec": "type",
+    "function_definition": "function",
+    "struct_specifier": "struct",
+    "class_specifier": "class",
+    "namespace_definition": "namespace",
+}
+
+_TS_PACK_CACHE: Any | None = None
+_TS_PACK_CHECKED = False
+
+
+def _load_tree_sitter_parser(lang: str) -> Any | None:
+    """Zero-RCE optional in-process tree-sitter parser loader (never spawns project tools)."""
+    global _TS_PACK_CACHE, _TS_PACK_CHECKED
+    if not _TS_PACK_CHECKED:
+        _TS_PACK_CHECKED = True
+        for mod_name in ("tree_sitter_language_pack", "tree_sitter_languages"):
+            try:
+                _TS_PACK_CACHE = __import__(mod_name)
+                break
+            except ImportError:
+                continue
+    pack = _TS_PACK_CACHE
+    if pack is None:
+        return None
+    get_parser = getattr(pack, "get_parser", None)
+    if not callable(get_parser):
+        return None
+    try:
+        return get_parser(lang)
+    except Exception:
+        return None
+
+
+def tree_sitter_available() -> bool:
+    """Return whether an optional in-process tree-sitter grammar pack is installed."""
+    return _load_tree_sitter_parser("typescript") is not None or _load_tree_sitter_parser("javascript") is not None
+
+
+def _extract_tree_sitter(suffix: str, text: str) -> list[CodeSymbol] | None:
+    lang = _TREE_SITTER_LANG_BY_SUFFIX.get(suffix)
+    if not lang:
+        return None
+    parser = _load_tree_sitter_parser(lang)
+    if parser is None:
+        return None
+    try:
+        raw = text.encode("utf-8")
+        tree = parser.parse(raw)
+        root = getattr(tree, "root_node", None)
+        if root is None:
+            return None
+    except Exception:
+        return None
+    lines = text.splitlines()
+    symbols: list[CodeSymbol] = []
+    stack: list[tuple[Any, str]] = [(root, "")]
+    while stack:
+        node, owner = stack.pop()
+        node_type = getattr(node, "type", "")
+        mapped = _TREE_SITTER_NODE_KIND.get(node_type)
+        next_owner = owner
+        if mapped is not None:
+            name_node = node.child_by_field_name("name") if hasattr(node, "child_by_field_name") else None
+            name = ""
+            if name_node is not None:
+                name = raw[name_node.start_byte:name_node.end_byte].decode("utf-8", errors="ignore").strip()
+            if name:
+                start_line = int(node.start_point[0]) + 1
+                end_line = int(node.end_point[0]) + 1
+                qualified = f"{owner}.{name}" if owner and mapped in {"method", "function"} else name
+                header = lines[start_line - 1].strip()[:100] if 1 <= start_line <= len(lines) else f"{mapped} {qualified}"
+                symbols.append(CodeSymbol(mapped, qualified, start_line, max(start_line, end_line), header))
+                if mapped in {"class", "interface", "struct", "trait", "impl", "namespace"}:
+                    next_owner = qualified
+        children = getattr(node, "children", ()) or ()
+        for child in reversed(children):
+            stack.append((child, next_owner))
+    return symbols or None
+
+
 def extract_symbols(path: Path, text: str) -> list[CodeSymbol]:
     """Extract structural symbols for *path* from UTF-8 *text*."""
     suffix = path.suffix.lower()
@@ -394,6 +512,9 @@ def extract_symbols(path: Path, text: str) -> list[CodeSymbol]:
         parsed = _extract_python_ast(text)
         if parsed is not None:
             return parsed
+    ts_parsed = _extract_tree_sitter(suffix, text)
+    if ts_parsed is not None:
+        return ts_parsed
     return _extract_brace_symbols(suffix, text)
 
 
@@ -422,4 +543,4 @@ def format_file_outline(path: Path, text: str, *, max_entries: int = 200) -> str
     return "\n".join(lines)
 
 
-__all__ = ["CodeSymbol", "extract_symbols", "format_file_outline", "symbol_definition_lines"]
+__all__ = ["CodeSymbol", "extract_symbols", "format_file_outline", "symbol_definition_lines", "tree_sitter_available"]

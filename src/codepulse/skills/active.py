@@ -76,3 +76,12 @@ class ActiveSkills:
             return [{'name': entry.name, 'body': entry.body,
                      'source': self._sources[entry.name][0], 'path': self._sources[entry.name][1]}
                     for entry in self._entries]
+
+    def clone(self) -> ActiveSkills:
+        """Return an isolated copy so child subagents inherit active SOPs without mutating parent state."""
+        copied = ActiveSkills()
+        with self._lock:
+            copied._entries = list(self._entries)
+            copied._index = dict(self._index)
+            copied._sources = dict(self._sources)
+        return copied

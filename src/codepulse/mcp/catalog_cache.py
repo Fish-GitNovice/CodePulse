@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any, Sequence
 
 from .. import userdirs
 from ..config import MCPServerConfig
+from ..mutations import atomic_write, file_lock
 from .client import MCPToolInfo
 
 _LOCK = threading.Lock()
@@ -33,7 +33,7 @@ def resolve_catalog_path(trust_path: Path | None = None, catalog_path: Path | No
 
 
 def _entry_key(project_root: str, name: str, fingerprint: str) -> str:
-    return f"{project_root}::{name}::{fingerprint}"
+    return f"{os.path.normcase(project_root)}::{name}::{fingerprint}"
 
 
 def _read_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -85,19 +85,8 @@ def _write_doc(path: Path, entries: dict[str, Any], cooldowns: dict[str, Any]) -
         )
         entries.pop(oldest_key, None)
         payload = json.dumps({"version": 1, "entries": entries, "cooldowns": cooldowns}, ensure_ascii=False, indent=2)
-    fd, tmp_name = tempfile.mkstemp(prefix=".mcp_catalog_", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-        os.replace(tmp_path, path)
-        _DOC_CACHE.pop(str(path), None)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write(path, payload, durable=False)
+    _DOC_CACHE.pop(str(path), None)
 
 
 def load_cached_tools(
@@ -111,9 +100,10 @@ def load_cached_tools(
     target = path or default_catalog_path()
     root_key = str(Path(project_root).resolve())
     key = _entry_key(root_key, config.name, fingerprint)
+    legacy_key = f"{root_key}::{config.name}::{fingerprint}"
     with _LOCK:
         entries, _ = _read_doc(target)
-    record = entries.get(key)
+    record = entries.get(key) or entries.get(legacy_key)
     if not isinstance(record, dict) or not isinstance(record.get("tools"), list):
         return None
     import re
@@ -196,7 +186,7 @@ def save_cached_tools(
             config.name, entry_bytes, _MAX_SINGLE_ENTRY_BYTES,
         )
         return
-    with _LOCK:
+    with file_lock(target), _LOCK:
         entries, cooldowns = _read_doc(target)
         entries[key] = record
         cooldowns.pop(key, None)
@@ -217,7 +207,7 @@ def load_server_cooldown(
     target = path or default_catalog_path()
     root_key = str(Path(project_root).resolve())
     key = _entry_key(root_key, config.name, fingerprint)
-    with _LOCK:
+    with file_lock(target), _LOCK:
         entries, cooldowns = _read_doc(target)
         record = cooldowns.get(key)
         if not isinstance(record, dict):
@@ -248,7 +238,7 @@ def record_server_failure(
     target = path or default_catalog_path()
     root_key = str(Path(project_root).resolve())
     key = _entry_key(root_key, config.name, fingerprint)
-    with _LOCK:
+    with file_lock(target), _LOCK:
         entries, cooldowns = _read_doc(target)
         prev = cooldowns.get(key)
         failures = int(prev.get("failures", 0)) + 1 if isinstance(prev, dict) else 1
@@ -279,7 +269,7 @@ def clear_server_cooldown(
     target = path or default_catalog_path()
     root_key = str(Path(project_root).resolve())
     key = _entry_key(root_key, config.name, fingerprint)
-    with _LOCK:
+    with file_lock(target), _LOCK:
         entries, cooldowns = _read_doc(target)
         if key not in cooldowns:
             return

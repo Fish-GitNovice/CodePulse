@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 from ..subagent.definition import Source
@@ -32,12 +33,12 @@ CUSTOM_AGENT_DISALLOWED_TOOLS: list[str] = []
 
 # 后台子 Agent 的白名单：只有基础读写、搜索、命令与 Skill 工具。
 ASYNC_AGENT_ALLOWED_TOOLS: list[str] = [
-    "read", "read_image", "review_ui", "write", "edit", "generate_image", "generate_video",
+    "read", "read_image", "review_ui", "write", "edit", "apply_patch", "generate_image", "generate_video",
     "find", "search",
     "web_search", "web_fetch", "get_weather",
     "git_status", "git_diff", "git_log",
     "validate_file", "read_document_image",
-    "run",
+    "run", "read_process", "kill_process",
     "load_skill",
 ]
 
@@ -46,9 +47,9 @@ ASYNC_AGENT_ALLOWED_TOOLS: list[str] = [
 AGENT_META_TOOLS: list[str] = ["TaskList", "TaskGet", "TaskStop", "SendMessage"]
 
 
-def is_mcp_or_skill(name: str) -> bool:
-    """MCP 工具按命名约定识别；这类工具不受后台白名单限制。"""
-    return name.startswith("mcp__")
+def is_mcp_or_skill(name: str, *, skill_tool_names: Collection[str] = ()) -> bool:
+    """MCP 工具与已注册的 SkillTool 专属脚本工具均不受后台基础白名单限制。"""
+    return name.startswith("mcp__") or name in skill_tool_names
 
 
 @dataclass
@@ -59,6 +60,7 @@ class FilterParams:
     fork: bool = False                   # Fork 路径保留 Agent 工具
     allowed: list[str] = field(default_factory=list)      # 角色定义 tools
     disallowed: list[str] = field(default_factory=list)   # 角色定义 disallowedTools
+    skill_tools: frozenset[str] = field(default_factory=frozenset)  # 已注册的 SkillTool 名称集合
 
 
 def apply_agent_tool_filter(params: FilterParams) -> list[str]:
@@ -79,7 +81,10 @@ def apply_agent_tool_filter(params: FilterParams) -> list[str]:
         # prompt cache 才能命中同一段前缀；嵌套改由 Agent 工具入口的
         # 上下文检测拦截（三道闸）。
         keep = set(ALL_AGENT_DISALLOWED_TOOLS) if params.fork else set()
-        names = [name for name in names if name in allowed or is_mcp_or_skill(name) or name in keep]
+        names = [
+            name for name in names
+            if name in allowed or is_mcp_or_skill(name, skill_tool_names=params.skill_tools) or name in keep
+        ]
     if disallowed_names:
         names = [name for name in names if name not in disallowed_names]
     if allowed_names:

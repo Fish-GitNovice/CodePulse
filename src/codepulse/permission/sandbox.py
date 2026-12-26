@@ -77,7 +77,11 @@ class PathSandbox:
     def worktree_execution_error(self, tool: str, *, extension: bool = False) -> str:
         if not self.root_only:
             return ""
-        if extension or tool in {"terminal_screenshot", "schedule", "install_skill"} or tool.startswith("browser_"):
+        if (
+            extension
+            or tool in {"terminal_screenshot", "schedule", "install_skill", "browser", "kill_process"}
+            or tool.startswith("browser_")
+        ):
             return "隔离 Worktree 不允许启动无法限定文件访问范围的外部工具。"
         if tool.startswith("git_"):
             from ..git_specs import GIT_READ_TOOLS, GIT_TOOL_NAMES

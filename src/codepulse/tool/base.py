@@ -11,7 +11,7 @@ from typing import Any, Protocol
 
 from ..mutations import atomic_write, win_long_path
 from ..permission.sandbox import PathSandbox, SandboxViolation as SandboxViolation
-from ..llm import ImageBlock
+from ..llm import ImageBlock, ToolResultBlock
 from ..secret_guard import redact, redact_json_value
 from .ctx import resolve_path
 
@@ -61,6 +61,15 @@ class Result:
     expected_edit_sha256: str = field(default='', repr=False, compare=False)
     # Optional model-facing text when UI/journal diagnostics differ from what the model needs.
     model_content: str | None = field(default=None, repr=False)
+    # Set only by a tool that can prove it never entered its write phase.
+    failed_before_mutation: bool = field(default=False, repr=False)
+
+    def to_block(self, tool_id: str, status: str, env_key: str) -> ToolResultBlock:
+        """Project a live result or a durable receipt into the same history format."""
+        return ToolResultBlock(
+            tool_id, self.to_content(), self.is_error, self.image, status,
+            data_version=self.data_version, env_key=env_key, archive_path=self.archive_path,
+        )
 
     def to_content(self) -> str:
         """发给模型的统一结果；失败标记在三个协议下均不会丢失。
@@ -262,6 +271,8 @@ class BaseTool:
     requires_permission = False  # Interactive approval is enforced by Agent.
     # 只读工具可以在同一轮并发执行；写入和命令工具必须保持串行。
     read_only = False
+    # Provenance marker: "" (infer from module), "builtin", "mcp", "skill", "agent", or "external".
+    origin: str = ""
 
     def __init__(self, cwd: Path | str, sandbox: PathSandbox | None = None) -> None:
         if sandbox is not None and (cwd == sandbox.root or str(cwd) == str(sandbox.root)):

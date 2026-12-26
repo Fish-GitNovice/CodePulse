@@ -392,29 +392,56 @@ class FileHistory:
                 return (name, None, True)
             return (name, self._backup(path), False)
 
+    def prepare_edits(self, values: list[str] | tuple[str, ...]) -> list[tuple[str, str | None, bool]]:
+        """Stage a multi-file batch of backups in one atomic transaction (for ``apply_patch``)."""
+        with self._transaction():
+            self._require_index()
+            prepared: list[tuple[str, str | None, bool]] = []
+            seen: set[str] = set()
+            for value in values:
+                path = self._path(value)
+                name = str(path.relative_to(self.root))
+                norm = os.path.normcase(name)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                if secret_file_name(str(path)) is not None:
+                    prepared.append((name, None, True))
+                else:
+                    prepared.append((name, self._backup(path), False))
+            return prepared
+
     def commit_edit(self, prepared: tuple[str, str | None, bool]) -> None:
         """Record a staged edit in snapshots/tracked after file modification commits."""
-        name, backup_name, is_secret = prepared
+        self.commit_edits([prepared])
+
+    def commit_edits(self, prepared_batch: list[tuple[str, str | None, bool]] | tuple[tuple[str, str | None, bool], ...]) -> None:
+        """Atomically record a multi-file batch of edits in snapshots/tracked."""
+        if not prepared_batch:
+            return
+        recorded_owners: list[str] = []
         with self._transaction():
-            if is_secret:
-                # 凭据文件不做检查点（2026-11-17 审计 H-4）：备份是原文件全量
-                # 明文副本，落在项目内、无 ACL；撤销时不恢复它也比复制一份安全。
-                self.tracked.pop(name, None)
-                self.save()
-                return
-            # Checkpoints are created before a user turn. Files first touched later
-            # were unchanged at all earlier checkpoints, so fill their baselines.
-            for snapshot in self.snapshots:
-                if name not in snapshot.skipped:
-                    snapshot.backups.setdefault(name, backup_name)
-            self.tracked[name] = backup_name
+            for name, backup_name, is_secret in prepared_batch:
+                if is_secret:
+                    # 凭据文件不做检查点（2026-11-17 审计 H-4）：备份是原文件全量
+                    # 明文副本，落在项目内、无 ACL；撤销时不恢复它也比复制一份安全。
+                    self.tracked.pop(name, None)
+                    continue
+                # Checkpoints are created before a user turn. Files first touched later
+                # were unchanged at all earlier checkpoints, so fill their baselines.
+                for snapshot in self.snapshots:
+                    if name not in snapshot.skipped:
+                        snapshot.backups.setdefault(name, backup_name)
+                self.tracked[name] = backup_name
+                recorded_owners.append(name)
             self.save()
-            if self.session_id:
+            if self.session_id and recorded_owners:
                 from .artifacts import record_workspace_file_owner
-                try:
-                    record_workspace_file_owner(self.root, self._path(name), self.session_id)
-                except (OSError, ValueError):
-                    pass
+                for name in recorded_owners:
+                    try:
+                        record_workspace_file_owner(self.root, self._path(name), self.session_id)
+                    except (OSError, ValueError):
+                        pass
 
     def track_edit(self, value: str) -> None:
         with self._transaction():

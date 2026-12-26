@@ -16,13 +16,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 from . import bounded_yaml
-from filelock import FileLock
+from .mutations import atomic_write, file_lock
 
 from . import userdirs
 
@@ -102,6 +103,56 @@ def fingerprint(data: Any, section: str | None = None) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_PROVIDER_ENTRY_KEY_RE = re.compile(r"^(?:providers\[[0-9]+\]|provider:[0-9a-f]{16})$")
+
+
+def _root_key(project_root: str | Path) -> str:
+    return os.path.normcase(str(Path(project_root).resolve()))
+
+
+def _lookup_record(trust: dict[str, TrustRecord], project_root: str | Path) -> TrustRecord | None:
+    norm = _root_key(project_root)
+    if norm in trust:
+        return trust[norm]
+    resolved = str(Path(project_root).resolve())
+    if resolved in trust:
+        return trust[resolved]
+    for key, value in trust.items():
+        try:
+            if os.path.normcase(str(Path(key).resolve())) == norm or os.path.normcase(key) == norm:
+                return value
+        except (OSError, ValueError):
+            if os.path.normcase(key) == norm:
+                return value
+    return None
+
+
+def _drop_root_aliases(trust: dict[str, TrustRecord], project_root: str | Path) -> bool:
+    norm = _root_key(project_root)
+    removed = False
+    for key in list(trust):
+        try:
+            same = os.path.normcase(str(Path(key).resolve())) == norm or os.path.normcase(key) == norm
+        except (OSError, ValueError):
+            same = os.path.normcase(key) == norm
+        if same:
+            trust.pop(key, None)
+            removed = True
+    return removed
+
+
+def provider_entry_key(row: dict[str, Any]) -> str:
+    """Stable logical key for one provider entry so reordering providers does not invalidate trust."""
+    identity = {
+        "name": row.get("name"),
+        "use": row.get("use"),
+        "protocol": row.get("protocol"),
+        "base_url": row.get("base_url"),
+    }
+    digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return f"provider:{digest}"
+
+
 def load_trust(path: str | Path | None = None, *, strict: bool = False) -> dict[str, TrustRecord]:
     target = Path(path) if path is not None else default_path()
     try:
@@ -116,7 +167,7 @@ def load_trust(path: str | Path | None = None, *, strict: bool = False) -> dict[
         not isinstance(root, str) or not isinstance(record, (str, dict))
         or (isinstance(record, dict) and any(
             not isinstance(key, str) or not isinstance(value, str)
-            or (key not in ROUTING_SECTIONS and not re.fullmatch(r"providers\[[0-9]+\]", key))
+            or (key not in ROUTING_SECTIONS and not _PROVIDER_ENTRY_KEY_RE.fullmatch(key))
             for key, value in record.items()
         ))
         for root, record in data.items()
@@ -128,11 +179,11 @@ def load_trust(path: str | Path | None = None, *, strict: bool = False) -> dict[
 
 
 def is_trusted(trust: dict[str, TrustRecord], project_root: str | Path, value: str) -> bool:
-    return trust.get(str(Path(project_root).resolve())) == value
+    return _lookup_record(trust, project_root) == value
 
 
 def trusted_sections(trust, project_root, data) -> set[str]:
-    record = trust.get(str(Path(project_root).resolve()))
+    record = _lookup_record(trust, project_root)
     if isinstance(record, str):
         return set(ROUTING_SECTIONS) if record == fingerprint(data) else set()
     if not isinstance(record, dict):
@@ -143,18 +194,24 @@ def trusted_sections(trust, project_root, data) -> set[str]:
 
 def approved_provider_indices(trust, project_root, data) -> set[int]:
     """A reviewed connection can coexist with other, still-disabled project entries."""
-    record = trust.get(str(Path(project_root).resolve()))
+    record = _lookup_record(trust, project_root)
     rows = data.get("providers") if isinstance(data, dict) else None
     if not isinstance(record, dict) or not isinstance(rows, list):
         return set()
-    return {i for i, row in enumerate(rows) if isinstance(row, dict)
-            and f"providers[{i}]" in record
-            and record[f"providers[{i}]"] == fingerprint({"providers": [row]}, "providers")}
+    approved: set[int] = set()
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        expected = fingerprint({"providers": [row]}, "providers")
+        logical_key = provider_entry_key(row)
+        legacy_key = f"providers[{i}]"
+        if record.get(logical_key) == expected or record.get(legacy_key) == expected:
+            approved.add(i)
+    return approved
 
 
-def _trust_lock(target: Path) -> FileLock:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    return FileLock(str(target) + ".lock", thread_local=False)
+def _trust_lock(target: Path):
+    return file_lock(target)
 
 
 def remember_sections(path, project_root, before, after, sections, *, pending_providers=()) -> None:
@@ -169,15 +226,17 @@ def remember_sections(path, project_root, before, after, sections, *, pending_pr
         record = {section: fingerprint(before, section) for section in approved}
         if "providers" not in sections:
             for i in approved_provider_indices(trust, project_root, before):
-                record[f"providers[{i}]"] = fingerprint({"providers": [before["providers"][i]]}, "providers")
+                row = before["providers"][i]
+                record[provider_entry_key(row)] = fingerprint({"providers": [row]}, "providers")
         elif pending_providers:
             sections.discard("providers")
             record.pop("providers", None)
             for i, row in enumerate(after.get("providers", [])):
-                if i not in pending_providers:
-                    record[f"providers[{i}]"] = fingerprint({"providers": [row]}, "providers")
+                if i not in pending_providers and isinstance(row, dict):
+                    record[provider_entry_key(row)] = fingerprint({"providers": [row]}, "providers")
         record.update({section: fingerprint(after, section) for section in sections})
-        trust[str(Path(project_root).resolve())] = record
+        _drop_root_aliases(trust, project_root)
+        trust[_root_key(project_root)] = record
         _write_trust(target, trust)
 
 
@@ -185,13 +244,12 @@ def remember_trust(path: str | Path | None, project_root: str | Path, value: str
     target = Path(path) if path is not None else default_path()
     with _trust_lock(target):
         trust = load_trust(target, strict=True)
-        trust[str(Path(project_root).resolve())] = value
+        _drop_root_aliases(trust, project_root)
+        trust[_root_key(project_root)] = value
         _write_trust(target, trust)
 
 
 def _write_trust(target, trust) -> None:
-    from .mutations import atomic_write
-
     atomic_write(Path(target), bounded_yaml.dump(trust), mode=0o600)
 
 
@@ -199,7 +257,7 @@ def forget_project(path: str | Path | None, project_root: str | Path) -> None:
     target = Path(path) if path is not None else default_path()
     with _trust_lock(target):
         trust = load_trust(target, strict=True)
-        if trust.pop(str(Path(project_root).resolve()), None) is not None:
+        if _drop_root_aliases(trust, project_root):
             _write_trust(target, trust)
 
 

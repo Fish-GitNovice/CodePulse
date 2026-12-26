@@ -77,11 +77,20 @@ class ReadFile(BaseTool):
         self._read_locks: WeakValueDictionary[tuple[Any, str], LockType] = WeakValueDictionary()
         self._read_generation = 0
 
-    def clear_read_cache(self) -> None:
-        """清空已读文件缓存（压缩或切换会话后原内容已不在上下文中）。"""
+    def clear_read_cache(self, conversation: Any = None) -> None:
+        """清空已读文件缓存（传 conversation 时仅清理该会话作用域，避免误伤并发会话）。"""
         with self._reads_lock:
-            self._reads.clear()
-            self._read_generation += 1
+            if conversation is None:
+                self._reads.clear()
+                self._read_generation += 1
+                return
+            conv_id = getattr(conversation, "instance_id", None)
+            scope: Any = ("conv", conv_id) if isinstance(conv_id, int) else ("obj", id(conversation))
+            stale = [key for key in self._reads if key[0] == scope]
+            for key in stale:
+                self._reads.pop(key, None)
+            if stale:
+                self._read_generation += 1
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
@@ -120,13 +129,14 @@ class ReadFile(BaseTool):
             # Re-stat after waiting; failed or incomplete reads are never reused.
             with self._reads_lock:
                 generation = self._read_generation
+                previous = self._reads.get(key)
                 lock = self._read_locks.get(key)
                 if lock is None:
                     lock = self._read_locks[key] = threading.Lock()
             with lock:
-                return read_text(path, key, generation, archived, table, offset, limit)
+                return read_text(path, key, generation, previous, archived, table, offset, limit)
 
-        def read_text(path: Path, key: tuple[Any, str], generation: int, archived: bool,
+        def read_text(path: Path, key: tuple[Any, str], generation: int, previous: dict[str, Any] | None, archived: bool,
                       table: bool, offset: int, limit: int) -> Result:
             io_path = win_long_path(path)
             output_limit = MAX_TABLE_OUTPUT_CHARS if table else MAX_READ_OUTPUT_CHARS
@@ -135,21 +145,30 @@ class ReadFile(BaseTool):
             stamp = (stat.st_mtime_ns, stat.st_size)
             with self._reads_lock:
                 cached = self._reads.get(key) if generation == self._read_generation else None
-            if (not archived and not force and cached is not None and cached["stamp"] == stamp
-                    and cached["complete"] and cached["offset"] <= offset):
-                # complete=True 表示整份文件都已进入上下文：这次请求不管要多少
-                # 行，内容都在缓存那一页里（limit 大于文件长度是常态——默认 800
-                # 行遇到 60 行的文件就会把条件撑破），所以只要求起点已读过。
+
+            def already_read(entry: dict[str, Any]) -> Result:
                 return Result(
-                    f"该文件本次会话已读取（第 {cached['offset']}–{cached['end']} 行，内容未变化），"
+                    f"该文件本次会话已读取（第 {entry['offset']}–{entry['end']} 行，内容未变化），"
                     "上下文中已有这段内容，无需重复读取；确需重新加载时加 force=true。",
                     code="already_read",
-                    file_snapshot=cached.get('snapshot'),
-                    data_version=f"{stamp[0]}:{stamp[1]}",
+                    file_snapshot=entry["snapshot"],
+                    data_version=entry["version"],
                 )
+
+            if archived or force or not cached or not cached["complete"] or cached["stamp"] != stamp:
+                cached = None
+            if cached is not None and cached is not previous:
+                # A concurrent reader filled the entire file while we waited.
+                return already_read(cached)
             skipped = 0
             from ..safe_paths import open_verified_read
             with open_verified_read(path, self.sandbox, tool="read", check_secret=True) as handle:
+                # A same-size edit can preserve mtime. Complete snapshots fit
+                # in one bounded read. Validate even a request for a subrange.
+                if cached is not None and offset > 1:
+                    if hashlib.sha256(handle.read(MAX_READ_BYTES + 1)).hexdigest() == cached["digest"]:
+                        return already_read(cached)
+                    handle.seek(0)
                 for _ in range(offset - 1):
                     part = handle.readline(MAX_READ_BYTES + 1)
                     while part and not part.endswith(b"\n"):
@@ -158,6 +177,9 @@ class ReadFile(BaseTool):
                         break
                     skipped += 1
                 data = handle.read(MAX_READ_BYTES + 1)
+            digest = hashlib.sha256(data).hexdigest() if offset == 1 and len(data) <= MAX_READ_BYTES else ""
+            if cached is not None and digest and digest == cached["digest"]:
+                return already_read(cached)
             byte_truncated = len(data) > MAX_READ_BYTES
             truncated = byte_truncated
             data = data[:MAX_READ_BYTES]
@@ -209,6 +231,7 @@ class ReadFile(BaseTool):
                 content += "\n这是已归档的工具结果；需要完整原文时，请用 offset/limit 分段读取。"
             content = _redact_output(content)
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
+            version = f"{stamp[0]}:{stamp[1]}" + (f":{digest}" if digest else "")
             end = offset + len(shown) - 1
             with self._reads_lock:
                 # A compaction or conversation switch may have removed the
@@ -220,7 +243,7 @@ class ReadFile(BaseTool):
                     self._reads[key] = {
                         "stamp": stamp, "offset": offset, "end": end,
                         "at": time.monotonic(), "complete": snapshot is not None,
-                        "snapshot": snapshot,
+                        "snapshot": snapshot, "digest": digest, "version": version,
                     }
             final_content = content or "（空文件或已到文件末尾）"
             return Result(
@@ -230,7 +253,7 @@ class ReadFile(BaseTool):
                 raw_size=stat.st_size if byte_truncated else len(text),
                 returned_size=len(final_content),
                 archive_path=str(path) if archived else "",
-                data_version=f"{stamp[0]}:{stamp[1]}",
+                data_version=version,
             )
         try:
             return await asyncio.to_thread(read)

@@ -163,8 +163,9 @@ def scan_skills(work_dir: str | Path, *, user_dir: Path | None = None,
                 for spec in skill.tool_specs:
                     spec.plugin_approval = approval
             _merge_skills(skills, seen, loaded)
+    from .. import userdirs
     for root, source in (
-        (user_dir if user_dir is not None else Path.home() / ".codepulse" / "skills", SkillSource.USER),
+        (user_dir if user_dir is not None else userdirs.path("skills"), SkillSource.USER),
         (Path(work_dir) / ".codepulse" / "skills", SkillSource.PROJECT),
     ):
         _load_dir_into(skills, seen, root, source)

@@ -76,7 +76,9 @@ def _diff_summary(existing: Path, incoming: Path) -> str:
 
 
 def default_skills_dir() -> Path:
-    return Path.home() / ".codepulse" / "skills"
+    from .. import userdirs
+
+    return userdirs.path("skills")
 
 
 async def install_from_url(

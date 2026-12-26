@@ -11,25 +11,22 @@ from threading import Event
 from typing import Any
 
 from .base import BaseTool, Result, schema
-from .ctx import resolve_path
+from .ctx import cwd_from_ctx, resolve_path
 from .background import _background
 
 
 class Deliver(BaseTool):
     name = "deliver"
-    description = ("把本轮真正交付给用户的成品文件登记为产物（界面会在产物面板中展示简介并支持直接预览/打开）。"
-                   "只登记用户要的最终成果，如作业、报告、文档、生成的表格、可打开的网页/HTML5 游戏主入口（如按主题命名的 *.html 或独立子目录的 index.html；"
-                   "同工作目录已有其他任务的无关 index.html 时不得覆盖，应使用独立文件名或子目录，含交互或视觉修改后的最终可预览入口）或用户明确要保存的文件；"
-                   "严格按用户本轮明确要求的文件类型交付：若用户明确只要代码和图片等特定格式，仅登记这些目标文件，不要把为了渲染或截图而生成的中间 *.html 等未要求格式一并登记；"
-                   "建议填写 summary（一句简洁中文，说明文件用途或主要内容）以便在产物面板中清晰介绍给用户；"
-                   "登记时会在已有读取授权内自动重新打开文件检查格式与结构，返回检查证据及未检查项；"
-                   "检查失败时先修复再交付，检查通过不代表事实、答案或完整排版正确。"
-                   "一次任务可多次调用，每次一个文件。过程中的临时脚本、构建工具、测试截图、零散的 JS/CSS 子文件不要登记；"
-                   "纯问答、后端/库代码小修等没有用户可打开成品的任务不调用。generate_image/generate_video 的产物会自动登记，无需再调用。")
+    description = (
+        "将本轮交付用户的最终成品文件登记到产物面板（报告/文档/表格/可预览网页主入口等；同目录已有无关 index.html 时用独立文件名或子目录）。"
+        "仅在用户明确要求生成或保存文件成品时调用；纯聊天可清晰交付的问答、信息摘录、待办清单、文案草拟、简短提纲或小修代码不擅自落盘，也无需调用。"
+        "严格按用户要求格式交付，不登记中间 *.html、临时脚本、测试截图或零散 JS/CSS；generate_image/generate_video 产物无需调用。"
+        "登记时在已有读权限内自动校验格式与结构（失败先修，通过不代表内容全对）；可多次调用，每次一个文件。"
+    )
     parameters = schema(
         ["path"],
-        path="要交付给用户的成品文件路径",
-        summary="可选：用一句简洁的中文介绍这个产出的用途或主要内容（建议 10–40 字），将展示在产物面板中",
+        path="要交付的最终成品文件路径",
+        summary="可选：10–40 字中文简介，展示在产物面板",
     )
     requires_permission = False
     # 交付包含只读文件检查，但它描述的是写入成果；保持非 read_only，
@@ -58,11 +55,12 @@ class Deliver(BaseTool):
 
         def declare(cancelled: Event) -> Result:
             # 普通会话可只登记外部路径，隔离任务只允许当前工作树。
+            base_cwd = Path(cwd_from_ctx() or self.cwd).resolve()
             raw = resolve_path(args["path"])
             if raw.startswith(("\\\\", "//")):
                 return Result(f"不支持交付网络共享路径：{raw}", True, "invalid_arguments")
             candidate = Path(raw).expanduser()
-            path = (candidate if candidate.is_absolute() else self.cwd / candidate).resolve()
+            path = (candidate if candidate.is_absolute() else base_cwd / candidate).resolve()
             if self.sandbox.root_only and not self.sandbox.contains(path):
                 return Result("隔离任务只允许交付当前 Worktree 内的文件", True, "worktree_boundary")
             # Declaring an outside artifact still grants no read access.
@@ -108,7 +106,7 @@ class Deliver(BaseTool):
                 payload['snapshot'] = snapshot.to_dict()
             if can_validate and session_id:
                 record_workspace_deliverable(
-                    self.cwd,
+                    base_cwd,
                     path,
                     session_id,
                     sha256=snapshot.sha256 if snapshot is not None else "",

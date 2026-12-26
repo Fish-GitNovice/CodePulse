@@ -164,6 +164,8 @@ def _json(args: dict[str, Any]) -> str:
 
 def render(tool: str, args: dict[str, Any], *, cwd: Path | str, category: str) -> str:
     """Render human-facing details for an approval prompt, or '' to fall back to content."""
+    if category in {"mcp", "agent", "skill", "external"}:
+        return plain_text(_json(args))
     tool_key = normalize_tool(tool)
     if tool_key == "run":
         text = _run(args, cwd)
@@ -173,7 +175,7 @@ def render(tool: str, args: dict[str, Any], *, cwd: Path | str, category: str) -
         text = _edit(args)
     elif tool_key in AUTOMATION_TOOLS:
         text = _automation(tool_key, args)
-    elif tool_key.startswith("mcp__") or category in {"mcp", "agent", "skill"}:
+    elif tool_key.startswith("mcp__"):
         text = _json(args)
     else:
         return ""

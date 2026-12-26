@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Coroutine
@@ -23,6 +24,8 @@ import httpx
 
 from .matcher import lookup_path
 from .rule import ACTION_HTTP, ACTION_PROMPT, ACTION_SHELL, ACTION_SUBAGENT, HttpAction, Payload, Rule, SubagentAction
+from ..permission.os_sandbox import sandbox_enabled, wrap_posix_command
+from ..permission.sandbox import PathSandbox
 from ..process_runtime import kill_process_tree, run_process
 from ..process_guard import ProcessProtectionError
 from ..child_env import filtered_environment
@@ -38,6 +41,10 @@ MAX_RESPONSE_BYTES = 64 * 1024
 MAX_OUTPUT_BYTES = 8 * 1024
 MAX_REASON_CHARS = 500
 _TEMPLATE_FIELD = re.compile(r"\{([A-Za-z_][\w.\-]*)\}")
+
+
+def _is_posix() -> bool:
+    return os.name != "nt"
 
 
 def http_body_summary(action: HttpAction) -> str:
@@ -242,8 +249,19 @@ class Executor:
             env = filtered_environment()
             if cwd is not None:
                 env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
-            captured = await run_process(command=command, stdin=data, timeout=timeout, cwd=cwd,
-                                         output_limit=MAX_OUTPUT_BYTES, env=env)
+            if _is_posix() and cwd is not None and sandbox_enabled():
+                wrapped = wrap_posix_command(
+                    ["sh", "-c", command],
+                    sandbox=PathSandbox(cwd),
+                    cwd=cwd,
+                )
+                captured = await run_process(
+                    argv=wrapped, stdin=data, timeout=timeout, cwd=cwd,
+                    output_limit=MAX_OUTPUT_BYTES, env=env,
+                )
+            else:
+                captured = await run_process(command=command, stdin=data, timeout=timeout, cwd=cwd,
+                                             output_limit=MAX_OUTPUT_BYTES, env=env)
         except (OSError, ProcessProtectionError) as exc:
             return ExecutionResult(error=f"cannot start shell: {exc}")
         if captured.timed_out:

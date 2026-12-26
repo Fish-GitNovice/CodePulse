@@ -45,7 +45,8 @@ def renderer_executable():
         if not path.is_absolute() or not path.is_file():
             raise RendererUnavailable('CODEPULSE_SOFFICE 必须指向可用排版引擎的绝对路径')
         return path.resolve()
-    manifest = Path.home() / '.codepulse' / 'runtimes' / 'document-renderer.json'
+    from .. import userdirs
+    manifest = userdirs.path('runtimes') / 'document-renderer.json'
     if manifest.is_file():
         try:
             path = Path(json.loads(manifest.read_text(encoding='utf-8'))['executable'])
@@ -62,8 +63,10 @@ def renderer_executable():
 
 
 def _cache_root():
+    from .. import userdirs
+
     configured = os.environ.get('CODEPULSE_RENDER_CACHE')
-    return Path(configured).expanduser().resolve() if configured else Path.home() / '.codepulse' / 'cache' / 'document-layout'
+    return Path(configured).expanduser().resolve() if configured else userdirs.path('cache') / 'document-layout'
 
 
 _HYPERLINK_TYPES = {

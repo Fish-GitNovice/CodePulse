@@ -151,9 +151,9 @@ def test_execution_journal_transitive_resumed_closure_and_owner_refs(tmp_path: P
     try:
         # Build 3-hop chain C -> B -> A, plus extra finished runs so A & B fall past keep=2
         run_a = journal.begin([], {}, run_id="run-a")
-        journal.checkpoint(run_a, [], status="completed")
+        journal.checkpoint(run_a, [], status="partial")
         run_b = journal.begin([], {"resumed_from": run_a}, run_id="run-b")
-        journal.checkpoint(run_b, [], status="completed")
+        journal.checkpoint(run_b, [], status="partial")
         for idx in range(4):
             rid = journal.begin([], {}, run_id=f"filler-{idx}")
             journal.checkpoint(rid, [], status="completed")
