@@ -2132,3 +2132,251 @@ def test_import_dialog_keeps_every_warning_and_allows_retry(window, monkeypatch)
     while time.monotonic() < deadline and window.preferences.queue_send_mode != "immediate":
         QTest.qWait(25)
     assert window.preferences.queue_send_mode == "immediate"
+
+
+def test_provider_draft_key_rejects_corrupted_or_concatenated_masks_and_preserves_implicit_env(window, monkeypatch):
+    """Pasting over a masked key or deleting bullets must error explicitly instead of silently keeping the old key."""
+    import yaml
+
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+
+    # 1. Add a provider with a plaintext key -> bridge returns masked placeholder sk-••••••••DMFe
+    add_res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": -1,
+        "providerKey": "",
+        "providerId": "mask-guard",
+        "displayName": "MaskGuard",
+        "url": "https://relay.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": "sk-original-real-secret-DMFe",
+        "models": [{"id": "demo-chat"}],
+    })))
+    assert add_res["ok"] is True
+    idx = next(i for i, p in enumerate(add_res["providers"]) if p["id"] == "mask-guard")
+    masked = add_res["providers"][idx]["apiKey"]
+    assert masked == "sk-••••••••DMFe"
+
+    # 2. Concatenating a new key onto the masked placeholder must FAIL (not silently reuse the old key!)
+    concat_res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": idx,
+        "providerKey": "",
+        "providerId": "mask-guard",
+        "displayName": "MaskGuard",
+        "url": "https://relay.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": masked + "sk-brand-new-secret-9999",
+        "models": [{"id": "demo-chat"}],
+    })))
+    assert concat_res["ok"] is False
+    assert "脱敏占位符" in concat_res["error"]
+
+    # 3. Deleting bullets (e.g. 3 bullets left: sk-•••DMFe) must FAIL in save, test, and fetch
+    short_bullet = "sk-•••DMFe"
+    short_res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": idx,
+        "providerKey": "",
+        "providerId": "mask-guard",
+        "displayName": "MaskGuard",
+        "url": "https://relay.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": short_bullet,
+        "models": [{"id": "demo-chat"}],
+    })))
+    assert short_res["ok"] is False
+    assert "脱敏占位符" in short_res["error"]
+
+    probe_events = []
+    bridge.providerProbeDone.connect(lambda req_id, ok, ms, msg: probe_events.append((req_id, ok, msg)))
+    bridge.testProviderDraft(json.dumps({
+        "index": idx,
+        "providerKey": "",
+        "name": "MaskGuard",
+        "url": "https://relay.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": short_bullet,
+        "model": "demo-chat",
+    }), "req_short_bullet")
+    assert probe_events and probe_events[-1][0] == "req_short_bullet"
+    assert probe_events[-1][1] is False
+    assert "脱敏占位符" in probe_events[-1][2]
+
+    fetch_events = []
+    bridge.providerModelsFetched.connect(lambda req_id, ok, payload, err: fetch_events.append((req_id, ok, err)))
+    bridge.fetchProviderModels(json.dumps({
+        "index": idx,
+        "providerKey": "",
+        "url": "https://relay.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": short_bullet,
+    }), "req_fetch_bullet")
+    assert fetch_events and fetch_events[-1][0] == "req_fetch_bullet"
+    assert fetch_events[-1][1] is False
+    assert "脱敏占位符" in fetch_events[-1][2]
+
+    # Non-ASCII / whitespace key in fetchProviderModels must also fail before SDK call
+    bridge.fetchProviderModels(json.dumps({
+        "index": idx,
+        "providerKey": "",
+        "url": "https://relay.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": "sk-bad key with space",
+    }), "req_fetch_space")
+    assert fetch_events[-1][0] == "req_fetch_space"
+    assert fetch_events[-1][1] is False
+    assert "ASCII" in fetch_events[-1][2]
+
+    # 4. Snapshot import rejects corrupted 3-bullet keys instead of saving them
+    imp_res = json.loads(bridge.importConfigSnapshot(json.dumps({
+        "providers": [{
+            "id": "brand-new",
+            "name": "BrandNew",
+            "url": "https://brandnew.example.com/v1",
+            "protocol": "openai-compat",
+            "apiKey": short_bullet,
+            "models": ["m1"],
+        }],
+    })))
+    assert imp_res["ok"] is True
+    assert any("脱敏符号" in w for w in imp_res["warnings"])
+    assert all(c.connection_id != "brand-new" for c in window.providers)
+
+    # 5. Blank key on unchanged route still preserves original real key cleanly
+    keep_res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": idx,
+        "providerKey": "",
+        "providerId": "mask-guard",
+        "displayName": "MaskGuardUpdated",
+        "url": "https://relay.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": "",
+        "models": [{"id": "demo-chat"}],
+    })))
+    assert keep_res["ok"] is True
+    saved_cfg = next(c for c in window.providers if c.connection_id == "mask-guard")
+    assert saved_cfg.api_key == "sk-original-real-secret-DMFe"
+
+    # 6. Implicit preset env var (use: dashscope with no api_key) must never leak plaintext when adding a 2nd model
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-env-secret-must-not-hit-disk-4321")
+    user_cfg_path = window.user_config_path
+    user_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg_path.write_text(
+        yaml.safe_dump({"providers": [{"use": "dashscope", "model": "qwen-plus"}]}, sort_keys=False),
+        encoding="utf-8",
+    )
+    window._reload_model_config()
+    bridge._provider_versions.clear()
+    rows = bridge._build_provider_groups()
+    ds_idx = next(i for i, r in enumerate(rows) if r["providerKey"] == "dashscope" and r["origin"] == "user")
+    assert rows[ds_idx]["apiKey"] == "${DASHSCOPE_API_KEY}"
+
+    add_model_res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": ds_idx,
+        "providerKey": "dashscope",
+        "providerId": rows[ds_idx]["id"],
+        "displayName": "DashScope",
+        "url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "protocol": "openai-compat",
+        "apiKey": "",
+        "models": [{"id": "qwen-plus"}, {"id": "qwen-max"}],
+    })))
+    assert add_model_res["ok"] is True
+    disk_text = user_cfg_path.read_text(encoding="utf-8")
+    assert "sk-env-secret-must-not-hit-disk-4321" not in disk_text
+    assert "${DASHSCOPE_API_KEY}" in disk_text
+
+    dialog.reject()
+    QApplication.processEvents()
+
+
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_html_provider_edit_keeps_key_input_blank_and_guards_toggle_and_bullets(window):
+    """Editing an existing provider leaves #peKeyInput empty with masked placeholder and disables Show until typed."""
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    view = dialog.web_view
+    bridge = dialog.web_bridge
+    loaded, ready = _wait_web_ready(view)
+    assert loaded is True and ready is True
+
+    add_res = json.loads(bridge.saveProviderFull(json.dumps({
+        "index": -1,
+        "providerKey": "",
+        "providerId": "dom-edit-key",
+        "displayName": "DomEditKey",
+        "url": "https://dom-edit.example.com/v1",
+        "protocol": "openai-compat",
+        "apiKey": "sk-dom-secret-value-DMFe",
+        "models": [{"id": "m1"}],
+    })))
+    assert add_res["ok"] is True
+    bridge.push_external_providers()
+    assert _wait_until(lambda: _run_js(
+        view, "S.providers.some(p => p.id === 'dom-edit-key')",
+    ) is True)
+
+    assert window._settings_builder.show_named_category("models") is True
+    QApplication.processEvents()
+
+    init_info = json.loads(_run_js(view, """JSON.stringify((() => {
+      const idx = S.providers.findIndex(p => p.id === 'dom-edit-key');
+      const btn = document.querySelector(`[data-act="providerEdit"][data-i="${idx}"]`);
+      if (btn) btn.click();
+      const inp = document.querySelector('#peKeyInput');
+      const toggle = document.querySelector('#peKeyToggle');
+      const hint = document.querySelector('#peKeyHint');
+      return {
+        value: inp ? inp.value : null,
+        placeholder: inp ? inp.placeholder : '',
+        type: inp ? inp.type : '',
+        toggleDisabled: toggle ? toggle.disabled : null,
+        hintText: hint ? hint.textContent : '',
+      };
+    })())"""))
+    assert init_info["value"] == ""
+    assert "sk-••••••••DMFe" in init_info["placeholder"]
+    assert init_info["type"] == "password"
+    assert init_info["toggleDisabled"] is True
+    assert "留空将沿用原密钥" in init_info["hintText"]
+
+    # Typing a new key enables the Show/Hide toggle; pasting a 3-bullet masked string triggers bullet warning
+    typed_info = json.loads(_run_js(view, """JSON.stringify((() => {
+      const inp = document.querySelector('#peKeyInput');
+      const toggle = document.querySelector('#peKeyToggle');
+      const hint = document.querySelector('#peKeyHint');
+      inp.value = 'sk-fresh-typed-key-123456';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      const enabledAfterType = !toggle.disabled;
+      toggle.click();
+      const shownType = inp.type;
+      const shownBtn = toggle.textContent;
+      inp.value = 'sk-•••DMFe';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      const bulletWarn = hint.textContent;
+      const bulletWarnCls = hint.classList.contains('warn');
+      inp.value = '';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      return {
+        enabledAfterType,
+        shownType,
+        shownBtn,
+        bulletWarn,
+        bulletWarnCls,
+        clearedDisabled: toggle.disabled,
+        clearedType: inp.type,
+      };
+    })())"""))
+    assert typed_info["enabledAfterType"] is True
+    assert typed_info["shownType"] == "text"
+    assert typed_info["shownBtn"] == "隐藏"
+    assert "脱敏圆点" in typed_info["bulletWarn"]
+    assert typed_info["bulletWarnCls"] is True
+    assert typed_info["clearedDisabled"] is True
+    assert typed_info["clearedType"] == "password"
+
+    _run_js(view, "closeModal(); true;")
+    dialog.reject()
+    QApplication.processEvents()

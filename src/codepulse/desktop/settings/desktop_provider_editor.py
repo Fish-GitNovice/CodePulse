@@ -409,7 +409,7 @@ class ProviderEditor:
         self._id = QLineEdit()
         self._id.setObjectName("providerId")
         self._id.setPlaceholderText("留空自动生成，如 acme-gateway")
-        self._id.setToolTip("连接标识（留空自动按地址生成）")
+        self._id.setToolTip("连接标识")
         self._id_group = self._field(layout, "Provider ID（可选）", self._id)
         self._display_name = QLineEdit()
         self._display_name.setObjectName("providerDisplayName")

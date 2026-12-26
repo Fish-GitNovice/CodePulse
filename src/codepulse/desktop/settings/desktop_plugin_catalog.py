@@ -1,7 +1,7 @@
 """Responsive, searchable catalog for installed plugins and the plugin marketplace."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt
 from PySide6.QtGui import QIcon, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -29,6 +29,7 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     UsageKpiCard,
     UsagePillButton,
     UsageRowRule,
+    paint_card_row_hover,
     paint_usage_card,
     usage_max_width,
     usage_ui_font,
@@ -59,10 +60,26 @@ class PluginIcon(UsageAccentBadge):
 class _SpotlightRow(QFrame):
     """Compact marketplace recommendation row inside the UsageCard spotlight list."""
 
-    def __init__(self, entry, on_install, *, show_rule: bool = False, parent=None):
+    def __init__(
+        self,
+        entry,
+        on_install,
+        *,
+        show_rule: bool = False,
+        round_top: bool = False,
+        round_bottom: bool = False,
+        card_radius: int = 12,
+        parent=None,
+    ):
         super().__init__(parent)
         self.entry = entry
+        self._has_rule = bool(show_rule)
+        self._round_top = bool(round_top)
+        self._round_bottom = bool(round_bottom)
+        self._card_radius = card_radius
+        self._hovered = False
         self.setObjectName('pluginSpotRow')
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         wrap = QVBoxLayout(self)
         wrap.setContentsMargins(0, 0, 0, 0)
         wrap.setSpacing(0)
@@ -102,6 +119,36 @@ class _SpotlightRow(QFrame):
         btn.clicked.connect(lambda _c=False, e=entry: on_install(e))
         hl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
         wrap.addWidget(inner)
+
+    def event(self, event):
+        kind = event.type()
+        if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+            if not self._hovered:
+                self._hovered = True
+                self.update()
+        elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
+            if self._hovered:
+                self._hovered = False
+                self.update()
+        return super().event(event)
+
+    def hideEvent(self, event):
+        self._hovered = False
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        if self._hovered:
+            top = 1 if self._has_rule else 0
+            rect = QRectF(0.0, float(top), float(self.width()), max(0.0, float(self.height() - top)))
+            with QPainter(self) as painter:
+                paint_card_row_hover(
+                    painter,
+                    rect,
+                    card_radius=self._card_radius,
+                    round_top=self._round_top,
+                    round_bottom=self._round_bottom,
+                )
+        super().paintEvent(event)
 
 
 class PluginCard(QFrame):
@@ -161,7 +208,7 @@ class PluginCard(QFrame):
             self.uninstall_btn.setAccessibleName('卸载' + plugin.title)
             self.uninstall_btn.setFont(usage_ui_font(12, 500))
             footer.addWidget(self.uninstall_btn)
-        self.action = button(plugin.action + '  ›', lambda: configure(plugin.key))
+        self.action = button(plugin.action + ' ›', lambda: configure(plugin.key))
         self.action.setObjectName('pluginConfigure_' + plugin.key)
         self.action.setAccessibleName(plugin.action)
         self.action.setFont(usage_ui_font(12, 500))
@@ -224,9 +271,11 @@ class MarketplaceCard(QFrame):
         footer.addWidget(author)
         footer.addStretch()
         self.install_btn = button('安装', lambda: install_cb(entry), 'pluginInstallAction')
+        self.install_btn.setProperty('pluginInstallAction', True)
         self.install_btn.setObjectName('marketInstall_' + entry.id)
         self.install_btn.setAccessibleName('安装' + entry.name)
         self.install_btn.setFont(usage_ui_font(12, 500))
+        self.install_btn.setFixedHeight(ui_px(26))
         footer.addWidget(self.install_btn)
         box.addLayout(footer)
 
@@ -428,6 +477,8 @@ class PluginCatalog(QWidget):
         self.empty_hint.setWordWrap(True)
         empty_box.addWidget(self.empty_hint, 0, Qt.AlignmentFlag.AlignHCenter)
         self.reset_button = button('查看全部插件', self._reset, 'pluginReset')
+        self.reset_button.setFixedHeight(ui_px(30))
+        empty_box.addSpacing(ui_px(12))
         empty_box.addWidget(self.reset_button, 0, Qt.AlignmentFlag.AlignHCenter)
         column.addWidget(self.empty)
 
@@ -447,7 +498,7 @@ class PluginCatalog(QWidget):
         spot_col.addLayout(spot_hdr)
         self.spotlight_card = UsageCard(self.spotlight_section, radius=12)
         self.spotlight_layout = QVBoxLayout(self.spotlight_card)
-        self.spotlight_layout.setContentsMargins(ui_px(4), ui_px(2), ui_px(4), ui_px(2))
+        self.spotlight_layout.setContentsMargins(1, 1, 1, 1)
         self.spotlight_layout.setSpacing(0)
         self._spotlight_key = None
         spot_col.addWidget(self.spotlight_card)
@@ -472,27 +523,27 @@ class PluginCatalog(QWidget):
             'QLabel#pluginSectionTitle { font-size:14px; font-weight:500; }'
             'QLabel#pluginMuted { color:@muted; font-size:12px; }'
             'QLabel#pluginCapPill { color:@muted; background:@hover; border-radius:5px; padding:1px 6px; font-size:11px; }'
-            'QFrame#pluginSpotRow { background:transparent; border-radius:8px; }'
-            'QFrame#pluginSpotRow:hover { background:@hover; }'
+            'QFrame#pluginSpotRow { background:transparent; border:0; }'
             'QLabel#pluginDescription { color:@ink_soft; font-size:12.5px; }'
             'QLabel#pluginError { color:@danger; }'
             'QLineEdit#pluginSearch { color:@ink; background:@sheet; border:1px solid @border;'
             ' border-radius:17px; padding:4px 12px; font-size:12px; }'
             'QLineEdit#pluginSearch:focus { border-color:@focus; }'
-            'QPushButton { color:@ink; background:transparent; border:0; padding:6px 10px;'
+            'QPushButton { color:@ink; background:transparent; border:0; padding:5px 10px 7px 10px;'
             ' border-radius:14px; font-size:12px; }'
             'QPushButton:hover { background:@hover; }'
-            'QFrame#pluginCard QPushButton { padding:4px 10px 6px 10px; border-radius:12px; }'
+            'QFrame#pluginCard QPushButton { padding:4px 10px 6px 10px; border-radius:12px; font-size:12px; }'
             'QPushButton#pluginImportZip, QPushButton#pluginImportZip:hover, QPushButton#pluginImportZip:disabled,'
             'QPushButton#pluginInstallUrl, QPushButton#pluginInstallUrl:hover, QPushButton#pluginInstallUrl:disabled,'
             'QPushButton#pluginAddRegistry, QPushButton#pluginAddRegistry:hover, QPushButton#pluginAddRegistry:disabled {'
             ' background:transparent; border:0; padding:0; }'
-            'QPushButton#pluginInstallAction { color:@accent; border:1px solid @accent;'
-            ' background:transparent; padding:4px 14px; border-radius:13px; }'
-            'QPushButton#pluginInstallAction:hover { background:@hover; }'
+            'QFrame#pluginCard QPushButton[pluginInstallAction="true"] { color:@accent; border:1px solid @accent;'
+            ' background:transparent; padding:0 14px 2px 14px; border-radius:13px; font-size:12px; font-weight:500; }'
+            'QFrame#pluginCard QPushButton[pluginInstallAction="true"]:hover { background:@hover; }'
+            'QFrame#pluginCard QPushButton[pluginInstallAction="true"]:disabled { color:@muted; border-color:@border; }'
             'QPushButton#pluginDangerAction { color:@danger; }'
             'QPushButton:disabled { color:@muted; }'
-            'QPushButton#pluginReset { margin-top:12px; border:1px solid @border; border-radius:15px; padding:6px 16px; }',
+            'QPushButton#pluginReset { border:1px solid @border; border-radius:15px; padding:0 16px 2px 16px; font-size:12.5px; font-weight:500; }',
         )
 
     def _clear_grid(self):
@@ -593,7 +644,14 @@ class PluginCatalog(QWidget):
                     w.hide()
                     w.deleteLater()
             for idx, entry in enumerate(recs):
-                row = _SpotlightRow(entry, self._install_market, show_rule=idx > 0, parent=self.spotlight_card)
+                row = _SpotlightRow(
+                    entry,
+                    self._install_market,
+                    show_rule=idx > 0,
+                    round_top=(idx == 0),
+                    round_bottom=(idx == len(recs) - 1),
+                    parent=self.spotlight_card,
+                )
                 self.spotlight_layout.addWidget(row)
                 row.show()
         self.spotlight_section.show()

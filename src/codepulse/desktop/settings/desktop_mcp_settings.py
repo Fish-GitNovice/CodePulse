@@ -268,7 +268,7 @@ class McpServerRow(SettingRow):
             )
             if row["origin"] == "project" and not row["trusted"]:
                 self._test_button.setEnabled(False)
-                self._test_button.setToolTip("项目配置尚未信任，请先点击「信任此服务」后再测试连接")
+                self._test_button.setToolTip("需先信任此服务")
             actions.addWidget(self._test_button)
         toggle = _action_button("停用" if row["enabled"] else "启用",
                                 lambda: self.section.set_enabled(self.data, not self.data["enabled"]),

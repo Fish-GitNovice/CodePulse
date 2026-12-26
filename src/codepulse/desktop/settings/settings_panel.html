@@ -3065,13 +3065,13 @@ function buildShortcutsInner() {
     const isRec = recordingShortcutId === s.id;
     const caps = isRec ? `按下组合键…` : renderCaps(s.keys);
     const auxBtn = isRec
-      ? `<button class="qbtn" data-act="recordEsc" title="直接设为 Esc 单键">录为 Esc</button><button class="qbtn" data-act="cancelRec">取消</button>`
+      ? `<button class="qbtn" data-act="recordEsc" title="设为 Esc">录为 Esc</button><button class="qbtn" data-act="cancelRec">取消</button>`
       : (isModified ? `<button class="qbtn" data-act="resetOneShortcut" data-sid="${s.id}">恢复</button>` : "");
     return `<div class="row shortcut-row" data-kw="快捷键 常用与导航 ${esc(s.label)} ${esc(s.keys.join(" "))}">
       <div class="row-copy"><div class="row-title">${esc(s.label)}</div></div>
       <div class="row-ctl">
         <span class="shortcut-aux">${auxBtn}</span>
-        <button class="keycap-btn${isRec ? " recording" : ""}" data-rec="${s.id}" title="点击重新录制快捷键">${caps}</button>
+        <button class="keycap-btn${isRec ? " recording" : ""}" data-rec="${s.id}" title="重新录制">${caps}</button>
       </div>
     </div>`;
   }).join("");
@@ -3083,7 +3083,7 @@ function buildShortcutsInner() {
       <div class="row shortcut-row" data-kw="快捷键 ${esc(sec.group)} ${esc(it.label)} ${esc(it.keys.join(" "))}">
         <div class="row-copy"><div class="row-title">${esc(it.label)}</div></div>
         <div class="row-ctl">
-          <span class="keycap-static" title="系统或上下文内置快捷键">${renderCaps(it.keys)}</span>
+          <span class="keycap-static" title="内置快捷键">${renderCaps(it.keys)}</span>
         </div>
       </div>`).join("");
     return `<div class="sec"><div class="sec-head"><span class="sec-h">${esc(sec.group)}</span><span style="font-size:12px;color:var(--faint)">${esc(sec.badge)}</span></div><div class="card">${rows}</div></div>`;
@@ -3168,9 +3168,9 @@ function buildModelsInner() {
           : `<span class="lat-badge empty" id="provLat_${i}" aria-hidden="true"></span>`;
         const dotCls = !isOn ? "off" : (p.status === "ok" ? (origin === "project" && p.untrusted ? "amber" : "") : "fail");
         const originBadge = hasMultiOrigin ? `<span class="pill">${originLabel}</span>` : "";
-        const trustBadge = (origin === "project" && p.untrusted) ? `<span class="pill warn" title="项目配置中的路由字段未受信任，已按安全策略忽略">待信任</span>` : "";
+        const trustBadge = (origin === "project" && p.untrusted) ? `<span class="pill warn" title="项目路由未受信任，已忽略">待信任</span>` : "";
         const ctlActions = isManaged
-          ? `<span class="pill" title="由 ~/.codepulse/magpie.yaml 托管，请在 Magpie 中修改或断开">Magpie 托管</span>`
+          ? `<span class="pill" title="由 Magpie 托管">Magpie 托管</span>`
           : `<button class="qbtn" data-act="providerEdit" data-i="${i}">编辑</button>
             <button class="qbtn danger" data-act="providerDel" data-i="${i}">删除</button>`;
         return `<div class="provider-row${isOn ? "" : " is-disabled"}" data-kw="模型 提供商 ${esc(p.name)} ${esc(p.url)} ${esc(originLabel)} ${esc(modelList.join(" "))}">
@@ -3295,7 +3295,7 @@ function buildToolsInner() {
         <div class="row-desc">${esc(cap.desc)}</div>
       </div>
       <div class="row-ctl">
-        <button class="switch${allOn ? " on" : ""}" id="capSw_${esc(cap.key)}" role="switch" aria-checked="${allOn}" ${isLastGroup ? 'disabled title="至少保留一项启用工具"' : ""}></button>
+        <button class="switch${allOn ? " on" : ""}" id="capSw_${esc(cap.key)}" role="switch" aria-checked="${allOn}" ${isLastGroup ? 'disabled title="至少保留一项"' : ""}></button>
       </div>
     </div>`;
   }).join("");
@@ -3312,7 +3312,7 @@ function buildToolsInner() {
           ${it.desc ? `<div class="row-desc">${esc(it.desc)}</div>` : ""}
         </div>
         <div class="row-ctl">
-          <button class="switch${isOn ? " on" : ""}" id="toolSw_${esc(it.id)}" role="switch" aria-checked="${isOn}" ${isLast ? 'disabled title="至少保留一项启用工具"' : ""}></button>
+          <button class="switch${isOn ? " on" : ""}" id="toolSw_${esc(it.id)}" role="switch" aria-checked="${isOn}" ${isLast ? 'disabled title="至少保留一项"' : ""}></button>
         </div>
       </div>`;
     }).join("");
@@ -3557,7 +3557,7 @@ function buildPermissionsInner() {
         <div class="sub-item dir-row" data-kw="受信任 目录 ${esc(d)}">
           ${folderIco}
           <span class="mono" style="flex:1;min-width:0;font-size:13px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d)}</span>
-          <button class="qbtn ico-only" data-act="dirOpen" data-i="${i}" title="在资源管理器中打开" aria-label="在资源管理器中打开">${ICO.extFolder}</button>
+          <button class="qbtn ico-only" data-act="dirOpen" data-i="${i}" title="打开目录" aria-label="在资源管理器中打开">${ICO.extFolder}</button>
           <button class="qbtn danger" data-act="dirDel" data-i="${i}">移除</button>
         </div>`).join("")}</div>`
     : `<div class="sub-item"><span style="font-size:13px;color:var(--faint)">暂无项目外受信任目录</span></div>`;
@@ -3612,7 +3612,7 @@ function buildSystemInner() {
 
   h += `<div class="sec"><div class="sec-h">配置与数据</div><div class="card">
     ${row("本地配置文件", `<span class="mono">${esc(S.configPath)}</span>`,
-      `<button class="qbtn ico-only" data-act="openConfigPath" title="在资源管理器中打开" aria-label="在资源管理器中打开">${ICO.extFolder}</button>${btn("复制路径", "copyConfigPath", "xs")}`,
+      `<button class="qbtn ico-only" data-act="openConfigPath" title="打开目录" aria-label="在资源管理器中打开">${ICO.extFolder}</button>${btn("复制路径", "copyConfigPath", "xs")}`,
       "config 配置 路径")}
     ${row("配置快照备份与恢复", "导入或导出完整 JSON 配置（自动脱敏密钥并保留本机原密钥）",
       `${btn("导入 JSON", "importJson", "xs")}${btn("导出 JSON", "exportJson", "xs")}`, "导出 导入 备份 json 脱敏")}
@@ -4218,7 +4218,7 @@ function buildProviderQuotaRowHtml(p, idx) {
           <div class="quota-hover-tools">
             <button class="quota-ico-btn${isLoading ? " is-spinning" : ""}" data-act="quotaRefreshOne" data-pid="${esc(pid)}" title="${quotaRefreshLabel(q)}" aria-label="${quotaRefreshLabel(q)}"${isLoading || isDisabled ? " disabled" : ""}>${QUOTA_ICO_REFRESH}</button>
             <button class="${consoleCls}" data-act="quotaConsole" data-url="${esc(d.consoleUrl)}" title="打开控制台" aria-label="打开控制台">${QUOTA_ICO_EXT}</button>
-            <button class="${loginCls}" data-act="quotaLogin" data-pid="${esc(pid)}" title="登录控制台读取余额"${isDisabled ? " disabled" : ""}>${esc(d.loginLabel)}</button>
+            <button class="${loginCls}" data-act="quotaLogin" data-pid="${esc(pid)}" title="登录读取余额"${isDisabled ? " disabled" : ""}>${esc(d.loginLabel)}</button>
             <button class="quota-ico-btn" data-act="quotaConfig" data-pid="${esc(pid)}" title="额度设置" aria-label="额度设置">${QUOTA_ICO_GEAR}</button>
           </div>
         </div>
@@ -4267,7 +4267,7 @@ function buildProviderQuotaSectionHtml() {
         <span class="sec-h">提供商额度</span>
       </div>
       <div class="quota-head-meta">
-        <span class="quota-updated" title="最近一次成功采集" id="quotaLastUpdated">${esc(timeText)}</span>
+        <span class="quota-updated" title="最近采集" id="quotaLastUpdated">${esc(timeText)}</span>
         ${refreshAllBtn}
       </div>
     </div>
@@ -4609,7 +4609,7 @@ function openProviderQuotaDialog(pid) {
     ? `<button class="abtn xs" type="button" data-act="quotaRefreshOne" data-pid="${esc(pid)}"${quotaLoadingIds.has(pid) ? " disabled" : ""}>${QUOTA_ICO_REFRESH}<span>${quotaRefreshLabel(q)}</span></button>`
     : "";
   const consoleShortcutHtml = dInfo.consoleUrl
-    ? `<button class="abtn xs" type="button" data-act="quotaConsole" data-url="${esc(dInfo.consoleUrl)}" title="打开官方控制台">${QUOTA_ICO_EXT}<span>打开控制台</span></button>`
+    ? `<button class="abtn xs" type="button" data-act="quotaConsole" data-url="${esc(dInfo.consoleUrl)}" title="打开控制台">${QUOTA_ICO_EXT}<span>打开控制台</span></button>`
     : "";
   const loginShortcutHtml = p.enabled !== false
     ? `<button class="abtn xs" type="button" data-act="quotaLogin" data-pid="${esc(pid)}">${esc(dInfo.loginLabel)}</button>`
@@ -6981,6 +6981,8 @@ function providerDialog(existing) {
   const initPreset = findPreset(initPresetKey);
   const initProtocol = isEdit ? (p.protocol || initPreset?.protocol || "openai-compat") : (initPreset?.protocol || "openai-compat");
   const initUrl = isEdit ? (p.url || "") : (initPreset?.baseUrl || "");
+  const initRawKey = isEdit ? String(p.apiKey || "").trim() : "";
+  const initHasMaskedKey = isEdit && initRawKey.includes("•");
   const initModels = isEdit
     ? ((Array.isArray(p.modelDetails) && p.modelDetails.length)
         ? p.modelDetails.map(md => makeModelEntry(md, initPresetKey, initProtocol))
@@ -6995,7 +6997,11 @@ function providerDialog(existing) {
     displayName: isEdit ? (p.name || "") : (initPreset?.label || ""),
     url: initUrl,
     protocol: initProtocol,
-    apiKey: isEdit ? (p.apiKey || "") : "",
+    apiKey: initHasMaskedKey ? "" : initRawKey,
+    savedKeyMask: initHasMaskedKey ? initRawKey : "",
+    savedOriginUrl: isEdit ? initUrl : "",
+    savedOriginProto: isEdit ? initProtocol : "",
+    savedOriginPresetKey: isEdit ? initPresetKey : "",
     showKey: false,
     customOpen: initMode === "custom" || (!!initPreset && !!initUrl && initUrl.replace(/\/$/, "") !== (initPreset.baseUrl || "").replace(/\/$/, "")),
     models: initModels,
@@ -7021,6 +7027,33 @@ function providerDialog(existing) {
   const apiKeyRequired = () => {
     const pr = curPreset();
     return pr ? !!pr.apiKeyRequired : !peIsLoopbackUrl(st.url);
+  };
+  const sameSavedOrigin = () => {
+    if (!isEdit || !st.savedKeyMask || st.mode !== initMode) return false;
+    if (st.mode === "preset" && st.presetKey !== st.savedOriginPresetKey) return false;
+    if (curProtocol() !== st.savedOriginProto) return false;
+    const pr = curPreset();
+    const prevTarget = (st.savedOriginUrl || (initPreset?.baseUrl || "")).trim();
+    const currTarget = (st.url || (pr?.baseUrl || "")).trim();
+    if (!prevTarget && !currTarget) return st.presetKey === st.savedOriginPresetKey;
+    if (!prevTarget || !currTarget) return false;
+    try {
+      const a = new URL(prevTarget);
+      const b = new URL(currTarget);
+      return a.origin.toLowerCase() === b.origin.toLowerCase();
+    } catch (_) {
+      return false;
+    }
+  };
+  const getKeyPlaceholder = () => {
+    const pr = curPreset();
+    if (st.savedKeyMask) {
+      return sameSavedOrigin()
+        ? `已保存（${st.savedKeyMask}），留空沿用，填写即替换`
+        : "连接地址或协议已变更，请重新填写完整 API Key";
+    }
+    if (pr && pr.apiKeyRequired && pr.apiKeyEnv) return `留空使用环境变量 ${pr.apiKeyEnv}`;
+    return pr ? "本地服务可留空" : "输入你的 API Key";
   };
   const showAdvanced = () => {
     const pr = curPreset();
@@ -7120,13 +7153,29 @@ function providerDialog(existing) {
     const typed = st.apiKey.trim();
     const req = apiKeyRequired();
     if (typed) {
-      if (req && !typed.startsWith("$") && typed !== "local" && !typed.includes("••••") && typed.length < 12) {
+      if (typed.includes("•")) {
+        return {
+          text: sameSavedOrigin()
+            ? "检测到脱敏圆点（•），请清空后粘贴完整 API Key，或留空以沿用已保存密钥"
+            : "检测到脱敏圆点（•），请清空后粘贴完整 API Key",
+          warn: true,
+        };
+      }
+      if (req && !typed.startsWith("$") && typed !== "local" && typed.length < 12) {
         return { text: `密钥仅 ${typed.length} 字符，看起来不太像完整 API Key，请确认是否粘贴完整`, warn: true };
       }
       if (req && !typed.startsWith("$") && typed !== "local") {
         return { text: "明文保存在本机配置中，也支持填写 ${环境变量名}", warn: false };
       }
       return { text: "", warn: false };
+    }
+    if (st.savedKeyMask) {
+      if (sameSavedOrigin()) {
+        return { text: `已保存密钥（${st.savedKeyMask}），留空将沿用原密钥；如需更换请直接粘贴新密钥`, warn: false };
+      }
+      if (req) {
+        return { text: "连接地址或协议已变更，无法沿用原密钥，请重新填写完整 API Key", warn: true };
+      }
     }
     if (pr && !pr.apiKeyRequired) return { text: "", warn: false };
     if (pr && envSet) return { text: `已检测到 ${envName}，可留空`, warn: false };
@@ -7207,6 +7256,10 @@ function providerDialog(existing) {
 
   const runProbe = (specificModel = "") => {
     if (st.probing) return;
+    if (st.apiKey.includes("•")) {
+      setStatus("API 密钥包含脱敏圆点（•），请清空输入框后粘贴完整的 API Key，或留空沿用已保存密钥。", "fail");
+      return;
+    }
     const pr = curPreset();
     let model = specificModel || st.modelInput.trim() || st.models[0]?.id || pr?.suggestedModels?.[0]?.id || "";
     if (!model) { setStatus("请先填写模型名称，再测试连接。", "warn"); return; }
@@ -7251,7 +7304,13 @@ function providerDialog(existing) {
     if (!pr && !st.url.trim()) {
       st.catalogHint = "请先填写 API 地址。"; st.catalogHintTone = "fail"; renderPeBody(); return;
     }
-    if (apiKeyRequired() && !st.apiKey.trim() && !(pr && pr.apiKeyEnvSet)) {
+    if (st.apiKey.includes("•")) {
+      st.catalogHint = "API 密钥包含脱敏圆点（•），请清空后粘贴完整 API Key，或留空沿用原密钥。";
+      st.catalogHintTone = "fail";
+      renderPeBody();
+      return;
+    }
+    if (apiKeyRequired() && !st.apiKey.trim() && !sameSavedOrigin() && !(pr && pr.apiKeyEnvSet)) {
       st.catalogHint = "请先填写 API 密钥。"; st.catalogHintTone = "fail"; renderPeBody(); return;
     }
     st.fetching = true;
@@ -7437,9 +7496,12 @@ function providerDialog(existing) {
     const saveBtn = $("#peSaveBtn");
     if (saveBtn) saveBtn.textContent = (isCustom && !isEdit) ? "创建提供商" : "保存";
 
-    const keyPh = pr && pr.apiKeyRequired && pr.apiKeyEnv
-      ? `留空使用环境变量 ${pr.apiKeyEnv}`
-      : (pr ? "本地服务可留空" : "输入你的 API Key");
+    const keyPh = getKeyPlaceholder();
+    const canToggleKey = Boolean(st.apiKey);
+    const keyVisible = st.showKey && canToggleKey;
+    const keyToggleTitle = canToggleKey
+      ? (keyVisible ? "隐藏已输入的密钥" : "显示已输入的密钥")
+      : (st.savedKeyMask ? "已保存的密钥出于安全不回显，输入新密钥后可切换显示" : "输入密钥后可切换显示");
 
     const modelRowsHtml = st.models.length
       ? `<div class="pe-model-list">${st.models.map((m, mi) => `
@@ -7447,7 +7509,7 @@ function providerDialog(existing) {
             <div class="pe-model-line">
               <input type="text" class="pe-input sm id-in" data-m-id="${mi}" placeholder="模型 ID" value="${esc(m.id)}">
               <input type="text" class="pe-input sm lbl-in" data-m-lbl="${mi}" placeholder="显示名称" value="${esc(m.label || m.defaultLabel)}">
-              <button class="pe-ico-btn${m.expanded ? " open" : ""}" data-m-exp="${mi}" type="button" title="${m.expanded ? "收起更多设置" : "展开更多设置"}">${PE_CHEV_R}</button>
+              <button class="pe-ico-btn${m.expanded ? " open" : ""}" data-m-exp="${mi}" type="button" title="${m.expanded ? "收起设置" : "更多设置"}">${PE_CHEV_R}</button>
               <button class="pe-ico-btn danger" data-m-del="${mi}" type="button" title="移除">${PE_TRASH}</button>
             </div>
             ${m.expanded ? `<div class="pe-model-detail">
@@ -7517,8 +7579,8 @@ function providerDialog(existing) {
       ${reqKey ? `<div class="pe-field">
         <div class="pe-label"><span>API 密钥</span></div>
         <div class="pe-key-row">
-          <input type="${st.showKey ? "text" : "password"}" class="pe-input" id="peKeyInput" placeholder="${esc(keyPh)}" value="${esc(st.apiKey)}" autocomplete="off">
-          <button class="pe-btn" id="peKeyToggle" type="button">${st.showKey ? "隐藏" : "显示"}</button>
+          <input type="${keyVisible ? "text" : "password"}" class="pe-input" id="peKeyInput" placeholder="${esc(keyPh)}" value="${esc(st.apiKey)}" autocomplete="off">
+          <button class="pe-btn" id="peKeyToggle" type="button" ${canToggleKey ? "" : "disabled"} title="${esc(keyToggleTitle)}">${keyVisible ? "隐藏" : "显示"}</button>
           <button class="pe-btn" id="peTestBtn" type="button" ${st.probing ? "disabled" : ""}>${st.probing ? "测试中…" : "测试连接"}</button>
         </div>
         <div class="pe-key-hint${keyHint.warn ? " warn" : ""}" id="peKeyHint" style="${keyHint.text ? "" : "display:none"}">${esc(keyHint.text)}</div>
@@ -7573,7 +7635,7 @@ function providerDialog(existing) {
           ${effThinkingOn ? `<div class="pe-checks">
             ${catalog.reasoningLevels.map(([lv, lt]) => `<label class="pe-check"><input type="checkbox" data-pe-eff="${lv}" ${st.reasoningEfforts.includes(lv) ? "checked" : ""}>${lt}</label>`).join("")}
           </div>` : ""}
-          <label class="pe-check" title="保留完整地址，不自动拼接 /v1 或 /chat/completions">
+          <label class="pe-check" title="保留完整地址">
             <input type="checkbox" id="peCustomProtoCb" ${st.useCustomProtocol ? "checked" : ""}>自定义协议（保留完整地址）
           </label>
         </div>` : ""}
@@ -7602,19 +7664,52 @@ function providerDialog(existing) {
     });
     $("#peIdInput")?.addEventListener("input", e => { st.providerId = e.target.value; });
     $("#peNameInput")?.addEventListener("input", e => { st.displayName = e.target.value; });
-    $("#peKeyInput")?.addEventListener("input", e => {
-      st.apiKey = e.target.value;
-      st.fetchedCatalog = [];
-      st.catalogUnavailable = false;
-      const kh = getKeyHint();
+    const syncKeyFieldUi = () => {
+      const inp = $("#peKeyInput");
+      const toggle = $("#peKeyToggle");
       const el = $("#peKeyHint");
+      const canToggle = Boolean(st.apiKey);
+      if (!canToggle && st.showKey) st.showKey = false;
+      if (inp) {
+        inp.placeholder = getKeyPlaceholder();
+        const wantType = (st.showKey && canToggle) ? "text" : "password";
+        if (inp.type !== wantType) inp.type = wantType;
+      }
+      if (toggle) {
+        toggle.disabled = !canToggle;
+        toggle.textContent = (st.showKey && canToggle) ? "隐藏" : "显示";
+        toggle.title = canToggle
+          ? (st.showKey ? "隐藏已输入的密钥" : "显示已输入的密钥")
+          : (st.savedKeyMask ? "已保存的密钥出于安全不回显，输入新密钥后可切换显示" : "输入密钥后可切换显示");
+      }
       if (el) {
+        const kh = getKeyHint();
         el.textContent = kh.text;
         el.className = `pe-key-hint${kh.warn ? " warn" : ""}`;
         el.style.display = kh.text ? "" : "none";
       }
+    };
+    $("#peKeyInput")?.addEventListener("input", e => {
+      st.apiKey = e.target.value;
+      st.fetchedCatalog = [];
+      st.catalogUnavailable = false;
+      syncKeyFieldUi();
     });
-    $("#peKeyToggle")?.addEventListener("click", () => { st.showKey = !st.showKey; renderPeBody(); });
+    $("#peKeyToggle")?.addEventListener("click", () => {
+      if (!st.apiKey) return;
+      st.showKey = !st.showKey;
+      const inp = $("#peKeyInput");
+      if (inp) {
+        const start = inp.selectionStart;
+        const end = inp.selectionEnd;
+        inp.type = st.showKey ? "text" : "password";
+        try {
+          inp.focus();
+          if (start !== null && end !== null) inp.setSelectionRange(start, end);
+        } catch (_) {}
+      }
+      syncKeyFieldUi();
+    });
     $("#peTestBtn")?.addEventListener("click", () => runProbe(""));
     $("#peCustomToggle")?.addEventListener("click", () => { st.customOpen = !st.customOpen; renderPeBody(); });
     $("#peUrlInput")?.addEventListener("input", e => {
@@ -7623,6 +7718,7 @@ function providerDialog(existing) {
       st.fetchedCatalog = [];
       st.catalogUnavailable = false;
       if (apiKeyRequired() !== prevNeed) renderPeBody();
+      else syncKeyFieldUi();
     });
     $("#peFetchBtn")?.addEventListener("click", runFetchModels);
     const mIn = $("#peModelInput");
@@ -7754,6 +7850,10 @@ function providerDialog(existing) {
 
   const handleSave = () => {
     closePePopups();
+    if (st.apiKey.includes("•")) {
+      setStatus("API 密钥包含脱敏圆点（•），请清空输入框后粘贴完整的 API Key，或留空沿用已保存密钥。", "fail");
+      return;
+    }
     const pending = st.modelInput.trim();
     if (pending && !st.models.some(m => m.id === pending)) {
       if (!addModelById(pending)) return;
@@ -7818,7 +7918,7 @@ function providerDialog(existing) {
       protocol: payload.protocol,
       enabled: isEdit ? (p.enabled !== false) : true,
       url: payload.url,
-      apiKey: payload.apiKey,
+      apiKey: payload.apiKey || (sameSavedOrigin() ? st.savedKeyMask : ""),
       useCustomProtocol: payload.useCustomProtocol,
       reasoningEfforts: payload.reasoningEfforts,
       models: st.models.map(m => m.id),

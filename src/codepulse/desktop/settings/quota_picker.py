@@ -279,7 +279,7 @@ class QuotaPicker(QWidget):
         self.cancel.setFixedWidth(34)
         self.cancel.setIcon(_glyph("close", "#b2bed0"))
         self.cancel.setAccessibleName("收起额度选择")
-        self.cancel.setToolTip("收起额度选择")
+        self.cancel.setToolTip("收起")
         heading.addWidget(self.cancel)
         layout.addLayout(heading)
         self._partial = False
@@ -465,7 +465,7 @@ class QuotaPicker(QWidget):
         self.matched.setVisible(expanded and bool(self.model))
         self.expand.setVisible(not manual and (expanded or len(self.records) > len(self.visible_records)))
         action = "查看已识别的" if self._partial else "查看全部"
-        self.expand.setText("返回常用额度" if expanded else f"{action} {len(self.records)} 项  ›")
+        self.expand.setText("返回常用额度" if expanded else f"{action} {len(self.records)} 项 ›")
         self.context.setVisible(not manual and (self._partial or bool(self.model)))
         self.fit_panel()
 

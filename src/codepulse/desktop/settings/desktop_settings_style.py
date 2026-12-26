@@ -90,7 +90,7 @@ def stylesheet(p):
     }
     QPushButton#providerDelete {
         background:transparent; border:1px solid transparent; border-radius:8px;
-        color:@danger_ink; padding:0 8px; font-size:14px;
+        color:@danger_ink; padding:0 8px 2px 8px; font-size:14px;
     }
     QPushButton#providerDelete:disabled { color:@disabled; }
     /* 「＋ 添加模型提供商」：空槽，视觉上是一条还没填的卡片。 */
@@ -213,7 +213,7 @@ def stylesheet(p):
     }
     QFrame#settingsFooter {
         background: @shell; border-top: 1px solid @border;
-        border-bottom-right-radius: 12px; border-bottom-left-radius: 12px;
+        border-bottom-right-radius: 11px; border-bottom-left-radius: 11px;
     }
     QLabel#settingsNavTitle { font-size:21px; font-weight: 700; color: @text; }
     QLabel#settingsHeaderContext { color: @muted; font-size:12px; }
@@ -273,14 +273,14 @@ def stylesheet(p):
     QPushButton:focus { background: @hover; }
     QPushButton:disabled { color: @disabled; border-color: @line; background: @soft; }
     QPushButton#settingsClose {
-        background: transparent; border: none; border-radius:13px; padding: 0;
+        background: transparent; border: none; border-radius:13px; padding: 0 0 2px 0;
         font-size:18px; color: @muted;
     }
     QPushButton#settingsClose:hover { background: @hover; color: @text; }
     QPushButton#settingsClose:pressed { background: @selected; }
     QPushButton#settingsReset {
         background: @panel; border: 1px solid @line_strong; border-radius:8px; color: @accent;
-        padding: 5px 10px; font-size:12px;
+        padding: 4px 10px 6px 10px; font-size:12px;
     }
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
         background: @panel; color: @text; border: 1px solid @line;
@@ -450,7 +450,7 @@ def stylesheet(p):
         padding:0px 6px 1px 6px; font-size:11px;
     }
     QPushButton#mcpExpandMore {
-        background:transparent; border:none; color:@muted; padding:8px 0 4px 0;
+        background:transparent; border:none; color:@muted; padding:5px 0 7px 0;
         font-size:12px; text-align:center;
     }
     QPushButton#mcpExpandMore:hover { color:@text; }

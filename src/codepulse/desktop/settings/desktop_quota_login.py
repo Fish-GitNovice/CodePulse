@@ -548,21 +548,22 @@ def format_candidate_row(cand: dict[str, Any]) -> str:
 def describe_candidate_binding(cand: dict[str, Any] | None) -> str:
     """Explain literally what saving ``cand`` will lock for future refreshes."""
     if not cand:
-        return "手动输入数值将仅作为静态快照保存，不会在后台自动猜测或相加。"
+        return "仅保存静态快照"
     if cand.get("sourceKind") != "api":
-        return "将保存为页面静态快照（不会在后台自动刷新或猜测其他字段）。"
+        return "仅保存静态快照"
     mode = str(cand.get("mode") or "path")
     if not cand.get("replayable"):
-        return "这条记录无法稳定识别，保存后仅显示本次快照。"
+        return "无法自动刷新，仅保存快照"
     recipe = recipe_from_candidate(cand, pinned=True)
     prov = format_recipe_provenance(recipe) if recipe else str(cand.get("jsonPath") or "")
     if mode == "match":
-        return f"按编号锁定，记录失效后需重选。{prov}"
+        return f"按编号锁定 · {prov}" if prov else "按编号锁定"
     if mode == "diff":
-        return f"将按「{cand.get('totalPath')} - {cand.get('usedPath')}」实时计算剩余额度：{prov}"
+        base = f"差值计算（{cand.get('totalPath')} - {cand.get('usedPath')}）"
+        return f"{base} · {prov}" if prov else base
     if mode == "sum":
-        return f"⚠ 人工合计模式（请确认列表全部条目均适用于当前服务商）：{prov}"
-    return f"锁定此字段，每次刷新读取同一位置。{prov}"
+        return f"人工合计 · {prov}" if prov else "人工合计"
+    return f"锁定字段 · {prov}" if prov else "锁定字段"
 
 
 class _QuotaMenu(RoundedMenu):
@@ -672,7 +673,7 @@ class QuotaLoginDialog(QDialog):
         info.addWidget(self._status_lbl)
         bar_layout.addLayout(info, 1)
         home = quota_button("额度页")
-        home.setToolTip("返回服务商控制台的额度入口")
+        home.setToolTip("返回额度页")
         home.clicked.connect(lambda: self._web_view.load(QUrl(profile_cfg.login_url)))
         bar_layout.addWidget(home)
         if any("aliyun" in d for d in profile_cfg.cookie_domains):
@@ -704,17 +705,17 @@ class QuotaLoginDialog(QDialog):
         bar_layout.addWidget(self._choose)
         if self._is_auto_cookie:
             self._auto_button = quota_button("自动查询", role="primary")
-            self._auto_button.setToolTip("使用内置适配器，替换之前的手动选择")
+            self._auto_button.setToolTip("自动读取额度")
             if profile_cfg.adapter == "scnet_cookie":
-                self._auto_button.setToolTip("按原选择更新额度，无法唯一匹配时请重选")
+                self._auto_button.setToolTip("按原选择更新")
                 self._switch_source = quota_button("切换到免费额度" if self._plan_sync else "切换到 Token Plan")
                 self._switch_source.clicked.connect(self._switch_scnet_source)
                 bar_layout.insertWidget(bar_layout.indexOf(self._choose), self._switch_source)
                 if self._plan_sync:
                     self._choose.hide()
-                    self._auto_button.setToolTip("更新 Token Plan 套餐余额")
+                    self._auto_button.setToolTip("更新套餐余额")
                 self._sync_button = quota_button("定时同步")
-                self._sync_button.setToolTip("每分钟刷新，关闭窗口后继续，下次启动自动恢复。点击停止可取消。")
+                self._sync_button.setToolTip("每分钟后台同步，重启自动恢复")
                 self._sync_button.clicked.connect(self._toggle_scnet)
                 bar_layout.addWidget(self._sync_button)
                 self._background = quota_button("转到后台")
@@ -1124,7 +1125,7 @@ class QuotaLoginDialog(QDialog):
         self._choose.setVisible(not self._plan_sync)
         self._switch_source.setText("切换到免费额度" if self._plan_sync else "切换到 Token Plan")
         label = "Token Plan" if self._plan_sync else "免费额度"
-        self._auto_button.setToolTip(f"读取并保存{label}")
+        self._auto_button.setToolTip(f"读取{label}")
         self._status_lbl.setText(f"请打开「{label}」，点击自动查询保存，或开启定时同步。")
 
     def _toggle_scnet(self) -> None:
