@@ -291,10 +291,21 @@ class RowTitle(ContentHitButton):
 
     def set_row_state(self, verb, arguments="", opened=False, *, file_path="", hover_path=""):
         """Update row text, file link, and hover metadata in a single layout/tooltip pass."""
-        self.hover_path = hover_path or ""
+        arguments = arguments or ""
+        hover_path = hover_path or ""
+        opened = bool(opened)
+        if (
+            self.verb == verb
+            and self.arguments == arguments
+            and self.opened == opened
+            and self.file_path == file_path
+            and self.hover_path == hover_path
+        ):
+            return
+        self.hover_path = hover_path
         self.file_path = file_path
-        self.verb, self.arguments = verb, arguments or ""
-        self.opened = bool(opened)
+        self.verb, self.arguments = verb, arguments
+        self.opened = opened
         full_text = verb + ("  " + self.arguments if self.arguments else "")
         if self.text() != full_text:
             self.setText(full_text)

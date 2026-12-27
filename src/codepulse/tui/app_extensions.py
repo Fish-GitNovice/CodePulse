@@ -93,7 +93,7 @@ class _TuiExtensionsMixin:
     def action_open_teams(self) -> None:
         from .teams import TeamsScreen
 
-        if isinstance(self.screen, TeamsScreen):
+        if len(self.screen_stack) > 1 or isinstance(self.screen, TeamsScreen):
             return
         self.push_screen(TeamsScreen(self.team_mgr, self.task_mgr))
 

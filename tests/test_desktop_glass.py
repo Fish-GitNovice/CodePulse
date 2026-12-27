@@ -3523,7 +3523,8 @@ def test_inline_waiting_time_freezes_after_reply(window, monkeypatch):
     # 过程面板只在真有过程内容（思考 / 工具记录）时才上屏；单纯等待时用户的可见提示
     # 是脚注里的那一行相位文字，不是整块面板。
     assert activity.isHidden()
-    assert "正在连接模型" in activity.phase_label.text()
+    # The live timeline can already have advanced to the waiting-for-reply phase.
+    assert activity.running and activity.phase_label.text().rstrip("…") in {"正在连接模型", "正在思考"}
     assert activity.phase_label.isVisibleTo(window)
     activity.started = time.monotonic()-92
     activity.tick()
@@ -3642,7 +3643,7 @@ def test_restored_multi_step_turn_keeps_one_collapsed_process_summary(window):
     assistant = assistants[0]
     assert assistant.body.toPlainText() == "这是最终答复。"
     assert assistant.activity.process_content.isHidden()
-    assert assistant.activity.summary_toggle.text() == "已完成，用时 25s"
+    assert assistant.activity.summary_toggle.text() == "用时 25s"
     assert set(assistant.activity.records) == {"weather", "file"}
 
 

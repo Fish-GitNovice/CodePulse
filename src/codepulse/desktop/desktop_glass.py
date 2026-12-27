@@ -722,7 +722,7 @@ class SilverDesktopApp(
         if not value and self._deferred_message_action is not None:
             # 等 `Finished` 的收尾（重排页脚、同步按钮）都跑完，下一拍再执行
             # 运行中点下的撤回/编辑。
-            QTimer.singleShot(0, self._run_deferred_message_action)
+            QTimer.singleShot(0, self, self._run_deferred_message_action)
 
             # 描边只由 `WindowBorder` 画一层。这里再画一次会和那层错半像素叠加：
             # 同一条 1px 线变成两格、圆角处出现第二条弧（2026-11-14 截图）。
@@ -896,7 +896,7 @@ class SilverDesktopApp(
         open_plugins(self)
 
     def _open_automation(self):
-        if self._automation_active:
+        if self._automation_active and self.main_stack.currentWidget() is getattr(self, "_automation_page", None):
             self._show_chat()
             return
         from codepulse.desktop.automation.desktop_automation import open_automation
@@ -1532,10 +1532,13 @@ class SilverDesktopApp(
     def _show_compact(self, compact):
         phase = getattr(compact, "phase", "")
         trigger = "手动" if getattr(compact, "reason", "") == "manual" else "自动"
+        panel = self.transcript.activity() if self.transcript is not None else None
+        timeline = panel.timeline if panel is not None and panel.running else None
         if phase == "before":
             self._stage_status("正在压缩上下文")
             self._set_status("正在压缩上下文，可随时停止…", timeout_ms=3600)
-            self._notice(f"{trigger}压缩上下文：当前约 {compact.before:,} tokens，正在生成摘要…")
+            if timeline is None:
+                self._notice(f"{trigger}压缩上下文：当前约 {compact.before:,} tokens，正在生成摘要…")
         elif phase == "after":
             self._stage_status("等待模型响应")
             self._refresh_usage()
@@ -1548,7 +1551,11 @@ class SilverDesktopApp(
             if getattr(ring, "popup", None) is not None and ring.popup.isVisible():
                 ring.show_popup()
             summary = f"{trigger}压缩完成：{compact.before:,} → {compact.after:,} tokens"
-            self._notice(summary)
+            if timeline is not None:
+                timeline.add_compaction(trigger, summary)
+                panel.set_phase("等待模型响应")
+            else:
+                self._notice(summary)
             self._set_status(summary, timeout_ms=4200)
         elif phase == "failed":
             self._stage_status("正在检查上下文预算")

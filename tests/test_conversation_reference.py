@@ -52,7 +52,7 @@ def test_completion_click_only_toggles_process_and_keeps_reply_visible(row, app)
     activity = row.activity
     assert activity.summary_toggle.isVisible()
     assert row.body.isVisible() and row.footer_slot.isVisible()
-    assert activity.summary_toggle.text() == '已完成，用时 8s'
+    assert activity.summary_toggle.text() == '用时 8s'
     # Visible activity labels already describe the group without a duplicate tip.
     assert not activity.activities_toggle.toolTip()
     assert activity.process_content.isHidden()

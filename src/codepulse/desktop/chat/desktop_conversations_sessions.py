@@ -527,7 +527,7 @@ class _ConversationSessionsMixin:
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
         title_lbl = self.label_factory("重命名会话", font_size=15)
-        theme.style_widget(title_lbl, "color:@ink; font-size:15px; font-weight:600; background:transparent;")
+        theme.style_widget(title_lbl, "color:@ink; font-size:15px; font-weight:700; background:transparent;")
         layout.addWidget(title_lbl)
         field = ChatLineEdit(current)
         field.setFont(control_font(14))
@@ -545,7 +545,7 @@ class _ConversationSessionsMixin:
             dialog.set_responsive_width(340, scale_ui_px=True, min_floor=240)
         else:
             dialog.setFixedWidth(340)
-        QTimer.singleShot(0, lambda: (field.setFocus(), field.selectAll()))
+        QTimer.singleShot(0, field, lambda: (field.setFocus(), field.selectAll()))
         return field.text() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
     def _rename_session(self, item):

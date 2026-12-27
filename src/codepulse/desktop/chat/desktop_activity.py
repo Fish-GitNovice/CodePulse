@@ -5,9 +5,9 @@ import math
 import time
 from contextlib import nullcontext
 
-from PySide6.QtCore import QPoint, QPointF, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QPainter, QPen, QTextBlockFormat, QTextCharFormat,
+    QColor, QFont, QPainter, QPen, QTextBlockFormat, QTextCharFormat,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.agent_events import ToolPhase
+from codepulse.turn_presentation import TurnPresentation
+from codepulse.desktop.chat.desktop_batches import TurnTimeline
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from codepulse.editstat import EDIT_TOOLS, edit_stats
@@ -340,6 +342,8 @@ class ProcessTimelineCanvas(QWidget):
             widget = item.widget() if item is not None else None
             if widget is None or widget.isHidden():
                 continue
+            if getattr(widget, 'in_batch', False):
+                continue
             is_node = isinstance(widget, (ToolRecord, ReadGroupRow, ExploreGroupRow, ActivityThought))
             if not is_node:
                 if len(current) >= 2:
@@ -389,6 +393,30 @@ class ProcessTimelineCanvas(QWidget):
 
 
 
+class _CollapsedOpeningView(ChatTextBrowser):
+    """Exact metric twin of a sealed run browser so toggling never shifts vertical spacing."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._plain_text = ""
+        self.setObjectName('collapsedOpening')
+        self.setProperty("codepulseAbsoluteTypography", True)
+        self.setProperty('processTopGap', 0)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setOpenExternalLinks(False)
+        self.setOpenLinks(False)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.viewport().setAutoFillBackground(False)
+        self.document().setDocumentMargin(0)
+
+    def text(self) -> str:
+        return self._plain_text
+
+    def setText(self, text: str) -> None:
+        self._plain_text = text or ""
+
+
 class ActivityPanel(QWidget):
     changed = Signal()
     elapsedChanged = Signal(str)
@@ -398,11 +426,22 @@ class ActivityPanel(QWidget):
 
     def __init__(self, started=None, parent=None):
         super().__init__(parent)
+        self.presentation = None
+        self.timeline = None
+        self._notes_button = None
+        self._collapsed_opening = None
+        self._thinking_active = False
+        self._pending_live_thinking = False
+        self._need_clear_thinking_on_paint = False
+        self._thinking_delay_timer = QTimer(self)
+        self._thinking_delay_timer.setSingleShot(True)
+        self._thinking_delay_timer.timeout.connect(self._on_thinking_delay_timeout)
         self.started = started
         self.running = started is not None
         self._finished = False
         self._paused_for_input = False
         self.suppress_header = False
+        self._history_prompt = ''
         self._history_expanded = False
         self._history_choice = False
         self._outcome = "已完成"
@@ -511,7 +550,15 @@ class ActivityPanel(QWidget):
 
     def ensure_history_details(self, *, batch_limit=None):
         if self._deferred_stream is not None:
-            self._deferred_stream.materialize_history(batch_limit=batch_limit)
+            # Keep cold archives lazy. Once opened, replay multi-step work in
+            # its original order; a single legacy record needs no extra level.
+            deferred = self._deferred_stream
+            has_thinking = any(block.kind == 'thinking' and block.buf for block in deferred.state.blocks)
+            if not self.timeline and not self._records and (
+                    len(deferred.native_tools) > 1 or has_thinking
+                    or (deferred.native_tools and self.has_sealed_text())):
+                self.timeline = TurnTimeline(self, self._history_prompt, archived=True)
+            deferred.materialize_history(batch_limit=batch_limit)
             if self._deferred_stream is None:
                 self._sync_turn_resolutions()
 
@@ -623,6 +670,12 @@ class ActivityPanel(QWidget):
 
     def _refresh_aggregate_row(self):
         """只读试探的普通失败不再在时间轴或末尾单列「另有 N 项未成功」，真正影响结果的问题由流式正文直接说明。"""
+        if self.timeline:
+            for record in self._aggregated_records():
+                batch = self.timeline.by_id.get(record.tool_id)
+                if batch:
+                    batch.show_record(record)
+            return
         records = self._aggregated_records()
         record_set = set(records)
         if self._aggregate_layout is not None:
@@ -635,8 +688,13 @@ class ActivityPanel(QWidget):
                         self.tools.addWidget(widget)
                     else:
                         widget.hide()
+        # Keep incidental misses out of the legacy list, but allow a
+        # failure-only disclosure to reveal the records it represents.
+        only_misses = records and not any(
+            not r._aggregated and not r._quiet_activity for r in self._records.values()
+        )
         for record in records:
-            record.set_revealed(False)
+            record.set_revealed(only_misses and self._history_expanded and self._history_choice)
         if self._aggregate_row is not None:
             self._aggregate_row.hide()
         if self._aggregate_box is not None:
@@ -656,18 +714,30 @@ class ActivityPanel(QWidget):
         return owner._body_font() if owner is not None else typography.text_font()
 
     def _wrap_run(self, browser, width=None):
-        """Wrap one sealed process run at the panel width only when its wrap state changed."""
-        target = max(100, (self.width() if width is None else width) - 4)
+        """Wrap one sealed process run at the exact answer-lane width so sealing never reflows lines."""
+        owner = getattr(self, '_stream_owner', None)
+        body_wrap = (
+            owner.body.lineWrapColumnOrWidth()
+            if width is None and owner is not None and owner._body is not None
+            else 0
+        )
+        raw_width = body_wrap if body_wrap > 0 else (self.width() if width is None else width)
+        target = max(100, raw_width)
         if browser.lineWrapMode() != QTextBrowser.LineWrapMode.FixedPixelWidth:
             browser.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
         if browser.lineWrapColumnOrWidth() != target:
             browser.setLineWrapColumnOrWidth(target)
 
     def _wrap_runs(self):
-        """封存段落跟随过程区宽度换行（与正文同一套规则，只是宽度取面板的）。"""
-        target = max(100, self.width() - 4)
+        """封存段落跟随过程区宽度换行（与正文同一套规则，避免封存瞬间重折行）。"""
+        owner = getattr(self, '_stream_owner', None)
+        body_wrap = owner.body.lineWrapColumnOrWidth() if owner is not None and owner._body is not None else 0
+        target = max(100, body_wrap if body_wrap > 0 else self.width())
         for run in self._runs:
             self._wrap_run(run["browser"], target)
+        if self._collapsed_opening is not None:
+            self._wrap_run(self._collapsed_opening, target)
+            self._fit_collapsed_opening()
 
     def _toggle_history(self):
         if not self.has_details():
@@ -678,17 +748,19 @@ class ActivityPanel(QWidget):
         owner = getattr(self, '_stream_owner', None)
 
         def expand_segment(panel, target):
-            show = bool(target and panel.has_own_details())
+            show = bool(target and (panel.has_own_details() or (panel.running and panel._records)))
             try:
                 if show:
                     panel.ensure_history_details(batch_limit=self.HISTORY_EXPAND_BATCH)
+                    if panel.running:
+                        panel._sync_read_groups()
             except Exception:
                 panel._history_expanded = not panel.process_content.isHidden()
                 panel._sync_activities_expansion(panel._history_expanded)
                 raise
             panel._history_expanded = bool(target)
             panel._sync_activities_expansion(show)
-            panel.setVisible(show)
+            panel.setVisible(show or panel._sync_collapsed_opening())
 
         def change():
             expand_segment(self, expanded)
@@ -706,9 +778,12 @@ class ActivityPanel(QWidget):
     def _sync_activities_expansion(self, expanded):
         # Completion and cache restoration must update the same pair of states
         # as a user click. Hiding only the content leaves a checked/down arrow.
-        with QSignalBlocker(self.activities_toggle):
-            self.activities_toggle.setChecked(expanded)
-        self.process_content.setVisible(expanded)
+        expanded = bool(expanded)
+        if self.activities_toggle.isChecked() != expanded:
+            with QSignalBlocker(self.activities_toggle):
+                self.activities_toggle.setChecked(expanded)
+        if self.process_content.isHidden() == expanded:
+            self.process_content.setVisible(expanded)
 
     HISTORY_EXPAND_BATCH = 12
 
@@ -721,9 +796,9 @@ class ActivityPanel(QWidget):
             except Exception:
                 self._sync_activities_expansion(not self.process_content.isHidden())
                 raise
-            if self._finished:
+            if self._finished or self.timeline:
                 self._history_expanded = expanded
-                self.setVisible(self.has_own_details() and expanded)
+                self.setVisible((self.has_own_details() and expanded) or self._sync_collapsed_opening())
             self._sync_activities_expansion(expanded)
         anchor = self.header if self.header.isVisible() else self
         self._change_disclosure(anchor, change)
@@ -766,8 +841,14 @@ class ActivityPanel(QWidget):
             self.changed.emit()
 
     def _style_summary_toggle(self):
-        self.summary_toggle.setFixedHeight(26)
-        theme.style_widget(self.summary_toggle,
+        self.style_disclosure(self.summary_toggle)
+        if self._notes_button is not None:
+            self.style_disclosure(self._notes_button)
+
+    @staticmethod
+    def style_disclosure(button):
+        button.setFixedHeight(26)
+        theme.style_widget(button,
             "QPushButton { text-align:left; padding:2px 24px 2px 0; border:1px solid transparent;"
             " border-radius:3px; color:@muted; background:transparent; font-size:14px; font-weight:400; }"
             "QPushButton:hover { color:@ink; }"
@@ -775,6 +856,9 @@ class ActivityPanel(QWidget):
 
     def apply_layout(self):
         self._style_summary_toggle()
+        self._style_collapsed_opening()
+        if self.timeline:
+            self.timeline.style_intro()
         self.header.update()
         self.layout().setSpacing(4)
         theme.style_widget(self.phase_label, "color:@muted; font-size:14px; background:transparent;")
@@ -811,43 +895,401 @@ class ActivityPanel(QWidget):
         self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
 
+    _POST_TEXT_THINKING_DELAY_MS = 400
+    _BETWEEN_ROUNDS_THINKING_DELAY_MS = 800
+
+    def _is_live_timeline(self) -> bool:
+        return bool(self.timeline is not None and not self.timeline.archived)
+
+    def _thinking_caption(self) -> str:
+        return "正在思考" if self._is_live_timeline() else "思考中…"
+
+    def _has_unrevealed_text(self) -> bool:
+        owner = getattr(self, '_stream_owner', None)
+        stream = getattr(owner, 'stream', None) if owner is not None else None
+        if stream is None:
+            return False
+        notices = stream.adapter.notices
+        for event in stream._pending_events:
+            if event.get('t') == 'text.delta' and event.get('text'):
+                if notices.get(event.get('itemId')) not in {'meta', 'error', 'command'}:
+                    return True
+        for block in stream.state.blocks:
+            if block.kind != 'text' or not block.buf:
+                continue
+            if notices.get(block.id, block.name) in {'meta', 'error', 'command'}:
+                continue
+            rendered = stream.rendered.get(block.id)
+            if rendered is None or len(rendered.buf) < len(block.buf):
+                return True
+        return False
+
+    def _has_queued_active_tools(self) -> bool:
+        owner = getattr(self, '_stream_owner', None)
+        stream = getattr(owner, 'stream', None) if owner is not None else None
+        if stream is None:
+            return False
+        for event in stream._pending_events:
+            t = event.get('t')
+            if t == 'tool.start' and event.get('status', 'pending') in {'pending', 'in_progress'}:
+                return True
+            if t == 'tool.update' and event.get('status') in {'pending', 'in_progress'}:
+                return True
+        for block in stream.state.blocks:
+            if block.kind not in {'tool', 'tool_use'}:
+                continue
+            rendered = stream.rendered.get(block.id)
+            if rendered != block and (block.kind == 'tool_use' or block.status in {'pending', 'in_progress'}):
+                return True
+        return False
+
+    def _has_queued_tools(self) -> bool:
+        if self._has_queued_active_tools():
+            return True
+        owner = getattr(self, '_stream_owner', None)
+        stream = getattr(owner, 'stream', None) if owner is not None else None
+        if stream is None:
+            return False
+        for event in stream._pending_events:
+            if event.get('t') == 'tool.start':
+                return True
+        for block in stream.state.blocks:
+            if block.kind in {'tool', 'tool_use'} and block.id not in self._records:
+                return True
+        return False
+
+    def note_text_revealed(self) -> None:
+        """Called inside StreamRenderer.flush() once all buffered text is revealed."""
+        if (
+            not self.running
+            or self._finished
+            or self._paused_for_input
+            or self._waiting_tools
+            or self._has_active_tools()
+            or self._has_unrevealed_text()
+            or self._has_queued_tools()
+            or self.phase_label.retry is not None
+        ):
+            return
+        if self._pending_live_thinking:
+            self._pending_live_thinking = False
+            self._set_live_thinking(True)
+        elif self._is_live_timeline() and self._text_complete and not self._thinking_active:
+            self._schedule_live_thinking(self._POST_TEXT_THINKING_DELAY_MS)
+
+    def _set_live_thinking(self, active: bool) -> None:
+        """Drive the single shimmer status, preferring in-place on the trailing batch."""
+        self._thinking_delay_timer.stop()
+        if active:
+            owner = getattr(self, '_stream_owner', None)
+            if (
+                not self.running
+                or self._finished
+                or self._paused_for_input
+                or self._waiting_tools
+                or self._has_active_tools()
+                or self._has_queued_tools()
+                or self.phase_label.retry is not None
+                or (owner is not None and owner.suppress_footer)
+            ):
+                return
+            if self._is_live_timeline() and self._has_unrevealed_text():
+                # Avoid flashing '正在思考' while the typewriter is still revealing
+                # prose; note_text_revealed() activates it atomically once done.
+                self._pending_live_thinking = True
+                return
+            self._pending_live_thinking = False
+            was_active = self._thinking_active
+            was_in_batch = bool(
+                self._is_live_timeline()
+                and any(b._thinking_mode for b in self.timeline.batches)
+            )
+            was_phase = (self.phase_label.text(), not self.phase_label.isHidden(), self.phase_label._shimmer)
+            self._thinking_active = True
+            in_batch = (
+                self._is_live_timeline()
+                and self._history_expanded
+                and self.timeline.set_thinking_overlay(True)
+            )
+            if in_batch:
+                self.phase_label.show_status('')
+            else:
+                if self._is_live_timeline():
+                    self.timeline.set_thinking_overlay(False)
+                caption = self._thinking_caption()
+                if self.phase_label.text() != caption or self.phase_label.isHidden() or not self.phase_label._shimmer:
+                    self.phase_label.start(caption)
+            now_phase = (self.phase_label.text(), not self.phase_label.isHidden(), self.phase_label._shimmer)
+            if not was_active or in_batch != was_in_batch or now_phase != was_phase:
+                self._refresh_summary(not self.process_content.isHidden())
+                self.changed.emit()
+            return
+        self._pending_live_thinking = False
+        self._need_clear_thinking_on_paint = False
+        changed = self._thinking_active
+        self._thinking_active = False
+        if self._is_live_timeline():
+            self.timeline.set_thinking_overlay(False)
+        if changed:
+            if self._is_live_timeline() and self.running and not self._finished:
+                show = self._history_expanded and self.has_own_details()
+                self._sync_activities_expansion(show)
+                want_self = bool(show or self._sync_collapsed_opening())
+                if self.isHidden() == want_self:
+                    self.setVisible(want_self)
+            self._sync_bottom_margin()
+
+    def _schedule_live_thinking(self, delay_ms: int) -> None:
+        if not self._is_live_timeline() or not self.running or self._finished or self._paused_for_input:
+            return
+        if (
+            self._thinking_active
+            or self._waiting_tools
+            or self._has_active_tools()
+            or self._has_queued_tools()
+            or self.phase_label.retry is not None
+        ):
+            return
+        self._thinking_delay_timer.start(max(0, int(delay_ms)))
+
+    def _on_thinking_delay_timeout(self) -> None:
+        owner = getattr(self, '_stream_owner', None)
+        if (
+            not self._is_live_timeline()
+            or not self.running
+            or self._finished
+            or self._paused_for_input
+            or self._streaming_response
+            or self._waiting_tools
+            or self._has_active_tools()
+            or self._has_queued_tools()
+            or self.phase_label.retry is not None
+        ):
+            return
+        if owner is not None and (owner.stream.pending() or owner.stream.timer.isActive()):
+            self._thinking_delay_timer.start(self._POST_TEXT_THINKING_DELAY_MS)
+            return
+        self._set_live_thinking(True)
+
+    def note_thinking_activity(self) -> None:
+        """Model emitted thinking deltas: show the quiet bottom shimmer immediately."""
+        if not self.running or self._finished or self._streaming_response:
+            return
+        self._set_live_thinking(True)
+
+    def begin_task(self, prompt):
+        """Production turns share the same stage projection as the SSE consumer."""
+        self.presentation = TurnPresentation(prompt)
+        self._pending_live_thinking = False
+        self._need_clear_thinking_on_paint = False
+        self._history_expanded = True
+        self.timeline = TurnTimeline(self, prompt)
+        self._set_live_thinking(True)
+
+    def _show_waiting_status(self):
+        if self._is_live_timeline():
+            if self._thinking_active and self.running and not self._finished and not self._waiting_tools and not self._has_active_tools():
+                if self._history_expanded and self.timeline.set_thinking_overlay(True):
+                    self.phase_label.show_status('')
+                    return
+                self.timeline.set_thinking_overlay(False)
+                caption = self._thinking_caption()
+                if self.phase_label.text() != caption or self.phase_label.isHidden() or not self.phase_label._shimmer:
+                    self.phase_label.start(caption)
+            return
+        if (getattr(self, '_thinking_active', False) and self.running
+                and not self._finished and not self._answer_started
+                and not self._waiting_tools and not (self.timeline and self.timeline.batches)
+                and not self._runs):
+            if self.phase_label.text() != "思考中…" or self.phase_label.isHidden():
+                self.phase_label.start("思考中…")
+            return
+        # A disabled timer should not leave a newly submitted turn blank.
+        fallback = not self.show_elapsed and not (self.timeline and self.timeline.has_content())
+        self.phase_label.show_status("正在处理…" if fallback else "")
+
+    def opening_text(self) -> str:
+        """Return the first real sealed prose paragraph without mounting deferred history."""
+        import re
+        raw = ""
+        if self._runs:
+            raw = (self._runs[0].get("text") or "").strip()
+        else:
+            deferred = self._deferred_stream
+            if deferred is not None:
+                if deferred._pending_events and not deferred.replaying_history:
+                    deferred._drain_pending(track_deliveries=False)
+                last_tool = deferred._last_sealing_tool_index()
+                for i, block in enumerate(deferred.state.blocks):
+                    if (i < last_tool and block.kind == 'text' and block.buf
+                            and deferred.adapter.notices.get(block.id, block.name) not in {'meta', 'error', 'command'}):
+                        raw = (deferred._full_sealed_texts.get(block.id, block.buf) or "").strip()
+                        break
+        if not raw:
+            return ""
+        return re.sub(r'(\*\*|__)(.+?)\1|`([^`]+)`', lambda m: m.group(2) or m.group(3), raw)
+
+    def _fit_collapsed_opening(self):
+        view = self._collapsed_opening
+        if view is None:
+            return
+        height = max(22, math.ceil(view.document().size().height()) + 16)
+        if height != view.height():
+            view.setFixedHeight(height)
+
+    def _style_collapsed_opening(self):
+        view = self._collapsed_opening
+        if view is None:
+            return
+        font = QFont(self._reasoning_font())
+        font.setWeight(QFont.Weight.Normal)
+        font.setStyleName('')
+        view.setFont(font)
+        self._style_run(view)
+        text = view.text()
+        view.clear()
+        if text:
+            cursor = view.textCursor()
+            style = QTextCharFormat()
+            style.setFont(font)
+            style.setForeground(theme.color(typography.INK))
+            block = QTextBlockFormat()
+            block.setLineHeight(
+                typography.chat_line_height(font.pixelSize()),
+                QTextBlockFormat.LineHeightTypes.MinimumHeight.value,
+            )
+            cursor.setBlockFormat(block)
+            cursor.insertText(text, style)
+            regular_process_text(view.document())
+        view.document().setDocumentMargin(0)
+        self._wrap_run(view)
+        self._fit_collapsed_opening()
+
+    def _owner_has_answer_body(self) -> bool:
+        owner = getattr(self, '_stream_owner', None)
+        if owner is None:
+            return False
+        head = owner.turn_head or owner
+        return any(seg._has_answer_body() for seg in (head, *head.turn_segments))
+
+    def _sync_collapsed_opening(self, *, names=None) -> bool:
+        """Keep the first real opening sentence visible when collapsed unless real execution completed or answer prose is shown."""
+        text = self.opening_text()
+        owner = getattr(self, '_stream_owner', None)
+        has_continuation = bool(owner is not None and owner.turn_head is None and owner.turn_segments)
+        completed_execution = bool(
+            self._finished
+            and not self._paused_for_input
+            and not has_continuation
+            and (names if names is not None else self._history_tool_names())
+            and (self._outcome == "已完成" or self._owner_has_answer_body())
+        )
+        show = bool(
+            not self._history_expanded
+            and text
+            and not self.suppress_header
+            and (self._finished or self.timeline)
+            and not completed_execution
+        )
+        if show:
+            created = self._collapsed_opening is None
+            if created:
+                view = _CollapsedOpeningView(self)
+                view.document().documentLayout().documentSizeChanged.connect(self._fit_collapsed_opening)
+                self._collapsed_opening = view
+                index = self.layout().indexOf(self.process_content)
+                self.layout().insertWidget(index if index >= 0 else 0, view)
+            if created or self._collapsed_opening.text() != text:
+                self._collapsed_opening.setText(text)
+                self._style_collapsed_opening()
+            self._collapsed_opening.show()
+        elif self._collapsed_opening is not None:
+            self._collapsed_opening.hide()
+        return show
+
     def _refresh_summary(self, expanded=False):
         names = self._history_tool_names()
+        show_opening = self._sync_collapsed_opening(names=names)
+        own_details = self.has_own_details(names=names)
+        if self.timeline and not self.timeline.archived:
+            show = self._history_expanded and own_details
+            self._sync_activities_expansion(show)
+            want_self = bool(show or show_opening)
+            if self.isHidden() == want_self:
+                self.setVisible(want_self)
         tool_count = len(names)
         count = f"{tool_count}次操作" if tool_count else ""
-        own_details = self.has_own_details(names=names)
         details = self.has_details(names=names)
         # Late results may add details, but must never open a completed turn.
         if self._finished:
-            self.setVisible(own_details and self._history_expanded)
+            want_self = bool((own_details and self._history_expanded) or show_opening)
+            if self.isHidden() == want_self:
+                self.setVisible(want_self)
         if self.suppress_header:
-            self.elapsed_label.setVisible(False)
-            self.summary_toggle.setVisible(False)
-            self.header.setVisible(False)
+            if not self.elapsed_label.isHidden():
+                self.elapsed_label.setVisible(False)
+            if not self.summary_toggle.isHidden():
+                self.summary_toggle.setVisible(False)
+            if not self.header.isHidden():
+                self.header.setVisible(False)
             self._refresh_activities(names=names, details=own_details)
             self._refresh_aggregate_row()
             return
         timed = self.show_elapsed and self.elapsed >= 1
-        text = self._outcome + (f"，用时 {short_duration(self.elapsed)}" if timed else "")
+        if self._outcome == "已完成":
+            text = f"用时 {short_duration(self.elapsed)}" if timed else "已完成"
+        else:
+            text = self._outcome + (f"，用时 {short_duration(self.elapsed)}" if timed else "")
         visible = (not self._paused_for_input) and self._finished and (details or timed or self._outcome != "已完成")
+        live = not self._paused_for_input and self.running and not self._finished
+        live_timeline = live and self._is_live_timeline()
+        interactive = False if live_timeline else (live and self.timeline is not None and details)
+        if interactive:
+            text = self.elapsed_label.text() if self.show_elapsed else "执行过程"
+            visible = True
+        toggle_dirty = (
+            self.summary_toggle.expanded != self._history_expanded
+            or self.summary_toggle.has_details != details
+            or self.summary_toggle.always_show_chevron != details
+            or self.summary_toggle.isEnabled() != details
+            or self.summary_toggle.text() != text
+            or (not self.summary_toggle.isHidden()) != visible
+        )
         self.summary_toggle.expanded = self._history_expanded
         self.summary_toggle.has_details = details
-        self.summary_toggle.always_show_chevron = self._outcome != "已完成"
-        self.summary_toggle.setEnabled(details)
-        self.summary_toggle.setCursor(Qt.CursorShape.PointingHandCursor if details else Qt.CursorShape.ArrowCursor)
-        self.summary_toggle.setText(text)
-        self.summary_toggle.setVisible(visible)
-        live = (not self._paused_for_input) and self.running and not self._finished and self.show_elapsed
-        self.elapsed_label.setVisible(live)
-        self.header.setVisible(live or visible)
-        self.header.update()
+        self.summary_toggle.always_show_chevron = details
+        if self.summary_toggle.isEnabled() != details:
+            self.summary_toggle.setEnabled(details)
+        target_cursor = Qt.CursorShape.PointingHandCursor if details else Qt.CursorShape.ArrowCursor
+        if self.summary_toggle.cursor().shape() != target_cursor:
+            self.summary_toggle.setCursor(target_cursor)
+        if self.summary_toggle.text() != text:
+            self.summary_toggle.setText(text)
+        if (not self.summary_toggle.isHidden()) != visible:
+            self.summary_toggle.setVisible(visible)
+        want_elapsed = bool(live and self.show_elapsed and not interactive and not live_timeline)
+        elapsed_changed = (not self.elapsed_label.isHidden()) != want_elapsed
+        if elapsed_changed:
+            self.elapsed_label.setVisible(want_elapsed)
+        want_header = bool(want_elapsed or visible)
+        header_changed = (not self.header.isHidden()) != want_header
+        if header_changed:
+            self.header.setVisible(want_header)
+        if want_header and (header_changed or elapsed_changed or toggle_dirty):
+            self.header.update()
         action = "收起过程" if self._history_expanded else "展开过程"
-        self.summary_toggle.setAccessibleName(text + (f"，{action}" if details else ""))
-        self.summary_toggle.setAccessibleDescription(
-            (f"{action} · {count}" if count else action) if details else text)
-        self.summary_toggle.update()
+        acc_name = text + (f"，{action}" if details else "")
+        if self.summary_toggle.accessibleName() != acc_name:
+            self.summary_toggle.setAccessibleName(acc_name)
+        acc_desc = (f"{action} · {count}" if count else action) if details else text
+        if self.summary_toggle.accessibleDescription() != acc_desc:
+            self.summary_toggle.setAccessibleDescription(acc_desc)
+        if visible and toggle_dirty:
+            self.summary_toggle.update()
+        self._sync_bottom_margin()
         self._refresh_activities(names=names, details=own_details)
         self._refresh_aggregate_row()
+        self._sync_thought_axis()
 
     def _refresh_activities(self, *, names=None, details=None):
         if names is None:
@@ -900,6 +1342,11 @@ class ActivityPanel(QWidget):
         self.activities_toggle.setVisible(False)
 
     def has_own_details(self, *, names=None):
+        if self.timeline and not self.timeline.archived:
+            visible_reasoning = any(
+                not getattr(t, '_suppress_initial', False) for t in self._thought_rows.values()
+            )
+            return self.timeline.has_content() or bool(self._runs or visible_reasoning)
         if names is None:
             names = self._history_tool_names()
         deferred = self._deferred_stream
@@ -928,8 +1375,10 @@ class ActivityPanel(QWidget):
         return False
 
     def add_notice(self, text, *, key=None):
-        """Keep operational notices inspectable without creating answer rows."""
+        """Record operational notices without cluttering the process timeline with an extra drawer."""
         if not text.strip():
+            return
+        if key is None and text.strip() in self.notices.values():
             return
         self.notices[key if key is not None else len(self.notices)] = text.strip()
         if self._notices_label is None:
@@ -937,17 +1386,19 @@ class ActivityPanel(QWidget):
             self._notices_label.setTextFormat(Qt.TextFormat.PlainText)
             self._notices_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._notices_label.setWordWrap(True)
-            # 旁注（验收记录、协作结果、重试说明）是给人读的内容，不是工具行的
-            # 元数据。整块压到 @activity_ink 后，一屏只剩一个灰：收尾行、工具行、
-            # 旁注全是 #747577，看不出哪句该先读（2026-11-16 用户截图）。
             theme.style_widget(self._notices_label, 'color:@ink_soft; font-size:14px; background:transparent;')
-            # 旁注是"结果之后的一句话"，不是过程区的标题：以前插在 index 0，
-            # 用户还没看到任何结果，先读到一串没做到的条目（2026-11-20 截图）。
             self._process_layout.addWidget(self._notices_label)
         self._notices_label.setText('\n'.join(self.notices.values()))
-        self._notices_label.setVisible(not self.running)
+        self._notices_label.hide()
         self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
+
+    def _toggle_notes(self):
+        def change():
+            self._notes_button.expanded = not self._notes_button.expanded
+            self._notices_label.setVisible(self._notes_button.expanded)
+            self._notes_button.update()
+        self._change_disclosure(self._notes_button, change)
 
     def seal_run(self, text, *, preview_limit=None, document=None):
         """把一段叙述封存进过程流，排在此刻已就位的工具记录之前。
@@ -956,6 +1407,8 @@ class ActivityPanel(QWidget):
         """
         if not text:
             return
+        if self.timeline:
+            self.timeline.commentary()
         browser = ChatTextBrowser(self.process_content)
         browser.setProperty("codepulseAbsoluteTypography", True)
         browser.setFrameShape(QFrame.Shape.NoFrame)
@@ -1009,7 +1462,10 @@ class ActivityPanel(QWidget):
             browser.hide()
             if run["button"] is not None:
                 run["button"].show()
-        self._sync_read_groups()
+        if self.timeline:
+            self._refresh_summary()
+        else:
+            self._sync_read_groups()
         self.changed.emit()
 
     def has_sealed_text(self):
@@ -1111,15 +1567,36 @@ class ActivityPanel(QWidget):
             thought = ActivityThought(self.process_content, font=self._reasoning_font)
             thought.changed.connect(self.changed)
             self._thought_rows[key] = thought
-            self.tools.addWidget(thought)
+            if self.timeline:
+                self.timeline.add_thought(thought)
+            else:
+                self.tools.addWidget(thought)
         self._active_thought = key
-        thought.setVisible(True)
-        thought.set_streaming(self.running and not thought.completed)
-        thought.append(text, live=self.running and not self._finished)
+        suppressed = bool(getattr(thought, '_suppress_initial', False))
+        if not suppressed and (not self.timeline or not getattr(thought, 'in_batch', False)):
+            thought.setVisible(True)
+        thought.set_streaming(self.running and not thought.completed and not suppressed)
+        thought.append(text, live=self.running and not self._finished and not suppressed and not thought.isHidden())
         if self.running:
-            self.process_content.show()
-            self.show()
-        self._sync_read_groups()
+            if not suppressed and (self._history_expanded or not self.timeline):
+                self.process_content.show()
+                self.show()
+            if (
+                not suppressed
+                and not self._finished
+                and self._response_kind == 'reasoning'
+                and self.phase_label.retry is None
+                and not self._tool_progress_active
+                and not self._live_hint_active
+                and not self._waiting_tools
+            ):
+                # Active thought row already communicates thinking; avoid duplicating "思考中…".
+                self.phase_label.show_status('')
+            elif suppressed and not self._finished and not self._waiting_tools and self.phase_label.retry is None:
+                self.phase_label.start('思考中…')
+        # Public summary deltas do not change earlier operation groups.
+        if not self.timeline:
+            self._sync_read_groups()
         self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
 
@@ -1133,6 +1610,9 @@ class ActivityPanel(QWidget):
             thought.hide()
             thought.deleteLater()
         self._thought_rows.clear()
+        if self.timeline:
+            self.timeline.clear_thoughts()
+            self._refresh_summary()
         self._active_thought = None
         self.changed.emit()
 
@@ -1176,8 +1656,9 @@ class ActivityPanel(QWidget):
         text = f"已处理 {span_text(self.elapsed)}" if self.running else self._outcome+" "+duration(self.elapsed)
         if text != self.elapsed_label.text():
             self.elapsed_label.setText(text)
-            self._refresh_summary(not self.process_content.isHidden())
-            self.elapsedChanged.emit(text)
+            if not (self.running and self._is_live_timeline()):
+                self._refresh_summary(not self.process_content.isHidden())
+                self.elapsedChanged.emit(text)
 
     def begin_waiting(self, iteration=None):
         """A new model request (or retry) can wait again after tool output."""
@@ -1188,19 +1669,43 @@ class ActivityPanel(QWidget):
         self._waiting_for_response = True
         self._streaming_response = False
         self._answer_started = False
-        self._text_complete = False
+        if not self._has_unrevealed_text():
+            self._text_complete = False
         self._response_kind = None
         self._last_stream_activity_mono = 0.0
         self._live_hint_active = False
         self._tool_progress_active = False
+        if self._is_live_timeline():
+            if self._has_queued_tools():
+                self._thinking_delay_timer.stop()
+                return
+            if not self._runs and not self.timeline.batches and not self._has_unrevealed_text():
+                self._set_live_thinking(True)
+            else:
+                self._set_live_thinking(False)
+                self._schedule_live_thinking(self._BETWEEN_ROUNDS_THINKING_DELAY_MS)
+            return
+        self._thinking_active = False
         self.set_phase("等待模型响应")
 
     def note_text_queued(self):
         """新正文已进入流缓冲：撤掉上一轮停顿或工具参数提示，避免误导。"""
         if self.running:
+            self._text_complete = False
+            self._pending_live_thinking = False
+            self._need_clear_thinking_on_paint = True
+            self._thinking_delay_timer.stop()
             self._last_stream_activity_mono = time.monotonic()
             self._tool_progress_active = False
+            had_stall_hint = self._live_hint_active
             self._live_hint_active = False
+            if self._is_live_timeline():
+                # Let response_started('text') clear '正在思考' inside _stream_frame()
+                # on the exact frame text paints, avoiding a 1-frame blank flash.
+                if had_stall_hint and self.phase_label.retry is None and not self._waiting_tools:
+                    self.phase_label.show_status('')
+            else:
+                self._set_live_thinking(False)
 
     def response_started(self, kind='text'):
         if self.running:
@@ -1210,16 +1715,29 @@ class ActivityPanel(QWidget):
             self._last_stream_activity_mono = time.monotonic()
             self.phase_label.phase = 'model_streaming'
             if kind == 'text':
+                if not self._text_complete or self._need_clear_thinking_on_paint:
+                    self._set_live_thinking(False)
+                elif self._thinking_delay_timer.isActive():
+                    # Keep the post-text thinking delay measured after the last
+                    # typewriter frame finishes rendering, not from packet arrival.
+                    self._thinking_delay_timer.start(self._POST_TEXT_THINKING_DELAY_MS)
                 self.complete_active_thought()
                 self._answer_started = True
-            if kind == 'text':
-                if not self._tool_progress_active:
+                if self.timeline and not self.timeline.batches and self.timeline.intro and not self.timeline.intro.isHidden():
+                    self.timeline.intro.hide()
+                    self._refresh_summary()
+                if not self._tool_progress_active and not (self._text_complete and self._thinking_active):
                     self._live_hint_active = False
                     self.phase_label.show_status('')
             else:
                 self._tool_progress_active = False
                 self._live_hint_active = False
-                self.phase_label.start('思考中…')
+                active = self._thought_rows.get(self._active_thought)
+                if active is not None and not getattr(active, '_suppress_initial', False):
+                    self.phase_label.show_status('')
+                else:
+                    self.phase_label.start(self._thinking_caption())
+            self._sync_bottom_margin()
 
     def note_tool_stream_progress(self):
         """模型正在流式生成工具参数分片（尚未形成可见工具行）时保持状态可见。"""
@@ -1227,6 +1745,8 @@ class ActivityPanel(QWidget):
             not self.running
             or self._paused_for_input
             or self._waiting_tools
+            or self._has_active_tools()
+            or self._has_queued_tools()
             or self.phase_label.retry is not None
             or self._response_kind == 'tool'
         ):
@@ -1238,7 +1758,14 @@ class ActivityPanel(QWidget):
         self._waiting_for_response = False
         self._tool_progress_active = True
         self._live_hint_active = True
-        text = "正在生成工具参数…"
+        if self._is_live_timeline():
+            self._set_live_thinking(True)
+            return
+        if self.timeline and self.timeline.has_content():
+            if not self.phase_label.isHidden():
+                self.phase_label.show_status('')
+            return
+        text = "正在准备下一步操作。" if self.presentation else "正在生成工具参数…"
         if text != self.phase_label.text() or self.phase_label.isHidden():
             self.phase_label.start(text)
             self.changed.emit()
@@ -1251,7 +1778,13 @@ class ActivityPanel(QWidget):
             self._tool_progress_active = False
             self._live_hint_active = False
             self._response_kind = 'text'
-            self.phase_label.show_status('')
+            if self._is_live_timeline():
+                if not self._has_unrevealed_text():
+                    self._set_live_thinking(False)
+                    self.phase_label.show_status('')
+                    self._schedule_live_thinking(self._POST_TEXT_THINKING_DELAY_MS)
+            else:
+                self.phase_label.show_status('')
             self.changed.emit()
 
     def set_phase(self, phase):
@@ -1259,9 +1792,25 @@ class ActivityPanel(QWidget):
             return
         if self._response_kind == 'text' and not self._waiting_for_response:
             return
+        active_thought = self._thought_rows.get(self._active_thought)
+        if (
+            self._response_kind == 'reasoning'
+            and active_thought is not None
+            and not getattr(active_thought, '_suppress_initial', False)
+            and not self._waiting_for_response
+        ):
+            return
         # 「等待模型响应」是内部阶段：每多打一次模型就翻一次这块牌，用户看到的
         # 就是同一句话反复出现。等响应、重连、想，在用户眼里都是「思考中」。
         if phase in self._THINKING_STAGES:
+            if self.presentation:
+                if self.presentation.waiting:
+                    self.phase_label.start("等待你的授权")
+                elif not self.presentation.pending:
+                    self._show_waiting_status()
+                else:
+                    self.phase_label.show_status('')
+                return
             phase = '思考中'
         if self.running and not self._streaming_response:
             text = phase+"…" if not phase.endswith(("…", "。")) else phase
@@ -1282,6 +1831,9 @@ class ActivityPanel(QWidget):
             return
         if self._response_kind == 'text' and not self._waiting_for_response:
             return
+        if self._is_live_timeline() and text in self._THINKING_STAGES:
+            self._show_waiting_status()
+            return
         if text == self.phase_label.text() and self.phase_label.isVisible():
             return
         self.phase_label.start(text)
@@ -1301,6 +1853,16 @@ class ActivityPanel(QWidget):
         )
 
     def _render_tool_event(self, event):
+        progress = self.presentation if self.running else None
+        if progress is not None:
+            progress.observe({
+                "tool_id": event.tool_id, "name": event.name, "arguments": event.arguments,
+                "phase": event.phase.value, "execution_status": event.execution_status,
+                "approval_status": event.approval_status,
+                "result": None if event.result is None else {
+                    "is_error": event.result.is_error, "code": event.result.code, "content": event.result.content,
+                },
+            })
         if event.phase == ToolPhase.START:
             for previous in self._records.values():
                 if previous.tool_id != event.tool_id and previous.toggle.isChecked() and previous.state in {"end", "failed", "notice", "uncertain"} and not previous.user_toggled:
@@ -1312,14 +1874,18 @@ class ActivityPanel(QWidget):
             # reparent the widget and clear Qt's WA_WState_ExplicitShowHide flag.
             record = ToolRecord(event, self.process_content)
             self._records[event.tool_id] = record
-            self.tools.addWidget(record)
+            if not self.timeline:
+                self.tools.addWidget(record)
             record.changed.connect(self.changed)
         else:
             record.update_event(event)
-            if (event.phase == ToolPhase.REQUESTED and record.state == 'pending'
+            if (event.phase == ToolPhase.REQUESTED and record.state in {'pending', 'requested'}
                     and not event.approval_status):
-                self.changed.emit()
+                if not record.isHidden():
+                    self.changed.emit()
                 return
+        if self.timeline:
+            self.timeline.update(record)
         if record.state == 'waiting':
             self._waiting_tools.add(record.tool_id)
         else:
@@ -1327,6 +1893,7 @@ class ActivityPanel(QWidget):
         if record.failed:
             self._has_error_records = True
         if self.running:
+            self._set_live_thinking(False)
             self._last_stream_activity_mono = time.monotonic()
             if self.phase_label.retry is None:
                 if self._waiting_tools:
@@ -1345,6 +1912,7 @@ class ActivityPanel(QWidget):
                         not self._waiting_for_response
                         and not self._streaming_response
                         and not self._has_active_tools()
+                        and not self._has_queued_tools()
                     ):
                         self._waiting_for_response = True
                         self._response_kind = None
@@ -1357,17 +1925,21 @@ class ActivityPanel(QWidget):
                     self._response_kind = 'tool'
                     self._tool_progress_active = False
                     self._live_hint_active = False
-                    self.phase_label.start("正在执行工具…")
+                    if self.timeline:
+                        self.phase_label.show_status('')
+                    elif self.phase_label.text() != "正在执行工具…" or self.phase_label.isHidden():
+                        self.phase_label.start("正在执行工具…")
         owner = getattr(self, '_stream_owner', None)
         if owner is not None and owner.suppress_footer:
             self.phase_label.setVisible(False)
         if event.phase == ToolPhase.END and event.result is not None:
             self._sync_turn_resolutions()
         self._observe_image_views(event, record)
-        self._sync_read_groups()
-        if self.running:
-            self.process_content.show()
-            self.show()
+        if not self.timeline:
+            self._sync_read_groups()
+            if self.running:
+                self._sync_activities_expansion(True)
+                self.show()
         self._refresh_summary(not self.process_content.isHidden())
         self.changed.emit()
 
@@ -1394,8 +1966,30 @@ class ActivityPanel(QWidget):
             return False
         return True
 
+    def _place_group(self, group, records):
+        head = records[0]
+        head_index = self.tools.indexOf(head)
+        current_index = self.tools.indexOf(group)
+        # -1 means "not in layout". In particular it is NOT the predecessor
+        # of the first item. Never hide the children of an unmounted group.
+        if current_index < 0 or current_index + 1 != head_index:
+            if current_index >= 0:
+                self.tools.removeWidget(group)
+            self.tools.insertWidget(self.tools.indexOf(head), group)
+        group.set_records(records)
+        if any(r.user_toggled and r.toggle.isChecked() for r in records) and not group.is_expanded():
+            with QSignalBlocker(group.toggle):
+                group.toggle.setChecked(True)
+            group.toggle.opened = True
+            group._render_title()
+        group.show()
+
     def _sync_read_groups(self):
         """将同一文件的连续 2 次及以上成功/进行中读取收成一行，并将 3 次及以上连续只读探索收成「已探索」组。"""
+        if self.timeline:
+            for batch in self.timeline.batches:
+                batch.refresh()
+            return
         runs = []
         current = []
         current_key = ''
@@ -1431,20 +2025,7 @@ class ActivityPanel(QWidget):
             if group is None:
                 group = ReadGroupRow(self.process_content)
                 group.changed.connect(self.changed)
-            head_index = self.tools.indexOf(head)
-            current_index = self.tools.indexOf(group)
-            if current_index != head_index - 1:
-                if current_index >= 0:
-                    self.tools.removeWidget(group)
-                    head_index = self.tools.indexOf(head)
-                self.tools.insertWidget(max(0, head_index), group)
-            group.set_records(run)
-            if any(rec.user_toggled and rec.toggle.isChecked() for rec in run) and not group.is_expanded():
-                with QSignalBlocker(group.toggle):
-                    group.toggle.setChecked(True)
-                group.toggle.opened = True
-                group._render_title()
-            group.show()
+            self._place_group(group, run)
             active_groups[group_id] = group
             expanded = group.is_expanded()
             for rec in run:
@@ -1496,20 +2077,7 @@ class ActivityPanel(QWidget):
             if group is None:
                 group = ExploreGroupRow(self.process_content)
                 group.changed.connect(self.changed)
-            head_index = self.tools.indexOf(head)
-            current_index = self.tools.indexOf(group)
-            if current_index != head_index - 1:
-                if current_index >= 0:
-                    self.tools.removeWidget(group)
-                    head_index = self.tools.indexOf(head)
-                self.tools.insertWidget(max(0, head_index), group)
-            group.set_records(run)
-            if any(rec.user_toggled and rec.toggle.isChecked() for rec in run) and not group.is_expanded():
-                with QSignalBlocker(group.toggle):
-                    group.toggle.setChecked(True)
-                group.toggle.opened = True
-                group._render_title()
-            group.show()
+            self._place_group(group, run)
             active_explore[group_id] = group
             expanded = group.is_expanded()
             for rec in run:
@@ -1526,8 +2094,35 @@ class ActivityPanel(QWidget):
         for record in self._records.values():
             if record.tool_id not in grouped_ids:
                 record.set_grouped(False)
+        self._sync_thought_axis()
         if hasattr(self, 'process_content'):
             self.process_content.update()
+
+    def _sync_bottom_margin(self):
+        layout = self.layout()
+        if layout is None:
+            return
+        # Keep a single stable bottom margin so toggling thinking/tools/prose
+        # never shifts downstream rows up and down mid-stream.
+        bottom = 14
+        margins = layout.contentsMargins()
+        if margins.bottom() != bottom:
+            layout.setContentsMargins(margins.left(), margins.top(), margins.right(), bottom)
+
+    def _sync_thought_axis(self):
+        if self.timeline or not self._thought_rows:
+            return
+        visible_nodes = 0
+        for idx in range(self.tools.count()):
+            item = self.tools.itemAt(idx)
+            widget = item.widget() if item is not None else None
+            if widget is None or widget.isHidden():
+                continue
+            if isinstance(widget, (ToolRecord, ReadGroupRow, ExploreGroupRow, ActivityThought)):
+                visible_nodes += 1
+        standalone = visible_nodes == 1 and len(self._runs) == 0
+        for thought in self._thought_rows.values():
+            thought.set_standalone(standalone)
 
     def _observe_image_views(self, event, record):
         """图片查看类工具完成 → 并入「已查看 N 张图像」折叠条。
@@ -1543,6 +2138,9 @@ class ActivityPanel(QWidget):
         if not sources:
             return
         self._image_strip_tools.add(event.tool_id)
+        if self.timeline:
+            self.timeline.add_images(record, sources)
+            return
         strip = self._image_strip
         if strip is None:
             from codepulse.desktop.chat.desktop_image_strip import ImagePreviewStrip
@@ -1565,6 +2163,8 @@ class ActivityPanel(QWidget):
                 record.state = "waiting"
                 self._waiting_tools.add(record.tool_id)
                 record._render_title()
+                if self.timeline:
+                    self.timeline.update(record)
                 break
         self._response_kind = "tool"
         # 授权等待有两个入口：工具事件带 approval_status 时走 _render_tool_event，
@@ -1623,19 +2223,28 @@ class ActivityPanel(QWidget):
     def finish(self, error="", stopped=False, elapsed_seconds=None, *, needs_input=False, blocked=False,
                task_outcome=""):
         was_finished = self._finished
+        self._set_live_thinking(False)
         self._finished = True
         self._paused_for_input = bool(needs_input and not error and not stopped)
         self._outcome = (
             "请求失败" if error
             else "已停止" if stopped
             else "未完成" if blocked or task_outcome == "blocked"
-            else "部分完成" if task_outcome == "partial"
             else "已完成"
         )
         owner = getattr(self, '_stream_owner', None)
-        if owner is not None and not owner.stream.adapter.stopped:
-            owner.stream.finish('error' if error else 'cancel' if stopped else 'end',
-                                {'code': 'request_error', 'message': str(error)} if error else None)
+        if owner is not None:
+            if not owner.stream.adapter.stopped:
+                owner.stream.finish('error' if error else 'cancel' if stopped else 'end',
+                                    {'code': 'request_error', 'message': str(error)} if error else None)
+            if (
+                not was_finished
+                and not self._paused_for_input
+                and not owner.stream.replaying_history
+                and not owner.stream.defer_history_details
+                and not owner.stream._hydrating
+            ):
+                owner.stream.flush()
         self.running = False
         self._waiting_for_response = self._streaming_response = False
         if not was_finished and elapsed_seconds is not None:
@@ -1654,19 +2263,23 @@ class ActivityPanel(QWidget):
                 record._replace_content_text("等待执行结果…", terminal_msg)
                 record._render_title()
                 record._sync_card()
-        if not was_finished:
+        if self.timeline and not self.timeline.archived:
+            if not self.timeline.batches and self.timeline.intro:
+                self.timeline.intro.hide()
+        if not was_finished and not self._paused_for_input:
             keep_open = self._should_keep_open_on_finish(error=error, stopped=stopped)
             self._history_expanded = keep_open
             if keep_open and self._deferred_stream is not None:
                 self.ensure_history_details()
             self._sync_activities_expansion(keep_open)
-        self.setVisible(self.has_own_details() and self._history_expanded)
+        if not self.timeline or self.timeline.archived:
+            self.setVisible((self.has_own_details() and self._history_expanded) or self._sync_collapsed_opening())
         self._refresh_summary()
-        if self._notices_label is not None:
-            self._notices_label.show()
         for thought in self._thought_rows.values():
             thought.set_completed()
-            thought.show()
+            if not getattr(thought, '_suppress_initial', False) and (
+                    not self.timeline or not getattr(thought, 'in_batch', False)):
+                thought.show()
         for record in self._records.values():
             if not record.user_toggled:
                 record.toggle.setChecked(False)
@@ -1687,6 +2300,8 @@ class ActivityPanel(QWidget):
         """用户回答追问后恢复同一轮：顶部总耗时继续计时，不拆成两段。"""
         self._paused_for_input = False
         self._finished = False
+        if self.timeline and not self._history_choice:
+            self._history_expanded = True
         self.running = True
         self._outcome = "已完成"
         self.started = started if started is not None else time.monotonic() - self.elapsed
@@ -1709,6 +2324,7 @@ class ActivityPanel(QWidget):
         """
         if self._finished:
             return
+        self._set_live_thinking(False)
         self.tick()                  # 定格「已处理 X」：必须在 running 翻假之前
         self._finished = True
         self._outcome = "已完成"
@@ -1726,13 +2342,16 @@ class ActivityPanel(QWidget):
             group.freeze()
         for thought in self._thought_rows.values():
             thought.set_completed()
-            thought.show()
-        if self._notices_label is not None:
-            self._notices_label.show()
+            if not getattr(thought, '_suppress_initial', False) and (
+                    not self.timeline or not getattr(thought, 'in_batch', False)):
+                thought.show()
         if self._image_strip is not None:
             self._image_strip.set_streaming(False)
         self._history_expanded = False
         self._sync_activities_expansion(False)
+        if self.timeline:
+            for batch in self.timeline.batches:
+                batch.refresh()
         self._refresh_summary()
         self.changed.emit()
 
@@ -1749,6 +2368,8 @@ class ActivityPanel(QWidget):
                 record.changed.disconnect(self.changed)
             except (RuntimeError, TypeError):
                 pass
+            if self.timeline:
+                self.timeline.remove(record)
             self.tools.removeWidget(record)
             record.hide()
         if live:
@@ -1766,8 +2387,11 @@ class ActivityPanel(QWidget):
         for record in pending:
             record.changed.connect(self.changed)
             self._records[record.tool_id] = record
-            self.tools.addWidget(record)
-            record.show()
+            if self.timeline:
+                self.timeline.update(record)
+            else:
+                self.tools.addWidget(record)
+                record.show()
         self._sync_read_groups()
         self.running = True
         self._finished = False
@@ -1792,6 +2416,11 @@ class ActivityPanel(QWidget):
 
     def toPlainText(self):
         self.ensure_history_details()
-        return "\n".join([self.elapsed_label.text() if self.started is not None else "", self._reasoning, self.sealed_text(), self.phase_label.text(), *self.notices.values()]+[record.name+"\n"+record.plain_text() for record in self.records.values()])
+        compactions = [label.text() for _, label in self.timeline.compactions] if self.timeline else []
+        return "\n".join([
+            self.elapsed_label.text() if self.started is not None else "",
+            self._reasoning, self.sealed_text(), self.phase_label.text(), *compactions, *self.notices.values(),
+            *(record.name + "\n" + record.plain_text() for record in self.records.values()),
+        ])
 
 

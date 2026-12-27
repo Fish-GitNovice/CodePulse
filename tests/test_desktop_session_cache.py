@@ -94,7 +94,9 @@ def test_dense_sidebar_page_stops_when_two_turns_fill_viewport(window):
     save_session(str(window.project), "dense", conv)
     window._refresh_sessions()
     window.sessions_box.itemClicked.emit(session_item(window, "dense"))
-    assert wait_for(lambda: window.session_id == "dense")
+    # 后台预读会顺带预热系统提示词（含 Windows PATH 上的 Shell 探测），冷缓存时
+    # 在慢盘/杀软环境可能超过默认 4 秒；这里只关心打开结果，给足等待时间。
+    assert wait_for(lambda: window.session_id == "dense", 20)
     view = window.conversation_view
     assert len(window.conversation.history) == 40
     assert view._history_start == 36
@@ -231,7 +233,7 @@ def test_cached_page_updates_font_and_theme_on_reactivation(window):
     assert wait_for(lambda: page._appearance_slice_queue is None)
     assert all(row.font_size == 18 for row in page.messages)
     assert theme.current() == theme.DARK
-    assert page.rows.contentsMargins().top() == 16
+    assert page.rows.contentsMargins().top() == 40
 
 
 def test_lru_and_byte_budgets_release_inactive_pages(window):
@@ -467,8 +469,8 @@ def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(windo
     if activity.process_content.isHidden():
         activity.activities_toggle.click()
     activity.records["read-delta"].toggle.setChecked(True)
-    thought = next(iter(activity._thought_rows.values()))
-    thought.toggle.setChecked(True)
+    assert not activity._thought_rows and not activity.has_reasoning()
+    assert window.conversation.history[-1].thinking_blocks[0].thinking == '检查完成。'
     if fold_group:
         activity.summary_toggle.click()
     window.conversation_view.session_cache.max_pages = 0
@@ -481,8 +483,8 @@ def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(windo
     assert activity.records["read-delta"].toggle.isChecked()
     assert "saved tool output" in activity.records["read-delta"].content.toPlainText()
     assert activity._history_expanded == (not fold_group)
-    thought = next(iter(activity._thought_rows.values()))
-    assert thought.toggle.isChecked() and thought.browser.toPlainText() == '检查完成。'
+    assert not activity._thought_rows and not activity.has_reasoning()
+    assert window.conversation.history[-1].thinking_blocks[0].thinking == '检查完成。'
 
 
 def test_incremental_render_yields_to_input_and_publishes_one_complete_page(window, monkeypatch):
@@ -578,6 +580,10 @@ def test_failure_visibility_and_uncertain_status_survive_cold_session_reload(win
         assert row.activity._history_tool_names() == []
         assert row.activity.has_details()
         row.activity.ensure_history_details()
+        if row.activity.timeline:
+            for batch in row.activity.timeline.batches:
+                if not batch.button.expanded:
+                    batch.button.click()
         for i, (_, _, code, _, state, title) in enumerate(cases):
             record = row.activity.records[str(i)]
             assert record.failed and record.state == state
@@ -617,6 +623,10 @@ def test_recovered_failures_stay_hidden_after_restart_without_hiding_later_unres
         assert rows[1].activity._history_tool_names() == []
         for row in rows:
             row.activity.ensure_history_details()
+            if row.activity.timeline:
+                for batch in row.activity.timeline.batches:
+                    if not batch.button.expanded:
+                        batch.button.click()
         assert rows[0].activity.records['first-failure'].isHidden()
         assert not rows[0].activity.records['retry'].isHidden()
         # 后一轮没被前一轮的"恢复"牵连：它是没恢复的失败，只被折进计数，不算已恢复。
@@ -648,6 +658,7 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
     live = ChatMessage('assistant', '')
     live.apply_appearance(window.preferences)
     live.set_generating(True)
+    live.add_activity(perf_counter()).begin_task('检查并修改项目')
     for index, (name, arguments) in enumerate(operations):
         key = f'style-{index}'
         conversation.add_assistant('', tool_uses=[ToolUseBlock(key, name, arguments)])
@@ -694,6 +705,10 @@ def test_activity_style_matches_live_across_chats_reload_and_theme(window, qapp,
                 activity.summary_toggle.click()
             if not activity.activities_toggle.isChecked():
                 activity.activities_toggle.click()
+            if activity.timeline:
+                for batch in activity.timeline.batches:
+                    if not batch.button.expanded:
+                        batch.button.click()
             qapp.processEvents()
             assert activity._deferred_stream is None
             for key, record in activity.records.items():
@@ -729,7 +744,7 @@ def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_swit
     assert row.body.toPlainText() == '最终答复。'
     assert row.copy_button.isEnabled() and activity.summary_toggle.isEnabled()
     assert activity.elapsed == (conversation.history[-1].created_at - conversation.history[0].created_at)
-    assert activity.has_reasoning() and activity.has_details()
+    assert not activity.has_reasoning() and activity.has_details()
     assert '读取文件' in activity.activities_toggle.text()
     # 失败的搜索不再被摘要当成"搜索了文件内容"，只留一句计数（那一行仍在过程区）。
     assert '另有 1 项未成功' in activity.activities_toggle.text()
@@ -748,7 +763,6 @@ def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_swit
 
 @pytest.mark.parametrize('mode', [theme.LIGHT, theme.DARK])
 def test_opening_historical_process_materializes_exact_order_and_preserves_answer(window, mode):
-    from codepulse.desktop.chat.desktop_chat import ActivityThought, ToolRecord
     _save_process_history(window)
     open_chat(window, 'cold-process')
     row = window.transcript.messages[-1]
@@ -763,18 +777,25 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     assert not activity.process_content.isHidden()
     assert (row.body.toPlainText(), row.clock, activity.elapsed) == before
     widgets = [activity.tools.itemAt(i).widget() for i in range(activity.tools.count())]
-    first, second = activity._thought_rows.values()
-    assert isinstance(first, ActivityThought) and isinstance(second, ActivityThought)
-    assert isinstance(widgets[2], ToolRecord) and isinstance(widgets[5], ToolRecord)
-    assert widgets == [first, activity._runs[0]['browser'], activity.records['cold-read'],
-                       second, activity._runs[1]['browser'], activity.records['cold-search']]
+    assert not activity._thought_rows and not activity.has_reasoning()
+    read_batch, search_batch = activity.timeline.batches
+    assert widgets == [
+        activity._runs[0]['browser'], read_batch.button,
+        activity.records['cold-read'], activity._runs[1]['browser'], search_batch.button,
+        activity.records['cold-search'],
+    ]
+    assert activity.records['cold-read'].isHidden() and activity.records['cold-search'].isHidden()
+    read_batch.button.click()
+    search_batch.button.click()
+    assert activity.records['cold-read'].isVisible() and activity.records['cold-search'].isVisible()
+    assert [r['text'] for r in activity._runs] == ['先读取项目文件。', '再搜索调用。']
     record = activity.records['cold-read']
     record.toggle.setChecked(True)
     assert '完整文件内容' in record.content.toPlainText()
     assert activity.records['cold-search'].failed
     assert '执行失败 · 搜索 · 命中 note.txt:1' in activity.records['cold-search'].toggle.text()
-    first.toggle.setChecked(True)
-    assert first.browser.toPlainText() == '先检查目录。'
+    assert '先检查目录。' not in activity.toPlainText()
+    assert '核对依赖。' not in activity.toPlainText()
     materialized = tuple(widgets)
     activity.summary_toggle.click()
     activity.summary_toggle.click()
@@ -785,6 +806,7 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     open_chat(window, 'cold-process')
     restored = window.transcript.messages[-1].activity
     restored.ensure_history_details()
+    assert all(batch.button.expanded for batch in restored.timeline.batches)
     assert '命中 note.txt:1' in restored.records['cold-search'].toggle.text()
     assert not restored.records['cold-search'].toggle.isChecked()
 
@@ -834,9 +856,18 @@ def test_first_mouse_click_after_restart_opens_historical_activities(window, qap
             time.sleep(0.01)
         assert activity.isVisible() and activity.process_content.isVisible()
         assert activity._deferred_stream is None
-        assert activity._records['cold-read'].isVisible()
-        assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
         first_record = activity._records['cold-read']
+        if activity.timeline:
+            first_batch = activity.timeline.by_id['cold-read']
+            assert first_batch.button.isVisible() and first_record.isHidden()
+            QTest.mouseClick(first_batch.button, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
+            qapp.processEvents()
+            sub = first_batch._record_group.get('cold-read')
+            if sub is not None and not sub.expanded:
+                QTest.mouseClick(sub.button, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
+                qapp.processEvents()
+        assert first_record.isVisible()
+        assert activity.process_content.height() >= activity.process_content.minimumSizeHint().height() > 0
         assert activity.process_content.rect().contains(first_record.mapTo(activity.process_content, QPoint(0, 0)))
         assert abs(activity.header.mapTo(reopened.transcript.viewport(), QPoint()).y() - before_y) <= 1
         assert not reopened.transcript.follow_bottom
@@ -850,7 +881,9 @@ def test_first_mouse_click_after_restart_opens_historical_activities(window, qap
         assert not reopened.transcript.follow_bottom
         QTest.mouseClick(activity.summary_toggle, Qt.MouseButton.LeftButton, pos=QPoint(20, 12))
         qapp.processEvents()
-        assert activity.isHidden() and activity.process_content.isHidden()
+        assert activity.process_content.isHidden()
+        assert activity.isHidden()
+        assert activity._collapsed_opening is None or activity._collapsed_opening.isHidden()
     finally:
         reopened.close()
         reopened.deleteLater()
@@ -1198,7 +1231,7 @@ def test_live_verification_and_multiple_repair_notices_stay_in_process_area(wind
     assert any('正在继续完成剩余步骤' in t for t in notice_values)
     assert any('正在补充交互成品验收' in t for t in notice_values)
     assert any(t.startswith('验收记录') for t in notice_values)
-    assert row.activity._outcome == '部分完成'
+    assert row.activity._outcome == '已完成'
 
 
 

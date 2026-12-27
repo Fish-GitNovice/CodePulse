@@ -206,7 +206,7 @@ def test_clock_stays_separate_from_live_and_finished_elapsed_time(make_message):
     activity.finish(elapsed_seconds=90)
     message._refresh_footer()
     assert activity.summary_toggle.isVisible() and activity.elapsed >= 90
-    assert activity.summary_toggle.text() == "已完成，用时 1m 30s"
+    assert activity.summary_toggle.text() == "用时 1m 30s"
     assert activity.summary_toggle.isEnabled()  # 工具任务可以展开执行记录。
     assert message.time_label.text() == "7月16日 09:05"
     assert message.time_label.isVisible()
@@ -308,7 +308,8 @@ def test_completion_disclosure_reports_actual_outcome(make_message, qapp, ending
     activity.finish(elapsed_seconds=2709, **ending)
     settle_layout(qapp)
     assert activity.summary_toggle.isVisible()
-    assert activity.summary_toggle.text() == title + '，用时 45m 9s'
+    expected_title = '用时 45m 9s' if title == '已完成' else title + '，用时 45m 9s'
+    assert activity.summary_toggle.text() == expected_title
     assert message.body.isVisible()
     QTest.keyClick(activity.summary_toggle, Qt.Key.Key_Space)
     settle_layout(qapp)
@@ -457,8 +458,10 @@ def test_restored_history_retains_clock_and_first_aggregated_assistant_timestamp
             settle_layout(qapp)
             assert assistant.activity.summary_toggle.isVisible()
             assert assistant.activity.activities_toggle.isHidden()
-            assert assistant.activity.process_content.isVisible()
-            assert bounds(assistant.activity, assistant).bottom() < bounds(assistant.body, assistant).top()
+            assert not assistant.activity.has_reasoning()
+            assert assistant.activity.process_content.isHidden()
+            assert '历史思考过程' not in assistant.copy_text()
+            assert bounds(assistant.activity.header, assistant).bottom() < bounds(assistant.body, assistant).top()
     finally:
         window.close()
         window.deleteLater()

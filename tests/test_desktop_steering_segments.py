@@ -108,7 +108,8 @@ def test_steering_keeps_the_same_continuous_turn(window, monkeypatch):
 
     feed(window, tool_start())
     label = first.activity.phase_label
-    assert label.isVisible() and "执行工具" in label.text()
+    assert label.isHidden()
+    assert first.activity.timeline.batches[0].button.text() == "正在执行 1 项操作"
 
     feed(window, Event(user_message="不要露脸", user_history_index=1, steering_id="s1"))
 
@@ -119,14 +120,18 @@ def test_steering_keeps_the_same_continuous_turn(window, monkeypatch):
     assert first.activity.running and not first.activity._finished
     assert not label.isVisible()
     assert not first.footer.isVisible()
-    assert not first.activity.summary_toggle.isVisible()
+    batch, = first.activity.timeline.batches
+    assert first.activity.header.isHidden() and first.activity.summary_toggle.isHidden()
+    assert first.activity.elapsed_label.isHidden()
+    assert batch.button.isVisible() and batch.button.text() == "正在执行 1 项操作"
     # 续接段隐藏顶部头，仅在末尾显示阶段行。
     assert second.activity.suppress_header
     assert not second.activity.header.isVisible()
 
-    # 新段继续跑工具后，全屏只允许一条阶段行。
+    # 新段的进展由本段操作行表示，避免尾部又重复当前动作。
     feed(window, tool_start("t2"))
-    assert visible_phases(window) == ["assistant"]
+    assert second.activity.timeline.batches[0].button.isVisible()
+    assert visible_phases(window) == []
 
     # 整轮结束时：只有头部显示一次「已完成」，只有尾段显示页脚。
     window.messages.put(Finished())
@@ -215,7 +220,11 @@ def test_out_of_band_assistant_note_does_not_seal_the_live_segment(window, monke
 
     assert window.transcript.current is reply
     assert reply.activity.running and not reply.activity._finished
-    assert reply.activity.phase_label.isVisible()
+    assert reply.activity.phase_label.isHidden()
+    batch, = reply.activity.timeline.batches
+    assert batch.button.isVisible() and batch.button.text() == "正在执行 1 项操作"
+    feed(window, tool_end())
+    assert batch.button.text() == "已完成 1 项操作"
     notes = [m for m in window.transcript.messages if m is not reply and m.role == "assistant"]
     assert notes and not notes[-1]._generating
 
@@ -421,7 +430,7 @@ def test_a_generation_cut_keeps_the_written_part_in_same_turn(window, monkeypatc
     QTest.qWait(40)
     QApplication.processEvents()
     assert head.activity.summary_toggle.isVisible()
-    assert head.activity.summary_toggle.text().startswith("已完成")
+    assert head.activity.summary_toggle.text() == "已完成" or head.activity.summary_toggle.text().startswith("用时 ")
     assert not segment.activity.header.isVisible()
     assert segment.footer.isVisible()
 
@@ -462,7 +471,7 @@ def test_history_restore_preserves_single_unified_turn_for_steering_and_clarific
     head, mid, tail = assistants
     assert mid.turn_head is head and tail.turn_head is head
     assert head.activity.header.isVisible()
-    assert "已完成" in head.activity.summary_toggle.text()
+    assert head.activity.summary_toggle.text() == "用时 30s"
     assert "等待你回答" not in head.activity.summary_toggle.text()
     assert not mid.activity.header.isVisible()
     assert not tail.activity.header.isVisible()

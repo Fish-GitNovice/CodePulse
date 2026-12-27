@@ -186,6 +186,7 @@ class DesktopPendingQueue:
             segment.activity.phase_label.start("正在执行工具…")
         else:
             segment.activity.begin_waiting()
+            segment.activity.status("正在接收补充要求。")
         if message.steering_id:
             w._steering_rows[message.steering_id] = segment
             w._steering_cut.add(message.steering_id)

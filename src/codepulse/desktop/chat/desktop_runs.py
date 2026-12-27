@@ -921,7 +921,7 @@ class DesktopRuns:
                 page = None
         started = time.monotonic()
         if page is not None:
-            transcript.start_activity(started)
+            transcript.start_activity(started, prompt=prompt)
             transcript.set_busy(True)
         runner = run.runner
         runner._turn_attachment_context = context
@@ -1407,7 +1407,7 @@ class DesktopRuns:
                     tail.set_generating(True)
                     tail._refresh_footer()
                 started = getattr(w, "_turn_started", None) or time.monotonic()
-                w.transcript.start_activity(started)
+                w.transcript.start_activity(started, prompt=run.title or "")
         w._sync_pending_messages()
         state = run.state
         if state is not None:

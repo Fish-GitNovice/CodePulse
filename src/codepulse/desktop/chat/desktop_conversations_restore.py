@@ -896,6 +896,7 @@ class _ConversationRestoreMixin:
                 seg._refresh_footer()
 
         history = conversation.history
+        current_user_prompt = ''
         stop_index = len(history) if end_index is None else end_index
         defer_before = (stop_index - 14) if (end_index is None and stop_index - start_index > 18) else start_index
         for index in range(start_index, stop_index):
@@ -923,6 +924,7 @@ class _ConversationRestoreMixin:
                     assistant_visible_chars = 0
                     turn_started = message.created_at
                     turn_ended = None
+                    current_user_prompt = message.content or ''
                     records.clear()
                 # 执行中的补充与追问回复在页脚上不重复展示时间/编辑/复制，
                 # 仅保留首次发起该轮对话的用户消息页脚；其中追问回复不单独计入右侧导航条。
@@ -934,6 +936,11 @@ class _ConversationRestoreMixin:
                 from codepulse.desktop.chat.desktop_attachments import extract_attached_file_paths
                 row.set_images(message.images)
                 row.set_files(extract_attached_file_paths(message.attachment_context))
+                if clarification_reply:
+                    from codepulse.desktop.chat.desktop_clarification import extract_clarification_questions
+                    quote = extract_clarification_questions(message.attachment_context)
+                    if quote:
+                        row.set_clarification_quote(quote)
             elif message.role == "assistant":
                 # imported via contracts
                 cancelled_notices = {CANCELLED_NOTICE, "本轮已取消，已保留当前对话历史。"}
@@ -950,7 +957,8 @@ class _ConversationRestoreMixin:
                         assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,
                                                             historical=True, defer_body=defer_row)
                         turn_head = assistant_row
-                        assistant_row.add_activity()
+                        act = assistant_row.add_activity()
+                        act._history_prompt = current_user_prompt
                     else:
                         assistant_row = transcript.start_message("assistant", "", created_at=message.created_at,
                                                             historical=True, supersede=False,
@@ -960,9 +968,8 @@ class _ConversationRestoreMixin:
                     assistant_row.stream.begin_history()
                     assistant_body_parts = []
                     assistant_visible_chars = 0
-                if message.thinking_blocks and w.show_thinking:
-                    for block in message.thinking_blocks:
-                        assistant_row.activity.add_reasoning(block.thinking)
+                # Raw thinking blocks remain in Conversation for provider replay only;
+                # keep the desktop process timeline focused on public progress and tool batches.
                 # Tool boundaries seal public progress into the timeline;
                 # the final response remains in the independent answer body.
                 is_repair_retry = (
@@ -974,6 +981,7 @@ class _ConversationRestoreMixin:
                             '正在补充交互成品验收：',
                             '正在继续完成剩余步骤。',
                             '正在按交付前的规格核对补齐。',
+                            '正在核对失败步骤并修正完成状态汇报。',
                         ))
                         and index + 1 < stop_index
                         and history[index + 1].role == 'assistant'
@@ -1056,6 +1064,13 @@ class _ConversationRestoreMixin:
                                            and not call.name.startswith('mcp__'))
                 activity.tool_event(ToolEvent(result.tool_use_id, call.name, arguments,
                                               ToolPhase.END, restored, status))
+                from codepulse.toolnames import canonical_tool_name
+                if canonical_tool_name(call.name) == 'ask_user' and not restored.is_error:
+                    from codepulse.desktop.chat.desktop_clarification import clarification_prompt_from_tool_args
+                    prompt_text = clarification_prompt_from_tool_args(arguments)
+                    owner = getattr(activity, '_stream_owner', None) or assistant_row
+                    if prompt_text and owner is not None:
+                        owner.set_clarification_prompt(prompt_text, created_at=message.created_at or turn_ended)
                 yield index
             yield index
         finish_turn()

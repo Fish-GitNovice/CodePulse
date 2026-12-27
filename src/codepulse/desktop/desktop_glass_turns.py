@@ -599,6 +599,11 @@ class _GlassTurnsMixin:
                                       clarification_reply=answering_input)
             row.set_images(sent.images)
             row.set_files(extract_attached_file_paths(sent.attachment_context))
+            if answering_input:
+                from codepulse.desktop.chat.desktop_clarification import extract_clarification_questions
+                quote = extract_clarification_questions(sent.attachment_context)
+                if quote:
+                    row.set_clarification_quote(quote)
             if include_attachments:
                 self._attached_files.clear()
                 self._attached_images.clear()
@@ -638,7 +643,10 @@ class _GlassTurnsMixin:
         self._stopped = False
         if resuming_head is not None and resuming_head.activity is not None:
             resuming_head.activity.resume_from_input(self._turn_started)
-        self.transcript.start_activity(self._turn_started, continuation=resuming_head is not None)
+        prompt = next((m.content for m in reversed(self.conversation.history)
+                       if m.role == "user" and m.content), "")
+        self.transcript.start_activity(self._turn_started, continuation=resuming_head is not None,
+                                       prompt=None if resuming_head else prompt)
         self._input_changed()
         self._refresh_speed_meter()
         self._set_status("")
@@ -686,6 +694,9 @@ class _GlassTurnsMixin:
         if manager is None:
             self._command_output("当前没有团队运行时。", True)
             return
+        dismiss = getattr(self, "_dismiss_top_level_overlays", None)
+        if callable(dismiss):
+            dismiss(exclude="teams", close_settings=True)
         try:
             dialog = GlassDialog(self)
         except RuntimeError:

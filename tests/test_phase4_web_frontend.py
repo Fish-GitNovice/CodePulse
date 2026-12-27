@@ -311,6 +311,43 @@ def test_app_js_reconnect_races_permissions_protocol_and_raf_batching():
           const steerMsgs = getEl("transcript").children.filter((c) => c.textContent === "[插话] steer A");
           assert.strictEqual(steerMsgs.length, 1, "duplicate steering_id must dedupe");
 
+          // Replays and reconnects must not duplicate text, reorder it or reveal private fields.
+          const frame = (seq, data) => T.handleAgentStreamFrame("agent", {run_id: "r1", seq, ...data}, seq, ctx);
+          frame(9, {text: "duplicate"});
+          frame(10, {text: "foreign", run_id: "other"});
+          assert.throws(() => frame(11, {text: "gap"}), /序号/);
+          assert.strictEqual(T.state.lastSeq, 9);
+          frame(12, {first_seq: 10, text: "abc", thinking: "private"});
+          assert.strictEqual(ctx.assistantText, "Helloabc");
+          assert.ok(!ctx.thinkingText);
+          frame(13, {tool:{tool_id: "one", name: "read", phase: "start"}, seal_text:true});
+          assert.strictEqual(ctx.assistantText, "");
+          frame(14, {tool:{tool_id: "one", name: "read", phase: "end", result:{content: "output"}}});
+          frame(15, {tool:{tool_id: "one", name: "read", phase: "start"}});
+          ctx.flush();
+          assert.strictEqual(ctx.activity.tools.size, 1);
+          assert.strictEqual(ctx.activity.tools.get("one").status, "completed");
+          assert.ok(!ctx.activity.details.open);
+          assert.strictEqual(ctx.activity.rows.size, 0);
+          ctx.activity.details.open = true;
+          ctx.activity.details.ontoggle();
+          assert.strictEqual(ctx.activity.rows.size, 1);
+          const receipt = ctx.activity.rows.get("one");
+          receipt.open = true;
+          receipt.ontoggle();
+          assert.ok(receipt.querySelector("pre").textContent.includes("output"));
+          frame(16, {text:"answer"});
+          ctx.flush();
+          const resumed = T.createStreamContext("s1", T.state.abortCtrl = new AbortController());
+          assert.strictEqual(resumed, ctx);
+          frame(17, {text:"!"});
+          assert.strictEqual(ctx.assistantText, "answer!");
+          frame(18, {tool:{tool_id:"two", name:"run", phase:"start"}});
+          T.handleAgentStreamFrame("done", {run_id:"r1",seq:19,cancelled:true}, 19, ctx);
+          assert.strictEqual(ctx.activity.tools.get("two").status, "cancelled");
+          frame(20, {text:"late"});
+          assert.strictEqual(ctx.assistantText, "answer!");
+
           // 3. Steering with attachments blocked without clearing input or attachments.
           T.state.running = true;
           T.state.attachments = [{ name: "a.png", media_type: "image/png", dataUrl: "data:image/png;base64,AA" }];
@@ -373,7 +410,7 @@ def test_app_js_reconnect_races_permissions_protocol_and_raf_batching():
           assert.strictEqual(getEl("chatTitle").textContent, "NEW", "stale openSession must be ignored");
           assert.ok(!fetchCalls.some((c) => c.url.includes("/cancel")), "switching sessions must NOT call /cancel");
           const toolStatus = getEl("transcript").querySelector(".tool-status");
-          assert.ok(toolStatus && toolStatus.textContent === "interrupted", "unpaired tool_use must render interrupted when !running");
+          assert.ok(toolStatus && toolStatus.textContent === "已中断", "unpaired tool_use must render interrupted when !running");
 
           // 6. openSession running=true restores approval card, attaches /events, handles unexpected EOF reconnect backoff, and resync_required reloads snapshot.
           fetchCalls.length = 0;

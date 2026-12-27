@@ -162,6 +162,23 @@ def test_mcp_decoded_image_renders_non_null_pixmap_in_strip(transcript):
 # ── 触发时机与合并（对应 transformToolImagePreviewUnits 的合并口径）──
 
 
+def test_batched_images_use_one_disclosure_and_open_in_place(transcript, qapp):
+    panel = transcript.activity()
+    panel.begin_task('对照这两张图片')
+    panel._render_tool_event(view_event(tool_id='a', path='a.png'))
+    panel._render_tool_event(view_event(tool_id='b', path='b.png'))
+    panel._render_tool_event(ToolEvent('r', 'read', {'path': 'info.txt'}, ToolPhase.END, Result('ok')))
+    qapp.processEvents()
+    images, files = panel.timeline.batches
+    assert images.button.text() == '已查看 2 张图像'
+    assert images.images.isHidden() and images.images.toggle.isHidden()
+    images.button.click()
+    assert images.images.isVisible() and images.images.grid.isVisible()
+    assert len(images.images.sources) == 2 and files.records[0].isHidden()
+    images.button.click()
+    assert images.images.isHidden() and files.button.isVisible()
+
+
 def test_strip_appears_on_tool_end_not_on_start(transcript):
     activity = transcript.activity()
     activity._render_tool_event(view_event(tool_id='view-1', phase=ToolPhase.START))

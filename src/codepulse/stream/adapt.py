@@ -185,14 +185,17 @@ def adapt(notification: dict[str, Any], state: Any = None, *, decoded_output: st
             return [ErrorEvent(t='error', message='会话发生系统错误'), TurnEnd(t='turn.end', reason='error')]
         return [PhaseEvent(t='phase', phase='idle')]
     if method == 'thread/tokenUsage/updated':
-        usage = p.get('tokenUsage') or {}
-        last = usage.get('last') or {}
+        raw_usage = p.get('tokenUsage')
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        raw_last = usage.get('last')
+        last = raw_last if isinstance(raw_last, dict) else {}
         return [{'t': 'usage', 'used': last.get('totalTokens') or 0, 'size': usage.get('modelContextWindow') or 0,
                  'byCat': {k: last.get(k) or 0 for k in ('inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens')}}]
     if method == 'thread/name/updated':
         return [{'t': 'title', 'title': p['threadName']}] if p.get('threadName') is not None else []
     if method == 'turn/completed':
-        turn = p.get('turn') or {}
+        raw_turn = p.get('turn')
+        turn = raw_turn if isinstance(raw_turn, dict) else {}
         err = turn.get('error')
         err_msg = (err.get('message', '') if isinstance(err, dict) else str(err)) if err else ''
         events_done: list[CanonicalEvent] = [ErrorEvent(t='error', message=str(err_msg))] if err else []

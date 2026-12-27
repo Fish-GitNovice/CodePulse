@@ -341,7 +341,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             activity = row.activity
             if activity is not None and activity._finished:
                 thoughts = tuple(i for i, thought in enumerate(activity._thought_rows.values()) if thought.toggle.isChecked())
-                activity_disclosures.append((index, activity._history_expanded, thoughts))
+                timeline = activity.timeline
+                group = activity._history_expanded
+                batches = timeline.expanded_ids() if timeline else None
+                activity_disclosures.append((index, group, thoughts, batches))
             tools = tuple(key for key, record in activity._records.items() if record.toggle.isChecked()) if activity else ()
             process = activity is not None and not activity.process_content.isHidden()
             full = row.body_expand_button is not None and row.body_expand_button.isHidden()
@@ -512,7 +515,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                         for key in tools:
                             if key in row.activity.records:
                                 row.activity.records[key].toggle.setChecked(True)
-                for index, group, thoughts in state.activity_disclosures:
+                for index, group, thoughts, batches in state.activity_disclosures:
                     if index >= len(w.transcript.messages):
                         continue
                     activity = w.transcript.messages[index].activity
@@ -520,6 +523,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                         continue
                     if activity._history_expanded != group:
                         activity._toggle_history()
+                    if batches is not None and activity.timeline:
+                        activity.timeline.restore_expanded(batches)
                     for i, thought in enumerate(activity._thought_rows.values()):
                         thought.toggle.setChecked(i in thoughts)
             if layout:
@@ -882,7 +887,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         elif isinstance(item, events.TeamReport):
             w._queue_team_message(item.text)
         elif isinstance(item, events.Stage):
-            w._stage_status(item.text)
+            activity = w.transcript.activity()
+            if getattr(activity, "presentation", None) and item.text in {"正在连接模型", "正在连接工具服务"}:
+                w._stage(item.text)
+            else:
+                w._stage_status(item.text)
         elif isinstance(item, events.TurnStateSync):
             self._handle_turn_state_sync(item)
         elif isinstance(item, events.ModelEvent):
@@ -1028,6 +1037,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.transcript.current = _segment
             if _segment.activity is not None:
                 _segment.activity.begin_waiting()
+                _segment.activity.status("正在处理补充要求。")
             else:
                 w.transcript.start_activity(w._turn_started, continuation=_head is not None)
         elif _cut_early:
@@ -1220,16 +1230,31 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             activity = w.transcript.activity()
             if activity is not None and hasattr(activity, "note_tool_stream_progress"):
                 activity.note_tool_stream_progress()
-            w._stage("正在生成工具参数")
+            if getattr(w, "_turn_stage", "") != "正在生成工具参数":
+                w._stage("正在生成工具参数")
+        # Keep raw thinking in Conversation and token telemetry only; never inject
+        # raw chain-of-thought rows into the desktop process timeline.
         if thinking_delta and w.show_thinking:
-            w.transcript.reasoning(thinking_delta)
-            w._stage("正在思考")
+            activity = w.transcript.activity()
+            if activity is not None:
+                if activity._is_live_timeline():
+                    activity.note_thinking_activity()
+                elif (activity.running
+                      and not activity._answer_started
+                      and not activity._waiting_tools
+                      and not (activity.timeline and activity.timeline.batches)
+                      and not activity._runs
+                      and activity.phase_label.retry is None):
+                    activity._thinking_active = True
+                    activity.phase_label.start('思考中…')
+            if getattr(w, "_turn_stage", "") != "正在思考":
+                w._stage("正在思考")
         if text_delta:
             activity = w.transcript.activity()
             if activity is not None and hasattr(activity, "note_text_queued"):
                 activity.note_text_queued()
             w._append(text_delta)
-            if not w._stopped:
+            if not w._stopped and getattr(w, "_turn_stage", "") != "正在回复":
                 w._stage("正在回复")
         if getattr(event, 'text_done', False):
             activity = w.transcript.activity()
@@ -1261,6 +1286,15 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                     meter = getattr(w, "speed_meter", None)
                     if getattr(meter, "popup", None) is not None and meter.popup.isVisible():
                         meter.refresh()
+                from codepulse.toolnames import canonical_tool_name
+                if (canonical_tool_name(event.tool.name) == "ask_user"
+                        and event.tool.result is not None
+                        and not event.tool.result.is_error
+                        and w.transcript.current is not None):
+                    from codepulse.desktop.chat.desktop_clarification import clarification_prompt_from_tool_args
+                    prompt_text = clarification_prompt_from_tool_args(event.tool.arguments)
+                    if prompt_text:
+                        w.transcript.current.set_clarification_prompt(prompt_text, created_at=time.time())
             overview = getattr(w, "overview_store", None)
             if overview is not None:
                 overview.on_tool_event(event.tool)
@@ -1268,11 +1302,15 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             notice_kind = getattr(event, 'notice_kind', '')
             if notice_kind == 'steering':
                 w._pop_pending_guidance('pending', getattr(event, 'steering_id', ''))
-            if notice_kind in {'repair_retry', 'verification', 'task_scope', 'reply_review'}:
+            if notice_kind in {
+                'repair_retry', 'verification', 'task_scope', 'reply_review',
+                'spill', 'context', 'retry', 'output_format', 'plan', 'execution_limit', '',
+            }:
                 activity = w.transcript.activity()
                 if activity is not None:
                     activity.add_notice(event.notice)
-                w._stage_status(event.notice)
+                if not getattr(activity, "presentation", None):
+                    w._stage_status(event.notice)
             else:
                 w._append("\n" + event.notice + "\n", "meta")
                 w._stage_status(event.notice)

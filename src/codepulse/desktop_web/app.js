@@ -37,7 +37,8 @@ const state = {
   openCodeFile: null,
   codeDirty: false,
   openPreview: null,
-  expandedToolCards: new Map(),
+  turn: null,
+  follow: true,
   terminalId: "",
   terminalAbort: null,
   activeRenderCtx: null,
@@ -198,6 +199,15 @@ async function loadBootstrap() {
     state.projects = data.projects || [];
     state.activeProject = data.active_project || (state.projects[0]?.path || "");
     state.providers = data.providers || [];
+    const allowedModes = new Set(data.permission_modes || ["default", "acceptEdits", "plan"]);
+    const permSel = $("permModeSelect");
+    if (permSel) {
+      for (const opt of permSel.options) {
+        opt.hidden = !allowedModes.has(opt.value);
+        opt.disabled = !allowedModes.has(opt.value);
+      }
+      if (!allowedModes.has(permSel.value)) permSel.value = "default";
+    }
     renderProjectSelect();
     renderModelSelect();
     setStatus("核心已连接 · 原生 Chromium", "ok");
@@ -355,7 +365,8 @@ async function createNewSession() {
 function clearTranscript(showEmpty = false) {
   const el = $("transcript");
   el.innerHTML = "";
-  state.expandedToolCards.clear();
+  state.turn = null;
+  state.follow = true;
   if (showEmpty) {
     const empty = document.createElement("div");
     empty.id = "emptyState";
@@ -366,7 +377,13 @@ function clearTranscript(showEmpty = false) {
   }
 }
 const removeEmptyState = () => $("emptyState")?.remove();
-const scrollTranscript = () => { const el = $("transcript"); el.scrollTop = el.scrollHeight; };
+$("transcript").addEventListener("scroll", () => {
+  const el = $("transcript");
+  state.follow = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+}, { passive: true });
+function scrollTranscript() {
+  if (state.follow) $("transcript").scrollTop = $("transcript").scrollHeight;
+}
 
 function appendUserMsg(text) {
   removeEmptyState();
@@ -396,56 +413,159 @@ function bindCopyButtons(container) {
   }
 }
 
-function appendThinkingBlock(text) {
-  removeEmptyState();
-  const det = document.createElement("details");
-  det.className = "thinking-box";
-  det.innerHTML = `<summary><span>思考过程</span><span class="mono-muted">展开</span></summary><pre></pre>`;
-  det.querySelector("pre").textContent = text;
-  $("transcript").appendChild(det);
-  return det;
-}
+const terminalLabels = {
+  timeout: "超时", nonzero: "非零退出", completed: "完成", failed: "失败", uncertain: "结果待确认", not_applied: "未执行",
+  cancelled: "已取消", interrupted: "已中断",
+};
+const pendingLabels = { requested: "准备中", waiting: "待授权", closing: "授权未通过", running: "执行中" };
 
-function upsertToolCard(tool) {
-  removeEmptyState();
-  let card = state.expandedToolCards.get(tool.tool_id);
-  if (!card) {
-    card = document.createElement("details");
-    card.className = "tool-card";
-    card.innerHTML = `<summary><span class="tool-title"></span><span class="tool-status run">running</span></summary><pre></pre>`;
-    $("transcript").appendChild(card);
-    state.expandedToolCards.set(tool.tool_id, card);
+// Per-turn projection. Keep receipts as data until the user opens the list.
+// Only changed rows are touched, so an expanded operation retains its scroll position.
+class TurnActivity {
+  constructor() {
+    this.tools = new Map();
+    this.rows = new Map();
+    this.changed = new Set();
+    this.notes = new Map();
+    this.failures = 0;
+    this.stage = "";
+    this.dirty = false;
   }
-  const titleEl = card.querySelector(".tool-title");
-  const statusEl = card.querySelector(".tool-status");
-  const preEl = card.querySelector("pre");
-  const dur = tool.duration_ms != null ? ` · ${tool.duration_ms}ms` : "";
-  const prevName = card.dataset.toolName || "";
-  const resolvedName = (tool.name && tool.name !== "tool") ? tool.name : (prevName || "tool");
-  card.dataset.toolName = resolvedName;
-  titleEl.textContent = `${resolvedName}${dur}`;
-  const isInterrupted = tool.execution_status === "interrupted" || tool.phase === "interrupted";
-  const isDone = !isInterrupted && (tool.phase === "end" || Boolean(tool.result));
-  if (isDone) {
-    const err = Boolean(tool.result?.is_error);
-    statusEl.textContent = err ? "error" : "done";
-    statusEl.className = `tool-status ${err ? "err" : "ok"}`;
-    const argsHeader = tool.arguments ? JSON.stringify(tool.arguments, null, 2) + "\n---\n" : (card.dataset.args ? card.dataset.args + "\n---\n" : "");
-    preEl.textContent = argsHeader + (tool.result?.content || "");
-  } else if (isInterrupted) {
-    statusEl.textContent = "interrupted";
-    statusEl.className = "tool-status err";
-    const argsStr = JSON.stringify(tool.arguments || {}, null, 2);
-    card.dataset.args = argsStr;
-    preEl.textContent = argsStr + "\n---\n（上一轮已中断，未收到工具返回结果）";
-  } else {
-    statusEl.textContent = tool.phase || "running";
-    statusEl.className = "tool-status run";
-    const argsStr = JSON.stringify(tool.arguments || {}, null, 2);
-    card.dataset.args = argsStr;
-    preEl.textContent = argsStr;
+
+  mount() {
+    if (this.root) return;
+    removeEmptyState();
+    this.root = document.createElement("section");
+    this.root.className = "turn-activity";
+    this.line = document.createElement("div");
+    this.line.className = "turn-stage";
+    this.line.setAttribute?.("role", "status");
+    this.details = document.createElement("details");
+    this.details.className = "turn-details";
+    this.summary = document.createElement("summary");
+    this.details.appendChild(this.summary);
+    this.log = document.createElement("details");
+    this.log.className = "turn-notes";
+    this.log.hidden = true;
+    this.logTitle = document.createElement("summary");
+    this.log.appendChild(this.logTitle);
+    this.details.appendChild(this.log);
+    this.details.ontoggle = () => this.renderRows();
+    this.root.appendChild(this.line);
+    this.root.appendChild(this.details);
+    $("transcript").appendChild(this.root);
   }
-  scrollTranscript();
+
+  setStage(text) {
+    if (this.stage === text) return;
+    this.stage = text;
+    this.dirty = true;
+  }
+
+  note(label, text, key = label + "\n" + text) {
+    if (!text || this.notes.get(key)?.text === text) return;
+    this.mount();
+    let row = this.notes.get(key);
+    if (!row) {
+      const card = document.createElement("details");
+      card.className = "tool-card";
+      const title = document.createElement("summary");
+      title.textContent = label;
+      const pre = document.createElement("pre");
+      card.appendChild(title);
+      card.appendChild(pre);
+      this.log.appendChild(card);
+      this.log.hidden = false;
+      this.logTitle.textContent = "过程记录 · " + (this.notes.size + 1) + " 条";
+      row = { pre };
+      this.notes.set(key, row);
+    }
+    row.text = text;
+    row.pre.textContent = text;
+    this.dirty = true;
+  }
+
+  update(tool) {
+    const id = tool.tool_id;
+    const prev = this.tools.get(id);
+    if (!id || terminalLabels[prev?.status]) return;
+    const status = tool.status || (terminalLabels[tool.execution_status] && tool.execution_status) ||
+      (tool.result ? (tool.result.is_error ? "failed" : "completed") :
+        tool.phase === "end" ? "interrupted" : tool.phase === "start" ? "running" : "requested");
+    if (prev?.status === "running" && status === "requested") return;
+    const item = { ...prev, ...tool, status };
+    if (item.name === "run" && item.exit_code && item.label === "运行测试" && status === "completed") {
+      item.status = "nonzero";
+    }
+    if (prev && (!tool.arguments || !Object.keys(tool.arguments).length)) item.arguments = prev.arguments;
+    if (terminalLabels[item.status] && item.status !== "completed") this.failures++;
+    this.tools.set(id, item);
+    this.changed.add(id);
+    this.dirty = true;
+  }
+
+  renderRows() {
+    if (!this.details.open) return;
+    for (const id of this.changed) this.renderRow(id);
+    this.changed.clear();
+  }
+
+  renderRow(id) {
+    const tool = this.tools.get(id);
+    let card = this.rows.get(id);
+    if (!card) {
+      card = document.createElement("details");
+      card.className = "tool-card";
+      card.innerHTML = '<summary><span class="tool-title"></span><span class="tool-status"></span></summary><pre></pre>';
+      card.ontoggle = () => {
+        if (!card.open) return;
+        const current = this.tools.get(id);
+        card.querySelector("pre").textContent = [
+          JSON.stringify(current.arguments || {}, null, 2),
+          current.result?.content || (current.status === "interrupted" ? "未收到执行结果" : ""),
+        ].filter(Boolean).join("\n\n");
+      };
+      this.rows.set(id, card);
+      this.details.appendChild(card);
+    }
+    const a = tool.arguments || {};
+    const target = String(a.path || a.file_path || a.command || a.cmd || a.pattern || a.query || a.url || "").trim();
+    const duration = tool.duration_ms == null ? "" : " · " + Math.round(tool.duration_ms) + " ms";
+    const title = card.querySelector(".tool-title");
+    title.textContent = (tool.label || tool.name) + (target ? " · " + target.slice(0, 120) : "");
+    title.title = title.textContent;
+    const status = card.querySelector(".tool-status");
+    const exit = tool.name === "run" && tool.exit_code != null ? "退出码 " + tool.exit_code : "";
+    const label = terminalLabels[tool.status] || pendingLabels[tool.status] || "状态待确认";
+    const result = !exit ? label : ["nonzero", "completed"].includes(tool.status) ? exit : label + " · " + exit;
+    status.textContent = result + duration;
+    status.className = "tool-status " + (tool.status === "completed" ? "ok" : terminalLabels[tool.status] ? "err" : "run");
+    if (card.open) card.ontoggle();
+  }
+
+  finish(reason = "") {
+    for (const [id, tool] of this.tools) {
+      if (!terminalLabels[tool.status]) this.update({ tool_id: id, status: reason === "cancelled" ? reason : "interrupted" });
+    }
+    this.setStage(reason === "cancelled" ? "已停止本轮生成。" : reason === "offline" ? "连接已断开，执行结果待同步。" : "");
+    this.flush();
+  }
+
+  flush() {
+    if (!this.dirty) return false;
+    this.mount();
+    this.dirty = false;
+    this.line.hidden = !this.stage;
+    if (this.line.textContent !== this.stage) this.line.textContent = this.stage;
+    this.details.hidden = !this.tools.size && !this.notes.size;
+    this.root.hidden = this.line.hidden && this.details.hidden;
+    const label = "操作详情" + (this.tools.size ? " · " + this.tools.size + " 项" : "") +
+      (this.failures ? " · " + this.failures + " 项未确认成功" : "");
+    if (this.summary.textContent !== label) this.summary.textContent = label;
+    this.summary.classList.toggle("has-issues", this.failures > 0);
+    this.renderRows();
+    return true;
+  }
 }
 
 function appendNoticeLine(text, kind = "") {
@@ -501,6 +621,7 @@ function appendPermissionCard(req) {
   const card = document.createElement("div");
   card.className = "perm-card";
   card.dataset.permissionId = pid;
+  const activity = state.turn?.activity;
   const cardSessionId = req.session_id || state.activeSessionId;
   const cardProject = state.activeProject;
   const cardRunId = req.run_id || state.activeRunId;
@@ -537,7 +658,13 @@ function appendPermissionCard(req) {
         });
         if (res && res.ok === true) {
           delete actions.dataset.submitting;
-          actions.innerHTML = `<span class="mono-muted">已选择：${escapeHtml(labels[opt] || opt)}</span>`;
+          const decision = "已选择：" + (labels[opt] || opt);
+          actions.innerHTML = `<span class="mono-muted">${escapeHtml(decision)}</span>`;
+          if (activity && activity === state.turn?.activity) {
+            activity.note("授权 · " + decision, detail, "permission:" + pid);
+            activity.flush();
+            card.remove();
+          }
         } else if (res && res.reason === "not_found_or_expired") {
           delete actions.dataset.submitting;
           actions.innerHTML = `<span class="mono-muted">审批已失效</span>`;
@@ -584,6 +711,7 @@ function scheduleReconnect(sessionId, runId, after) {
   if (sessionId !== state.activeSessionId || !runId) return;
   if (state.reconnectAttempts >= RECONNECT_BACKOFF_MS.length) {
     setRunning(false);
+    state.turn?.activity.finish("offline");
     expireAllPendingPermissionCards("连接已断开，刷新页面可重新同步");
     setStatus("连接已断开（重连已耗尽）", "err");
     return;
@@ -618,7 +746,10 @@ function parseSseBlocks(buffer) {
     }
     if (!dataLines.length) continue;
     let payload;
-    try { payload = JSON.parse(dataLines.join("\n")); } catch (_e) { continue; }
+    try { payload = JSON.parse(dataLines.join("\n")); } catch (err) {
+      if (evId !== null) throw new Error("无法解析事件，正在重新同步", { cause: err });
+      continue;
+    }
     events.push({ evName, evId, payload });
   }
   return { events, rest };
@@ -631,15 +762,26 @@ function createStreamContext(sessionId, ctrl) {
   const cancelRaf = typeof cancelAnimationFrame === "function"
     ? (id) => cancelAnimationFrame(id)
     : (id) => clearTimeout(id);
+  if (state.turn && state.turn.sessionId === sessionId && !state.turn.sawTerminal) {
+    state.turn.ctrl = ctrl;
+    state.activeRenderCtx = state.turn;
+    return state.turn;
+  }
   const ctx = {
     sessionId,
     ctrl,
     assistantEl: null,
     assistantText: "",
-    thinkingEl: null,
-    thinkingText: "",
+    activity: new TurnActivity(),
     dirtyText: false,
-    dirtyThinking: false,
+    sealText() {
+      if (!ctx.assistantText) return;
+      ctx.activity.note("阶段说明", ctx.assistantText);
+      ctx.assistantEl?.remove();
+      ctx.assistantText = "";
+      ctx.assistantEl = null;
+      ctx.dirtyText = false;
+    },
     rafId: null,
     sawTerminal: false,
     reloadSnapshot: false,
@@ -652,11 +794,8 @@ function createStreamContext(sessionId, ctrl) {
         ctx.rafId = null;
       }
       if (ctx.ctrl !== state.abortCtrl || ctx.sessionId !== state.activeSessionId) return;
-      if (ctx.dirtyThinking) {
-        ctx.dirtyThinking = false;
-        if (!ctx.thinkingEl) ctx.thinkingEl = appendThinkingBlock(ctx.thinkingText);
-        else ctx.thinkingEl.querySelector("pre").textContent = ctx.thinkingText;
-      }
+      const changed = ctx.activity.flush();
+      if (changed && !ctx.dirtyText) scrollTranscript();
       if (ctx.dirtyText) {
         ctx.dirtyText = false;
         if (!ctx.assistantEl) ctx.assistantEl = createAssistantMsg();
@@ -673,29 +812,41 @@ function createStreamContext(sessionId, ctrl) {
       });
     },
   };
-  state.activeRenderCtx = ctx;
+  state.turn = state.activeRenderCtx = ctx;
   return ctx;
 }
 
 function handleAgentStreamFrame(evName, payload, evId, ctx) {
   if (ctx.ctrl !== state.abortCtrl || ctx.sessionId !== state.activeSessionId) return;
-  if (payload && payload.run_id) {
-    if (!state.activeRunId || state.activeRunId === payload.run_id || evName === "ready") {
-      state.activeRunId = String(payload.run_id);
+  if (ctx.sawTerminal || ctx.reloadSnapshot || ctx !== state.turn) return;
+  if (evName !== "resync_required") {
+    if (payload?.session_id && payload.session_id !== ctx.sessionId) return;
+    if (payload?.run_id && state.activeRunId && state.activeRunId !== payload.run_id) return;
+    if (payload?.run_id) state.activeRunId = payload.run_id;
+    const seq = evId ?? payload?.seq;
+    if (Number.isFinite(seq)) {
+      if (seq <= state.lastSeq && !payload?.already_finished) return;
+      // A coalesced delta covers a contiguous range, never a gap. Replay
+      // from the last committed cursor if a frame is missing or out of order.
+      if (!payload?.already_finished && ((payload?.first_seq ?? seq) !== state.lastSeq + 1 ||
+          (payload?.seq != null && payload.seq !== seq))) {
+        throw new Error("事件序号不连续，正在重新同步");
+      }
+      state.lastSeq = seq;
+      state.reconnectAttempts = 0;
     }
-  }
-  const seqVal = Number.isFinite(evId) ? evId : (Number.isFinite(payload?.seq) ? payload.seq : null);
-  if (seqVal !== null && (!payload?.run_id || payload.run_id === state.activeRunId)) {
-    state.lastSeq = Math.max(state.lastSeq, seqVal);
   }
   if (evName === "ready") {
     state.reconnectAttempts = 0;
     state.resyncReloadCount = 0;
+    ctx.activity.setStage(payload.stage || "我正在梳理任务要求。");
+    ctx.scheduleFlush();
     setRunning(true);
     setStatus("生成中…", "ok");
     return;
   }
   if (evName === "permission_request") {
+    ctx.activity.setStage("正在等待你的授权。");
     ctx.flush();
     appendPermissionCard(payload);
     return;
@@ -706,43 +857,36 @@ function handleAgentStreamFrame(evName, payload, evId, ctx) {
   }
   if (evName === "resync_required") {
     ctx.flush();
-    const reason = String(payload?.reason || "");
-    if (reason === "turn_finished" || reason === "no_active_turn") {
-      ctx.sawTerminal = true;
-      const cancelled = payload?.status === "cancelled";
-      expireAllPendingPermissionCards(cancelled ? "已取消" : "回合已结束");
-      setRunning(false);
-      state.activeRunId = "";
-      state.lastSeq = 0;
-      setStatus(cancelled ? "已停止" : "核心已连接 · 原生 Chromium", cancelled ? "" : "ok");
-    } else {
-      ctx.reloadSnapshot = true;
-    }
+    ctx.reloadSnapshot = true;
     return;
   }
   if (evName === "done") {
     ctx.flush();
     ctx.sawTerminal = true;
     const cancelled = Boolean(payload?.cancelled);
+    if (payload?.failed) ctx.outcome = "failed";
+    ctx.activity.finish(cancelled ? "cancelled" : "");
+    scrollTranscript();
     expireAllPendingPermissionCards(cancelled ? "已取消" : "回合已结束");
     setRunning(false);
     state.activeRunId = "";
     state.lastSeq = 0;
     if (cancelled) {
-      if (!payload?.already_finished) appendNoticeLine("已停止本轮生成。", "warn");
       setStatus("已停止", "");
     } else {
       if (payload?.persist_error) appendNoticeLine(`${payload.persist_error}：本轮内容可能未写入会话记录，刷新后可能丢失。`, "warn");
       if (ctx.outcome === "needs_input") appendNoticeLine("等待补充信息，请直接输入答复继续。", "warn");
-      else if (ctx.taskStatus === "partial" || ctx.outcome === "partial") appendNoticeLine("任务部分完成，请核对验收结果。", "warn");
+      else if (ctx.taskStatus === "partial" || ctx.outcome === "partial") appendNoticeLine(payload?.verification_hint || "任务部分完成，请核对验收结果。", "warn");
       else if (ctx.taskStatus === "blocked" || ctx.outcome === "blocked") appendNoticeLine("任务受阻，请查看回复中的原因。", "warn");
-      setStatus("核心已连接 · 原生 Chromium", "ok");
+      if (ctx.outcome === "failed" || ctx.taskStatus === "failed") setStatus("执行出错", "err");
+      else setStatus("核心已连接 · 原生 Chromium", "ok");
     }
     return;
   }
   if (evName === "error") {
     ctx.flush();
     ctx.sawTerminal = true;
+    ctx.activity.finish();
     expireAllPendingPermissionCards("回合已出错");
     setRunning(false);
     state.activeRunId = "";
@@ -759,7 +903,10 @@ function handleAgentStreamFrame(evName, payload, evId, ctx) {
   if (payload.reset_text) {
     ctx.assistantText = "";
     ctx.dirtyText = false;
-    if (ctx.assistantEl) ctx.assistantEl.innerHTML = "";
+    if (ctx.assistantEl) {
+      ctx.assistantEl.remove();
+      ctx.assistantEl = null;
+    }
   }
   if (payload.user_message) {
     ctx.flush();
@@ -776,16 +923,25 @@ function handleAgentStreamFrame(evName, payload, evId, ctx) {
       }
     }
   }
+  if (payload.commentary) ctx.activity.note("阶段说明", payload.commentary);
+  if (payload.retry?.phase === "scheduled" || payload.notice_kind === "retry") {
+    ctx.activity.setStage("连接波动，正在重试。");
+  }
   if (payload.notice) {
-    ctx.flush();
-    appendNoticeLine(payload.notice, payload.notice_kind === "retry" ? "retry" : "");
+    const kind = String(payload.notice_kind || "");
+    if (["spill", "context", "output_format", "reply_review", "repair_retry", "retry", "execution_limit", "verification", "task_scope", "plan", ""].includes(kind)) {
+      ctx.activity.note(kind === "retry" ? "重试记录" : "运行记录", payload.notice);
+    } else {
+      appendNoticeLine(payload.notice, kind === "retry" ? "retry" : "");
+    }
   } else if (payload.retry) {
-    ctx.flush();
     const r = payload.retry;
-    appendNoticeLine(`请求失败（${r.reason || "网络波动"}），正在自动重试（第 ${r.attempt}/${r.limit} 次）…`, "retry");
+    if (!r.phase || r.phase === "scheduled") {
+      if (!r.phase) ctx.activity.setStage("连接波动，正在重试。");
+      ctx.activity.note("重试记录", `请求波动（${r.reason || "网络波动"}），正在自动重试（第 ${r.attempt}/${r.limit} 次）…`);
+    }
   }
   if (payload.compact) {
-    ctx.flush();
     const c = payload.compact;
     const reason = c.reason || c.kind || "auto";
     const phase = c.phase || c.stage || "";
@@ -793,35 +949,33 @@ function handleAgentStreamFrame(evName, payload, evId, ctx) {
     const after = c.after ?? c.after_tokens ?? 0;
     const label = reason === "auto" ? "自动压缩" : "超限恢复";
     let msg = "";
-    if (phase === "before") msg = `[上下文] 正在${label}（约 ${before} tokens）…`;
-    else if (phase === "after") msg = `[上下文] ${label}完成：约 ${before} → ${after} tokens。`;
-    else msg = `[上下文] ${c.error || "压缩状态更新"}`;
-    appendNoticeLine(msg);
+    if (phase === "before") msg = `正在${label}上下文（约 ${before} tokens）…`;
+    else if (phase === "after") msg = `上下文${label}完成：约 ${before} → ${after} tokens。`;
+    else msg = `${c.error || "上下文压缩状态更新"}`;
+    ctx.activity.note("上下文整理", msg);
   }
   if (payload.plan && Array.isArray(payload.plan.steps) && payload.plan.steps.length) {
-    ctx.flush();
     const icons = { pending: "○", in_progress: "◉", completed: "✓" };
     const lines = payload.plan.steps.map((s) => `${icons[s.status] || "○"} ${s.title}`).join("\n");
-    appendNoticeLine(`计划进度：\n${lines}`);
+    ctx.activity.note("任务计划", lines, "plan");
   }
   if (payload.usage && payload.usage_purpose !== "reply_review") {
     state.contextUsage = payload.usage;
   }
-  if (payload.thinking) {
-    ctx.thinkingText += payload.thinking;
-    ctx.dirtyThinking = true;
-    ctx.scheduleFlush();
-  }
   if (payload.text) {
+    ctx.activity.setStage("");
     ctx.assistantText += payload.text;
     ctx.dirtyText = true;
-    ctx.scheduleFlush();
   }
   if (payload.tool) {
-    ctx.flush();
-    upsertToolCard(payload.tool);
+    if (payload.seal_text) ctx.sealText();
+    ctx.activity.update(payload.tool);
   }
+  if (payload.stage && !payload.text) ctx.activity.setStage(payload.stage);
+  if (ctx.activity.dirty || ctx.dirtyText) ctx.scheduleFlush();
   if (payload.error) {
+    ctx.outcome = "failed";
+    ctx.activity.setStage("");
     ctx.flush();
     createAssistantMsg().innerHTML = `<p style="color:var(--danger)">${escapeHtml(payload.error.message || payload.error.type)}</p>`;
   }
@@ -831,24 +985,23 @@ async function consumeAgentSse(resp, ctx) {
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if (ctx.ctrl !== state.abortCtrl || ctx.sessionId !== state.activeSessionId) return;
-    buffer += decoder.decode(value, { stream: true });
-    const parsed = parseSseBlocks(buffer);
-    buffer = parsed.rest;
-    for (const item of parsed.events) {
-      handleAgentStreamFrame(item.evName, item.payload, item.evId, ctx);
-      if (ctx.reloadSnapshot || ctx.sawTerminal) return;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (ctx.ctrl !== state.abortCtrl || ctx.sessionId !== state.activeSessionId) return;
+      buffer += decoder.decode(value, { stream: true });
+      const parsed = parseSseBlocks(buffer);
+      buffer = parsed.rest;
+      for (const item of parsed.events) {
+        handleAgentStreamFrame(item.evName, item.payload, item.evId, ctx);
+        if (ctx.reloadSnapshot || ctx.sawTerminal) return;
+      }
     }
+  } finally {
+    if (reader.cancel) await reader.cancel().catch(() => {});
   }
-  if (buffer.trim()) {
-    const parsed = parseSseBlocks(buffer + "\n\n");
-    for (const item of parsed.events) {
-      handleAgentStreamFrame(item.evName, item.payload, item.evId, ctx);
-    }
-  }
+  // EOF without a blank line is an incomplete frame. Reattach at the last complete ID.
   ctx.flush();
 }
 
@@ -876,7 +1029,6 @@ async function attachSessionEvents(sessionId, runId, after = 0, { isRetry = fals
     const resp = await api(`/api/sessions/${encodeURIComponent(sessionId)}/events?${qs.toString()}`, {
       signal: ctrl.signal,
     });
-    state.reconnectAttempts = 0;
     setStatus("生成中…", "ok");
     await consumeAgentSse(resp, ctx);
   } catch (err) {
@@ -884,6 +1036,7 @@ async function attachSessionEvents(sessionId, runId, after = 0, { isRetry = fals
     if (err.status === 400 || err.status === 401 || err.status === 403) {
       if (ctrl === state.abortCtrl && sessionId === state.activeSessionId) {
         setRunning(false);
+        ctx.activity.finish("offline");
         expireAllPendingPermissionCards("连接鉴权或参数错误");
         setStatus(`同步失败 (${err.status})`, "err");
       }
@@ -894,16 +1047,17 @@ async function attachSessionEvents(sessionId, runId, after = 0, { isRetry = fals
     }
     return;
   } finally {
-    if (state.activeRenderCtx === ctx) {
+    if (state.activeRenderCtx === ctx && ctx.ctrl === ctrl) {
       ctx.flush();
       state.activeRenderCtx = null;
     }
     if (state.abortCtrl === ctrl) state.abortCtrl = null;
   }
-  if (sessionId !== state.activeSessionId) return;
+  if (sessionId !== state.activeSessionId || ctx !== state.turn) return;
   if (ctx.reloadSnapshot) {
     if (state.resyncReloadCount >= 3) {
       setRunning(false);
+      ctx.activity.finish("offline");
       expireAllPendingPermissionCards("同步失败，请刷新页面");
       setStatus("状态同步失败（请手动刷新）", "err");
       return;
@@ -951,47 +1105,60 @@ async function openSession(sessionId, opts = {}) {
   if (!msgs.length) {
     clearTranscript(true);
   } else {
-    const toolNames = new Map();
-    const resolvedToolIds = new Set();
+    let activity = new TurnActivity();
+    const finishHistory = () => {
+      activity.finish();
+      // Missing receipts must be inspectable even on a truncated first page.
+      for (const [id, tool] of activity.tools) {
+        if (tool.status === "interrupted") activity.renderRow(id);
+      }
+    };
     for (const m of msgs) {
-      for (const b of m.content || []) {
-        if (b.type === "tool_use" && b.id) toolNames.set(b.id, b.name);
-        if (b.type === "tool_result" && b.tool_use_id) resolvedToolIds.add(b.tool_use_id);
+      const blocks = m.content || [];
+      const texts = blocks.filter(b => b.type === "text").map(b => b.text).join("\n");
+      if (m.role === "user" && (texts || blocks.some(b => b.type === "image"))) {
+        finishHistory();
+        activity = new TurnActivity();
+        appendUserMsg(texts || "[图片附件]");
+      }
+      if (m.role === "assistant" && texts) {
+        if (m.turn_status === "repair_retry" ||
+            blocks.some(b => b.type === "tool_use" && b.name !== "ask_user")) {
+          activity.note("阶段说明", texts);
+        } else {
+          activity.flush();
+          const el = createAssistantMsg();
+          el.innerHTML = renderMarkdown(texts);
+          bindCopyButtons(el);
+        }
+      }
+      if (m.role === "assistant" && m.turn_status === "partial") {
+        appendNoticeLine(m.verification_hint || "任务部分完成，请核对验收结果。", "warn");
+      }
+      if (m.turn_status === "failed" && m.turn_error) {
+        activity.note("错误详情", m.turn_error);
+      }
+      for (const b of blocks) {
+        if (b.type === "tool_use") {
+          activity.update({ tool_id: b.id, name: b.name, label: b.label, arguments: b.arguments, phase: "requested" });
+        } else if (b.type === "tool_result") {
+          activity.update({ tool_id: b.tool_use_id, phase: "end", execution_status: b.execution_status, exit_code: b.exit_code,
+            result: { content: b.content, is_error: b.is_error } });
+        }
       }
     }
-    for (const m of msgs) {
-      if (m.role === "user") {
-        const texts = (m.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n");
-        if (texts) appendUserMsg(texts);
-        for (const b of m.content || []) {
-          if (b.type === "tool_result") {
-            upsertToolCard({
-              tool_id: b.tool_use_id,
-              name: toolNames.get(b.tool_use_id) || "tool",
-              phase: "end",
-              result: { content: b.content, is_error: b.is_error },
-            });
-          }
-        }
-      } else {
-        for (const b of m.content || []) {
-          if (b.type === "thinking" && b.text) appendThinkingBlock(b.text);
-          else if (b.type === "text" && b.text) {
-            const el = createAssistantMsg();
-            el.innerHTML = renderMarkdown(b.text);
-            bindCopyButtons(el);
-          } else if (b.type === "tool_use") {
-            const unpairedDone = !data.running && !resolvedToolIds.has(b.id);
-            upsertToolCard({
-              tool_id: b.id,
-              name: b.name,
-              arguments: b.arguments,
-              phase: unpairedDone ? "end" : "start",
-              ...(unpairedDone ? { execution_status: "interrupted" } : {}),
-            });
-          }
-        }
-      }
+    finishHistory();
+  }
+  if (data.display) {
+    const ctx = createStreamContext(sessionId, state.abortCtrl);
+    const { tools, notes, ...rest } = data.display;
+    for (const tool of tools) ctx.activity.update(tool);
+    for (const note of notes) handleAgentStreamFrame("agent", note, null, ctx);
+    handleAgentStreamFrame("agent", rest, null, ctx);
+    ctx.flush();
+    if (!data.running) {
+      ctx.sawTerminal = true;
+      ctx.activity.finish(data.terminal_status);
     }
   }
   if (data.locked_by && !data.running) {
@@ -1117,11 +1284,15 @@ async function sendPrompt() {
     state.activeRunId = "";
     state.lastSeq = 0;
     state.lockedBy = null;
+    state.turn = null;
+    state.follow = true;
     appendUserMsg(text || "[图片附件]");
     setRunning(true);
     ctrl = new AbortController();
     state.abortCtrl = ctrl;
     ctx = createStreamContext(mySessionId, ctrl);
+    ctx.activity.setStage("正在提交任务。");
+    ctx.scheduleFlush();
     const resp = await api(`/api/sessions/${encodeURIComponent(mySessionId)}/messages`, {
       method: "POST",
       signal: ctrl.signal,
@@ -1139,6 +1310,7 @@ async function sendPrompt() {
     await consumeAgentSse(resp, ctx);
   } catch (err) {
     if (err.name === "AbortError") return;
+    if (!state.activeRunId && ctx === state.turn) ctx?.activity.finish();
     if (err.status === 409 && err.data?.locked_by) {
       const holder = err.data.locked_by;
       state.lockedBy = holder;
@@ -1176,17 +1348,18 @@ async function sendPrompt() {
     }
   } finally {
     state.isSending = false;
-    if (ctx && state.activeRenderCtx === ctx) {
+    if (ctx && state.activeRenderCtx === ctx && ctx.ctrl === ctrl) {
       ctx.flush();
       state.activeRenderCtx = null;
     }
     if (ctrl && state.abortCtrl === ctrl) {
       state.abortCtrl = null;
     }
-    if (mySessionId !== state.activeSessionId) return;
+    if (mySessionId !== state.activeSessionId || (ctx && ctx !== state.turn)) return;
     if (ctx && ctx.reloadSnapshot) {
       if (state.resyncReloadCount >= 3) {
         setRunning(false);
+        ctx.activity.finish("offline");
         expireAllPendingPermissionCards("同步失败，请刷新页面");
         setStatus("状态同步失败（请手动刷新）", "err");
         return;
@@ -1214,11 +1387,11 @@ async function stopTurn() {
   if (stopBtn) stopBtn.disabled = true;
   let cancelOk = false;
   try {
-    await apiJson(`/api/sessions/${encodeURIComponent(targetId)}/cancel`, {
+    const result = await apiJson(`/api/sessions/${encodeURIComponent(targetId)}/cancel`, {
       method: "POST",
       body: JSON.stringify({ project: targetProject }),
     });
-    cancelOk = true;
+    cancelOk = result.cancelled !== false;
   } catch (err) {
     showToast(`停止失败: ${err?.message || "请求异常"}`);
     if (targetId === state.activeSessionId) {
@@ -1227,7 +1400,14 @@ async function stopTurn() {
   } finally {
     if (stopBtn) stopBtn.disabled = false;
   }
-  if (cancelOk && targetId === state.activeSessionId) {
+  if (cancelOk && targetId === state.activeSessionId && !state.turn?.sawTerminal) {
+    // Keep the SSE subscription until outstanding receipts and done arrive.
+    if (state.running && state.activeRunId && state.abortCtrl) {
+      state.turn?.activity.setStage("正在停止任务。");
+      state.turn?.scheduleFlush();
+      return;
+    }
+    state.turn?.activity.finish("cancelled");
     detachLocalStream();
     expireAllPendingPermissionCards("已取消");
     setRunning(false);
@@ -1280,8 +1460,9 @@ async function loadDirectory(rel = "") {
 
 function setCodeDirty(flag) {
   state.codeDirty = flag;
+  const blocked = !state.openCodeFile || state.openCodeFile.binary || state.openCodeFile.truncated || Number(state.openCodeFile.secrets_redacted || 0) > 0;
   $("codeDirtyDot").classList.toggle("is-hidden", !flag);
-  $("btnSaveCode").disabled = !flag || !state.openCodeFile || state.openCodeFile.binary;
+  $("btnSaveCode").disabled = !flag || blocked;
 }
 
 async function openCodeFile(rel) {
@@ -1291,10 +1472,14 @@ async function openCodeFile(rel) {
     );
     state.openCodeFile = data;
     $("tabCode").disabled = false;
-    $("codeFilePath").textContent = data.rel + (data.truncated ? "（已截断前 512KB）" : "");
+    const redactedCount = Number(data.secrets_redacted || 0);
+    const notices = [];
+    if (data.truncated) notices.push("已截断前 512KB");
+    if (redactedCount > 0) notices.push(`已脱敏 ${redactedCount} 处凭据，只读预览`);
+    $("codeFilePath").textContent = data.rel + (notices.length ? `（${notices.join("，")}）` : "");
     const editor = $("codeEditor");
     editor.value = data.binary ? `[二进制文件 · ${formatBytes(data.size)}]` : data.content;
-    editor.readOnly = Boolean(data.binary || data.truncated);
+    editor.readOnly = Boolean(data.binary || data.truncated || redactedCount > 0);
     setCodeDirty(false);
     const isHtml = data.ext === ".html" || data.ext === ".htm";
     $("btnSwitchPreview").classList.toggle("is-hidden", !isHtml);
@@ -1305,7 +1490,7 @@ async function openCodeFile(rel) {
 }
 
 async function saveCurrentCode() {
-  if (!state.openCodeFile || state.openCodeFile.binary || !state.codeDirty) return;
+  if (!state.openCodeFile || state.openCodeFile.binary || state.openCodeFile.truncated || Number(state.openCodeFile.secrets_redacted || 0) > 0 || !state.codeDirty) return;
   try {
     const content = $("codeEditor").value;
     await apiJson("/api/files/content", {
@@ -1514,11 +1699,15 @@ async function refreshSettings() {
     }
     delBtn.onclick = async () => {
       if (!confirm(`删除提供商「${label}」？`)) return;
-      await apiJson(`/api/settings/provider/${encodeURIComponent(keyName)}`, { method: "DELETE" });
-      await refreshSettings();
-      const prov = await apiJson(`/api/providers?project=${encodeURIComponent(state.activeProject)}`);
-      state.providers = prov.providers || [];
-      renderModelSelect();
+      try {
+        await apiJson(`/api/settings/provider/${encodeURIComponent(keyName)}`, { method: "DELETE" });
+        await refreshSettings();
+        const prov = await apiJson(`/api/providers?project=${encodeURIComponent(state.activeProject)}`);
+        state.providers = prov.providers || [];
+        renderModelSelect();
+      } catch (err) {
+        showToast(`删除提供商失败: ${err?.message || err}`);
+      }
     };
     btns.appendChild(editBtn);
     btns.appendChild(delBtn);
@@ -1564,9 +1753,16 @@ function bindSplitter(splitterId, side) {
       el.classList.remove("dragging");
       el.removeEventListener("pointermove", onMove);
       el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onUp);
+      el.removeEventListener("lostpointercapture", onUp);
+      try {
+        if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+      } catch (_) {}
     };
     el.addEventListener("pointermove", onMove);
     el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onUp);
+    el.addEventListener("lostpointercapture", onUp);
   });
 }
 
@@ -1605,10 +1801,19 @@ $("projectSelect").onchange = async (e) => {
   switchWsTab("files");
   clearTranscript(true);
   $("chatTitle").textContent = "新会话";
-  const prov = await apiJson(`/api/providers?project=${encodeURIComponent(state.activeProject)}`);
-  state.providers = prov.providers || [];
-  renderModelSelect();
-  await Promise.all([loadSessions(), loadDirectory("")]);
+  try {
+    const prov = await apiJson(`/api/providers?project=${encodeURIComponent(state.activeProject)}`);
+    state.providers = prov.providers || [];
+    renderModelSelect();
+  } catch (err) {
+    state.providers = [];
+    renderModelSelect();
+    showToast(`加载模型列表失败: ${err?.message || err}`);
+  }
+  await Promise.all([
+    loadSessions().catch((err) => showToast(`加载会话失败: ${err?.message || err}`)),
+    loadDirectory("").catch((err) => showToast(`加载目录失败: ${err?.message || err}`)),
+  ]);
 };
 
 $("btnSend").onclick = sendPrompt;
@@ -1634,7 +1839,9 @@ $("btnSaveCode").onclick = saveCurrentCode;
 $("btnSwitchCode").onclick = () => state.openPreview && openCodeFile(state.openPreview.rel);
 $("btnSwitchPreview").onclick = () => state.openCodeFile && openHtmlPreview(state.openCodeFile.rel);
 $("btnCopyCode").onclick = () => {
-  navigator.clipboard?.writeText($("codeEditor").value || "").then(() => showToast("源码已复制"));
+  navigator.clipboard?.writeText($("codeEditor").value || "")
+    .then(() => showToast("源码已复制"))
+    .catch(() => showToast("复制失败，请检查剪贴板权限"));
 };
 $("btnReloadPreview").onclick = reloadPreview;
 $("viewportPreset").onchange = (e) => { $("previewStage").className = `preview-stage ${e.target.value}`; };

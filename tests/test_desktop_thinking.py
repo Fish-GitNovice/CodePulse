@@ -205,9 +205,9 @@ def test_actual_reasoning_stays_in_place_and_reopens_as_markdown(transcript, qap
     activity = transcript.activity()
     transcript.reasoning('**检查目录**，再核对入口。')
     thought = next(iter(activity._thought_rows.values()))
-    # Live reasoning is visible; answer arrival closes only that finished block.
+    # Live reasoning is visible; avoid duplicating "思考中…" below the active thought row.
     assert thought.browser is not None and thought.browser.isVisible()
-    assert activity.phase_label.text() == '思考中…'
+    assert activity.phase_label.text() == '' and activity.phase_label.isHidden()
     transcript.append_text('### 结果\n\n正文保持可见。')
     qapp.processEvents()
     assert thought.completed and not thought.toggle.isChecked()
@@ -286,14 +286,16 @@ def test_waiting_for_the_model_reads_as_thinking(transcript, monkeypatch):
     activity.started = clock[0]
     activity.begin_waiting(1)
     assert activity.phase_label.text() == '思考中…'
-    # 等首字和随后的推理是同一段：推理到了不重新计时。
-    transcript.reasoning('先想一下。')
-    clock[0] += 3
-    activity.tick()
-    assert activity.phase_label.text() == '思考中…'
     # 窗口每帧都会把内部阶段名推回来，别名不能把它翻回「等待模型响应」。
     activity.set_phase('等待模型响应')
     assert activity.phase_label.text() == '思考中…'
+    # 推理行出现后不再重复挂底部「思考中…」，且后续阶段推送也不会把它重新刷出来。
+    transcript.reasoning('先想一下。')
+    clock[0] += 3
+    activity.tick()
+    assert activity.phase_label.text() == '' and activity.phase_label.isHidden()
+    activity.set_phase('等待模型响应')
+    assert activity.phase_label.text() == '' and activity.phase_label.isHidden()
 
 
 def test_thought_and_tool_rows_never_show_durations(transcript, qapp, monkeypatch):
@@ -398,7 +400,10 @@ def test_chat_without_tools_keeps_the_top_timer_and_reports_total(transcript, qa
         activity.tick()
         assert activity.elapsed_label.isVisible() and not activity.header.isHidden()
         assert not activity.phase_label.show_elapsed
-        assert activity.phase_label._shimmer  # 底部不数秒，等待动画仍继续。
+        if reasoning:
+            assert activity.phase_label.isHidden() and not activity.phase_label._shimmer
+        else:
+            assert activity.phase_label._shimmer  # 无推理行时保留底部等待动画。
         assert all(thought.toggle.trailing == '' for thought in activity._thought_rows.values())
         transcript.append_text('普通聊天的回答。')
         transcript.current.stream.flush()
@@ -727,6 +732,9 @@ def test_long_historical_reasoning_renders_in_scrollbox_without_expand_button(qa
         long_thinking = ('思考步骤。\n\n' * (ASSISTANT_PREVIEW_CHARS // 6 + 100)) + '思考结尾标记。'
         assert len(long_thinking) > ASSISTANT_PREVIEW_CHARS
         window.conversation.add_user('请分析这个问题。')
+        from codepulse.llm import ToolUseBlock
+        window.conversation.add_assistant('先查看目录。', tool_uses=[ToolUseBlock('r0', 'read', {'path': 'a.py'})])
+        window.conversation.add_tool_result('r0', 'ok')
         window.conversation.add_assistant('这是最终回复。', thinking_blocks=[ThinkingBlock(long_thinking)])
         window._render_conversation()
         window._set_chat_mode(True)
@@ -734,6 +742,13 @@ def test_long_historical_reasoning_renders_in_scrollbox_without_expand_button(qa
         QTest.qWait(40)
 
         row = window.transcript.current
+        assert not row.activity.has_reasoning()
+        assert not row.activity._thought_rows
+        assert window.conversation.history[-1].thinking_blocks[0].thinking == long_thinking
+        # Keep the bounded scroll regression independent of private raw thinking.
+        row.activity._render_reasoning(long_thinking.replace("思考", "摘要"))
+        row.activity.complete_active_thought()
+        row.activity._refresh_summary()
         row.activity.summary_toggle.click()
         qapp.processEvents()
         thought = next(iter(row.activity._thought_rows.values()))
@@ -747,7 +762,8 @@ def test_long_historical_reasoning_renders_in_scrollbox_without_expand_button(qa
         assert thought.browser is not None
         assert thought.browser.height() == thought.LIVE_HEIGHT
         assert thought.browser.verticalScrollBar().maximum() > 0
-        assert '思考结尾标记。' in thought.browser.toPlainText()
+        assert '摘要结尾标记。' in thought.browser.toPlainText()
+        assert '思考结尾标记。' not in thought.browser.toPlainText()
     finally:
         window.close()
         window.deleteLater()

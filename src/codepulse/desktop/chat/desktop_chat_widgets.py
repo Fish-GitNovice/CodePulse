@@ -194,6 +194,13 @@ def _paint_inline_pill_slice(painter: QPainter, rect: QRectF, radius: float, *,
         # Match paint_surface's inward pixel snapping so wrapped and unwrapped
         # slices share identical heights and preserve inter-line gaps.
         fill_box, _ = theme._snapped_surface_rect(painter, frame)
+        # A line break has no closing border. Cover the last fractional
+        # pixel at the cut while preserving the vertical inter-line gap.
+        bounds = theme.inside_stroke_rect(painter, frame, 0.0)
+        if open_left:
+            fill_box.setLeft(bounds.left())
+        if open_right:
+            fill_box.setRight(bounds.right())
     else:
         fill_box = theme.inside_stroke_rect(painter, frame, 0.0)
     painter.setPen(Qt.PenStyle.NoPen)

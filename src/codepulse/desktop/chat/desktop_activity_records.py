@@ -9,8 +9,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QFont, QFontMetrics, QFontMetricsF,
-    QPainter, QTextCursor,
+    QBrush, QFont, QFontMetrics, QFontMetricsF,
+    QLinearGradient, QPainter, QPen, QTextCursor,
 )
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton,
@@ -140,12 +140,15 @@ class ToolRecord(QFrame):
         # 本段被插话切断时置真：结果会跟在下一条消息里，这里不再冒充「正在执行」。
         self._frozen = False
         self.result = None
+        self._duration_ms = None
         self.execution_status = ''
         self._failure_reason_output = None
         self._failure_reason = ''
         # 只读尝试的失败默认不占行，折进过程区末尾的一行计数；用户点开才露出来。
         self._quiet_activity = False
         self._aggregated = False
+        self.in_batch = False
+        self.in_sub_group = False
         self._grouped = False
         self._group_revealed = False
         self.revealed = False
@@ -345,7 +348,11 @@ class ToolRecord(QFrame):
     def _render_title(self):
         # Tool state changes here; RowTitle handles clipping on resize itself.
         # Rebuilding this row on every divider move repolishes all tool icons.
-        symbol = tool_icon(self.name)
+        activity_name = getattr(self, 'activity_name', self.name)
+        symbol = tool_icon(activity_name)
+        if self.in_batch:
+            symbol = {'read': 'search', 'run': 'command_line', 'edit': 'tool_edit',
+                      'write': 'tool_edit', 'apply_patch': 'tool_edit', 'shell': 'command_line'}.get(activity_name, symbol)
         # 只淡化已知的尝试结果。保留执行状态供详情、重试保护和最终摘要使用。
         attempt = self.failed and (self.name, getattr(self.result, 'code', '')) in {
             ('edit', 'match_count'), ('run', 'nonzero_exit'),
@@ -361,6 +368,13 @@ class ToolRecord(QFrame):
             self.kind.hide()
         reason = '' if attempt else self.failure_reason()
         title = '尝试' + tool_display(self.name)[0] if attempt else tool_activity_title(self.name, self.state, reason)
+        if self.in_batch and self.state == 'end' and not self.failed:
+            duration_ms = getattr(self, '_duration_ms', None)
+            if self.name == 'run' and duration_ms is not None and duration_ms >= 1000:
+                from codepulse.desktop.chat.desktop_stream_widgets import span_text
+                title = f'已在 {span_text(duration_ms / 1000)} 内运行'
+            else:
+                title = {'read': '已读取', 'run': '已运行', 'edit': '已编辑', 'write': '已写入'}.get(self.name, title)
         summary, summary_hover = tool_row_summary(self.name, self.arguments)
         raw_path = str(self.arguments.get('path') or self.arguments.get('file_path') or '')
         file_path = str(self.arguments.get('path') or '') if self.name in EDIT_TOOLS else ''
@@ -393,6 +407,8 @@ class ToolRecord(QFrame):
             if self.result is not None and self.result.code == 'timeout':
                 title += ' · 可缩小目录继续查找'
             # Preserve diagnostics in expandable details, not a red error banner.
+        if self.exit_code and not self.failed:
+            title += f" · 退出码 {self.exit_code}"
         if getattr(self, '_broad_grant', False) and '宽规则放行' not in title:
             title += ' · 宽规则放行'
         self.toggle.set_row_state(title, summary, self.toggle.isChecked(),
@@ -424,9 +440,12 @@ class ToolRecord(QFrame):
         """由连续同文件读取分组折叠/展开，并缩进子行以体现层级。"""
         grouped = bool(grouped)
         revealed = bool(revealed) if grouped else False
-        left = 20 if grouped else 0
+        if self.in_batch:
+            left, gap = (0, 2)
+        else:
+            left, gap = (20 if grouped else 0, 0)
         if self.layout().contentsMargins().left() != left:
-            self.layout().setContentsMargins(left, 0, 0, 0)
+            self.layout().setContentsMargins(left, gap, 0, gap)
         if grouped == self._grouped and revealed == self._group_revealed:
             return
         self._grouped = grouped
@@ -459,6 +478,9 @@ class ToolRecord(QFrame):
         self.toggle.set_inline_suffix(True)
 
     def update_event(self, event):
+        if getattr(event, "duration_ms", None) is not None:
+            self._duration_ms = float(event.duration_ms)
+            self.toggle.setToolTip(f"执行耗时 {event.duration_ms:.0f} ms")
         prev_sig = (self.state, self.failed, self.quiet_failure, self.arguments)
         if event.arguments:
             self.arguments = event.arguments
@@ -467,6 +489,10 @@ class ToolRecord(QFrame):
         self.state = event.phase.value
         result = event.result
         self.result = result
+        self.exit_code = None
+        if self.name == 'run' and result is not None:
+            from codepulse.turn_presentation import command_exit
+            self.exit_code = command_exit(result.content)
         self.execution_status = event.execution_status
         if event.approval_status:
             if event.approval_status == 'legacy_broad_rule':
@@ -511,7 +537,8 @@ class ToolRecord(QFrame):
             self._deferred_content = None
             self._set_content(self._format_arguments(), output)
         self._render_title()
-        self.changed.emit()
+        if not self.isHidden() or prev_sig[0] != self.state or prev_sig[1] != self.failed:
+            self.changed.emit()
 
     def freeze(self):
         """本段被切断：停掉"正在执行"的动效，但不给这条记录判结局。
@@ -805,6 +832,7 @@ class ActivityDisclosure(ContentHitButton):
 
     CHEVRON_ROOM = 16
     PREVIEW_SEP = ' · '
+    SWEEP_SECONDS = 1.8
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -814,6 +842,9 @@ class ActivityDisclosure(ContentHitButton):
         self.trailing = ''
         # 思考首句摘要（与计时 trailing 分离，不污染 text() 与无耗时契约）。
         self.preview = ''
+        self._shimmer = False
+        self._shimmer_started = 0.0
+        self._shimmer_timer = None
         self.setCheckable(True)
         self.setProperty(ABSOLUTE_TEXT, True)
         self._lock_label_font = False
@@ -884,6 +915,47 @@ class ActivityDisclosure(ContentHitButton):
             self.preview = text
             self.update()
 
+    def set_shimmer(self, active: bool):
+        active = bool(active)
+        if active == self._shimmer:
+            if active and self.isVisible() and self._shimmer_timer is not None and not self._shimmer_timer.isActive():
+                self._shimmer_timer.start()
+            return
+        self._shimmer = active
+        if active:
+            now = time.monotonic()
+            stopped_at = getattr(self, '_shimmer_stopped_at', 0.0)
+            if not getattr(self, '_shimmer_started', 0.0) or (stopped_at and (now - stopped_at) > 2.5):
+                self._shimmer_started = now
+            if self._shimmer_timer is None:
+                self._shimmer_timer = QTimer(self)
+                self._shimmer_timer.setTimerType(Qt.TimerType.CoarseTimer)
+                self._shimmer_timer.setInterval(33)
+                self._shimmer_timer.timeout.connect(self._tick_shimmer)
+            if self.isVisible():
+                self._shimmer_timer.start()
+        else:
+            self._shimmer_stopped_at = time.monotonic()
+            if self._shimmer_timer is not None:
+                self._shimmer_timer.stop()
+        self.update()
+
+    def _tick_shimmer(self):
+        win = self.window()
+        if win is not None and win is not self and win.isMinimized():
+            return
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._shimmer and self._shimmer_timer is not None and not self._shimmer_timer.isActive():
+            self._shimmer_timer.start()
+
+    def hideEvent(self, event):
+        if self._shimmer_timer is not None:
+            self._shimmer_timer.stop()
+        super().hideEvent(event)
+
     def _trailing_rect(self):
         metrics = QFontMetrics(self.label_font)
         text_w = metrics.horizontalAdvance(self._display_text())
@@ -911,7 +983,8 @@ class ActivityDisclosure(ContentHitButton):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             hover = self._content_hover or self.paints_keyboard_focus()
-            ink = theme.token_color('activity_hover' if hover else 'activity_ink')
+            idle = 'faint' if self.property('batchDisclosure') and not theme.is_dark() else 'activity_ink'
+            ink = theme.token_color('activity_hover' if hover else idle)
             preview_ink = theme.token_color('activity_ink' if hover else 'faint')
             center_y = _row_optical_center_y(self.label_font, self.height())
             if hover:
@@ -932,14 +1005,26 @@ class ActivityDisclosure(ContentHitButton):
                 ICONS.setdefault('thought', '<ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(45 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-45 12 12)"/><circle cx="12" cy="12" r="1"/>')
                 paint_icon(painter, self.leading_symbol, ink.name(),
                            QRectF(1.5, center_y - 7.5, 15, 15))
-            if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
+            if self.property('persistentDisclosure') or hover or (self.property('batchDisclosure') and self.isChecked()):
                 chevron_ink = theme.token_color('activity_hover' if hover else 'faint')
                 ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), center_y), size=3.0,
                                 color=chevron_ink, direction="down" if self.isChecked() else "right")
-            painter.setPen(ink)
             painter.setFont(self.label_font)
             text = self._display_text()
             text_w = QFontMetrics(self.label_font).horizontalAdvance(text)
+            if self._shimmer and not hover and text_w > 0:
+                muted_color = theme.color(typography.MUTED)
+                ink_color = theme.color(typography.INK)
+                band = max(24.0, float(text_w) * 0.65)
+                phase = ((time.monotonic() - self._shimmer_started) / self.SWEEP_SECONDS) % 1.0
+                left = self._text_left() - band + (float(text_w) + band) * phase
+                gradient = QLinearGradient(left, 0.0, left + band, 0.0)
+                gradient.setColorAt(0.0, muted_color)
+                gradient.setColorAt(0.5, ink_color)
+                gradient.setColorAt(1.0, muted_color)
+                painter.setPen(QPen(QBrush(gradient), 1))
+            else:
+                painter.setPen(ink)
             typography.draw_text_centred(painter, QRect(self._text_left(), 0, text_w + 2, self.height()), text)
             preview = self._display_preview(text_w)
             if preview:
@@ -976,6 +1061,7 @@ class ActivityThought(QFrame):
         self.shown = ""
         self.completed = False
         self.streaming = False
+        self._standalone = False
         self.browser = None
         self.markdown = None
         layout = QVBoxLayout(self)
@@ -1019,7 +1105,10 @@ class ActivityThought(QFrame):
         self.toggle.update()
 
     def _sync_label(self):
-        self.toggle.setText("深度思考" if self.completed else "思考过程")
+        if getattr(self, 'in_batch', False):
+            self.toggle.setText("思考摘要" if self.completed else "思考中")
+        else:
+            self.toggle.setText("深度思考" if self.completed else "思考过程")
         preview = summarize_thought_text(self.text) if self.completed and not self.toggle.isChecked() else ''
         self.toggle.set_preview(preview)
         self.toggle.setAccessibleDescription(
@@ -1104,15 +1193,31 @@ class ActivityThought(QFrame):
             self._sync_label()
             self.changed.emit()
 
+    def set_standalone(self, standalone: bool):
+        standalone = bool(standalone)
+        if standalone == self._standalone:
+            return
+        self._standalone = standalone
+        # Hide the floating timeline dot and collapse left indent when no vertical rail exists.
+        self.toggle.leading_symbol = None if standalone else 'timeline_dot'
+        if standalone:
+            self.layout().setContentsMargins(0, 0, 0, 0)
+        else:
+            self.layout().setContentsMargins(0, 4, 0, 4)
+        if self.browser is not None:
+            self.apply_layout()
+        self.toggle.update()
+
     def apply_layout(self):
         font = self._font()
         self._sync_toggle_typography()
         if self.browser is not None:
             self.markdown.set_font(font)
-            # Align the 3px quote edge right onto the x=9 timeline axis.
+            quote_left = 1 if self._standalone else 8
+            # Align the 3px quote edge with x=0 when standalone, or the x=9 timeline axis otherwise.
             theme.style_widget(self.browser,
                 "QTextBrowser { background:transparent; border:0; border-left:3px solid @border;"
-                " margin-left:8px; padding:4px 8px 6px 14px; color:@muted;"
+                f" margin-left:{quote_left}px; padding:4px 8px 6px 14px; color:@muted;"
                 f" font-family:{typography.font_css(font.families())};"
                 f" font-size:{font.pixelSize()}px; font-weight:400; font-style:normal; }}")
             self.markdown.set_ink(theme.color(typography.MUTED))

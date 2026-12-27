@@ -40,22 +40,46 @@ class ThinkingLabel(QLabel):
         return QSize(0, self.sizeHint().height())
 
     def start(self, text):
+        text = text or ""
+        if (
+            self._shimmer
+            and self._fade_started is None
+            and self.text() == text
+            and not self.isHidden()
+        ):
+            if self.isVisible() and not self._timer.isActive():
+                self._timer.start()
+            return
         if not self._shimmer:
             self._started = time.monotonic()
         self._shimmer = True
         self._fade_started = None
-        self.setText(text)
-        self.show()
+        if self.text() != text:
+            self.setText(text)
+        if self.isHidden():
+            self.show()
         if self.isVisible() and not self._timer.isActive():
             self._timer.start()
         self.update()
 
     def show_status(self, text):
+        text = text or ""
+        want_visible = bool(text)
+        if (
+            not self._shimmer
+            and self._fade_started is None
+            and not self._timer.isActive()
+            and self.text() == text
+            and (not self.isHidden()) == want_visible
+        ):
+            return
         self._shimmer = False
         self._fade_started = None
         self._timer.stop()
-        self.setText(text)
-        self.setVisible(bool(text))
+        if self.text() != text:
+            self.setText(text)
+        if (not self.isHidden()) != want_visible:
+            self.setVisible(want_visible)
         self.update()
 
     def dismiss(self, *, animated=True):

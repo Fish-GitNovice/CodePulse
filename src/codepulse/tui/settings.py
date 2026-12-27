@@ -209,8 +209,8 @@ class SettingsScreen(ModalScreen[tuple[str, SettingsResult | None]]):
                                 yield Checkbox("显示", value=self._show_elapsed, id="elapsed")
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):
-                                    yield Static("思考过程", classes="setting-label")
-                                    yield Static("展示模型思考过程。", classes="setting-note")
+                                    yield Static("任务状态", classes="setting-label")
+                                    yield Static("展示模型处理任务时的状态提示。", classes="setting-note")
                                 yield Checkbox("显示", value=self._show_thinking, id="thinking")
                             with Horizontal(classes="setting-row"):
                                 with Vertical(classes="setting-copy"):

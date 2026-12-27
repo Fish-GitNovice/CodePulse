@@ -469,11 +469,12 @@ def test_burst_reasoning_tool_and_reply_keep_typing_across_handoffs(monkeypatch,
             assert all(marker not in initial for marker in ("THINKEND", "BODYEND", "TOOLEND"))
             assert "Writing" in initial
             assert "Worked" not in initial
-            assert await settle(pilot, lambda: "THINKEND" in painted_text(app))
+            assert await settle(pilot, lambda: "正在分析任务" in painted_text(app))
             assert "BODYEND" not in painted_text(app)
             assert await settle(pilot, lambda: not log._animations, timeout=10)
             final = painted_text(app)
-            assert all(marker in final for marker in ("THINKEND", "BODYEND", "TOOLEND"))
+            assert all(marker in final for marker in ("正在分析任务", "BODYEND", "TOOLEND"))
+            assert "THINKSTART" not in final and "THINKEND" not in final
             assert not log.query_one("#streaming", Static).display
             assert "▍" not in final
             assert "Worked" in final

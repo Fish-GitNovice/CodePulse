@@ -802,6 +802,7 @@ class StreamRenderer(QObject):
         self._hydrate_timer.setInterval(0)
         self._hydrate_timer.timeout.connect(self._hydrate_next_batch)
         self._hydrate_state = None
+        self._hydrate_skip_ids = set()
         self._hydrating = False
         self._pending_events = []
         self._pending_ids = set()
@@ -915,6 +916,10 @@ class StreamRenderer(QObject):
         self.feed(self.adapter.delta('thinking', text), immediate=not self.live())
 
     def tool(self, event, *, immediate=False):
+        from codepulse.agent_events import ToolPhase
+        previous = self.native_tools.get(event.tool_id)
+        if previous and previous.phase == ToolPhase.END and previous.result is not None:
+            return
         self.native_tools[event.tool_id] = event
         self.row.observe_artifact(event)
         self.feed(self.adapter.tool(event), immediate=immediate)
@@ -922,6 +927,8 @@ class StreamRenderer(QObject):
     def notification(self, notification):
         """Called on the GUI thread after transport/scope filtering."""
         method = notification.get('method', '')
+        if method == 'item/reasoning/textDelta':
+            return
         raw_params = notification.get('params')
         p = raw_params if isinstance(raw_params, dict) else {}
         decoded = ''
@@ -999,6 +1006,7 @@ class StreamRenderer(QObject):
     def reset(self):
         self._hydrate_timer.stop()
         self._hydrate_state = None
+        self._hydrate_skip_ids = set()
         self._hydrating = False
         self._pending_events.clear()
         self._pending_ids.clear()
@@ -1015,6 +1023,7 @@ class StreamRenderer(QObject):
         self.requesting.stop()
         self.finish_timer.stop()
         self.animated = self.finishing = self.settling = False
+        self._hydrate_skip_ids.clear()
         self.replaying_history = self.defer_history_details = False
         if self.row.activity is not None:
             self.row.activity._deferred_stream = None
@@ -1023,6 +1032,7 @@ class StreamRenderer(QObject):
         outcome, elapsed, paused, saved_error, full_text = state
         activity = self.row.activity
         self._hydrate_state = None
+        self._hydrate_skip_ids.clear()
         error_message = (
             (saved_error.get('message') if isinstance(saved_error, dict) else '')
             or '请求失败'
@@ -1086,7 +1096,21 @@ class StreamRenderer(QObject):
             self.active_text = None
             self.marker = False
             self.presented = None
-            row.reset_body(keep_stream=True)
+            last_tool = self._last_sealing_tool_index()
+            has_sealed_prose = any(
+                i < last_tool and b.kind == 'text' and b.buf
+                and self.adapter.notices.get(b.id, b.name) not in {'meta', 'error', 'command'}
+                for i, b in enumerate(self.state.blocks)
+            )
+            if not has_sealed_prose and row._md_text:
+                self._hydrate_skip_ids = {
+                    b.id for i, b in enumerate(self.state.blocks)
+                    if i > last_tool and b.kind == 'text'
+                    and self.adapter.notices.get(b.id, b.name) not in {'meta', 'error', 'command'}
+                }
+            else:
+                self._hydrate_skip_ids.clear()
+                row.reset_body(keep_stream=True)
         self._hydrating = True
         try:
             use_batch = batch_limit is not None and len(self.state.blocks) > batch_limit
@@ -1100,6 +1124,7 @@ class StreamRenderer(QObject):
             self._finish_history_hydration(self._hydrate_state)
         except Exception:
             self._hydrate_state = None
+            self._hydrate_skip_ids.clear()
             if row.activity is not None:
                 row.activity._deferred_stream = None
             raise
@@ -1202,12 +1227,12 @@ class StreamRenderer(QObject):
         self._drain_pending(track_deliveries=not self.defer_history_details)
         self.timer.stop()
         row = self.row
-        hidden = set()
+        hidden = set(self._hydrate_skip_ids)
         if self.defer_history_details:
             last_tool = self._last_sealing_tool_index()
-            hidden = {block.id for i, block in enumerate(self.state.blocks)
-                      if block.kind in {'thinking', 'tool', 'tool_use', 'tool_result'}
-                      or (block.kind == 'text' and i < last_tool)}
+            hidden |= {block.id for i, block in enumerate(self.state.blocks)
+                       if block.kind in {'thinking', 'tool', 'tool_use', 'tool_result'}
+                       or (block.kind == 'text' and i < last_tool)}
             if hidden:
                 row.add_activity()._deferred_stream = self
         dirty = [(b, self.rendered.get(b.id)) for b in self.state.blocks
@@ -1308,16 +1333,18 @@ class StreamRenderer(QObject):
                         if thought is not None:
                             thought.set_completed()
                 elif block.kind == 'tool':
-                    if previous is None and self._seals_preceding_text(block):
+                    if previous is None and not self._hydrate_skip_ids and self._seals_preceding_text(block):
                         self._seal_before_tool()
                     self._canonical_tool(block, previous)
                 else:
-                    if previous is None and block.kind == 'tool_use' and self._seals_preceding_text(block):
+                    if previous is None and not self._hydrate_skip_ids and block.kind == 'tool_use' and self._seals_preceding_text(block):
                         self._seal_before_tool()
                     self._tool(block, previous)
                 self.rendered[block.id] = block
                 if animate and block.kind in {'text', 'thinking'} and len(block.buf) >= full_len:
                     unrevealed.discard(block_index[block.id])
+            if row.activity is not None and not self.pending():
+                row.activity.note_text_revealed()
             if presentation != self.presented:
                 row.render_presentation(self.state)
                 self.presented = presentation
@@ -1391,7 +1418,8 @@ class StreamRenderer(QObject):
             # Awaiting/denied are approval metadata; a synthetic canonical
             # failure is not a tool execution receipt.
             phase, result = native.phase, native.result
-        activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result, status, approval))
+        activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result, status, approval,
+                                               duration_ms=native.duration_ms if native else None))
         record = activity.records[block.id]
         kind = tool_display(name)[1] if native else {
             'read': '读取', 'edit': '编辑', 'search': '搜索',
@@ -1402,7 +1430,11 @@ class StreamRenderer(QObject):
         record.kind.hide()
         if not native:
             record.canonical_title = block.title
+            record.activity_name = {'execute': 'run', 'read': 'read', 'edit': 'edit',
+                                    'search': 'search'}.get(block.tool_kind, record.name)
             record._render_title()
+            if activity.timeline:
+                activity.timeline.by_id[record.tool_id].refresh()
         if content and not block.done:
             record.output = content
             record._set_content(record._format_arguments(), content)

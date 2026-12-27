@@ -864,7 +864,7 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
                 self.query_one("#input", InputArea).focus()
 
     def action_open_settings(self) -> None:
-        if self.stream_task is not None:
+        if self.stream_task is not None or len(self.screen_stack) > 1:
             return
         providers = [(provider.name, provider.model) for provider in self.providers]
         if not providers:

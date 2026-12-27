@@ -55,12 +55,11 @@ class _TuiTranscriptMixin:
             self.refresh_streaming_view()
 
     def append_thinking(self, text: str) -> None:
-        """模型推理增量：攒进本轮缓冲，随流式视图实时显示。"""
-        first_chunk = not self.cur_thinking
-        self.cur_thinking += text
-        if self.preferences.show_thinking:
-            self.query_one("#log", Transcript).append_thinking(text)
-            if first_chunk and text:
+        """Show one safe activity signal per model step, never the private delta."""
+        if text and not self.cur_thinking:
+            self.cur_thinking = "正在分析任务…"
+            if self.preferences.show_thinking:
+                self.query_one("#log", Transcript).append_thinking(self.cur_thinking)
                 self.refresh_streaming_view()
 
     def commit_thinking(self) -> None:
@@ -315,7 +314,7 @@ class _TuiTranscriptMixin:
     # ── 会话恢复与分页转录 ──────────────────────────────────────
 
     def action_open_history(self) -> None:
-        if self.stream_task is not None or self._opening_history:
+        if self.stream_task is not None or self._opening_history or len(self.screen_stack) > 1:
             return
         try:
             asyncio.get_running_loop()
@@ -332,12 +331,18 @@ class _TuiTranscriptMixin:
         async def _open_async() -> None:
             try:
                 found = await asyncio.to_thread(sessions.list_sessions, cwd)
-                if not self._session_closing and self.stream_task is None:
+                if not self._session_closing and self.stream_task is None and len(self.screen_stack) == 1:
                     self.push_screen(SessionScreen(found, cwd), self._handle_session_open)
             finally:
                 self._opening_history = False
 
-        asyncio.create_task(_open_async())
+        task = asyncio.create_task(_open_async())
+        bg_tasks = getattr(self, "_bg_tasks", None)
+        if bg_tasks is None:
+            bg_tasks = set()
+            self._bg_tasks = bg_tasks
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
 
     def _handle_session_open(self, result: tuple[str, str | None]) -> None:
         action, session_id = result

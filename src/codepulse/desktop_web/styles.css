@@ -185,14 +185,30 @@ button, select, textarea, input { font: inherit; color: inherit; }
 .tok-num { color: #f78c6c; }
 .tok-com { color: #677282; font-style: italic; }
 
-.thinking-box, .tool-card {
-  max-width: 840px; width: 100%; margin: 0 auto;
-  border-radius: 8px; border: 1px solid var(--border); background: var(--surface-1); overflow: hidden; font-size: 12.5px;
+.transcript > * { flex-shrink: 0; }
+.turn-activity { width: 100%; max-width: 840px; margin: 0 auto; }
+.turn-stage { color: var(--text-soft); font-size: 14px; line-height: 1.7; }
+.turn-stage:not([hidden]) + .turn-details { margin-top: 6px; }
+.turn-details > summary, .turn-notes > summary, .tool-card summary {
+  cursor: pointer; list-style: none; display: flex; align-items: baseline;
+  gap: 8px; padding: 5px 0; font-size: 13px; color: #a2acbc; line-height: 1.55;
 }
-.thinking-box summary, .tool-card summary { cursor: pointer; padding: 7px 12px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; list-style: none; user-select: none; }
-.thinking-box pre, .tool-card pre { margin: 0; padding: 10px 12px; border-top: 1px solid var(--border); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; color: var(--text-soft); }
-.tool-status { font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--surface-3); }
-.tool-status.ok { color: var(--mint); }
+.turn-details > summary { width: fit-content; }
+.turn-details > summary::before, .turn-notes > summary::before, .tool-card summary::before {
+  content: "›"; display: inline-block; font-size: 16px; line-height: 1;
+}
+.turn-details[open] > summary::before, .turn-notes[open] > summary::before, .tool-card[open] > summary::before { transform: rotate(90deg); }
+.turn-details summary:hover { color: var(--text); }
+.turn-details .has-issues { color: #d6ad81; }
+.turn-notes, .tool-card { padding-left: 12px; border-left: 1px solid var(--border); margin-left: 3px; }
+.tool-title { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tool-card pre {
+  margin: 2px 0 8px; padding: 12px; border-radius: 6px; background: var(--surface-1);
+  font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 260px; overflow: auto; color: var(--text-soft);
+}
+.tool-status { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tool-status.ok { color: #94a4ac; }
 .tool-status.err { color: var(--danger); }
 .tool-status.run { color: var(--accent); }
 

@@ -1,5 +1,6 @@
 """Successful tool outputs remain accessible in replies and clean previews."""
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -361,7 +362,11 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
         paths.append(path)
         row.stream.tool(output(path), immediate=True)
     paths[0].write_bytes(b'x' * 2000)
-    row.stream.tool(output(paths[0]), immediate=True)
+    # A second delivery of the same path is a new call. A replay of the
+    # original completed tool ID is intentionally ignored by the stream.
+    redelivery = replace(output(paths[0]), tool_id='deliver-updated-file')
+    row.stream.tool(redelivery, immediate=True)
+    row.stream.tool(redelivery, immediate=True)
     panel = row.artifacts
     assert panel.cards[0].size_text == '2.0 KB'
     assert panel.paths == paths

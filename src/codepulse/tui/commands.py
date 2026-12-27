@@ -96,7 +96,13 @@ class CommandUI:
         return self.app.stream_task is None and not self.app.compacting
 
     def quit(self) -> None:
-        asyncio.create_task(self.app._close_and_exit())
+        task = asyncio.create_task(self.app._close_and_exit())
+        bg_tasks = getattr(self.app, "_bg_tasks", None)
+        if bg_tasks is None:
+            bg_tasks = set()
+            self.app._bg_tasks = bg_tasks
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
 
     def force_compact(self) -> None:
         if self.app.provider is None:

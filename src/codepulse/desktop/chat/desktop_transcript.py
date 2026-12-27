@@ -486,7 +486,7 @@ class ChatTranscript(QScrollArea):
         self._appearance_slice_timer.setInterval(0)
         self._appearance_slice_timer.timeout.connect(self._run_appearance_slice)
         self.rows = QVBoxLayout(self.content)
-        self.rows.setContentsMargins(0, 16, 0, 10)
+        self.rows.setContentsMargins(0, 40, 0, 10)
         self.rows.setSpacing(14)
         self.rows.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.rows.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
@@ -545,7 +545,7 @@ class ChatTranscript(QScrollArea):
             self.content.update(0, scroll_y + max(0, vp_h - glow_h), vp_w, glow_h)
 
     def _apply_layout(self):
-        self.rows.setContentsMargins(0, 16, 0, 10)
+        self.rows.setContentsMargins(0, 40, 0, 10)
         self.rows.setSpacing(14)
 
     def _scroll_changed(self, value):
@@ -2123,9 +2123,16 @@ class ChatTranscript(QScrollArea):
             self.current.stream.flush()
         self._emit_turn_preview()
 
-    def start_activity(self, started, *, continuation=False):
+    def start_activity(self, started, *, continuation=False, prompt=None):
         self.current.stream.feed(self.current.stream.adapter.start(started))
         activity = self.current.add_activity(started)
+        if prompt is not None:
+            activity.begin_task(prompt)
+        elif self.current.turn_head is not None:
+            head = self.current.turn_head.activity
+            if head is not None and head.presentation is not None:
+                activity.begin_task("")
+                activity.presentation = head.presentation
         if continuation or self.current.turn_head is not None:
             activity.suppress_header = True
             activity._refresh_summary(not activity.process_content.isHidden())

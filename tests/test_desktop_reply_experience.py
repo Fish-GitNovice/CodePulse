@@ -161,10 +161,10 @@ def test_partial_turn_keeps_incomplete_badge_and_auto_dispatches_queue(window, m
     view = window.conversation_view
     view._handle_model_event(Event(text=text, outcome='answered', task_status='partial', done=True))
     view._handle_finished_item(window.session_runs)
-    assert window.transcript.current.activity._outcome == '部分完成'
+    assert window.transcript.current.activity._outcome == '已完成'
     sent.assert_called_once_with(queued)
     window._render_conversation()
-    assert window.transcript.current.activity._outcome == '部分完成'
+    assert window.transcript.current.activity._outcome == '已完成'
 
 
 @pytest.mark.parametrize('cancelled', [False, True])

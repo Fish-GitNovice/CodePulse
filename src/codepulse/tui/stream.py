@@ -20,7 +20,6 @@ from ..permission.sandbox import scoped_worktree_sandbox
 from ..tool import with_cwd
 from ..verification import display_outcome
 from .transcript import Transcript
-from .view import assistant_block
 
 
 def tick(app) -> None:
@@ -34,6 +33,7 @@ def tick(app) -> None:
 async def consume_stream(app) -> None:
     """消费单轮 Agent 事件；历史归 Agent 管理，UI 不再重复写入回复。"""
     terminal = None
+    reply_review_provider = None
     try:
         await app.session_controller.flush_checkpoints()
         system = app.agent_system_prompt()
@@ -46,6 +46,19 @@ async def consume_stream(app) -> None:
         if app.coordinator_mode:
             from ..team.coordinator import SYSTEM_SUFFIX
             system += SYSTEM_SUFFIX
+        from ..config import ProviderConfig
+        from ..llm import lazy_reply_review_provider_for
+        active_cfg = getattr(app, "provider_config", None)
+        if not isinstance(active_cfg, ProviderConfig):
+            providers = getattr(app, "providers", ()) or ()
+            idx = getattr(app, "provider_index", 0)
+            if isinstance(idx, int) and 0 <= idx < len(providers) and isinstance(providers[idx], ProviderConfig):
+                active_cfg = providers[idx]
+        if isinstance(active_cfg, ProviderConfig):
+            reply_review_provider = lazy_reply_review_provider_for(
+                active_cfg,
+                enabled=bool(getattr(getattr(app, "preferences", None), "reply_review_enabled", True)),
+            )
         agent = app.session_controller.create_agent(
             app.provider,
             app.registry,
@@ -63,6 +76,7 @@ async def consume_stream(app) -> None:
                 hook_engine=app.hook_engine,
                 tool_filter=app.team_tool_filter,
                 summary_provider=getattr(app, "summary_provider", None),
+                reply_review_provider=reply_review_provider,
             ),
             agent_factory=Agent,
         )
@@ -96,10 +110,11 @@ async def consume_stream(app) -> None:
                         app.show_notice(event.notice, event.notice_kind)
                     elif getattr(event, "retry", None) is not None:
                         retry = event.retry
-                        app.show_notice(
-                            f"请求失败（{retry.reason}），正在自动重试（第 {retry.attempt}/{retry.limit} 次）…",
-                            "retry",
-                        )
+                        if getattr(retry, "phase", "") not in {"started", "interrupted"}:
+                            app.show_notice(
+                                f"请求失败（{retry.reason}），正在自动重试（第 {retry.attempt}/{retry.limit} 次）…",
+                                "retry",
+                            )
                     if getattr(event, 'plan', None) is not None:
                         app.show_notice('计划进度：\n' + '\n'.join(
                             {'pending': '○', 'in_progress': '◉', 'completed': '✓'}.get(step.status, '○') + ' ' + step.title
@@ -113,7 +128,7 @@ async def consume_stream(app) -> None:
                             text = f"[上下文] {label}完成：约 {status.before:,} → {status.after:,} tokens。"
                         else:
                             text = f"[上下文] {status.error}"
-                        app.query_one("#log", Transcript).write(assistant_block(text))
+                        app.show_notice(text, "context")
                     if event.reset_text:
                         app.cur_reply = ""
                         app.query_one("#log", Transcript).reset_typing()
@@ -185,3 +200,6 @@ async def consume_stream(app) -> None:
             app.finish_with_error(err)
     finally:
         app._active_agent = None
+        if reply_review_provider is not None:
+            from ..runtime_services import close_provider
+            await asyncio.gather(close_provider(reply_review_provider), return_exceptions=True)

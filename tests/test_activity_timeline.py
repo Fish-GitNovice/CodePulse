@@ -237,6 +237,13 @@ def test_only_the_recovered_failure_is_hidden_live_and_in_lazy_history(row, app,
     assert record.isHidden() and record.failed and record._recovered_failure
     activity.finish(elapsed_seconds=3)
     activity.summary_toggle.click()
+    if activity.timeline and activity.timeline.batches:
+        for batch in activity.timeline.batches:
+            if not batch.button.expanded:
+                batch.button.click()
+            for sub in batch.explore_groups.values():
+                if not sub.expanded:
+                    sub.button.click()
     activity.apply_layout()
     app.processEvents()
     assert record.isHidden()
@@ -773,6 +780,7 @@ def test_consecutive_same_file_reads_group_and_expand_cleanly(row, app):
     assert len(activity._read_groups) == 1
     group1 = activity._read_groups['a0']
     assert isinstance(group1, ReadGroupRow)
+    assert activity.tools.indexOf(group1) == 0
     assert group1.toggle.verb == '正在读取'
     assert group1.toggle.arguments == 'island-house.html · 4 个片段（L292–339 等）'
     assert full_path in group1.toggle.toolTip()
@@ -860,6 +868,7 @@ def test_codex_style_explore_group_folds_mixed_readonly_steps_without_swallowing
     activity = row.activity
     assert len(activity._explore_groups) == 1
     group = activity._explore_groups['s1']
+    assert activity.tools.indexOf(group) == 0
     assert isinstance(group, ExploreGroupRow)
     assert group.toggle.verb == '正在探索'
     assert '1 个文件' in group.toggle.arguments and '1 次搜索' in group.toggle.arguments and '1 次查找' in group.toggle.arguments

@@ -522,7 +522,7 @@ def test_empty_run_leaves_no_zero_second_summary_row(rows):
     timed = rows()
     timed.add_activity(time.monotonic()-25).finish()
     assert timed.activity.summary_toggle.isVisible()
-    assert timed.activity.summary_toggle.text().startswith('已完成，用时 ')
+    assert timed.activity.summary_toggle.text().startswith('用时 ')
     assert not timed.activity.summary_toggle.isEnabled()
     assert timed.activity.isHidden()
     assert timed.activity.elapsed >= 25

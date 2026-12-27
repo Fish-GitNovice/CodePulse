@@ -53,11 +53,18 @@ def test_model_progress_precedes_tools_and_final_answer_stays_independent(window
     assert [run['text'] for run in activity._runs] == introductions
     assert row.body.toPlainText() == final and row.body.isVisible()
     assert activity.phase_label.isHidden() and not activity.phase_label._timer.isActive()
-    assert activity.process_content.isHidden()
+    assert activity.process_content.isHidden() and activity.summary_toggle.isEnabled()
     activity.summary_toggle.click()
     first, second = activity._runs
+    left, right = activity.timeline.batches
     widgets = [activity.tools.itemAt(index).widget() for index in range(activity.tools.count())]
-    assert widgets == [first['browser'], activity.records['one'], second['browser'], activity.records['two']]
+    assert [w for w in widgets if w.isVisible()] == [
+        first['browser'], left.button, second['browser'], right.button]
+    left.button.click()
+    assert activity.records['one'].isVisible() and activity.records['two'].isHidden()
+    right.button.click()
+    left.button.click()
+    assert activity.records['one'].isHidden() and activity.records['two'].isVisible()
     assert first['browser'].isVisible() and second['browser'].isVisible()
     assert row.body.isVisible() and row.body.toPlainText() == final
     window._render_conversation()
@@ -134,3 +141,16 @@ def test_work_updates_and_continuation_reminders_favor_quiet_batching(tmp_path):
     assert '默认静默直接调用下一步工具' not in (provider.requests[1].system.stable or '')
     assert all('默认静默直接调用下一步工具' not in (msg.content or '') for msg in conv.history)
     assert conv.history[-1].content == '内容是 hello。'
+
+
+def test_opening_explanation_policy_present_in_both_slim_and_legacy_profiles():
+    from codepulse.harness_profile import harness_profile_scope
+    from codepulse.prompt import build_system_prompt
+
+    for profile in ('slim', 'legacy'):
+        with harness_profile_scope(profile):
+            prompt = build_system_prompt()
+            assert '首次调用工具前' in prompt
+            assert '1–2 句' in prompt
+            assert '工具续轮默认静默推进' in prompt
+

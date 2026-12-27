@@ -1,6 +1,7 @@
 """Content-sized chat messages and alignment with the actual input card."""
 
 from dataclasses import replace
+from math import ceil, floor
 from types import SimpleNamespace
 import time
 
@@ -621,15 +622,18 @@ def test_line_leading_complete_code_pill_keeps_closed_left_border(window, qapp):
     capture = row.body.viewport().grab().toImage()
     scale = capture.devicePixelRatio()
     mid_y = round(pill.center().y() * scale)
-    # `paint_surface` snaps outer edges to device pixels and draws a 1px inside stroke.
-    left_x = int(pill.left() * scale)
-    right_x = max(left_x + 2, int(pill.right() * scale + 0.999) - 1)
+    # Dark mode uses a borderless rounded fill. The caps are closed when both
+    # sides reach the fill at mid-height and curve away at the top and bottom.
+    left_x = ceil(pill.left() * scale - 1e-4)
+    right_x = floor(pill.right() * scale + 1e-4) - 1
+    top_y = ceil(pill.top() * scale - 1e-4)
+    bottom_y = floor(pill.bottom() * scale + 1e-4) - 1
     interior = capture.pixelColor(left_x + max(2, round(3.0 * scale)), mid_y)
-    left_edge = capture.pixelColor(left_x, mid_y)
-    right_edge = capture.pixelColor(right_x, mid_y)
-    assert left_edge != interior
-    assert right_edge != interior
-    assert left_edge == right_edge
+    assert 0 <= left_x < right_x < capture.width()
+    for edge in (left_x, right_x):
+        assert capture.pixelColor(edge, mid_y) == interior
+        assert capture.pixelColor(edge, top_y) != interior
+        assert capture.pixelColor(edge, bottom_y) != interior
     assert_body_fits(row)
 
 
