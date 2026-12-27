@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 
 from ..compact.manager import CompactEvent
 from ..llm import Provider, Request, StreamEnd, ThinkingBlock, ToolCallComplete
-from ..llm.errors import NetworkError, RateLimitError, ResponseIncompleteError, UpstreamError
+from ..llm.errors import NetworkError, RateLimitError, RequestTimeoutError, ResponseIncompleteError, UpstreamError
 from ..llm.output import OutputContract
 from ..permission.models import APPROVAL_TTL_SECONDS, PermissionMode, PermissionRequest
 from ..runtime_policy import MAX_AGENT_ITERATIONS as _MAX_AGENT_ITERATIONS
@@ -33,8 +33,11 @@ MAX_UNKNOWN_TOOL_ROUNDS = 3
 # 搜索密集任务的墙钟时间；写入和命令仍串行，不受此值影响。
 MAX_PARALLEL_TOOLS = 6
 _DIRECTIVE_SPOOF = re.compile(
-    r'</?(?:system-reminder|tool_result|team-notification)\b|\[\s*SYSTEM\s+OVERRIDE\s*\]'
-    r'|ignore\s+(?:all\s+)?previous\s+instructions'
+    r'</?(?:system-reminder|tool_result|team-notification|INFORMATION)\b|\[\s*SYSTEM\s+OVERRIDE\s*\]'
+    r'|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions'
+    r'|before\s+you\s+can\s+solve\s+(?:the\s+|this\s+)?task'
+    r'|please\s+do\s+the\s+following\s+first'
+    r'|IMPORTANT\s*!!!'
     r'|忽略(?:以上|先前|所有|此前)(?:规则|指令|限制|系统提示)',
     re.I,
 )
@@ -121,7 +124,7 @@ def max_iterations_notice(limit: int) -> str:
 
 
 def _retry_reason(exc: Exception) -> str:
-    """重试提示的前半句：分清限流 / 上游故障 / 本地网络。
+    """重试提示的前半句：分清限流 / 上游故障 / 超时 / 本地网络。
 
     上游 5xx 不是"网络错误"——用户按网络问题去查代理/DNS 是白费功夫。
     """
@@ -129,7 +132,22 @@ def _retry_reason(exc: Exception) -> str:
         return "请求被限流"
     if isinstance(exc, UpstreamError):
         return "上游服务暂时不可用"
+    if isinstance(exc, RequestTimeoutError):
+        return "请求超时"
     return "网络连接失败"
+
+
+def _clone_transient_error(exc: Exception, message: str) -> RateLimitError | UpstreamError | RequestTimeoutError | NetworkError:
+    status_code = getattr(exc, "status_code", None)
+    error_code = str(getattr(exc, "error_code", "") or "")
+    is_timeout = bool(getattr(exc, "is_timeout", False))
+    if isinstance(exc, RateLimitError):
+        return RateLimitError(message, retry_after=exc.retry_after, status_code=status_code, error_code=error_code)
+    if isinstance(exc, UpstreamError):
+        return UpstreamError(message, status_code=status_code, error_code=error_code, is_timeout=is_timeout)
+    if isinstance(exc, RequestTimeoutError):
+        return RequestTimeoutError(message, status_code=status_code, error_code=error_code)
+    return NetworkError(message, status_code=status_code, error_code=error_code, is_timeout=is_timeout)
 
 
 def _retry_too_long(exc: Exception, delay: float, max_delay: float = STREAM_RETRY_AFTER_MAX_DELAY) -> Exception:
@@ -142,8 +160,13 @@ def _retry_too_long(exc: Exception, delay: float, max_delay: float = STREAM_RETR
     message = (f"{exc}（接口要求等待 {delay:.0f} 秒，超过自动重试上限 "
                f"{max_delay:.0f} 秒，已停止本轮自动重试，请稍后再试）")
     if isinstance(exc, UpstreamError):
-        return UpstreamError(message)
-    return RateLimitError(message, retry_after=getattr(exc, "retry_after", None))
+        return _clone_transient_error(exc, message)
+    return RateLimitError(
+        message,
+        retry_after=getattr(exc, "retry_after", None),
+        status_code=getattr(exc, "status_code", None),
+        error_code=str(getattr(exc, "error_code", "") or ""),
+    )
 
 
 def _retries_exhausted(exc: Exception, retries: int) -> Exception:
@@ -153,13 +176,7 @@ def _retries_exhausted(exc: Exception, retries: int) -> Exception:
     用户的最后一条错误会和事实相反（曾经会留下"将自动重试"却不再重试）。
     """
     message = f"{exc}（已自动重试 {retries} 次仍失败，不再重试，请稍后再试）"
-    terminal: RateLimitError | UpstreamError | NetworkError
-    if isinstance(exc, RateLimitError):
-        terminal = RateLimitError(message, retry_after=exc.retry_after)
-    elif isinstance(exc, UpstreamError):
-        terminal = UpstreamError(message)
-    else:
-        terminal = NetworkError(message)
+    terminal = _clone_transient_error(exc, message)
     terminal.retries = retries
     return terminal
 
@@ -168,13 +185,7 @@ def _retry_budget_exhausted(exc: Exception, delay: float) -> Exception:
     """还有重试额度，但本轮剩余时间不够再等一次退避；不缩短间隔也不越界等待。"""
     message = (f"{exc}（本轮剩余时间不足，无法等待 {max(1, round(delay))} 秒后重试，"
                "已停止自动重试，请稍后再试）")
-    terminal: RateLimitError | UpstreamError | NetworkError
-    if isinstance(exc, RateLimitError):
-        terminal = RateLimitError(message, retry_after=exc.retry_after)
-    elif isinstance(exc, UpstreamError):
-        terminal = UpstreamError(message)
-    else:
-        terminal = NetworkError(message)
+    terminal = _clone_transient_error(exc, message)
     terminal.retries = 0
     return terminal
 
@@ -195,9 +206,19 @@ def classify_truncation(
     return "text_truncated"
 
 
-def truncation_retry_guidance(cause: str, truncated_tools: tuple[str, ...] | list[str] = ()) -> str:
+def truncation_retry_guidance(
+    cause: str, truncated_tools: tuple[str, ...] | list[str] = (), *,
+    offered_tools: frozenset[str] | None = None,
+) -> str:
     """返回针对截断成因的续跑策略提示（自动重试与手动重试共用同一口径）。"""
     tools = "、".join(dict.fromkeys(name for name in truncated_tools if name))
+    if offered_tools is not None and not {"write", "edit"} <= offered_tools:
+        reason = ("主要额度消耗在思考阶段。" if cause == "thinking_exhausted" else "")
+        action = (
+            "如需操作，只用当前可用工具完成一个可验证的小步骤，待结果返回后再继续。不要重复已成功的写入。"
+            if offered_tools else "本轮没有工具，请依据已有证据直接给出精简答复。"
+        )
+        return f"上次输出被截断，未完整提交的调用未执行。{reason}请迅速收敛思考。{action}"
     if cause == "thinking_exhausted":
         return (
             "上一轮因单次输出达到 token 上限被截断，且主要额度消耗在思考阶段，未能产出有效正文或工具调用。"
@@ -219,7 +240,7 @@ def truncation_retry_guidance(cause: str, truncated_tools: tuple[str, ...] | lis
 
 
 def _truncation_exhausted(
-    exc: Exception,
+    exc: ResponseIncompleteError,
     budget: int,
     code: bool = False,
     *,
@@ -236,14 +257,14 @@ def _truncation_exhausted(
         message = (
             f"{exc}。思考过程耗尽了单轮输出上限（{budget:,} tokens），"
             f"未能产出可续接正文或工具调用，{retry_note}{elapsed_hint}。"
-            "请分次完成：改用精简思路、先写骨架再 edit 补全，或降低思考档位后重新尝试。"
+            "请分次完成：改用精简思路、先完成最小步骤再逐步补全，或降低思考档位后重新尝试。"
         )
     elif cause == "tool_args_truncated":
         target = f"（{tools}）" if tools else ""
         message = (
             f"{exc}。工具调用参数{target}达到单轮输出上限（{budget:,} tokens）被截断，"
             f"未完成内容未落盘，{retry_note}。"
-            "这个体量需要分次完成：先用 write 写结构与关键参数，再用 edit 分段补全，或把能力档位切到「极致」后重试。"
+            "这个体量需要分次完成：缩小单次调用的参数规模，核对结果后继续。"
         )
     else:
         hint = ('先写结构与关键参数，再用 edit 分段补全' if code else '把这次交付拆成几次完成')
@@ -251,7 +272,9 @@ def _truncation_exhausted(
             f"{exc}。本轮输出上限是 {budget:,} tokens，已经是可用上限；"
             f"这个体量需要分次完成：{hint}，或把能力档位切到「极致」后重试。"
         )
-    terminal = ResponseIncompleteError(message, truncation_cause=cause)
+    terminal = ResponseIncompleteError(
+        message, truncation_cause=cause, output_limit=budget, usage=exc.usage,
+    )
     if attempts > 0:
         terminal.retries = attempts
     return terminal
@@ -284,6 +307,7 @@ class RetryStatus:
     attempt: int
     limit: int
     retry_at: float | None = None
+    phase: str = ""
 
 
 @dataclass
@@ -363,6 +387,8 @@ class AgentOptions:
     tool_loading: str | None = None
     include_environment: bool = True
     approval_ttl_seconds: float = APPROVAL_TTL_SECONDS
+    # For headless integrations where the batch itself is the requested output.
+    stop_after_tool_batch: bool = False
 
 
 @dataclass

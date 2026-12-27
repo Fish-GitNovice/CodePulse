@@ -95,7 +95,10 @@ def test_plain_errors_starting_with_numbers_keep_their_full_diagnostic():
     for index in range(8):
         call = ToolCallComplete(f'call-{index}', 'read', {'path': 'same'})
         tracker.observe([call], [ToolResultBlock(call.tool_id, f'404 different diagnostic {index}', True)])
-    assert tracker.failure_rounds == 0 and not tracker.stalled
+    assert tracker.failure_rounds == 0 and tracker.repeated_failures == 1
+    # Distinct diagnostics do not repeat, but eight fruitless probes still
+    # exhaust the independent discovery budget.
+    assert tracker.discovery_exhausted and tracker.stalled
 
 
 def test_routine_policy_requires_success_and_small_non_diagnostic_receipts():

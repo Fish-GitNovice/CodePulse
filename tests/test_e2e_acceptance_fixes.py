@@ -5,8 +5,6 @@ import asyncio
 import hashlib
 import io
 import json
-from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -231,19 +229,16 @@ def test_completion_tracker_readonly_probes_and_verified_test_cover_code_edits(t
     tracker.observe(ToolCallComplete("r3", "run", {"command": 'python -c "import openpyxl, shutil; print(openpyxl.__version__, shutil.which(\'soffice\'))"'}), Result('{"exit_code":0,"stdout":"3.1 None"}'), read_only=False)
     tracker.observe(ToolCallComplete("r4", "run", {"command": 'where soffice 2>nul & if exist "C:\\Program Files\\LibreOffice\\program\\soffice.exe" echo LO_FOUND'}), Result('{"exit_code":0,"stdout":""}'), read_only=False)
 
-    # Failed test runs before fix (like T06)
-    tracker.observe(ToolCallComplete("f1", "run", {"command": "pytest --nonexistent-turbo-flag -q"}), Result("err", True, "nonzero_exit"), read_only=False)
-    tracker.observe(ToolCallComplete("f2", "run", {"command": "pytest -q"}), Result("1 failed", True, "nonzero_exit"), read_only=False)
+    # Failed test run before fix (same test scope as post-fix run, verbosity may vary)
+    tracker.observe(ToolCallComplete("f2", "run", {"command": "python -m pytest -q"}), Result("1 failed", True, "nonzero_exit"), read_only=False)
 
-    # Code edits
+    # Code edits alone without passing tests or verify_task must stay partial!
     tracker.observe(ToolCallComplete("e1", "edit", {"path": "pkg/utils.py", "new_string": "x = 1"}), Result("ok"), read_only=False)
     tracker.observe(ToolCallComplete("e2", "edit", {"path": "pkg/cli.py", "new_string": "return 2"}), Result("ok"), read_only=False)
-
-    # Passing pytest run + verify_task(tool_result)
-    tracker.observe(ToolCallComplete("t1", "run", {"command": "python -m pytest -q"}), Result('{"exit_code":0,"stdout":"3 passed"}'), read_only=False)
-    # Without verify_task, passing pytest & edits must still be partial!
     assert tracker.assessment()["status"] == "partial"
 
+    # Passing pytest run + verify_task(tool_result)
+    tracker.observe(ToolCallComplete("t1", "run", {"command": "python -m pytest -v"}), Result('{"exit_code":0,"stdout":"3 passed"}'), read_only=False)
     tracker.observe(
         ToolCallComplete("v1", "verify_task", {"checks": [{"kind": "tool_result", "tool_id": "t1", "contains": "3 passed"}]}),
         Result(json.dumps({
@@ -256,6 +251,12 @@ def test_completion_tracker_readonly_probes_and_verified_test_cover_code_edits(t
     assert report["status"] == "completed"
     assert report["failed_operations"] == []
     assert report["unverified_operations"] == []
+
+    # Different test scope / invalid flag failure must NOT be silently cleared by an unrelated pytest run.
+    mismatch = CompletionTracker(tmp_path)
+    mismatch.observe(ToolCallComplete("f1", "run", {"command": "pytest --nonexistent-turbo-flag -q"}), Result("err", True, "nonzero_exit"), read_only=False)
+    mismatch.observe(ToolCallComplete("t1", "run", {"command": "python -m pytest -q"}), Result('{"exit_code":0,"stdout":"3 passed"}'), read_only=False)
+    assert mismatch.assessment()["status"] == "partial"
 
 
 def test_completion_tracker_never_auto_clears_blocked_or_missing_file_failures(tmp_path):

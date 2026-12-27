@@ -227,6 +227,7 @@ def completion_notice(report: dict) -> str:
 _GLOBAL_COMPLETION_CLAIM_RE = re.compile(
     r'(?:全部|所有|均|都|已全部|各项|两项|三项|四项|五项|\d+\s*项)[^\n。！？!?]{0,10}'
     r'(?:已完成|完成|已成功|成功|已通过|通过)'
+    r'|(?:已完成(?:修复|修改|实现|改动)?并(?:通过)?验证|已修复并验证)'
     r'|\ball\s+(?:\d+\s+)?(?:tasks?|steps?|items?|syncs?|operations?|jobs?)\s+'
     r'(?:have\s+been\s+|are\s+|were\s+)?(?:completed|succeeded|done|finished)\b',
     re.I,
@@ -337,6 +338,16 @@ _TEST_DRIVER = re.compile(
     r'["\']?(?:[\w./\\-]+[/\\])?(?:check|tests?|run_tests|test_[\w-]+)\.py["\']?)'
     r'|(?:npm|yarn|pnpm|bun|cargo|go|mvn|dotnet|gradle|gradlew|make)(?:\.(?:cmd|bat|exe))?["\']?\s+(?:run\s+)?test'
     r'|(?:vitest|jest|ctest|tox|nosetests|phpunit)(?:\.(?:cmd|bat|exe))?["\']?(?!\s+(?:--version|(?-i:-V))\b))(?=\s|$)', re.I)
+
+def _test_scope(command: str) -> str:
+    """Retain interpreter, selectors, paths and flags. Only pytest verbosity can vary."""
+    text = command.strip()
+    match = _TEST_DRIVER.match(text)
+    if match and re.search(r"""pytest(?:\.exe)?["']?$""", match[0], re.I):
+        args = re.sub(r'^(?:\s+-(?:q+|v+)(?=\s|$))+', '', text[match.end():])
+        return match[0] + args
+    return text
+
 
 _TEST_PASS_RECEIPT_RE = re.compile(
     r'(?:\b[1-9]\d*\s+passed\b(?!.*\b(?:failed|error|errors)\b))'
@@ -500,8 +511,137 @@ def _unwrap_powershell_command(text: str) -> str:
     return inner
 
 
-def _is_readonly_run_command(command: str) -> bool:
+def _split_shell_segments_respecting_parens(command: str) -> list[str] | None:
+    segments: list[str] = []
+    buf: list[str] = []
+    quote = ''
+    depth = 0
+    idx = 0
+    n = len(command)
+    while idx < n:
+        ch = command[idx]
+        if quote:
+            buf.append(ch)
+            if ch == '\\' and quote == '"' and idx + 1 < n:
+                buf.append(command[idx + 1])
+                idx += 2
+                continue
+            if ch == '$' and quote == '"' and idx + 1 < n and command[idx + 1] == '(':
+                return None
+            if ch == quote:
+                quote = ''
+            idx += 1
+            continue
+        if ch in '"\'':
+            quote = ch
+            buf.append(ch)
+        elif ch == '$' and idx + 1 < n and command[idx + 1] == '(':
+            return None
+        elif ch == '(':
+            depth += 1
+            buf.append(ch)
+        elif ch == ')':
+            if depth == 0:
+                return None
+            depth -= 1
+            buf.append(ch)
+        elif ch in '{}':
+            return None
+        elif depth == 0 and command[idx:idx + 2] in {'&&', '||'}:
+            seg = ''.join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            idx += 2
+            continue
+        elif depth == 0 and ch in ';&|\n':
+            seg = ''.join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+        idx += 1
+    if quote or depth != 0:
+        return None
+    seg = ''.join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _strip_grouped_property(segment: str) -> str | None:
+    if not segment.startswith('('):
+        return None
+    quote = ''
+    depth = 0
+    idx = 0
+    n = len(segment)
+    while idx < n:
+        ch = segment[idx]
+        if quote:
+            if ch == '\\' and quote == '"' and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == quote:
+                quote = ''
+            idx += 1
+            continue
+        if ch in '"\'':
+            quote = ch
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                tail = segment[idx + 1:]
+                if re.fullmatch(r'\s*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*', tail):
+                    return segment[1:idx].strip()
+                return None
+        idx += 1
+    return None
+
+
+def _git_subcommand(tokens: list[str]) -> str:
+    idx = 0
+    while idx < len(tokens) and tokens[idx] in {'-C', '-c', '--git-dir', '--work-tree'}:
+        idx += 2
+    return tokens[idx].lower() if idx < len(tokens) else ''
+
+
+def _readonly_git_signatures(command: str) -> set[tuple[str, str]]:
+    text = _unwrap_powershell_command((command or '').strip())
+    if not text or not _is_readonly_run_command(text):
+        return set()
+    segments = _split_shell_segments_respecting_parens(text)
+    if not segments:
+        return set()
+    sigs: set[tuple[str, str]] = set()
+    for seg in segments:
+        if seg.startswith('('):
+            inner = _strip_grouped_property(seg)
+            if inner:
+                sigs |= _readonly_git_signatures(inner)
+            continue
+        tokens = re.findall(r'"[^"]*"|\'[^\']*\'|[^\s]+', seg)
+        while tokens and tokens[0] == '&':
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        head = Path(tokens[0].strip('"\'').replace('\\', '/')).name.lower().removesuffix('.exe')
+        if head != 'git':
+            continue
+        rest_clean = [t.strip('"\'') for t in tokens[1:] if not re.fullmatch(r'[12]?>&[12]', t)]
+        sub = _git_subcommand(rest_clean)
+        if sub in _READONLY_GIT_SUBCMDS or sub in {'branch', 'remote'}:
+            sigs.add(('git', sub))
+    return sigs
+
+
+def _is_readonly_run_command(command: str, *, _depth: int = 0) -> bool:
     """Return True when a shell command is strictly a read-only inspection or probe."""
+    if _depth > 4:
+        return False
     text = (command or '').strip()
     if not text or _TEST_DRIVER.match(text):
         return False
@@ -521,11 +661,19 @@ def _is_readonly_run_command(command: str) -> bool:
     cleaned_redir = _FD_DUP_REDIRECT_RE.sub(' ', _NULL_REDIRECT_RE.sub(' ', text))
     if '\n' in text or _has_unquoted_redirect(text) or _SHELL_REDIRECT_RE.search(cleaned_redir):
         return False
-    segments = _split_shell_segments_simple(cleaned_redir)
+    # cmd.exe treats a trailing backslash in a quoted findstr filter literally.
+    cleaned_redir = re.sub(r'(?i)(\bfindstr\s+/v\s+"[^"\r\n]*)\\"$', r'\1"', cleaned_redir)
+    segments = _split_shell_segments_respecting_parens(cleaned_redir)
     if not segments:
         return False
     has_non_echo = False
     for seg in segments:
+        if seg.startswith('('):
+            inner = _strip_grouped_property(seg)
+            if not inner or not _is_readonly_run_command(inner, _depth=_depth + 1):
+                return False
+            has_non_echo = True
+            continue
         if _IF_EXIST_ECHO_RE.match(seg):
             has_non_echo = True
             continue
@@ -539,6 +687,12 @@ def _is_readonly_run_command(command: str) -> bool:
         # Drop benign stream redirects like `2>&1`.
         rest_clean = [t for t in rest if not re.fullmatch(r'[12]?>&[12]', t)]
         if head in _READONLY_SHELL_HEADS:
+            has_non_echo = True
+            continue
+        if head == 'find' and not any(
+            a.lower() in {'-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'}
+            for a in rest_clean
+        ):
             has_non_echo = True
             continue
         if head in _VERSION_TOOLS and (
@@ -733,6 +887,10 @@ class CompletionTracker:
             target = self._resolved_path(target) or str(target)
         # Different parameterized external calls must not overwrite one another.
         key = (call.tool_name, str(target) or json.dumps(call.arguments, sort_keys=True))
+        # Keep failed test runs even if a later invocation has the same text
+        # but no passing receipt or a different execution directory.
+        if call.tool_name == 'run' and result.is_error and _TEST_DRIVER.match(str(target)):
+            key = (call.tool_name, f'{target}#{self.position}')
         # Administrative calls do not create a separate business deliverable.
         administrative = {'load_skill', 'ask_user', 'schedule', 'TeamCreate', 'TeamDelete', 'TaskCreate',
                           'TaskUpdate', 'deliver'}
@@ -812,7 +970,9 @@ class CompletionTracker:
                 if call.tool_name in {'git_stage', 'git_unstage', 'git_commit'}
                 else None
             )
-            self.operations[key] = {'tool': call.tool_name, 'tool_id': call.tool_id, 'target': key[1], 'failed': result.is_error,
+            self.operations[key] = {'tool': call.tool_name, 'tool_id': call.tool_id, 'target': str(target) or key[1], 'failed': result.is_error,
+                                    'run_cwd': (returned.get('cwd') or call.arguments.get('cwd') or str(self.project))
+                                    if call.tool_name == 'run' else None,
                                     'read_only': bool(read_only), 'position': self.position,
                                     'page_id': returned.get('page_id', call.arguments.get('page_id')),
                                     'repo': repo_path,
@@ -1087,14 +1247,17 @@ class CompletionTracker:
         # recovery succeeded (never auto-clearing blocked permission/rule failures).
         succeeded_runs = [op for op in operations if not op['failed'] and op['tool'] == 'run']
         succeeded_writes = [op for op in operations if not op['failed'] and op['tool'] in {'write', 'edit', 'apply_patch'}]
-        succeeded_test_positions = [op['position'] for op in succeeded_runs if _TEST_DRIVER.match(op['target'])]
         succeeded_script_positions: dict[str, int] = {}
         succeeded_run_refs: list[tuple[int, set[str]]] = []
+        succeeded_readonly_git: list[tuple[int, set[tuple[str, str]]]] = []
         for op in succeeded_runs:
             script = _extract_script_target(op['target'], self.project)
             if script:
                 succeeded_script_positions[script] = max(succeeded_script_positions.get(script, 0), op['position'])
             succeeded_run_refs.append((op['position'], _extract_file_refs_from_text(op['target'], self.project)))
+            git_sigs = _readonly_git_signatures(op['target'])
+            if git_sigs:
+                succeeded_readonly_git.append((op['position'], git_sigs))
 
         def _failure_recovered(op: dict) -> bool:
             code = op.get('code', '')
@@ -1120,9 +1283,20 @@ class CompletionTracker:
                 return True
             if op['tool'] == 'run' and code == 'nonzero_exit':
                 if _TEST_DRIVER.match(op['target']):
-                    return any(pos > fpos for pos in succeeded_test_positions)
+                    scope = _test_scope(op['target'])
+                    return any(
+                        later['position'] > fpos and later['run_cwd'] == op['run_cwd']
+                        and _test_scope(later['target']) == scope
+                        for later in verified_tests
+                    )
                 script = _extract_script_target(op['target'], self.project)
                 if script and succeeded_script_positions.get(script, 0) > fpos:
+                    return True
+                failed_git_sigs = _readonly_git_signatures(op['target'])
+                if failed_git_sigs and any(
+                    rpos > fpos and failed_git_sigs <= rsigs
+                    for rpos, rsigs in succeeded_readonly_git
+                ):
                     return True
                 refs = _extract_file_refs_from_text(op['target'], self.project)
                 if refs:
@@ -1149,7 +1323,6 @@ class CompletionTracker:
                         return True
             return False
 
-        failures = [op for op in operations if op['failed'] and not _failure_recovered(op)]
         op_targets: dict[str, str] = {}
 
         def _op_resolved_target(op: dict) -> str | None:
@@ -1226,10 +1399,18 @@ class CompletionTracker:
                 return True
             return False
 
-        verified_test_run_positions = [
-            op['position'] for op in succeeded_runs
-            if _TEST_DRIVER.match(op['target']) and direct_covered(op)
-        ]
+        def passed_test(op):
+            if not _TEST_DRIVER.match(op['target']):
+                return False
+            evidence = op['evidence'] or {}
+            return (evidence.get('scope') == 'test_runner_receipt'
+                    and evidence.get('status') == 'passed') or direct_covered(op)
+
+        verified_tests = [op for op in succeeded_runs if passed_test(op)]
+        failures = [op for op in operations if op['failed'] and not _failure_recovered(op)]
+        # A passing runner receipt can resolve the corresponding test failure.
+        # Linking a successful test to code edits still needs explicit verification.
+        verified_test_run_positions = [op['position'] for op in verified_tests if direct_covered(op)]
         covered_script_run_positions: dict[str, int] = {}
         for op in succeeded_runs:
             script = _extract_script_target(op['target'], self.project)

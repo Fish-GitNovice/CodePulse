@@ -38,6 +38,7 @@ from . import (
     normalize_request,
     request_context,
     safe_error_text,
+    sdk_client_options,
     stream_client,
 )
 from .errors import (
@@ -46,9 +47,11 @@ from .errors import (
     NetworkError,
     PromptTooLongError,
     RateLimitError,
+    RequestTimeoutError,
     ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
+    extract_status_and_code,
     looks_like_prompt_too_long,
     parse_retry_after,
     stream_failure_kind,
@@ -64,8 +67,9 @@ if TYPE_CHECKING:
 
 class OpenAICompatProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
+        _opts = sdk_client_options(cfg, http_module=httpx) if AsyncOpenAI is _openai.AsyncOpenAI else client_options(cfg)
         self._client = disable_redirects(AsyncOpenAI(
-            api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
+            api_key=cfg.api_key, base_url=cfg.base_url or None, **_opts
         ))
         self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.openai.com"
         self._max_concurrency = configured_max_concurrency(cfg)
@@ -171,6 +175,16 @@ class OpenAICompatProvider:
             else self._gen_options
         )
         kwargs = {**options, **kwargs}
+        if req.max_thinking_tokens is not None and req.max_thinking_tokens > 0:
+            extra_body = kwargs.get("extra_body")
+            if isinstance(extra_body, dict) and "thinking_budget" in extra_body:
+                updated_extra = dict(extra_body)
+                current_tb = updated_extra.get("thinking_budget")
+                if isinstance(current_tb, (int, float)) and not isinstance(current_tb, bool):
+                    updated_extra["thinking_budget"] = min(int(current_tb), req.max_thinking_tokens)
+                else:
+                    updated_extra["thinking_budget"] = req.max_thinking_tokens
+                kwargs["extra_body"] = updated_extra
         # Compatible relays may opt out with params.stream_options: null.
         if self._auto_stream_usage and self._stream_usage_supported:
             kwargs["stream_options"] = {"include_usage": True}
@@ -333,26 +347,9 @@ class OpenAICompatProvider:
             # Even a length-limited response can be billed. Notify before the
             # terminal event, since callers need not resume the generator.
             record_stream_completed_if_enabled(self._endpoint_host, self._connection_id)
-            if stop_reason == "length":
-                raise ResponseIncompleteError(f"Chat Completions 响应不完整：{stop_reason}")
-            if stop_reason == "content_filter":
-                raise LLMError("Chat Completions 输出被内容安全策略拦截（content_filter）")
             if calls and stop_reason in {"function_call", "stop"}:
                 stop_reason = "tool_calls"
-            if thinking_parts:
-                yield ThinkingComplete(thinking="".join(thinking_parts))
-            for index in sorted(calls):
-                call = calls[index]
-                # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验
-                # 拒掉整轮。用响应命名空间与流内序号生成 ID，跨响应不冲突。
-                call_id = call.get("emitted_id") or call["id"] or f"call_{call_namespace}_{index}"
-                full_args = "".join(call["args"])
-                if not call['started']:
-                    yield ToolCallStart(call_id, call['name'])
-                    if full_args:
-                        yield ToolCallDelta(full_args, call_id)
-                yield complete_tool_call(call_id, call["name"], full_args)
-            yield StreamEnd(
+            end = StreamEnd(
                 stop_reason=stop_reason,
                 response_id=response_id,
                 response_model=response_model,
@@ -367,6 +364,28 @@ class OpenAICompatProvider:
                 reasoning_tokens=reasoning_tokens,
                 reasoning_tokens_available=reasoning_tokens_available,
             )
+            if stop_reason == "length":
+                # Preserve billed usage without publishing a successful end or incomplete tool calls.
+                raise ResponseIncompleteError(
+                    f"Chat Completions 响应不完整：{stop_reason}",
+                    output_limit=kwargs["max_tokens"], usage=end if usage_available else None,
+                )
+            if stop_reason == "content_filter":
+                raise LLMError("Chat Completions 输出被内容安全策略拦截（content_filter）")
+            if thinking_parts:
+                yield ThinkingComplete(thinking="".join(thinking_parts))
+            for index in sorted(calls):
+                call = calls[index]
+                # 部分中转端点不发 tool_call id；置空会让 agent 层的 ID 校验
+                # 拒掉整轮。用响应命名空间与流内序号生成 ID，跨响应不冲突。
+                call_id = call.get("emitted_id") or call["id"] or f"call_{call_namespace}_{index}"
+                full_args = "".join(call["args"])
+                if not call['started']:
+                    yield ToolCallStart(call_id, call['name'])
+                    if full_args:
+                        yield ToolCallDelta(full_args, call_id)
+                yield complete_tool_call(call_id, call["name"], full_args)
+            yield end
             # Missing usage retains zero counters, with availability reported separately.
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务
@@ -380,9 +399,16 @@ class OpenAICompatProvider:
                 f"认证失败（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e
         except _openai.RateLimitError as e:
+            status, code = extract_status_and_code(e)
             raise RateLimitError(
                 f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
                 retry_after=parse_retry_after(e),
+                status_code=status or 429,
+                error_code=code,
+            ) from e
+        except _openai.APITimeoutError as e:
+            raise RequestTimeoutError(
+                f"请求超时（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e
         except _openai.APIConnectionError as e:
             raise NetworkError(
@@ -391,30 +417,47 @@ class OpenAICompatProvider:
         except _openai.APIStatusError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{safe_error_text(e)}") from e
-            status = getattr(e, "status_code", None)
+            status, code = extract_status_and_code(e)
             if status in TRANSIENT_STATUS:
                 # 5xx 是上游故障而非本地网络问题；「会自动重试」由 Agent 补。
                 raise UpstreamError(
-                    f"上游返回 {status}（端点：{self._endpoint_host}）：服务暂时不可用。"
+                    f"上游返回 {status}（端点：{self._endpoint_host}）：服务暂时不可用。",
+                    status_code=status,
+                    error_code=code,
+                    is_timeout=(status in {408, 504}),
                 ) from e
             raise LLMError(
-                f"兼容接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+                f"兼容接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                status_code=status,
+                error_code=code,
             ) from e
         except _openai.APIError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"兼容接口请求超过上下文窗口：{safe_error_text(e)}") from e
+            status, code = extract_status_and_code(e)
             kind = stream_failure_kind(e)
             if kind == "rate_limit":
                 raise RateLimitError(
                     f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
                     retry_after=parse_retry_after(e),
+                    status_code=status or 429,
+                    error_code=code,
                 ) from e
             if kind == "upstream":
                 raise UpstreamError(
-                    f"兼容接口流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+                    f"兼容接口流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                    status_code=status,
+                    error_code=code,
+                    is_timeout=(status in {408, 504} or "timeout" in code.lower()),
                 ) from e
             raise LLMError(
-                f"兼容接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+                f"兼容接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                status_code=status,
+                error_code=code,
+            ) from e
+        except httpx.TimeoutException as e:
+            raise RequestTimeoutError(
+                f"兼容接口流式传输超时（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e
         except httpx.HTTPError as e:
             raise NetworkError(

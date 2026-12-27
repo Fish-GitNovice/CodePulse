@@ -4,21 +4,18 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-from pathlib import Path
 
 import pytest
 
 from codepulse import headless
-from codepulse.agent import Agent
-from codepulse.agent.progress import ToolProgress, _failure_key
+from codepulse.agent.progress import _failure_key
 from codepulse.agent.repair_guard import RepairGuard
 from codepulse.agent.runner_stream import strip_leaked_tool_markup
 from codepulse.config import project_config_path
-from codepulse.conversation import Conversation
 from codepulse.llm import StreamEnd, TextComplete, TextDelta, ToolCallComplete, ToolResultBlock
 from codepulse.permission import PermissionEngine
 from codepulse.permission.scope import scope_for_turn
-from codepulse.tool import Result, new_default_registry
+from codepulse.tool import Result
 from codepulse.tool import web
 from codepulse.verification import CompletionTracker, task_status
 

@@ -29,9 +29,15 @@ class StallPolicy:
     repeated_warning: int = 3
     poll_warning: int = 12
     unedited_run_warning: int = 3
+    discovery_rounds: int = 5
+    discovery_warning: int = 2
+    discovery_misses: int = 8
 
     def __post_init__(self) -> None:
+        if type(self.discovery_misses) is not int or self.discovery_misses < 1:
+            raise ValueError("discovery_misses 必须为正整数")
         for stop_name, warn_name in (
+            ('discovery_rounds', 'discovery_warning'),
             ('stale_rounds', 'stale_warning'),
             ('failure_rounds', 'failure_warning'),
             ('preview_failures', 'preview_warning'),
@@ -56,6 +62,7 @@ class StallPolicy:
         values: dict[str, int] = {name: getattr(base, name) for name in base.__dataclass_fields__}
         values.update(overrides)
         for stop_name, warn_name in (
+            ('discovery_rounds', 'discovery_warning'),
             ('stale_rounds', 'stale_warning'),
             ('failure_rounds', 'failure_warning'),
             ('preview_failures', 'preview_warning'),
@@ -200,7 +207,21 @@ class ToolProgress:
         self.poll_rounds = 0
         self.unedited_run_failures = 0
         self.unedited_run_probes = 0
+        self._unedited_run_clean_streak = 0
         self._unedited_run_warned = False
+        self.discovery_rounds = 0
+        self.discovery_misses = 0
+        self._found: set[bytes] = set()
+
+    @property
+    def discovery_exhausted(self) -> bool:
+        return (self.discovery_rounds >= self.policy.discovery_rounds or
+                (self.discovery_rounds >= self.policy.discovery_warning
+                 and self.discovery_misses >= self.policy.discovery_misses))
+
+    def reset_discovery(self) -> None:
+        self.discovery_rounds = self.discovery_misses = 0
+        self._found.clear()
 
     @property
     def warning_due(self) -> bool:
@@ -208,7 +229,7 @@ class ToolProgress:
 
     @property
     def stalled(self) -> bool:
-        return (self.stale_rounds >= self.policy.stale_rounds or self.failure_rounds >= self.policy.failure_rounds
+        return (self.discovery_exhausted or self.stale_rounds >= self.policy.stale_rounds or self.failure_rounds >= self.policy.failure_rounds
                 or self.preview_failures >= self.policy.preview_failures
                 or self.repeated_failures >= self.policy.repeated_failures
                 or self.total_repeated_failures >= self.policy.repeated_failures_cap
@@ -218,6 +239,11 @@ class ToolProgress:
                     and self.unedited_run_probes >= self.policy.unedited_run_probes))
 
     def continuation_reminder(self) -> str:
+        discovery = (
+            f'\n资料定位连续 {self.discovery_rounds} 轮无新增证据，共 {self.discovery_misses} 次未命中或重复。'
+            '空搜索不证明文件不存在。优先直接读取用户给的准确路径，或依据已有目录清单定位。'
+            '不再猜文件名或向上级目录扩搜。缺少来源就说明已读、仍缺什么并一次询问。'
+            if self.discovery_rounds >= self.policy.discovery_warning else '')
         recovery = ('\n已重复出现相同失败证据。先判断是参数/环境错误、访问限制、网络故障还是目标不存在；'
                     '使用读取日志、检查实际状态或其他可用来源取得新证据，再选择不同方案。'
                     '不要只换命令拼写、URL 参数或无关检查重置失败计数。'
@@ -234,7 +260,7 @@ class ToolProgress:
         return (f'同一请求已收到 {self.completed} 次工具回执；最近回执（仅状态，不代表业务验收）：'
                 + json.dumps(list(self.latest), ensure_ascii=False, separators=(',', ':'))
                 + '\n按用户目标和回执继续，保留已完成步骤。进度汇报不结束任务。完成必要验证再交付，'
-                  '写入只证明落盘。遇到真实阻碍或用户要求暂停时停下。' + recovery + unedited_run + preview + polling)
+                  '写入只证明落盘。遇到真实阻碍或用户要求暂停时停下。' + discovery + recovery + unedited_run + preview + polling)
 
     def observe(self, calls: list[ToolCallComplete], results: list[ToolResultBlock]) -> int:
         previous_failures = self.failure_rounds
@@ -248,6 +274,8 @@ class ToolProgress:
         known = set().union(*self.recent)
         routine = []
         current_failures: set[bytes] = set()
+        misses = 0
+        discovered = False
         for call in calls:
             result = by_id.get(call.tool_id)
             if result is None:
@@ -292,7 +320,22 @@ class ToolProgress:
                                  sort_keys=True, ensure_ascii=False)
             key = sha256(payload.encode('utf-8')).digest()
             evidence.add(key)
-            new_ok = not result.is_error and key not in known and call.tool_name not in self.POLL_TOOLS
+            # A different spelling of the query isn't new evidence. Count
+            # distinct failed paths together, but allow a mixed parallel batch
+            # with real results to advance, independent of completion order.
+            empty = False
+            if call.tool_name in {'find', 'search', 'read'}:
+                text = result.content.strip()
+                empty = (not text or (call.tool_name != 'read' and text.startswith('未找到匹配')))
+                evidence_id = sha256(text.encode('utf-8')).digest() if call.tool_name != 'read' else key
+                # A first cache receipt is a new observation. Identical receipts
+                # on the same path are already covered by evidence_id.
+                if result.is_error or empty or evidence_id in self._found:
+                    misses += 1
+                else:
+                    self._found.add(evidence_id)
+                    discovered = True
+            new_ok = not result.is_error and not empty and key not in known and call.tool_name not in self.POLL_TOOLS
             new_success |= new_ok
             if new_ok and call.tool_name in {'write', 'edit', 'apply_patch'}:
                 round_edited = True
@@ -318,16 +361,37 @@ class ToolProgress:
             self.latest.append({'tool': call.tool_name, 'id': call.tool_id[:80],
                                 'status': 'error' if result.is_error else 'ok'})
         if round_edited:
+            self.reset_discovery()
+        elif discovered:
+            self.discovery_rounds = self.discovery_misses = 0
+        elif misses:
+            self.discovery_rounds += 1
+            self.discovery_misses += misses
+        if round_edited:
             self._failure_edited.update(self.failure_counts)
             self.unedited_run_failures = 0
             self.unedited_run_probes = 0
+            self._unedited_run_clean_streak = 0
             self._unedited_run_warned = False
         elif round_non_preview_run:
             if round_non_preview_run_failed:
                 self.unedited_run_failures += 1
                 self.unedited_run_probes += 1
+                self._unedited_run_clean_streak = 0
             elif self.unedited_run_failures >= 1:
-                self.unedited_run_probes += 1
+                if new_success:
+                    self._unedited_run_clean_streak += 1
+                else:
+                    self._unedited_run_clean_streak = 0
+                if self._unedited_run_clean_streak >= 3:
+                    # Three consecutive error-free run rounds with fresh output prove the
+                    # agent recovered from earlier transient shell errors (e.g. read-only audits).
+                    self.unedited_run_failures = 0
+                    self.unedited_run_probes = 0
+                    self._unedited_run_clean_streak = 0
+                    self._unedited_run_warned = False
+                else:
+                    self.unedited_run_probes += 1
         for failure in current_failures:
             self.total_failure_counts[failure] = self.total_failure_counts.pop(failure, 0) + 1
             self._failure_progress_streak[failure] = 0
@@ -384,6 +448,8 @@ class ToolProgress:
         )
         if unedited_run_warning_now:
             self._unedited_run_warned = True
+        # Discovery already injects its own scoped guidance. Do not also
+        # schedule a second, generic stale-tool warning for the same receipts.
         self._warning_due = (self.stale_rounds == self.policy.stale_warning
                              or self.repeated_failures == self.policy.repeated_warning
                              or (self.total_repeated_failures == self.policy.repeated_failures

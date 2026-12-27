@@ -42,6 +42,7 @@ from ..llm.errors import (
 from ..llm.output import OutputFormatError
 from ..prompt import system_reminder
 from ..reasoning import DISCOVERED_THINKING_OUTPUT_BUDGET
+from ..request_trace import error_metadata
 from ..tool import Result
 from .events import ToolEvent, ToolPhase
 from .reply_review import streaming_boundary, verbatim_reply
@@ -242,6 +243,7 @@ class _AgentStreamMixin:
         from .steering import SteeringInbox
 
         provider: Any
+        registry: Any
         reply_review_provider: Any
         context_manager: Any
         steering: SteeringInbox
@@ -343,6 +345,8 @@ class _AgentStreamMixin:
         text_parts: list[str] = []
         stream_text = response.text
         text_synced = False
+        tool_seen = False
+        text_done_emitted = False
         raw_stream = stream_request(self.provider, request)
         stream_iter = raw_stream.__aiter__()
         try:
@@ -353,15 +357,18 @@ class _AgentStreamMixin:
                     break
                 except asyncio.TimeoutError as exc:
                     raise UpstreamError(
-                        f"模型流式响应超时（超过 {int(_STREAM_IDLE_TIMEOUT)} 秒无新输出），已中断等待"
+                        f"模型流式响应超时（超过 {int(_STREAM_IDLE_TIMEOUT)} 秒无新输出），已中断等待",
+                        error_code="stream_idle_timeout",
+                        is_timeout=True,
                     ) from exc
                 kind = ('text' if isinstance(event, TextDelta) and event.text else
                         'thinking' if isinstance(event, ThinkingDelta) and event.text else
                         'tool' if isinstance(event, (ToolCallStart, ToolCallComplete)) else None)
                 if kind is not None and kind not in first:
                     first.add(kind)
-                    record('first_output', kind=kind)
-                    if first_output_perf is None:
+                    is_first = first_output_perf is None
+                    record('first_output', kind=kind, is_first=is_first)
+                    if is_first:
                         first_output_perf = time.perf_counter()
                         ttft_ms = round((first_output_perf - stream_started) * 1000.0, 3)
                 if isinstance(event, TextDelta):
@@ -383,21 +390,32 @@ class _AgentStreamMixin:
                         # Clean completed sentences stream immediately. Only a
                         # possible optional suffix waits for semantic review.
                         stream_text += event.text
-                        visible = streaming_boundary(stream_text, response.visible_chars)
-                        if visible > response.visible_chars:
-                            chunk = stream_text[response.visible_chars:visible]
-                            response.visible_chars = visible
-                            yield Event(
-                                text=chunk,
-                                stream_output_tokens=stream_tokens,
-                                stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
-                                ttft_ms=ttft_ms,
-                            )
+                        if tool_seen:
+                            if event.text:
+                                response.visible_chars = len(stream_text)
+                                yield Event(
+                                    text=event.text,
+                                    stream_output_tokens=stream_tokens,
+                                    stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                                    ttft_ms=ttft_ms,
+                                )
+                        else:
+                            visible = streaming_boundary(stream_text, response.visible_chars)
+                            if visible > response.visible_chars:
+                                chunk = stream_text[response.visible_chars:visible]
+                                response.visible_chars = visible
+                                yield Event(
+                                    text=chunk,
+                                    stream_output_tokens=stream_tokens,
+                                    stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                                    ttft_ms=ttft_ms,
+                                )
                     else:
                         if event.text:
                             text_parts.append(event.text)
                 elif isinstance(event, TextComplete):
-                    if request.output_contract is None and not review_tail:
+                    if request.output_contract is None and (not review_tail or tool_seen):
+                        text_done_emitted = True
                         yield Event(text_done=True)
                 elif isinstance(event, ThinkingDelta):
                     # 思考增量只用于实时展示：界面的"思考过程"区边收边渲染。
@@ -416,6 +434,20 @@ class _AgentStreamMixin:
                 elif isinstance(event, ThinkingComplete):
                     response.thinking.append(ThinkingBlock(event.thinking, event.signature))
                 elif isinstance(event, ToolCallStart):
+                    if not tool_seen:
+                        tool_seen = True
+                        if buffer_tail and response.visible_chars < len(stream_text):
+                            chunk = stream_text[response.visible_chars:]
+                            response.visible_chars = len(stream_text)
+                            yield Event(
+                                text=chunk,
+                                stream_output_tokens=stream_tokens,
+                                stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                                ttft_ms=ttft_ms,
+                            )
+                        if review_tail and not text_done_emitted and (stream_text or text_parts):
+                            text_done_emitted = True
+                            yield Event(text_done=True)
                     mapped_id = _unique_tool_id(event.tool_id, 'start')
                     names[mapped_id] = event.tool_name
                     yield Event(
@@ -483,6 +515,20 @@ class _AgentStreamMixin:
                             ttft_ms=ttft_ms,
                         )
                 elif isinstance(event, ToolCallComplete):
+                    if not tool_seen:
+                        tool_seen = True
+                        if buffer_tail and response.visible_chars < len(stream_text):
+                            chunk = stream_text[response.visible_chars:]
+                            response.visible_chars = len(stream_text)
+                            yield Event(
+                                text=chunk,
+                                stream_output_tokens=stream_tokens,
+                                stream_elapsed_ms=round((time.perf_counter() - stream_started) * 1000.0, 3),
+                                ttft_ms=ttft_ms,
+                            )
+                        if review_tail and not text_done_emitted and (stream_text or text_parts):
+                            text_done_emitted = True
+                            yield Event(text_done=True)
                     # Preserve the protocol pair for a repeated slot, but
                     # never dispatch the same mutation twice under a fresh ID.
                     if not event.error and (event.tool_name.startswith('mcp__')
@@ -523,10 +569,13 @@ class _AgentStreamMixin:
                     rewritten_items.append(item)
                 response.end = replace(response.end, response_items=rewritten_items)
             if review_tail and response.calls:
-                chunk = response.text[response.visible_chars:]
-                response.visible_chars = len(response.text)
-                yield Event(text=chunk)
-                yield Event(text_done=True)
+                if response.visible_chars < len(response.text):
+                    chunk = response.text[response.visible_chars:]
+                    response.visible_chars = len(response.text)
+                    yield Event(text=chunk)
+                if response.text and not text_done_emitted:
+                    text_done_emitted = True
+                    yield Event(text_done=True)
             if request.output_contract is not None and not request.tools and response.calls:
                 # 无工具的 JSON 收尾轮不能把未校验、也未显示的文本写入历史。
                 response.calls.clear()
@@ -594,8 +643,9 @@ class _AgentStreamMixin:
                     response.text_units = 0
                     response.tool_arg_units = 0
                     yield Event(notice='回复格式未通过校验，正在进行一次格式修正。', notice_kind='output_format')
-                    async for retry_event in self._stream_once(conv, response, retry_request, format_retry=False):
-                        yield retry_event
+                    async with aclosing(self._stream_once(conv, response, retry_request, format_retry=False)) as retry_stream:
+                        async for retry_event in retry_stream:
+                            yield retry_event
                     response.usage_request = retry_request
                     return
                 if validated != response.text:
@@ -618,7 +668,7 @@ class _AgentStreamMixin:
                 record('request_error', error_type='GeneratorExit')
             raise
         except Exception as exc:
-            record('request_error', error_type=type(exc).__name__)
+            record('request_error', **error_metadata(exc))
             raise
         finally:
             if not text_synced:
@@ -896,10 +946,22 @@ class _AgentStreamMixin:
                     async for ev in compact_events:
                         yield ev
                 state.full_input = pkg_symbol('estimate_request', estimate_request)(request, state.conv)
+                if request.max_output_tokens:
+                    state.output_budget = request.max_output_tokens
                 base_reminder = request.reminder
             except ResponseIncompleteError as exc:
                 truncated += 1
                 attempt_elapsed = max(0.0, time.monotonic() - attempt_started)
+                # A transport or adapter may have lowered the assembled request.
+                if exc.output_limit is not None:
+                    state.output_budget = exc.output_limit
+                if exc.usage is not None:
+                    usage = exc.usage
+                    yield Event(
+                        input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                        cache_read=usage.cache_read, cache_write=usage.cache_write or usage.cache_creation,
+                        input_includes_cache=usage.input_includes_cache, response_model=usage.response_model,
+                    )
                 truncation_elapsed += attempt_elapsed
                 resp = state.active_response
                 had_pending_tools = bool(state.pending_tools)
@@ -910,10 +972,13 @@ class _AgentStreamMixin:
                     tool_arg_units=resp.tool_arg_units,
                     has_pending_tools=had_pending_tools,
                 )
-                guidance = truncation_retry_guidance(cause, truncated_tools)
+                guidance = truncation_retry_guidance(cause, truncated_tools, offered_tools=offered_tool_names)
                 available = self.context_manager.context_window - state.full_input - state.safety
                 if self.context_manager.context_window > 0:
                     available -= text_units(guidance)
+                limit = state.budget.limits.max_output_tokens_per_request
+                if limit is not None:
+                    available = min(available, limit)
                 grown = grow_output_budget(state.output_budget, available=available)
                 # 运行时自发现：任何未收录的新模型只要实测吐出思考 token 且撞上 thinking_exhausted，
                 # 在未手动钉死 max_output_tokens 且窗口足够时，直接跃迁到安全思考基线（65,536）
@@ -1076,13 +1141,19 @@ class _AgentStreamMixin:
                     delay = _remaining_backoff(delay, attempt_seconds, exc, started)
                 partial_replays += int(started)
                 if request.audit is not None:
+                    retry_extra: dict[str, object] = {}
+                    err_meta = error_metadata(exc)
+                    for key in ('error_type', 'error_code', 'is_timeout', 'http_status'):
+                        if key in err_meta:
+                            retry_extra[key] = err_meta[key]
                     request.audit('retry_scheduled', attempt=consecutive_retries,
                                   attempt_ms=round(attempt_seconds * 1000, 3),
                                   attempt_seconds=round(attempt_seconds, 3),
                                   failed_ms=round(failed_seconds * 1000, 3),
                                   backoff_ms=round(delay * 1000, 3),
                                   upstream=isinstance(exc, UpstreamError),
-                                  rate_limits=rate_limits, partial_replays=partial_replays)
+                                  rate_limits=rate_limits, partial_replays=partial_replays,
+                                  **retry_extra)
                 if not _budget_allows(self.budget, delay):
                     remaining_budget = (
                         self.budget.deadline - asyncio.get_running_loop().time()
@@ -1109,7 +1180,13 @@ class _AgentStreamMixin:
                     state.pending_tools.clear()
                     yield Event(reset_text=True)
                 state.active_response = _Response()
-                retry = RetryStatus(_retry_reason(exc), consecutive_retries, STREAM_MAX_RETRIES, time.monotonic() + delay)
+                retry = RetryStatus(
+                    _retry_reason(exc),
+                    consecutive_retries,
+                    STREAM_MAX_RETRIES,
+                    time.monotonic() + delay,
+                    phase="scheduled",
+                )
                 wait_label = f"{max(1, round(delay))} 秒后" if delay >= 0.5 else "即将"
                 yield Event(
                     notice=f"{retry.reason}，{wait_label}自动重试（第 {consecutive_retries}/{STREAM_MAX_RETRIES} 次）…",
@@ -1120,9 +1197,9 @@ class _AgentStreamMixin:
                     await asyncio.sleep(delay)
                 elif await self._retry_interrupted(delay):
                     self._steering_cut_stream = True
-                    yield Event(retry=replace(retry, retry_at=None))
+                    yield Event(retry=replace(retry, retry_at=None, phase="interrupted"))
                     return
-                yield Event(retry=replace(retry, retry_at=None))
+                yield Event(retry=replace(retry, retry_at=None, phase="started"))
                 state.total_retries += 1
             except Exception:
                 for tool_id, (name, arguments) in state.pending_tools.items():

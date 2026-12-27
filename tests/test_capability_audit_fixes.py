@@ -333,6 +333,23 @@ def test_p1_2_tool_progress_catches_varying_unedited_run_probes_and_resets_on_ed
     assert tracker2.unedited_run_failures == 0
     assert tracker2.unedited_run_probes == 0
 
+    # Three consecutive clean run rounds with fresh output (e.g. read-only project evaluation
+    # after 2 early Windows shell syntax failures) recover without tripping a false stall.
+    tracker3 = ToolProgress()
+    for idx in range(2):
+        tracker3.observe(
+            [ToolCallComplete(f"e{idx}", "run", {"command": f"git status | head -{idx + 1}"})],
+            [ToolResultBlock(f"e{idx}", f'{{"exit_code": 1, "stderr": "head missing {idx}"}}', True)],
+        )
+    assert tracker3.unedited_run_failures == 2
+    for idx in range(3):
+        tracker3.observe(
+            [ToolCallComplete(f"ok{idx}", "run", {"command": f"git log -n {idx + 1}"})],
+            [ToolResultBlock(f"ok{idx}", f'{{"exit_code": 0, "stdout": "commit-{idx}"}}', False)],
+        )
+    assert not tracker3.stalled
+    assert tracker3.unedited_run_failures == 0 and tracker3.unedited_run_probes == 0
+
 
 def test_p1_2_slim_prompt_rules_and_byte_budget(monkeypatch):
     monkeypatch.delenv("CODEPULSE_HARNESS_PROFILE", raising=False)

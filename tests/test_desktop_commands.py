@@ -368,6 +368,7 @@ def test_tasks_command_reports_no_tasks_yet(window):
 
 
 def test_turns_reuse_http_connection_without_sharing_generation_state(window, monkeypatch):
+    from codepulse.reasoning import output_budget
     from codepulse.desktop.shell import desktop_loop
     from codepulse.config import ProviderConfig
     from codepulse.llm import StreamEnd, TextDelta
@@ -397,7 +398,8 @@ def test_turns_reuse_http_connection_without_sharing_generation_state(window, mo
     reviews = [item for item in seen if item[2]]
     assert len(main) == 2 and main[0][0] is main[1][0]
     assert created[0] is not created[2]
-    assert main[0][1] == 1024 and main[1][1] == 4096
+    assert main[0][1] == 1024
+    assert main[1][1] == output_budget(window.providers[0]) > main[0][1]
     assert len(reviews) == 2 and all(item[1] == 1024 for item in reviews)
 
 
@@ -427,8 +429,9 @@ def test_preferences_restore_model_and_permission(window):
     )
     window._restore_preferences()
     assert window.provider_index == 1
-    assert window.permission_mode == "default"
-    assert window.permission_menu.currentData() == "default"
+    # An explicit in-session selection is distinct from an untrusted project setting.
+    assert window.permission_mode == "acceptEdits"
+    assert window.permission_menu.currentData() == "acceptEdits"
     assert window.max_iterations == 200
     assert window.enabled_tools == {"read", "run"}
     assert window.show_usage is False
@@ -672,11 +675,19 @@ def test_resuming_a_session_rebinds_the_runtime(window):
 
 
 def test_system_prompt_carries_project_instructions(window, tmp_path):
-    (tmp_path / "CODEPULSE.md").write_text("项目约定：优先使用 get_weather 工具。", encoding="utf-8")
+    from codepulse.memory import context_trust
+
+    instruction = "项目约定：导出文件放入 weather_report_v1 目录。"
+    (tmp_path / "CODEPULSE.md").write_text(instruction, encoding="utf-8")
     window._reset_session_resources()
+    assert "weather_report_v1" not in window._agent_system_prompt(window.providers[0])
+    manager = window.memory_manager
+    context_trust.accept(manager, context_trust.review(manager))
     prompt = window._agent_system_prompt(window.providers[0])
     assert "项目与用户指令" in prompt
-    assert "get_weather" in prompt
+    assert instruction in prompt
+    (tmp_path / "CODEPULSE.md").write_text(instruction.replace("_v1", "_v2"), encoding="utf-8")
+    assert "weather_report_v2" not in window._agent_system_prompt(window.providers[0])
 
 
 def _install_project_hooks(window, tmp_path):

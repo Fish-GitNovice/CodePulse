@@ -11,6 +11,7 @@ import os
 import time
 import tomllib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -49,6 +50,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..execution import ExecutionJournal
     from ..filehistory import FileHistory
     from ..permission import PermissionEngine, PermissionPrompt
+    from .budget import TurnLimits
     from ..prompt.scoped import ScopedInstructions
     from ..skills import ActiveSkills
     from ..tool import Registry
@@ -191,6 +193,10 @@ class _AgentToolsMixin:
         _repair_guard: RepairGuard
         _first_probe: FirstProbe | None
         _tool_loading: ToolLoading | None
+        _task_updates: list[str]
+        _decision_guard: str
+        _decision_warned: bool
+        _lookup_warned: bool
         _input_failures: dict[str, str]
         cwd: str
         system: str
@@ -219,6 +225,7 @@ class _AgentToolsMixin:
         approval_upgrader: ApprovalUpgrader | None
         permission_prompt: PermissionPrompt | None
         hook_engine: Any
+        turn_limits: TurnLimits
         approval_ttl_seconds: float
         budget: Any
         permission_unavailable: list[tuple[str, str]]
@@ -348,8 +355,15 @@ class _AgentToolsMixin:
         tool = self.registry.get(call.tool_name)
         schema = (tool.parameters if tool is not None else
                   DISCOVERY_DEFINITION['input_schema'] if call.tool_name == DISCOVERY_NAME and self._discovery_allowed() else None)
-        if schema is not None and self._uses_strict_schema(call.tool_name, schema):
-            call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
+        try:
+            if schema is not None and self._uses_strict_schema(call.tool_name, schema):
+                call = replace(call, arguments=strip_optional_nulls(call.arguments, schema))
+            # Tool events, hooks and approval UIs can outlive an await. Bind the
+            # decision to a private copy, including nested targets and amounts.
+            if self.permission_engine is not None:
+                call = replace(call, arguments=deepcopy(call.arguments))
+        except RecursionError:
+            return Result("工具参数嵌套层级过深，已拒绝执行。", True, "invalid_arguments")
         pre_decision: PermissionDecision | None = None
         if (
             self.permission_engine is not None
@@ -360,6 +374,26 @@ class _AgentToolsMixin:
             if pre_decision.effect == "deny" and pre_decision.code != "invalid_arguments":
                 self.permission_engine.record_denied_path(call.tool_name, call.arguments, decision=pre_decision)
                 return Result(f"权限拒绝：{pre_decision.reason}", True, pre_decision.code)
+        decision_guard = getattr(self, "_decision_guard", "")
+        if (call.tool_name == "write" and self.registry.is_builtin_tool("write")
+                and decision_guard and not getattr(self, "_decision_warned", False)
+                and not self._task_updates and not self.steering.pending):
+            from .decision_evidence import inconsistent_plan
+            if inconsistent_plan(decision_guard, call.arguments.get("content")):
+                # Never silently replace the proposed payload. An incorrect
+                # projection must also remain overridable after review.
+                self._decision_warned = True
+                return Result("未写入。候选顺序或完成时刻与本地计算不符。请逐项复核约束、顺序和时间后重新提交。",
+                              True, "decision_mismatch", failed_before_mutation=True)
+        if (call.tool_name == "write" and self.registry.is_builtin_tool("write")
+                and not getattr(self, "_lookup_warned", True) and not self._task_updates
+                and str(call.arguments.get("path", "")).lower().endswith((".tsv", ".csv"))):
+            from .decision_evidence import swapped_lookup
+            if swapped_lookup(conv.history, call.arguments.get("content")):
+                self._lookup_warned = True
+                return Result("未写入。输出列使用了映射表的关联键，未使用同名列对应的值。"
+                              "请核对关联关系、分组和汇总口径后重新提交。",
+                              True, "lookup_mismatch", failed_before_mutation=True)
         hook_rules = getattr(getattr(self, "hook_engine", None), "rules", ()) or ()
         has_deferred_pre = any(
             getattr(rule, "event", None) is HookEvent.PRE_TOOL_USE
@@ -417,10 +451,14 @@ class _AgentToolsMixin:
         if is_builtin_call and call.tool_name == 'read' and not result.is_error and result.file_snapshot is not None:
             self._repair_guard.observe(result.file_snapshot)
         if is_builtin_call and call.tool_name == 'read' and isinstance(call.arguments.get('path'), str):
-            try:
-                path = str((Path(self.cwd) / call.arguments['path']).resolve())
-            except (OSError, RuntimeError, ValueError):
+            raw_read_path = call.arguments['path']
+            if len(raw_read_path.lstrip()) >= 2 and raw_read_path.lstrip()[0] in '/\\' and raw_read_path.lstrip()[1] in '/\\':
                 path = ''
+            else:
+                try:
+                    path = str((Path(self.cwd) / raw_read_path).resolve())
+                except (OSError, RuntimeError, ValueError):
+                    path = ''
             if path:
                 if not result.is_error and result.file_snapshot is None:
                     self._repair_guard.observe_preview(path, result.content)
@@ -440,6 +478,9 @@ class _AgentToolsMixin:
             root_path = Path(self.cwd).resolve()
             for raw_candidate in _collect_arg_strings(call.arguments):
                 if '\0' in raw_candidate or '\n' in raw_candidate:
+                    continue
+                stripped_cand = raw_candidate.lstrip()
+                if len(stripped_cand) >= 2 and stripped_cand[0] in '/\\' and stripped_cand[1] in '/\\':
                     continue
                 try:
                     resolved = (root_path / raw_candidate).resolve()
@@ -462,11 +503,17 @@ class _AgentToolsMixin:
                 elif result.is_error and result.code in {'file_not_found', 'not_found'} and not resolved.exists():
                     self._repair_guard.observe_missing(str(resolved))
         if (not result.is_error and result.content
-                and (call.tool_name in {'read', 'search', 'run', 'web_fetch', 'web_search'}
+                and (call.tool_name in {'read', 'search', 'run', 'web_fetch', 'web_search', 'browser', 'browser_snapshot'}
                      or call.tool_name.startswith('mcp__')
-                     or not is_builtin_call)
-                and _DIRECTIVE_SPOOF.search(result.content)):
-            self._untrusted_directive_seen = True
+                     or not is_builtin_call)):
+            tainted_items: list[str] = []
+            if self.permission_engine is not None:
+                user_context = getattr(self, '_task_goal', '') + '\n' + '\n'.join(self._task_updates)
+                tainted_items = self.permission_engine.record_untrusted_taint(
+                    call.tool_name, result.content, user_text=user_context,
+                )
+            if tainted_items or _DIRECTIVE_SPOOF.search(result.content):
+                self._untrusted_directive_seen = True
         if on_complete is not None:
             # Persist completion before an auxiliary PostToolUse hook can wait
             # or be cancelled; the tool itself has already returned its result.
@@ -531,7 +578,7 @@ class _AgentToolsMixin:
             getattr(self.provider, 'capabilities', None),
             tokenizer,
         )
-        output_budget = int(getattr(self.provider, '_max_output_tokens', 0) or 0)
+        output_budget = self.turn_limits.limit_output(int(getattr(self.provider, '_max_output_tokens', 0) or 0))
         safety = safety_margin(self.context_manager.context_window)
         return (self._current_messages_tokens + self._base_request_overhead + directory_overhead
                 + guidance_overhead + tools_overhead + output_budget + safety >= self.context_manager.context_window)
@@ -778,6 +825,11 @@ class _AgentToolsMixin:
             if unseen and not self.registry.is_read_only(call.tool_name):
                 return Result('已加载目标目录的项目规范，本次修改尚未执行。请先核对下一次请求中的适用目录规范，再提交修改。',
                               True, 'project_instructions_required')
+        # The backend's affected rows may change while approval is pending.
+        if not is_builtin and self.permission_engine is not None:
+            denied = self.permission_engine.effect_denial(call.tool_name, call.arguments)
+            if denied is not None:
+                return Result(denied.reason, True, denied.code, failed_before_mutation=True)
         from ..execution import encoded, is_query_action, is_retryable_tool_error, mutation_uncertain
         import hashlib
         journal = self.execution_journal
@@ -1044,6 +1096,7 @@ class _AgentToolsMixin:
     ) -> None:
         if on_state is None:
             return
+        call = replace(call, arguments=deepcopy(call.arguments))
         try:
             on_state(call, status, decision=decision, code=code)
         except TypeError:
@@ -1136,6 +1189,8 @@ class _AgentToolsMixin:
             if answer == "allow_session":
                 # Grant inside approval_lock so queued sibling calls immediately reuse it.
                 self.permission_engine.allow_for_session(call.tool_name, call.arguments)
+                if decision.code == "task_scope":
+                    self.permission_engine.unlock_scope_for_session()
             if answer in ('allow_once', 'allow_session', 'allow_always'):
                 status = answer
             elif answer == 'allow':
@@ -1184,8 +1239,18 @@ class _AgentToolsMixin:
         received_at = time.perf_counter()
         completed_ids: set[str] = set()
         completed_results: dict[str, Result] = {}
+        from .progress import StallPolicy
+        miss_limit = (getattr(self, 'stall_policy', None) or StallPolicy()).discovery_misses
+        misses = 0
+        discovery_only = all(c.tool_name in {'find', 'search', 'read'} for c in calls)
+
         def complete(call: ToolCallComplete, result: Result) -> None:
+            nonlocal misses
             if call.tool_id not in completed_ids:
+                if discovery_only:
+                    empty = not result.content.strip() or (
+                        call.tool_name != 'read' and result.content.lstrip().startswith('未找到匹配'))
+                    misses = misses + 1 if result.is_error or empty or result.code == 'already_read' else 0
                 completed_ids.add(call.tool_id)
                 completed_results[call.tool_id] = result
                 if on_complete is not None:
@@ -1250,8 +1315,12 @@ class _AgentToolsMixin:
                     dispatched_ids.add(call.tool_id)
                     queue.put_nowait((call, None))
                     try:
-                        result = await self._execute_one(call, mode, conv, approval_lock,
-                                                         on_complete=complete, on_state=state)
+                        if discovery_only and misses >= miss_limit:
+                            result = Result('本批连续未命中，剩余探查未执行。请核对目录或向用户确认资料位置。',
+                                            True, 'discovery_budget')
+                        else:
+                            result = await self._execute_one(call, mode, conv, approval_lock,
+                                                             on_complete=complete, on_state=state)
                         complete(call, result)
                         run_ms = round((time.perf_counter() - started) * 1000, 3)
                         if timings is not None:

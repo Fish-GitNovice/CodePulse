@@ -463,6 +463,30 @@ class AgentTool:
                             pass
             raise
         child._owns_provider = owns_provider
+        if caller is not None:
+            parent_agent = caller[0]
+            parent_trace = getattr(parent_agent, "_trace", None)
+            parent_turn_id = (
+                str(getattr(parent_agent, "turn_id", "") or "")
+                or (str(getattr(parent_trace, "turn_id", "") or "") if parent_trace is not None else "")
+            )
+            parent_session_id = str(
+                getattr(getattr(getattr(parent_agent, "context_manager", None), "runtime", None), "session_id", "") or ""
+            )
+            parent_execution_id = str(getattr(parent_agent, "execution_id", "") or "")
+            trace_id = (
+                str(getattr(parent_trace, "trace_id", "") or "") if parent_trace is not None else ""
+            ) or parent_turn_id
+            child.trace_context.update({
+                key: val
+                for key, val in (
+                    ("trace_id", trace_id),
+                    ("parent_turn_id", parent_turn_id),
+                    ("parent_session_id", parent_session_id),
+                    ("parent_execution_id", parent_execution_id),
+                )
+                if val
+            })
         return child
 
     @staticmethod

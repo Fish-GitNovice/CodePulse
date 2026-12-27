@@ -9,27 +9,75 @@ from __future__ import annotations
 
 import math
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from . import StreamEnd
+
 
 class LLMError(Exception):
     """LLM 调用错误的基类。"""
 
     retries: int | None = None
+    status_code: int | None = None
+    error_code: str = ""
+    is_timeout: bool = False
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status_code: int | None = None,
+        error_code: str = "",
+        is_timeout: bool = False,
+    ) -> None:
+        super().__init__(message)
+        if status_code is not None:
+            self.status_code = int(status_code)
+        if error_code:
+            self.error_code = str(error_code)
+        if is_timeout:
+            self.is_timeout = True
 
 
 class AuthenticationError(LLMError):
     """401 / API key 无效。上层应提示检查配置。"""
 
+    error_code = "authentication_error"
+
 
 class RateLimitError(LLMError):
     """429 / 限流。retry_after 来自响应头（单位秒），可能为 None。"""
 
-    def __init__(self, message: str, retry_after: float | None = None) -> None:
-        super().__init__(message)
+    error_code = "rate_limit"
+
+    def __init__(
+        self,
+        message: str,
+        retry_after: float | None = None,
+        *,
+        status_code: int | None = 429,
+        error_code: str = "",
+    ) -> None:
+        super().__init__(message, status_code=status_code, error_code=error_code or "rate_limit")
         self.retry_after = retry_after
 
 
 class NetworkError(LLMError):
     """连接失败 / 网络异常（代理挂掉、DNS 失败等）。"""
+
+    error_code = "network_error"
+
+
+class RequestTimeoutError(NetworkError):
+    """请求连接/读取/流式响应超时。
+
+    继承 NetworkError，既有重试与错误处理分支保持兼容；诊断追踪与指标层据此
+    区分超时与 DNS/断连等普通网络异常。
+    """
+
+    error_code = "timeout"
+    is_timeout = True
 
 
 class UpstreamError(NetworkError):
@@ -40,6 +88,8 @@ class UpstreamError(NetworkError):
     再单独判它。把 503 说成"网络错误"会把用户带去查代理/DNS，方向是错的。
     """
 
+    error_code = "upstream_error"
+
     @property
     def retry_after(self) -> float | None:
         return parse_retry_after(self.__cause__)
@@ -47,6 +97,8 @@ class UpstreamError(NetworkError):
 
 class PromptTooLongError(LLMError):
     """Provider rejected a request because it exceeded the context window."""
+
+    error_code = "prompt_too_long"
 
 
 class ResponseIncompleteError(LLMError):
@@ -61,10 +113,16 @@ class ResponseIncompleteError(LLMError):
     # 截断原因（"thinking_exhausted" / "tool_args_truncated"，未归类为空串）。
     # 由 agent 层包装终态错误时填上，界面据此给出针对性的重试建议。
     truncation_cause: str = ""
+    error_code = "response_incomplete"
 
-    def __init__(self, message: str, *, truncation_cause: str = "") -> None:
-        super().__init__(message)
+    def __init__(
+        self, message: str, *, truncation_cause: str = "",
+        output_limit: int | None = None, usage: StreamEnd | None = None,
+    ) -> None:
+        super().__init__(message, error_code="response_incomplete")
         self.truncation_cause = truncation_cause
+        self.output_limit = output_limit
+        self.usage = usage
 
 
 # 上下文超限的识别词：三家协议、各家 SDK、以及中转站的措辞都不一样，判定
@@ -106,6 +164,35 @@ from email.utils import parsedate_to_datetime
 # 这些统一归入 NetworkError 家族，交给 Agent 的重试循环自动重试；
 # 归成基类 LLMError 会被当作终态失败直接抛给用户（中转站抖一下就失败）。
 TRANSIENT_STATUS: frozenset[int] = frozenset({408, 409, 500, 502, 503, 504, 529})
+
+
+def extract_status_and_code(error: object) -> tuple[int | None, str]:
+    """Best-effort extraction of HTTP status code and provider error code from an SDK exception."""
+    status: int | None = None
+    raw_status = getattr(error, "status_code", None)
+    if raw_status is None:
+        raw_status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(raw_status, int) and not isinstance(raw_status, bool) and 100 <= raw_status <= 599:
+        status = raw_status
+    body = getattr(error, "body", None)
+    if not isinstance(body, dict):
+        body = {}
+    if isinstance(body.get("error"), dict):
+        body = body["error"]
+    if status is None:
+        for candidate in (body.get("status_code"), body.get("status")):
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and 100 <= candidate <= 599:
+                status = candidate
+                break
+            if isinstance(candidate, str) and re.fullmatch(r"[1-5]\d\d", candidate.strip()):
+                status = int(candidate.strip())
+                break
+    code = ""
+    for candidate in (getattr(error, "code", None), body.get("code"), body.get("type")):
+        if isinstance(candidate, str) and candidate.strip():
+            code = candidate.strip()[:64]
+            break
+    return status, code
 
 
 def stream_failure_kind(error: object) -> str:

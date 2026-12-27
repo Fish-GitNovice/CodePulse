@@ -228,10 +228,14 @@ def build_tool_definitions(definitions: list[dict[str, Any]], protocol: str, *, 
     return deepcopy(result)
 
 
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"不允许非标准 JSON 数值常量：{token}")
+
+
 def complete_tool_call(tool_id: str, name: str, raw: str) -> ToolCallComplete:
     raw = raw or "{}"
     try:
-        args = json.loads(raw)
+        args = json.loads(raw, parse_constant=_reject_non_finite_constant)
         if not isinstance(args, dict):
             raise ValueError("工具参数必须是 JSON 对象")
         return ToolCallComplete(tool_id, name, args, raw_arguments=raw)

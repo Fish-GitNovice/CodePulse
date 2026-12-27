@@ -50,18 +50,40 @@ def old_thinking_cutoff(messages: Sequence[Message], *, enabled: bool | None = N
     return 0
 
 
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _sanitize_json_numbers(value: Any, _depth: int = 0) -> Any:
+    """Replace NaN/Infinity floats with None so legacy poisoned history remains serializable."""
+    if _depth > 64:
+        return None
+    if isinstance(value, float):
+        return None if (value != value or value in (float("inf"), float("-inf"))) else value
+    if isinstance(value, dict):
+        return {k: _sanitize_json_numbers(v, _depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_numbers(v, _depth + 1) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_numbers(v, _depth + 1) for v in value]
+    return value
+
+
 def _wire_arguments(call: ToolUseBlock) -> str:
     """保留有效的原始参数格式，残缺的流分片只用已解析的对象回放。"""
     raw = call.raw_arguments
     if raw:
         try:
-            parsed = json.loads(raw)
+            parsed = json.loads(raw, parse_constant=_reject_non_finite_json)
             if isinstance(parsed, dict):
                 json.dumps(parsed, allow_nan=False)
                 return raw
         except (ValueError, RecursionError):
             pass
-    return json.dumps(call.input, ensure_ascii=False, allow_nan=False)
+    try:
+        return json.dumps(call.input, ensure_ascii=False, allow_nan=False)
+    except (ValueError, RecursionError):
+        return json.dumps(_sanitize_json_numbers(call.input), ensure_ascii=False, allow_nan=False)
 
 
 def _fingerprint_url(url: str) -> bytes:

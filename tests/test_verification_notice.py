@@ -91,3 +91,67 @@ def test_a_real_failure_keeps_its_name_and_the_retries_fold_into_one_clause():
     assert notice.startswith('验收记录\n· 尚未解决 1 项：src/app.py')
     assert '另有 1 项读取未成功' in notice
     assert 'a.example' not in notice
+
+
+def test_readonly_powershell_grouped_measurement_and_retried_git_status_are_completed(tmp_path):
+    from types import SimpleNamespace
+    from codepulse.tool import Result
+    from codepulse.verification import CompletionTracker, _is_readonly_run_command
+
+    measure = (
+        'powershell -NoProfile -Command '
+        '"(Get-Content web\\index.html | Measure-Object -Line).Lines; '
+        '(Get-ChildItem src -Recurse -Filter *.java | Measure-Object -Property Line -Sum).Sum"'
+    )
+    assert _is_readonly_run_command(measure)
+    assert _is_readonly_run_command('git status --short | find /c /v ""')
+    for unsafe in (
+        '(Get-Content a.py; Remove-Item b.py).Lines',
+        '(Get-Content a.py | Out-File b.py).Lines',
+        'Get-Content $(Remove-Item b.py)',
+        '(Get-Content a.py | ForEach-Object { Remove-Item $_ }).Lines',
+        'powershell -NoProfile -Command "(Remove-Item a.py).Count"',
+        'find . -name "*.tmp" -delete',
+        'find . -exec rm {} ;',
+    ):
+        assert not _is_readonly_run_command(unsafe), unsafe
+
+    tracker = CompletionTracker(tmp_path)
+    tracker.observe(
+        SimpleNamespace(tool_id='c1', tool_name='run',
+                        arguments={'command': 'git status --short | head -40 && echo ---- && git log --oneline -8'}),
+        Result('head missing', True, 'nonzero_exit'),
+        read_only=False,
+    )
+    assert tracker.assessment()['status'] == 'partial'
+
+    tracker.observe(
+        SimpleNamespace(tool_id='c2', tool_name='run',
+                        arguments={'command': 'git -c core.quotepath=false status --short; echo ----; git log --oneline -10; echo ----; git ls-files | Measure-Object -Line'}),
+        Result('{"exit_code":0}', False, 'ok'),
+        read_only=False,
+    )
+    tracker.observe(
+        SimpleNamespace(tool_id='c3', tool_name='run', arguments={'command': measure}),
+        Result('{"exit_code":0}', False, 'ok'),
+        read_only=False,
+    )
+    report = tracker.assessment()
+    assert report['status'] == 'completed'
+    assert report['failed_operations'] == []
+    assert report['unverified_operations'] == []
+
+    # Unrecovered git status failure must stay partial.
+    unrecovered = CompletionTracker(tmp_path)
+    unrecovered.observe(
+        SimpleNamespace(tool_id='u1', tool_name='run',
+                        arguments={'command': 'git status --short | head -40 && echo ---- && git log --oneline -8'}),
+        Result('head missing', True, 'nonzero_exit'),
+        read_only=False,
+    )
+    unrecovered.observe(
+        SimpleNamespace(tool_id='u2', tool_name='run', arguments={'command': 'git log --oneline -5'}),
+        Result('{"exit_code":0}', False, 'ok'),
+        read_only=False,
+    )
+    assert unrecovered.assessment()['status'] == 'partial'

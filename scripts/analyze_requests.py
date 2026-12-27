@@ -95,7 +95,7 @@ def _tokens_by_purpose(responses):
             'cache_read_tokens': 0,
             'cache_write_tokens': 0,
         })
-        bucket['responses'] += 1
+        bucket['responses'] += int(item.get('event') == 'response')
         if item.get('usage_available'):
             bucket['measured_requests'] += 1
             in_tok = item.get('input_tokens', 0) + (
@@ -111,7 +111,19 @@ def _tokens_by_purpose(responses):
 
 def analyze(records):
     records = [item for item in records if isinstance(item, dict)]
-    responses = [item for item in records if item.get('event') == 'response']
+    # Keep error receipts with provider-reported usage, including failed retries.
+    # Older traces have no request IDs. Each of those events stands on its own.
+    responses = []
+    finished = set()
+    for item in records:
+        if item.get('event') not in ('response', 'request_error'):
+            continue
+        request_id = str(item.get('request_id') or '')
+        if request_id:
+            if request_id in finished:
+                continue
+            finished.add(request_id)
+        responses.append(item)
     cache = [item for item in responses if item.get('cache_read_available') and item.get('usage_available')]
     inputs = sum(item.get('input_tokens', 0) + (0 if item.get('input_includes_cache') else
                  item.get('cache_read', 0) + item.get('cache_write', 0)) for item in cache)
@@ -141,8 +153,8 @@ def analyze(records):
                              isinstance(item.get(field), (int, float))])
     return {
         'requests': sum(item.get('event') == 'request' for item in records),
-        'completed_requests': len(responses),
-        'request_errors': sum(item.get('event') == 'request_error' for item in records),
+        'completed_requests': sum(item.get('event') == 'response' for item in responses),
+        'request_errors': sum(item.get('event') == 'request_error' for item in responses),
         'usage_unavailable': sum(not item.get('usage_available') for item in responses),
         'cache_measured_requests': len(cache),
         'cache_hit_fraction': round(hits / inputs, 4) if inputs else None,

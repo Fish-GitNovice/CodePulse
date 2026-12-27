@@ -335,6 +335,7 @@ def test_frozen_worker_allowlist_covers_internal_module_spawns():
 
     for mod in (
         "codepulse.desktop.shell.desktop_splash",
+        "codepulse.terminal_capture",
         "codepulse.account.server",
         "codepulse.ui_test",
         "codepulse.media.game_assets",
@@ -354,6 +355,9 @@ def test_completion_tracker_recovers_from_read_only_probe_miss(tmp_path):
     assert tracker.assessment()["status"] == "partial"
 
     tracker.observe(ToolCallComplete("c2", "read", {"path": "real.py"}), Result("ok", False), read_only=True)
+    # 成功读取别的文件不能证明先前缺失的目标已经恢复。
+    assert tracker.assessment()["status"] == "partial"
+    tracker.observe(ToolCallComplete("retry", "read", {"path": "typo.py"}), Result("ok"), read_only=True)
     assert tracker.assessment()["status"] == "answered"
 
     # Hard permission failures must stay blocked even after a later read succeeds.

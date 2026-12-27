@@ -18,7 +18,9 @@ import json
 import logging
 import os
 import time
+import weakref
 from contextlib import aclosing
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable
@@ -141,6 +143,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             reply_review_provider = runtime.reply_review_provider or reply_review_provider
         self.provider = provider
         self.include_environment = bool(include_environment)
+        self.stop_after_tool_batch = bool(options and options.stop_after_tool_batch)
         self.tool_loading = tool_loading if tool_loading is not None else os.getenv('CODEPULSE_TOOL_LOADING', 'adaptive')
         if self.tool_loading not in {'full', 'adaptive', 'guided'}:
             raise ValueError('tool_loading must be full, adaptive or guided')
@@ -152,7 +155,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._input_failures: dict[str, str] = {}
         self._untrusted_directive_seen = False
         self._spec_baseline: frozenset[Path] | None = None
-        self.turn_limits = turn_limits or TurnLimits()
+        self.turn_limits = turn_limits or TurnLimits.from_env()
         self.approval_ttl_seconds = options.approval_ttl_seconds if options is not None else APPROVAL_TTL_SECONDS
         self.budget: TurnBudget | None = None
         self.permission_unavailable: list[tuple[str, str]] = []
@@ -221,6 +224,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._task_goal = ''
         self._first_probe: FirstProbe | None = None
         self._task_updates: list[str] = []
+        self._checkpoint_failure: RuntimeError | None = None
         # 交付前规格回查：上一轮核对出的未满足项，和本轮是否已用过那次修补机会。
         self.spec_violations: list[str] = []
         self._spec_note = ''
@@ -235,8 +239,18 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self._initial_continuation_note = ''
         self._user_continued = False
         # 引导消息（Steer）：owner 归因到当前执行 ID，日志与恢复可按轮归档；
-        # 结构化结果与投影包装见 .steering 模块（对齐 WorkBuddy 引导消息设计）。
-        self.steering = SteeringInbox(self._record_steering, owner=lambda: self.execution_id)
+        # 使用 weakref 避免 SteeringInbox ↔ Agent 自引用环延迟释放 OS 句柄。
+        agent_ref = weakref.ref(self)
+
+        def _persist_steering(text: str, **payload: Any) -> str:
+            agent = agent_ref()
+            return "" if agent is None else agent._record_steering(text, **payload)
+
+        def _steering_owner() -> str:
+            agent = agent_ref()
+            return "" if agent is None else agent.execution_id
+
+        self.steering = SteeringInbox(_persist_steering, owner=_steering_owner)
         # 本轮内已注入的插话身份集合：只有这些消息在模型输入投影里带包装。
         self._injected_steering: set[str] = set()
         # 本轮的插话中止记录（工具名）：补充到达时正在跑的步骤被中止，下一次请求
@@ -288,7 +302,20 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             hook_engine = hook_engine.for_worktree()
         self.hook_engine = hook_engine
         if hook_engine is not None and not self.is_subagent and hasattr(hook_engine, "set_subagent_runner"):
-            hook_engine.set_subagent_runner(self._run_hook_subagent)
+            hook_agent_ref = weakref.ref(self)
+
+            async def _hook_subagent_proxy(
+                action: SubagentAction,
+                payload: dict[str, Any],
+                timeout: float,
+                blocking: bool,
+            ) -> ExecutionResult:
+                agent = hook_agent_ref()
+                if agent is None:
+                    return ExecutionResult(error="agent已释放")
+                return await agent._run_hook_subagent(action, payload, timeout, blocking)
+
+            hook_engine.set_subagent_runner(_hook_subagent_proxy)
         session_runtime = context_runtime or new_session_runtime(self.cwd)
         session_runtime.hook_engine = hook_engine
         self.context_manager = ContextManager(provider, session_runtime, summary_provider=summary_provider)
@@ -441,6 +468,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             "cwd": self.cwd,
             "mode": self.permission_engine.mode if self.permission_engine is not None else "default",
         }
+        if "tool_input" in extra:
+            extra["tool_input"] = deepcopy(extra["tool_input"])
         payload.update(extra)
         if self.is_subagent:
             payload["is_subagent"] = True
@@ -695,6 +724,9 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             if prior_tools:
                 self._tool_loading.loaded.update(prior_tools)
         self._task_goal = self._last_user_text(conv)
+        self._decision_guard = ''
+        self._decision_warned = False
+        self._lookup_warned = False
         self._first_probe = None
         self._user_continued = is_continuation_request(self._task_goal)
         if not self._user_continued:
@@ -740,16 +772,27 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             self.context_manager.runtime.append_reminders([budget_note])
 
     def _init_turn_trace(self) -> TurnTrace:
+        from uuid import uuid4
+
+        turn_id = self.turn_id or uuid4().hex
+        self.turn_id = turn_id
+        session_id = str(getattr(getattr(self.context_manager, 'runtime', None), 'session_id', '') or '')
+        ctx = self.trace_context if isinstance(self.trace_context, dict) else {}
         trace = TurnTrace(
             self.context_manager.runtime.session_dir,
-            turn_id=self.turn_id,
+            turn_id=turn_id,
             provider=getattr(self.provider, 'name', ''),
             model=self.provider.model,
             origin=self.origin,
-            context=self.trace_context,
+            context=ctx,
             metrics_directory=self.context_manager.runtime.root / '.codepulse' / 'metrics' / 'turns',
+            session_id=session_id,
+            trace_id=str(ctx.get('trace_id') or ''),
+            parent_turn_id=str(ctx.get('parent_turn_id') or ''),
+            parent_session_id=str(ctx.get('parent_session_id') or ''),
+            parent_execution_id=str(ctx.get('parent_execution_id') or ''),
         )
-        startup = self.trace_context.get('startup')
+        startup = ctx.get('startup')
         if isinstance(startup, dict):
             trace.write('startup', **{name: value for name, value in startup.items()
                         if name in {'mcp_reused', 'http_reused', 'mcp_connect_ms', 'provider_prepare_ms', 'duration_ms'}
@@ -837,6 +880,22 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         )
         from ..harness_profile import is_legacy, is_minimal
         waiting_for_user = not self.is_subagent and pending_choice(active_response.text) is not None
+        if (not state.quantitative_review_used and not final_round and not waiting_for_user
+                and not self._task_updates and not self.steering.pending and state.turn_contract is None
+                and state.mode is PlanMode.NORMAL and iteration < self.max_iterations
+                and not state.budget.closing and (state.quantity_checkpoint or self._decision_guard)):
+            from .decision_evidence import review_quantities
+            note = review_quantities(active_response.text, state.quantity_checkpoint, self._decision_guard)
+            if note:
+                state.quantitative_review_used = True
+                self._truthfulness_note = note
+                if self._trace is not None:
+                    self._trace.write('quantitative_review', iteration=iteration)
+                state.response_saved = True
+                for ev in self._reset_for_repair_retry(conv, active_response, request, '正在复核数量与推导依据。'):
+                    yield ev
+                state.continue_loop = True
+                return
         premature = (
             None
             if (is_minimal() or state.turn_contract is not None or state.mode is not PlanMode.NORMAL
@@ -983,7 +1042,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 return
             banner = f'注意：以下操作未成功（{failed_list}），当前为部分完成而非全部完成。\n\n'
             if not active_response.text.startswith('注意：以下操作未成功'):
-                active_response.text = banner + active_response.text
+                # A second false all-clear cannot be left in the delivered answer.
+                active_response.text = banner.rstrip() + ' 请核对失败回执，修复后重新验证原任务。'
                 if active_response.end is not None:
                     active_response.end = replace(active_response.end, response_items=[])
                 if active_response.visible_chars > 0:
@@ -1066,6 +1126,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 logging.getLogger(__name__).debug("loop complete callback failed", exc_info=True)
         if waited is not None:
             state.outcome = 'needs_input'
+            state.termination_reason = 'needs_input'
             self.pending_clarification = waited
             await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome=state.outcome)
             yield Event(done=True, outcome=state.outcome, stop_reason='needs_input')
@@ -1073,6 +1134,12 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             return
         await self._dispatch_hook(HookEvent.STOP, iter=iteration)
         state.outcome = 'answered'
+        resolved_stop_reason = (
+            active_response.end.stop_reason
+            if active_response.end and active_response.end.stop_reason
+            else "end_turn"
+        )
+        state.termination_reason = resolved_stop_reason
         delivery = completion_notice(self.completion_report)
         if delivery:
             yield Event(notice=delivery, notice_kind='verification')
@@ -1080,7 +1147,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         if scoped:
             yield Event(notice=scoped, notice_kind='task_scope')
         yield Event(done=True, outcome=state.outcome, task_status=task_status(self.completion_report),
-                    stop_reason=active_response.end.stop_reason if active_response.end else "end_turn")
+                    stop_reason=resolved_stop_reason)
         state.finished = True
 
     async def _run_tool_round_tail(self, state: _TurnRunState, iteration: int) -> AsyncGenerator[Event, None]:
@@ -1096,11 +1163,15 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             await asyncio.to_thread(journal.checkpoint, self.execution_id, conv.messages())
         yield Event(commit=True)
         results = state.completed_results
-        async with aclosing(self._execute_tool_batch(
-            conv, state.mode, request, active_response, iteration, state.completion, results, state.journal_started,
-        )) as batch_events:
-            async for tool_event in batch_events:
-                yield tool_event
+        batch_started = time.perf_counter()
+        try:
+            async with aclosing(self._execute_tool_batch(
+                conv, state.mode, request, active_response, iteration, state.completion, results, state.journal_started,
+            )) as batch_events:
+                async for tool_event in batch_events:
+                    yield tool_event
+        finally:
+            state.tool_batch_ms += (time.perf_counter() - batch_started) * 1000.0
         state.pending_calls = []
         rejected = next((code for code in (self._result_code(item.content) for item in results)
                          if code in CLARIFICATION_REJECTIONS), '')
@@ -1109,6 +1180,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             text = CLARIFICATION_REJECTIONS[rejected]
             conv.add_assistant(text, turn_status='blocked')
             state.outcome = 'blocked'
+            state.termination_reason = 'clarification_limit'
             yield Event(text='\n\n' + text, done=True, outcome='blocked', stop_reason='clarification_limit')
             await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='blocked')
             state.finished = True
@@ -1116,6 +1188,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         if self.pending_clarification is not None:
             conv.add_assistant('', turn_status='needs_input')
             state.outcome = 'needs_input'
+            state.termination_reason = 'needs_input'
             yield Event(done=True, outcome='needs_input', stop_reason='needs_input')
             await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome='needs_input')
             state.finished = True
@@ -1126,6 +1199,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             conv.add_assistant(UNKNOWN_TOOL_NOTICE, turn_status='blocked')
             await self._dispatch_hook(HookEvent.STOP, iter=iteration)
             state.outcome = 'blocked'
+            state.termination_reason = 'unknown_tool_limit'
             yield Event(text=UNKNOWN_TOOL_NOTICE, done=True, outcome=state.outcome, stop_reason="unknown_tool_limit")
             state.finished = True
             return
@@ -1136,6 +1210,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 self._trace.write(
                     'tool_progress_stalled',
                     iteration=iteration,
+                    discovery_rounds=state.progress.discovery_rounds,
+                    discovery_misses=state.progress.discovery_misses,
                     stale_rounds=state.progress.stale_rounds,
                     failure_rounds=state.progress.failure_rounds,
                     preview_failures=state.progress.preview_failures,
@@ -1195,6 +1271,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                                else None)
         self._trace = self._init_turn_trace()
         self.context_manager._active_trace = self._trace
+        from ..runtime_logging import bind_log_context
         self.completion_report = {}
         from ..verification import CompletionTracker
         state = _TurnRunState(
@@ -1204,183 +1281,228 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             progress=ToolProgress(self.stall_policy),
             turn_started=time.perf_counter(),
         )
-        try:
-            async for ev in self._setup_turn_plan_and_journal(state):
-                yield ev
-            for iteration in range(1, self.max_iterations + 2):
-                async for ev in self._consume_iteration_steering(state, iteration):
+        with bind_log_context(
+            trace_id=self._trace.trace_id,
+            span_id=self._trace.span_id,
+            turn_id=self._trace.turn_id,
+            session_id=self._trace.session_id,
+            execution_id=self.execution_id,
+            parent_turn_id=self._trace.parent_turn_id,
+        ):
+            try:
+                async for ev in self._setup_turn_plan_and_journal(state):
                     yield ev
-                prepare_started = time.perf_counter()
-                self._trace_iteration = iteration
-                yield Event(iteration=iteration)
-                state.active_response = _Response()
-                state.response_saved = False
-                state.pending_calls = []
-                state.completed_results = []
-                if budget.reason == 'approval_budget_exhausted':
-                    state.outcome = 'blocked'
-                    state.termination_reason = 'approval_budget_exhausted'
-                    yield Event(
-                        notice='审批等待累计时间已超过上限，本轮已结束；未执行的操作尚未提交。',
-                        notice_kind='execution_limit',
-                        done=True,
-                        outcome='blocked',
-                        stop_reason='approval_budget_exhausted',
-                    )
-                    return
-                deadline_closing = budget.closing
-                if deadline_closing:
-                    yield Event(notice='本轮接近时间上限，正在依据已有结果收尾。', notice_kind='execution_limit')
-                elif not budget.warned and budget.elapsed >= budget.limits.soft_seconds:
-                    budget.warned = True
-                    yield Event(notice='本轮已接近时间预算，正在优先收敛已有工作。', notice_kind='execution_limit')
-                final_round = state.stalled or deadline_closing or iteration > self.max_iterations
-                async with aclosing(self._prepare_iteration_request(state, iteration, final_round, prepare_started)) as prep_events:
-                    async for ev in prep_events:
+                for iteration in range(1, self.max_iterations + 2):
+                    prior_updates = len(self._task_updates)
+                    async for ev in self._consume_iteration_steering(state, iteration):
                         yield ev
-                async with aclosing(self._stream_iteration_with_retries(state, final_round)) as stream_events:
-                    async for ev in stream_events:
-                        yield ev
-                if state.auto_compaction_transient and self.context_manager is not None and not self.context_manager.runtime.auto_compact.tripped():
-                    state.skip_emergency_compaction = False
-                    state.auto_compaction_transient = False
-                if self._steering_cut_stream:
-                    self._steering_cut_stream = False
-                    assert state.request is not None and state.active_response is not None
-                    flushed, state.response_saved = self._flush_interrupted_response(
-                        conv, state.active_response, state.request, iteration,
-                        with_trace=True, pending_tools=state.pending_tools,
-                    )
-                    for ev in flushed:
-                        yield ev
-                    continue
-                if self.steering.pending and not final_round:
-                    assert state.request is not None and state.active_response is not None
-                    flushed, state.response_saved = self._flush_interrupted_response(
-                        conv, state.active_response, state.request, iteration, with_trace=False,
-                    )
-                    for ev in flushed:
-                        yield ev
-                    continue
-                final_status = state.completion.assessment()['status']
-                verified_final = (
-                    not state.stalled
-                    and not state.active_response.calls
-                    and (final_status == 'completed' or (iteration == 1 and final_status == 'answered'))
-                )
-                if final_round and not verified_final:
-                    assert state.request is not None
-                    if state.active_response is not None and state.turn_contract is None:
-                        from .reply_review import strip_leaked_system_reminders
-                        from .runner_stream import strip_leaked_tool_markup
-                        user_texts = [m.content for m in conv.history if m.role == 'user' and not m.tool_results and m.content]
-                        orig_final = state.active_response.text
-                        cleaned_final = strip_leaked_system_reminders(orig_final, user_texts=user_texts)
-                        dsml_stripped = strip_leaked_tool_markup(cleaned_final)
-                        if dsml_stripped != cleaned_final:
-                            if self._trace is not None:
-                                self._trace.write(
-                                    'leaked_tool_markup_stripped',
-                                    iteration=iteration,
-                                    removed_chars=len(cleaned_final) - len(dsml_stripped),
-                                )
-                            cleaned_final = dsml_stripped
-                        if cleaned_final != orig_final:
-                            state.active_response.text = cleaned_final
-                            if state.active_response.end is not None:
-                                state.active_response.end = replace(state.active_response.end, response_items=[])
-                            if state.active_response.visible_chars > 0 and not cleaned_final.startswith(orig_final[:state.active_response.visible_chars]):
-                                state.active_response.visible_chars = 0
-                                yield Event(reset_text=True)
-                        if state.active_response.visible_chars < len(state.active_response.text):
-                            tail = state.active_response.text[state.active_response.visible_chars:]
-                            state.active_response.visible_chars = len(state.active_response.text)
-                            yield Event(text=tail)
-                            yield Event(text_done=True)
-                    state.termination_reason, done_event = self._apply_final_round_block(
-                        conv, state.active_response, state.request,
-                        deadline_closing=deadline_closing, stalled=state.stalled,
-                    )
-                    state.response_saved = True
-                    await self._dispatch_hook(HookEvent.STOP, iter=iteration)
-                    state.outcome = 'blocked'
-                    yield done_event
-                    return
-                if not state.active_response.calls:
-                    async with aclosing(self._handle_no_tool_response(state, iteration, final_round)) as reply_events:
-                        async for ev in reply_events:
+                    if len(self._task_updates) != prior_updates:
+                        state.progress.reset_discovery()
+                        state.stalled = state.progress.stalled
+                    prepare_started = time.perf_counter()
+                    self._trace_iteration = iteration
+                    yield Event(iteration=iteration)
+                    state.active_response = _Response()
+                    state.response_saved = False
+                    state.pending_calls = []
+                    state.completed_results = []
+                    if budget.reason == 'approval_budget_exhausted':
+                        state.outcome = 'blocked'
+                        state.termination_reason = 'approval_budget_exhausted'
+                        yield Event(
+                            notice='审批等待累计时间已超过上限，本轮已结束；未执行的操作尚未提交。',
+                            notice_kind='execution_limit',
+                            done=True,
+                            outcome='blocked',
+                            stop_reason='approval_budget_exhausted',
+                        )
+                        return
+                    deadline_closing = budget.closing
+                    if deadline_closing:
+                        yield Event(notice='本轮接近时间上限，正在依据已有结果收尾。', notice_kind='execution_limit')
+                    elif not budget.warned and budget.soft_due:
+                        budget.warned = True
+                        yield Event(notice='本轮已接近时间预算，正在优先收敛已有工作。', notice_kind='execution_limit')
+                    final_round = state.stalled or deadline_closing or iteration > self.max_iterations
+                    async with aclosing(self._prepare_iteration_request(state, iteration, final_round, prepare_started)) as prep_events:
+                        async for ev in prep_events:
                             yield ev
-                    if state.continue_loop:
+                    state.prepare_ms += (time.perf_counter() - prepare_started) * 1000.0
+                    stream_phase_started = time.perf_counter()
+                    try:
+                        async with aclosing(self._stream_iteration_with_retries(state, final_round)) as stream_events:
+                            async for ev in stream_events:
+                                yield ev
+                    finally:
+                        state.stream_ms += (time.perf_counter() - stream_phase_started) * 1000.0
+                    if state.auto_compaction_transient and self.context_manager is not None and not self.context_manager.runtime.auto_compact.tripped():
+                        state.skip_emergency_compaction = False
+                        state.auto_compaction_transient = False
+                    if self._steering_cut_stream:
+                        self._steering_cut_stream = False
+                        assert state.request is not None and state.active_response is not None
+                        flushed, state.response_saved = self._flush_interrupted_response(
+                            conv, state.active_response, state.request, iteration,
+                            with_trace=True, pending_tools=state.pending_tools,
+                        )
+                        for ev in flushed:
+                            yield ev
                         continue
+                    if self.steering.pending and not final_round:
+                        assert state.request is not None and state.active_response is not None
+                        flushed, state.response_saved = self._flush_interrupted_response(
+                            conv, state.active_response, state.request, iteration, with_trace=False,
+                        )
+                        for ev in flushed:
+                            yield ev
+                        continue
+                    final_status = state.completion.assessment()['status']
+                    verified_final = (
+                        not state.stalled
+                        and not state.active_response.calls
+                        and (final_status == 'completed' or (iteration == 1 and final_status == 'answered'))
+                    )
+                    if final_round and not verified_final:
+                        assert state.request is not None
+                        if state.active_response is not None and state.turn_contract is None:
+                            from .reply_review import strip_leaked_system_reminders
+                            from .runner_stream import strip_leaked_tool_markup
+                            user_texts = [m.content for m in conv.history if m.role == 'user' and not m.tool_results and m.content]
+                            orig_final = state.active_response.text
+                            cleaned_final = strip_leaked_system_reminders(orig_final, user_texts=user_texts)
+                            dsml_stripped = strip_leaked_tool_markup(cleaned_final)
+                            if dsml_stripped != cleaned_final:
+                                if self._trace is not None:
+                                    self._trace.write(
+                                        'leaked_tool_markup_stripped',
+                                        iteration=iteration,
+                                        removed_chars=len(cleaned_final) - len(dsml_stripped),
+                                    )
+                                cleaned_final = dsml_stripped
+                            if cleaned_final != orig_final:
+                                state.active_response.text = cleaned_final
+                                if state.active_response.end is not None:
+                                    state.active_response.end = replace(state.active_response.end, response_items=[])
+                                if state.active_response.visible_chars > 0 and not cleaned_final.startswith(orig_final[:state.active_response.visible_chars]):
+                                    state.active_response.visible_chars = 0
+                                    yield Event(reset_text=True)
+                            if state.active_response.visible_chars < len(state.active_response.text):
+                                tail = state.active_response.text[state.active_response.visible_chars:]
+                                state.active_response.visible_chars = len(state.active_response.text)
+                                yield Event(text=tail)
+                                yield Event(text_done=True)
+                        state.termination_reason, done_event = self._apply_final_round_block(
+                            conv, state.active_response, state.request,
+                            deadline_closing=deadline_closing, stalled=state.stalled,
+                        )
+                        state.response_saved = True
+                        await self._dispatch_hook(HookEvent.STOP, iter=iteration)
+                        state.outcome = 'blocked'
+                        yield done_event
+                        return
+                    if not state.active_response.calls:
+                        async with aclosing(self._handle_no_tool_response(state, iteration, final_round)) as reply_events:
+                            async for ev in reply_events:
+                                yield ev
+                        if state.continue_loop:
+                            continue
+                        if state.finished:
+                            return
+                    async with aclosing(self._run_tool_round_tail(state, iteration)) as tail_events:
+                        async for ev in tail_events:
+                            yield ev
+                    if budget.reason == 'approval_budget_exhausted':
+                        state.outcome = 'blocked'
+                        state.termination_reason = 'approval_budget_exhausted'
+                        yield Event(
+                            notice='审批等待累计时间已超过上限，本轮已结束；未执行的操作尚未提交。',
+                            notice_kind='execution_limit',
+                            done=True,
+                            outcome='blocked',
+                            stop_reason='approval_budget_exhausted',
+                        )
+                        return
                     if state.finished:
                         return
-                async with aclosing(self._run_tool_round_tail(state, iteration)) as tail_events:
-                    async for ev in tail_events:
-                        yield ev
-                if budget.reason == 'approval_budget_exhausted':
-                    state.outcome = 'blocked'
-                    state.termination_reason = 'approval_budget_exhausted'
-                    yield Event(
-                        notice='审批等待累计时间已超过上限，本轮已结束；未执行的操作尚未提交。',
-                        notice_kind='execution_limit',
-                        done=True,
-                        outcome='blocked',
-                        stop_reason='approval_budget_exhausted',
-                    )
-                    return
-                if state.finished:
-                    return
-        except asyncio.CancelledError:
-            deadline = budget.timed_out
-            budget.exhausted = deadline
-            state.outcome = 'blocked' if deadline else 'interrupted'
-            state.termination_reason = 'turn_deadline' if deadline else 'cancelled'
-            if state.active_response is not None and not state.response_saved and state.turn_contract is None:
-                yield Event(text=state.active_response.text[state.active_response.visible_chars:])
-            notice = TURN_LIMIT_NOTICE if deadline else CANCELLED_NOTICE
-            replaced = self._repair_cancelled_history(
-                conv, state.active_response, state.response_saved, state.pending_calls, state.completed_results,
-                notice=notice, code='turn_deadline' if deadline else 'cancelled',
-                status='blocked' if deadline else 'cancelled', defer_replace=True,
-            )
-            if replaced is not None:
-                expected_version = getattr(self, "_deferred_replace_version", None)
-                self._deferred_replace_version = None
-                target_status = 'blocked' if deadline else 'cancelled'
-                if expected_version is not None:
-                    applied = await asyncio.to_thread(conv.compare_and_replace, replaced, expected_version=expected_version)
-                    if not applied:
-                        latest = conv.messages()
-                        if latest and latest[-1].role == "assistant" and latest[-1].turn_status != target_status:
-                            await asyncio.to_thread(conv.patch_message, -1, turn_status=target_status)
-                else:
-                    await asyncio.to_thread(conv.replace_messages, replaced)
-            yield Event(text=notice, done=True, outcome=state.outcome,
-                        stop_reason='turn_deadline' if deadline else 'cancelled',
-                        notice_kind='execution_limit' if deadline else '')
-        except GeneratorExit:
-            state.outcome = 'interrupted'
-            state.termination_reason = 'cancelled'
-            self._repair_cancelled_history(
-                conv, state.active_response, state.response_saved, state.pending_calls, state.completed_results,
-            )
-            raise
-        except Exception as exc:
-            for ev in await self._record_turn_error(
-                conv, exc, state.active_response, state.response_saved,
-                state.pending_calls, state.completed_results, state.turn_contract,
-            ):
-                yield ev
-            from ..secret_guard import redact
+                    if self.stop_after_tool_batch and state.active_response.calls:
+                        # Headless callers consume the persisted results directly. A returned
+                        # batch may contain errors and is not a verified final answer.
+                        state.outcome = 'tools_returned'
+                        state.termination_reason = 'tool_batch'
+                        await self._dispatch_hook(HookEvent.STOP, iter=iteration, outcome=state.outcome)
+                        yield Event(done=True, outcome=state.outcome, stop_reason=state.termination_reason)
+                        return
+            except asyncio.CancelledError:
+                deadline = budget.timed_out
+                budget.exhausted = deadline
+                state.outcome = 'blocked' if deadline else 'interrupted'
+                state.termination_reason = 'turn_deadline' if deadline else 'cancelled'
+                if state.active_response is not None and not state.response_saved and state.turn_contract is None:
+                    yield Event(text=state.active_response.text[state.active_response.visible_chars:])
+                notice = TURN_LIMIT_NOTICE if deadline else CANCELLED_NOTICE
+                replaced = self._repair_cancelled_history(
+                    conv, state.active_response, state.response_saved, state.pending_calls, state.completed_results,
+                    notice=notice, code='turn_deadline' if deadline else 'cancelled',
+                    status='blocked' if deadline else 'cancelled', defer_replace=True,
+                )
+                if replaced is not None:
+                    expected_version = getattr(self, "_deferred_replace_version", None)
+                    self._deferred_replace_version = None
+                    target_status = 'blocked' if deadline else 'cancelled'
 
-            safe_detail = redact(f"{type(exc).__name__}: {exc}")[0]
-            await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=safe_detail)
-            yield Event(err=exc, outcome='failed')
-        finally:
-            await self._finalize_turn_epilogue(
-                conv, state.completion, state.outcome, state.termination_reason,
-                state.turn_started, state.total_retries, state.journal_started, state.lease,
-            )
+                    async def _commit_cancelled_history() -> None:
+                        if expected_version is not None:
+                            applied = await asyncio.to_thread(
+                                conv.compare_and_replace, replaced, expected_version=expected_version
+                            )
+                            if not applied:
+                                latest = conv.messages()
+                                if latest and latest[-1].role == "assistant" and latest[-1].turn_status != target_status:
+                                    await asyncio.to_thread(conv.patch_message, -1, turn_status=target_status)
+                        else:
+                            await asyncio.to_thread(conv.replace_messages, replaced)
+
+                    # Shield cancelled-history repair against a second cancel so we never
+                    # leave dangling tool_use blocks without matching tool_results.
+                    commit_task = asyncio.ensure_future(_commit_cancelled_history())
+                    outer_cancel: asyncio.CancelledError | None = None
+                    while not commit_task.done():
+                        try:
+                            await asyncio.shield(commit_task)
+                        except asyncio.CancelledError as exc:
+                            outer_cancel = exc
+                    if outer_cancel is not None:
+                        raise outer_cancel
+                yield Event(text=notice, done=True, outcome=state.outcome,
+                            stop_reason='turn_deadline' if deadline else 'cancelled',
+                            notice_kind='execution_limit' if deadline else '')
+            except GeneratorExit:
+                state.outcome = 'interrupted'
+                state.termination_reason = 'cancelled'
+                self._repair_cancelled_history(
+                    conv, state.active_response, state.response_saved, state.pending_calls, state.completed_results,
+                )
+                raise
+            except Exception as exc:
+                state.outcome = 'failed'
+                if not state.termination_reason:
+                    state.termination_reason = str(getattr(exc, 'error_code', '') or type(exc).__name__)
+                for ev in await self._record_turn_error(
+                    conv, exc, state.active_response, state.response_saved,
+                    state.pending_calls, state.completed_results, state.turn_contract,
+                ):
+                    yield ev
+                from ..secret_guard import redact
+
+                safe_detail = redact(f"{type(exc).__name__}: {exc}")[0]
+                await self._dispatch_hook(HookEvent.NOTIFICATION, kind="stream_error", detail=safe_detail)
+                yield Event(err=exc, outcome='failed')
+            finally:
+                await self._finalize_turn_epilogue(
+                    conv, state.completion, state.outcome, state.termination_reason,
+                    state.turn_started, state.total_retries, state.journal_started, state.lease,
+                    timings_state=state,
+                )
 
     @staticmethod
     def _result_code(content: str) -> str:
@@ -1570,6 +1692,27 @@ async def run_hook_subagent(
             summary_provider=summary_provider,
         ),
     )
+    from .context import current_caller
+    caller = current_caller()
+    if caller is not None:
+        parent_agent = caller[0]
+        parent_trace = getattr(parent_agent, '_trace', None)
+        parent_turn_id = str(getattr(parent_agent, 'turn_id', '') or getattr(parent_trace, 'turn_id', '') or '')
+        parent_session_id = str(
+            getattr(getattr(getattr(parent_agent, 'context_manager', None), 'runtime', None), 'session_id', '') or ''
+        )
+        parent_execution_id = str(getattr(parent_agent, 'execution_id', '') or '')
+        trace_id = str(getattr(parent_trace, 'trace_id', '') or '') or parent_turn_id
+        reviewer.trace_context.update({
+            key: val
+            for key, val in (
+                ('trace_id', trace_id),
+                ('parent_turn_id', parent_turn_id),
+                ('parent_session_id', parent_session_id),
+                ('parent_execution_id', parent_execution_id),
+            )
+            if val
+        })
     safe_payload, _ = redact(json.dumps(payload, ensure_ascii=False, sort_keys=True)[:12000])
     review_task = (
         f"审查要求（来自 Hook 角色 {action.agent_name}）：\n{action.prompt}\n\n"

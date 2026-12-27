@@ -78,6 +78,10 @@ class _TurnRunState:
     auto_compaction_min_messages: int = 0
     auto_compaction_stalled_count: int = 0
     truthfulness_repair_used: bool = False
+    decision_table: list[list[str]] | None = None
+    decision_report: str = ""
+    quantity_checkpoint: str = ""
+    quantitative_review_used: bool = False
     active_response: _Response | None = None
     response_saved: bool = False
     pending_calls: list[ToolCallComplete] = field(default_factory=list)
@@ -99,6 +103,9 @@ class _TurnRunState:
     reuse_budget: bool = True
     continue_loop: bool = False
     finished: bool = False
+    prepare_ms: float = 0.0
+    stream_ms: float = 0.0
+    tool_batch_ms: float = 0.0
 
 
 def save_assistant_turn(
