@@ -1352,6 +1352,28 @@
   }
   .ps-canvas { z-index: 3; }
   .motion-canvas { z-index: 2; }
+  .arch-screen.is-interactive { cursor: pointer; }
+  .arch-screen .screen-progress { height: 1.5px; background: rgba(243, 241, 235, 0.05); }
+  .arch-screen .screen-progress i { opacity: 0.7; }
+  .arch-screen::after {
+    content: "已暂停 · 点击继续";
+    position: absolute;
+    right: 14px; top: 12px;
+    z-index: 7;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(10, 11, 14, 0.8);
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    opacity: 0;
+    transform: translateY(-4px);
+    transition: opacity 0.3s var(--ease), transform 0.3s var(--ease);
+    pointer-events: none;
+  }
+  .arch-screen.is-paused::after { opacity: 1; transform: none; }
   .at-corner.tr { right: 3.6%; top: 5%; letter-spacing: 0.16em; }
   .live-chip i { background: var(--sage); box-shadow: 0 0 8px rgba(110, 194, 149, 0.9); }
 
@@ -1791,6 +1813,138 @@
     font-size: 10.5px;
     color: var(--dim);
     white-space: nowrap;
+  }
+
+  /* ==========================================================================
+     Architecture theater — v2 layout
+     tabs become cards · headline row · widescreen stage · three point cards
+     ========================================================================== */
+  #architecture .arch-tabs-wrap {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    border-bottom: 0;
+    margin-bottom: 48px;
+    overflow: visible;
+  }
+  #architecture .arch-tab-line { display: none; }
+  #architecture .arch-tab {
+    position: relative;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 14px;
+    row-gap: 6px;
+    align-items: baseline;
+    padding: 18px 20px 20px;
+    text-align: left;
+    white-space: normal;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: rgba(243, 241, 235, 0.012);
+    overflow: hidden;
+    transition: border-color 0.3s var(--ease), background 0.3s var(--ease), color 0.25s var(--ease), transform 0.3s var(--ease);
+  }
+  #architecture .arch-tab b { grid-row: span 2; margin: 0; font-size: 11px; letter-spacing: 0.06em; }
+  #architecture .arch-tab-t { font-size: 15px; font-weight: 520; letter-spacing: -0.01em; }
+  #architecture .arch-tab-s { font-size: 12px; font-weight: 400; color: var(--dim); line-height: 1.5; transition: color 0.25s var(--ease); }
+  #architecture .arch-tab:hover { border-color: rgba(243, 241, 235, 0.14); background: rgba(243, 241, 235, 0.025); }
+  #architecture .arch-tab.active {
+    border-color: rgba(110, 194, 149, 0.28);
+    background:
+      radial-gradient(120% 140% at 0% 0%, rgba(110, 194, 149, 0.1), transparent 60%),
+      rgba(243, 241, 235, 0.02);
+    box-shadow: 0 18px 40px -28px rgba(110, 194, 149, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+  #architecture .arch-tab.active .arch-tab-s { color: var(--muted); }
+  #architecture .arch-tab-p {
+    position: absolute;
+    left: 20px; right: 20px; bottom: 0;
+    height: 1.5px;
+    background: rgba(243, 241, 235, 0.06);
+    opacity: 0;
+    transition: opacity 0.3s var(--ease);
+  }
+  #architecture .arch-tab-p::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform-origin: 0 50%;
+    transform: scaleX(var(--tp, 0));
+    background: linear-gradient(90deg, var(--sage), var(--sage-bright));
+    box-shadow: 0 0 10px rgba(110, 194, 149, 0.6);
+  }
+  #architecture .arch-tab.active .arch-tab-p { opacity: 1; }
+
+  #architecture .arch-panel.active {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    column-gap: 40px;
+    row-gap: 0;
+    align-items: end;
+  }
+  #architecture .arch-copy { display: contents; }
+  #architecture .arch-copy h3 {
+    grid-column: 1 / 8; grid-row: 1;
+    font-size: clamp(24px, 2.4vw, 31px);
+    line-height: 1.22;
+    text-wrap: balance;
+    margin: 0 0 30px;
+  }
+  #architecture .arch-copy > p {
+    grid-column: 8 / 13; grid-row: 1;
+    margin: 0 0 30px;
+    font-size: 14.5px;
+    line-height: 1.85;
+  }
+  #architecture .arch-media { grid-column: 1 / -1; grid-row: 2; }
+  #architecture .arch-screen { aspect-ratio: 2 / 1; border-radius: 14px; }
+  #architecture .lit-frame { border-radius: 15px; }
+  #architecture .arch-caption { margin-top: 16px; padding: 0 4px; }
+  #architecture .arch-points {
+    grid-column: 1 / -1; grid-row: 3;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 28px;
+    border-top: 0;
+  }
+  #architecture .arch-point {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 20px 22px 22px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: linear-gradient(180deg, rgba(243, 241, 235, 0.025), rgba(243, 241, 235, 0.008));
+  }
+  #architecture .arch-point strong { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+  #architecture .arch-point strong::before {
+    content: "";
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: var(--sage);
+    box-shadow: 0 0 10px rgba(110, 194, 149, 0.7);
+    flex-shrink: 0;
+  }
+  #architecture .arch-point span { font-size: 13px; line-height: 1.75; }
+
+  @media (max-width: 1024px) {
+    #architecture .arch-panel.active { column-gap: 24px; }
+    #architecture .arch-copy h3, #architecture .arch-copy > p { grid-column: 1 / -1; }
+    #architecture .arch-copy > p { grid-row: 2; }
+    #architecture .arch-copy h3 { margin-bottom: 12px; }
+    #architecture .arch-media { grid-row: 3; }
+    #architecture .arch-points { grid-row: 4; }
+    #architecture .arch-screen { aspect-ratio: 16 / 9; }
+  }
+  @media (max-width: 760px) {
+    #architecture .arch-panel.active { grid-template-columns: minmax(0, 1fr); column-gap: 0; }
+    #architecture .arch-tabs-wrap { grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 32px; }
+    #architecture .arch-tab { padding: 14px 16px 16px; }
+    #architecture .arch-tab-s { display: none; }
+    #architecture .arch-tab b { grid-row: auto; }
+    #architecture .arch-points { grid-template-columns: minmax(0, 1fr); }
+    #architecture .arch-screen { aspect-ratio: 16 / 11; }
   }
 
   /* Tab 1 Fallback: 3-Layer Permission Gate */
@@ -2637,7 +2791,6 @@
     .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .metric-cell:nth-child(odd) { padding-left: 0; border-left: 0; }
     .metric-cell:nth-child(n+3) { border-top: 1px solid var(--line); }
-    .arch-panel.active { grid-template-columns: minmax(0, 1fr); gap: 36px; }
     .proto-strip { grid-template-columns: minmax(0, 1fr); }
     .proto-col, .proto-col + .proto-col { padding: 14px 0; border-left: 0; border-top: 1px solid var(--line); }
     .proto-col:first-child { border-top: 0; }
@@ -2887,9 +3040,9 @@
       </div>
 
       <div class="arch-tabs-wrap rise" id="arch-tabs" role="tablist" aria-label="核心架构切换">
-        <button class="arch-tab active" type="button" role="tab" aria-selected="true" data-arch-tab="0"><b>01</b>三层权限治理</button>
-        <button class="arch-tab" type="button" role="tab" aria-selected="false" data-arch-tab="1"><b>02</b>三栏工作台与回滚</button>
-        <button class="arch-tab" type="button" role="tab" aria-selected="false" data-arch-tab="2"><b>03</b>双端同核与扩展生态</button>
+        <button class="arch-tab active" type="button" role="tab" aria-selected="true" data-arch-tab="0"><b>01</b><span class="arch-tab-t">三层权限治理</span><span class="arch-tab-s">规则 · 范围 · 档位，写入前由你批准</span><i class="arch-tab-p" aria-hidden="true"></i></button>
+        <button class="arch-tab" type="button" role="tab" aria-selected="false" data-arch-tab="1"><b>02</b><span class="arch-tab-t">三栏工作台与回滚</span><span class="arch-tab-s">逐轮快照，/rewind 文件与对话一起回退</span><i class="arch-tab-p" aria-hidden="true"></i></button>
+        <button class="arch-tab" type="button" role="tab" aria-selected="false" data-arch-tab="2"><b>03</b><span class="arch-tab-t">双端同核与扩展生态</span><span class="arch-tab-s">桌面端与终端共用同一核心与扩展</span><i class="arch-tab-p" aria-hidden="true"></i></button>
         <span class="arch-tab-line" id="arch-tab-line" aria-hidden="true"></span>
       </div>
 
@@ -3816,6 +3969,6 @@
   });
 })();
 </script>
-<script src="assets/motion.js?v=1" defer></script>
+<script src="assets/motion.js?v=4" defer></script>
 </body>
 </html>

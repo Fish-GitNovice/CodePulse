@@ -167,8 +167,9 @@
     ['CODEPULSE.md', 118, 0.98], ['README.md', 160, 1], ['.codepulse/', 200, 0.92],
     ['metrics.py', 238, 1], ['health_probe.py', 282, 0.95], ['config.yaml', 322, 0.9]
   ];
-  const RETRY = ['retry_policy.py', -52, 1];
-  const CHECKPOINTS = [[4.2, '#01'], [6.2, '#02'], [9.6, '#03'], [13.4, '#04']];
+  /* spawned inside the free sector between gateway_engine and test_gateway */
+  const RETRY = ['retry_policy.py', 5, 0.62];
+  const CHECKPOINTS = [[4.2, '#01'], [6.2, '#02'], [11.85, '#03'], [13.4, '#04']];
   const RINGS = [86, 112, 138];
   const RING_LBL = [['L1 · 规则层', 'PASS'], ['L2 · 任务范围', 'IN SCOPE'], ['L3 · 权限档位', 'AWAIT']];
 
@@ -198,273 +199,399 @@
   const heroRender = (ctx, w, h, t) => {
     const mobile = w < 640;
     const u = mobile ? w / 520 : h / 680;
-    const cx = mobile ? w * 0.5 : w * 0.62, cy = mobile ? h * 0.57 : h * 0.46;
-    const RX = (mobile ? 205 : 270) * u, RY = (mobile ? 170 : 200) * u;
+    const cx = mobile ? w * 0.5 : w * 0.62, cy = mobile ? h * 0.55 : h * 0.44;
     const F = (n, min) => Math.max(n * u, min);
-    const R0 = 30 * u;
+    const G = { x: cx, y: cy }, RP = { x: cx, y: cy };
+    const vis = (a, b) => eout(prog(t, a, a + 0.5)) * (1 - eio(prog(t, b - 0.45, b)));
+    const focus = prog(t, 9.35, 9.8) * (1 - prog(t, 11.95, 12.4));
+    const CW = Math.min(360 * u, w * 0.88);
 
-    /* star dust */
+    /* star dust + breathing ambience */
     for (const s of STARS) {
-      const a = 0.05 + 0.22 * (0.5 + 0.5 * Math.sin(t * (0.6 + s.s) + s.p));
+      const a = 0.04 + 0.16 * (0.5 + 0.5 * Math.sin(t * (0.6 + s.s) + s.p));
       ctx.fillStyle = rgba(C.ink, a);
       ctx.fillRect(s.x * w, s.y * h, 1.1 * u, 1.1 * u);
     }
+    ambient(ctx, w, h, cx, cy, 360 * u, 'sage', 0.07 + 0.03 * Math.sin(t * 0.9));
 
-    const nodePos = ([, deg, f]) => {
-      const a = (deg * Math.PI) / 180;
-      const x = cx + Math.cos(a) * RX * f, y = cy + Math.sin(a) * RY * f;
-      return { x, y, pa: Math.atan2(y - cy, x - cx), right: Math.cos(a) >= 0 };
-    };
-    const P = NODES.map(nodePos);
-    const G = P[0];
-    const RP = nodePos(RETRY);
-
-    const coreOn = t < 2.95 ? 0 : eback(prog(t, 2.95, 3.6));
-    const e3 = prog(t, 6.4, 6.8) * (1 - prog(t, 9.5, 10.2));
-    const e5 = prog(t, 12.4, 12.9);
-    const phase = mod(t, 1.15);
-    const spike = Math.exp(-Math.pow((phase - 0.1) / 0.05, 2));
-
-    /* radar sweep timing */
-    const beamT0 = 3.6, beamT1 = 6.0, turns = 1.08;
-    const litAt = P.map((p) => beamT0 + (mod(p.pa + Math.PI / 2, Math.PI * 2) / (Math.PI * 2 * turns)) * (beamT1 - beamT0));
-    const lit = P.map((p, i) => (i === 0 && t > 9.05 ? 1 : prog(t, litAt[i], litAt[i] + 0.35)));
-    const nodeIn = P.map((p, i) => eout(prog(t, 3.3 + i * 0.05, 3.85 + i * 0.05)));
-
-    /* ambient bloom behind the core */
-    ambient(ctx, w, h, cx, cy, 320 * u, 'sage', 0.10 * Math.min(1, coreOn) + 0.04);
-
-    /* links core → nodes, with read data flowing home */
-    ctx.lineWidth = 1 * u;
-    P.forEach((p, i) => {
-      const dim = i === 0 ? 1 : 1 - 0.8 * e3;
-      const a = 0.16 * lit[i] * nodeIn[i] * dim;
-      if (a > 0.003) {
-        const g = ctx.createLinearGradient(cx, cy, p.x, p.y);
-        g.addColorStop(0, rgba(C.sage, 0));
-        g.addColorStop(1, rgba(C.sage, a * 2.2));
-        ctx.strokeStyle = g;
-        ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(p.x, p.y); ctx.stroke();
-      }
-      const tl = litAt[i];
-      if (t > tl && t < tl + 1.05) {
-        const q = eio(prog(t, tl, tl + 1.05));
-        const x = lerp(p.x, cx, q), y = lerp(p.y, cy, q);
-        glow(ctx, 'sage', x, y, 9 * u, 0.85 * (1 - q * 0.4));
-      }
-    });
-
-    /* retry node links (chapter 4+) */
-    const rIn = prog(t, 9.45, 9.7);
-    const rPos = eback(prog(t, 9.5, 10.4));
-    const rx = lerp(G.x, RP.x, rPos), ry = lerp(G.y, RP.y, rPos);
-    if (rIn > 0) {
+    /* ---------- shared drawing kit ---------- */
+    const glass = (x, y, cw, ch, a, border) => {
+      if (a <= 0.01) return;
       ctx.save();
-      ctx.setLineDash([3 * u, 4 * u]);
-      ctx.lineDashOffset = -t * 14 * u;
-      ctx.strokeStyle = rgba(C.sageB, 0.45 * rIn);
-      ctx.beginPath(); ctx.moveTo(G.x, G.y); ctx.lineTo(rx, ry); ctx.stroke();
+      ctx.globalAlpha = a;
+      rr(ctx, x - cw / 2, y - ch / 2 + 14 * u, cw, ch, 14 * u);
+      ctx.fillStyle = 'rgba(0,0,0,0.38)'; ctx.fill();
+      rr(ctx, x - cw / 2, y - ch / 2, cw, ch, 14 * u);
+      const g = ctx.createLinearGradient(0, y - ch / 2, 0, y + ch / 2);
+      g.addColorStop(0, 'rgba(25,27,33,0.95)'); g.addColorStop(1, 'rgba(12,13,17,0.95)');
+      ctx.fillStyle = g; ctx.fill();
+      ctx.lineWidth = 1; ctx.strokeStyle = border || rgba(C.ink, 0.14); ctx.stroke();
+      const sh = ctx.createLinearGradient(x - cw / 2, 0, x + cw / 2, 0);
+      sh.addColorStop(0, rgba(C.white, 0)); sh.addColorStop(0.5, rgba(C.white, 0.18)); sh.addColorStop(1, rgba(C.white, 0));
+      ctx.fillStyle = sh; ctx.fillRect(x - cw / 2 + 14 * u, y - ch / 2, cw - 28 * u, 1);
       ctx.restore();
-      ctx.strokeStyle = rgba(C.sage, 0.14 * rIn);
-      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(rx, ry); ctx.stroke();
+    };
+    const header = (L, T, cw, title, a, right, rightCol) => {
+      ['255,95,87', '254,188,46', '40,200,64'].forEach((c, k) => {
+        ctx.fillStyle = rgba(c, 0.55 * a);
+        ctx.beginPath(); ctx.arc(L + (16 + k * 9) * u, T + 17 * u, 2.4 * u, 0, Math.PI * 2); ctx.fill();
+      });
+      txt(ctx, title, L + 50 * u, T + 17 * u, F(10, 8), rgba(C.ink, 0.88 * a));
+      if (right) txt(ctx, right, L + cw - 16 * u, T + 17 * u, F(8.8, 7.2), rgba(rightCol || C.sageB, 0.9 * a), 'right');
+      ctx.fillStyle = rgba(C.ink, 0.07 * a); ctx.fillRect(L, T + 34 * u, cw, 1);
+    };
+    const tag = (s, x, y, col, a, align = 'right') => {
+      if (a <= 0.01) return;
+      ctx.globalAlpha = a;
+      pill(ctx, s, x, y, F(8.4, 7), rgba(col, 0.95), rgba(col, 0.4), align, 'rgba(12,13,17,0.9)');
+      ctx.globalAlpha = 1;
+    };
+
+    /* ---------- 02 · read-only investigation: explorer scan ---------- */
+    const a2 = vis(3.15, 6.45);
+    if (a2 > 0.01) {
+      const FILES = [['gateway_engine.py', '18 symbols'], ['test_gateway.py', '12 tests'], ['pyproject.toml', 'deps'], ['CODEPULSE.md', 'memory'],
+        ['README.md', 'docs'], ['metrics.py', '6 symbols'], ['health_probe.py', '4 symbols'], ['config.yaml', 'config']];
+      const ch = 268 * u, rowH = 23 * u;
+      const x = cx, y = cy + (1 - eout(prog(t, 3.15, 3.7))) * 18 * u;
+      const L = x - CW / 2, T = y - ch / 2;
+      glass(x, y, CW, ch, a2);
+      header(L, T, CW, '~/StreamFlow', a2);
+      tag('READ-ONLY · 自动放行', L + CW - 14 * u, T + 17 * u, C.sageB, a2 * prog(t, 3.5, 3.8));
+      const r0 = T + 52 * u;
+      const s0 = 3.75, s1 = 5.25;
+      const sy = lerp(r0 - rowH * 0.6, r0 + rowH * 7.6, prog(t, s0, s1));
+      const scanA = prog(t, s0 - 0.1, s0 + 0.1) * (1 - prog(t, s1, s1 + 0.25)) * a2;
+      if (scanA > 0) {
+        const g = ctx.createLinearGradient(0, sy - 22 * u, 0, sy + 4 * u);
+        g.addColorStop(0, rgba(C.sage, 0)); g.addColorStop(1, rgba(C.sage, 0.13 * scanA));
+        ctx.fillStyle = g; ctx.fillRect(L + 1, sy - 22 * u, CW - 2, 26 * u);
+        ctx.fillStyle = rgba(C.sageB, 0.7 * scanA); ctx.fillRect(L + 10 * u, sy + 3 * u, CW - 20 * u, 1);
+        glow(ctx, 'sage', L + CW * 0.5, sy + 3 * u, 40 * u, 0.25 * scanA);
+      }
+      FILES.forEach(([name, meta], i) => {
+        const ry = r0 + i * rowH;
+        const ti = s0 + ((i + 0.6) / 8) * (s1 - s0);
+        const d = prog(t, ti, ti + 0.22);
+        const focusRow = i === 0 ? prog(t, 5.35, 5.6) : 0;
+        if (focusRow > 0) {
+          ctx.fillStyle = rgba(C.sage, 0.08 * focusRow * a2);
+          ctx.fillRect(L + 6 * u, ry - rowH / 2 + 2 * u, CW - 12 * u, rowH - 4 * u);
+          ctx.fillStyle = rgba(C.sage, 0.85 * focusRow * a2);
+          ctx.fillRect(L + 6 * u, ry - rowH / 2 + 2 * u, 1.5 * u, rowH - 4 * u);
+        }
+        rr(ctx, L + 18 * u, ry - 5.5 * u, 8 * u, 11 * u, 2 * u);
+        ctx.lineWidth = 1; ctx.strokeStyle = d > 0 ? rgba(C.sage, (0.4 + 0.5 * d) * a2) : rgba(C.ink, 0.3 * a2); ctx.stroke();
+        txt(ctx, name, L + 36 * u, ry, F(10, 8), rgba(C.ink, (0.45 + 0.45 * Math.max(d, focusRow)) * a2));
+        if (d > 0) txt(ctx, `✓  ${meta}`, L + CW - 18 * u - (1 - d) * 6 * u, ry, F(8.8, 7.2), rgba(C.sageB, 0.8 * d * a2), 'right');
+      });
+      const fy = T + ch - 22 * u;
+      ctx.fillStyle = rgba(C.ink, 0.07 * a2); ctx.fillRect(L, fy - 14 * u, CW, 1);
+      const f1 = prog(t, 5.3, 5.6), f2 = prog(t, 5.6, 5.9);
+      if (f1 > 0) txt(ctx, 'repo_map · 18 symbols · 0.3s', L + 18 * u, fy, F(8.8, 7.2), rgba(C.ink, 0.5 * f1 * a2));
+      if (f2 > 0) txt(ctx, 'baseline  p99 142ms', L + CW - 18 * u, fy, F(8.8, 7.2), rgba(C.amber, 0.85 * f2 * a2), 'right');
     }
 
-    /* the three permission rings */
-    const ringsA = t < 3.3 ? 0 : (prog(t, 3.3, 4.3) * 0.42 + e3 * 0.58) * (1 - 0.6 * e5);
-    if (ringsA > 0) {
-      RINGS.forEach((rad, i) => {
-        const r = rad * u;
-        ctx.save();
-        ctx.lineWidth = (i === 2 ? 1.5 : 1) * u;
-        ctx.setLineDash(i === 0 ? [] : i === 1 ? [3 * u, 5 * u] : [1 * u, 4 * u]);
-        ctx.lineDashOffset = t * 7 * u * (i % 2 ? -1 : 1);
-        ctx.strokeStyle = rgba(C.ink, 0.22 * ringsA);
-        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
-        ctx.restore();
+    /* ---------- 03 · write approval: three-layer pipeline ---------- */
+    const a3 = vis(6.35, 9.5);
+    if (a3 > 0.01) {
+      const x = cx, L = x - CW / 2;
+      const reqY = cy - 150 * u, rh = 44 * u;
+      const rowsY = [cy - 82 * u, cy - 28 * u, cy + 26 * u];
+      const spX = L + 26 * u;
+      const ok = t >= 8.5;
+      const enter = eout(prog(t, 6.35, 6.85));
+      ctx.globalAlpha = a3;
+      /* request chip */
+      rr(ctx, L, reqY - 18 * u, CW, 36 * u, 18 * u);
+      ctx.fillStyle = 'rgba(14,15,19,0.95)'; ctx.fill();
+      ctx.lineWidth = 1; ctx.strokeStyle = rgba(ok ? C.sage : C.amber, 0.45); ctx.stroke();
+      glow(ctx, ok ? 'sage' : 'amber', spX, reqY, 16 * u, 0.6);
+      ctx.save(); ctx.translate(spX, reqY); ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = rgba(ok ? C.sageB : C.amber, 1); ctx.fillRect(-3.5 * u, -3.5 * u, 7 * u, 7 * u); ctx.restore();
+      txt(ctx, 'WRITE REQUEST', spX + 16 * u, reqY, F(8.6, 7.2), rgba(ok ? C.sageB : C.amber, 0.9));
+      txt(ctx, '2 files  ·  +44 −14', L + CW - 18 * u, reqY, F(8.8, 7.2), rgba(C.ink, 0.6), 'right');
+      /* spine */
+      ctx.save();
+      ctx.setLineDash([2 * u, 4 * u]);
+      ctx.strokeStyle = rgba(C.ink, 0.16); ctx.lineWidth = 1 * u;
+      ctx.beginPath(); ctx.moveTo(spX, reqY + 18 * u); ctx.lineTo(spX, rowsY[2] + rh / 2 + 18 * u); ctx.stroke();
+      ctx.restore();
+      /* layer rows */
+      const ROWS = [['L1', '规则层', 'deny > allow', 6.85, 'PASS'], ['L2', '任务范围层', 'scope · src/', 7.15, 'IN SCOPE'], ['L3', '权限档位层', '默认权限 · 写入需批准', 7.45, 'AWAIT']];
+      ROWS.forEach(([id, name, sub, reach, st], i) => {
+        const ry = rowsY[i] + (1 - enter) * (10 + i * 8) * u;
+        const on = t >= reach;
+        const wait = i === 2 && on && !ok;
+        const col = wait ? C.amber : C.sageB;
+        const br = wait ? 0.55 + 0.45 * Math.sin(t * 8) : 1;
+        rr(ctx, L, ry - rh / 2, CW, rh, 12 * u);
+        ctx.fillStyle = 'rgba(16,17,22,0.92)'; ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = on ? rgba(col, 0.2 + 0.25 * br) : rgba(C.ink, 0.1);
+        ctx.stroke();
+        if (on) { ctx.fillStyle = rgba(col, 0.06 * br); ctx.fill(); }
+        glow(ctx, wait ? 'amber' : 'sage', L + CW / 2, ry, CW * 0.45, 0.25 * bell(t, reach, 0.2));
+        ctx.beginPath(); ctx.arc(spX, ry, 5 * u, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(8,9,12,1)'; ctx.fill();
+        ctx.strokeStyle = on ? rgba(col, 0.9) : rgba(C.ink, 0.3); ctx.lineWidth = 1.2 * u; ctx.stroke();
+        if (on) { ctx.beginPath(); ctx.arc(spX, ry, 2 * u, 0, Math.PI * 2); ctx.fillStyle = rgba(col, br); ctx.fill(); }
+        txt(ctx, id, spX + 18 * u, ry, F(9, 7.5), rgba(C.sage, 0.9));
+        txt(ctx, name, spX + 44 * u, ry - 7 * u, F(12, 9.5), rgba(C.ink, 0.9), 'left', SANS, 520);
+        txt(ctx, sub, spX + 44 * u, ry + 9 * u, F(8.4, 7), rgba(C.ink, 0.38));
+        let s = '';
+        if (on) s = i === 2 ? (ok ? 'APPROVED  ✓' : 'AWAIT  ⏸') : `${st}  ✓`;
+        if (s) txt(ctx, s, L + CW - 18 * u, ry, F(9, 7.5), rgba(i === 2 && ok ? C.sageB : col, 0.95 * (i === 2 && !ok ? br : 1)), 'right', MONO, 600);
+      });
+      /* packet down the spine */
+      const pY = (tt) => {
+        if (tt < 6.85) return lerp(reqY, rowsY[0], eout(prog(tt, 6.6, 6.85)));
+        if (tt < 7.15) return lerp(rowsY[0], rowsY[1], eio(prog(tt, 6.95, 7.15)));
+        if (tt < 7.45) return lerp(rowsY[1], rowsY[2], eio(prog(tt, 7.25, 7.45)));
+        if (tt < 8.55) return rowsY[2] + Math.sin(tt * 30) * 0.6 * u;
+        return lerp(rowsY[2], rowsY[2] + rh / 2 + 18 * u, eio(prog(tt, 8.55, 9.0)));
+      };
+      if (t > 6.6 && t < 9.05) {
+        const py = pY(t), key = ok ? 'sage' : 'amber';
+        for (let k = 5; k >= 1; k--) glow(ctx, key, spX, pY(t - k * 0.03), (6 - k * 0.7) * u, 0.4 * (1 - k / 6));
+        glow(ctx, key, spX, py, 20 * u, 0.9);
+        ctx.save(); ctx.translate(spX, py); ctx.rotate(Math.PI / 4);
+        ctx.fillStyle = rgba(ok ? C.sageB : C.amber, 1); ctx.fillRect(-4 * u, -4 * u, 8 * u, 8 * u); ctx.restore();
+      }
+      ctx.globalAlpha = 1;
+    }
 
-        let ok = 0, warn = 0;
-        if (i === 0) ok = bell(t, 6.85, 0.3);
-        if (i === 1) ok = bell(t, 7.15, 0.3);
-        if (i === 2) {
-          warn = prog(t, 7.4, 7.5) * (1 - prog(t, 8.5, 8.62)) * (0.55 + 0.45 * Math.sin(t * 9));
-          ok = bell(t, 8.55, 0.32);
+    /* ---------- 05 · regression: test grid + latency ---------- */
+    const a5 = eout(prog(t, 12.35, 12.85));
+    if (a5 > 0.01) {
+      const ch = 262 * u;
+      const x = cx, y = cy + (1 - a5) * 18 * u;
+      const L = x - CW / 2, T = y - ch / 2;
+      const n = clamp(Math.floor((t - 12.7) / 0.065) + 1, 0, 24);
+      const done = prog(t, 14.3, 14.6);
+      glass(x, y, CW, ch, a5, done > 0 ? rgba(C.sage, 0.14 + 0.2 * done) : undefined);
+      header(L, T, CW, 'pytest · tests/test_gateway.py', a5, `${n} / 24`, n === 24 ? C.sageB : C.ink);
+      ctx.globalAlpha = a5;
+      const cols = 8, gx = 6 * u, cwid = (CW - 36 * u - gx * (cols - 1)) / cols, chh = 16 * u;
+      for (let i = 0; i < 24; i++) {
+        const c = i % cols, r = Math.floor(i / cols);
+        const px = L + 18 * u + c * (cwid + gx), py = T + 52 * u + r * (chh + 7 * u);
+        const ti = 12.7 + i * 0.065;
+        const p = eback(prog(t, ti, ti + 0.25));
+        rr(ctx, px, py, cwid, chh, 4 * u);
+        ctx.fillStyle = 'rgba(243,241,235,0.035)'; ctx.fill();
+        if (p > 0) {
+          const sw = cwid * Math.min(1, p), sh = chh * Math.min(1, p);
+          rr(ctx, px + (cwid - sw) / 2, py + (chh - sh) / 2, sw, sh, 4 * u);
+          ctx.fillStyle = rgba(C.sage, 0.26 + 0.4 * bell(t, ti + 0.1, 0.12)); ctx.fill();
+          ctx.lineWidth = 1; ctx.strokeStyle = rgba(C.sageB, 0.45); ctx.stroke();
+          if (p >= 1) { ctx.fillStyle = rgba(C.sageB, 0.9); ctx.beginPath(); ctx.arc(px + cwid / 2, py + chh / 2, 1.8 * u, 0, Math.PI * 2); ctx.fill(); }
+          glow(ctx, 'sage', px + cwid / 2, py + chh / 2, 14 * u, 0.5 * bell(t, ti + 0.1, 0.12));
         }
-        const flash = (col, a) => {
-          if (a < 0.01) return;
-          ctx.lineWidth = 2.2 * u;
-          ctx.strokeStyle = rgba(col, a * 0.9);
-          ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
-          ctx.lineWidth = 7 * u;
-          ctx.strokeStyle = rgba(col, a * 0.12);
-          ctx.stroke();
-        };
-        flash(C.sage, ok);
-        flash(C.amber, warn);
+      }
+      /* latency */
+      const ly = T + 150 * u, bw = CW - 36 * u - 70 * u - 52 * u;
+      txt(ctx, 'p99 LATENCY', L + 18 * u, ly, F(8.4, 7), rgba(C.ink, 0.4));
+      const q = eio(prog(t, 13.8, 14.4));
+      const bars = [['before', 1, rgba(C.ink, 0.2), '142ms'], ['after', lerp(1, 61 / 142, q), null, `${Math.round(lerp(142, 61, q))}ms`]];
+      bars.forEach(([lb, f, col, val], k) => {
+        const by = ly + (22 + k * 22) * u;
+        const show = k === 0 ? 1 : prog(t, 13.6, 13.8);
+        if (show <= 0) return;
+        txt(ctx, lb, L + 18 * u, by, F(8.6, 7.2), rgba(C.ink, 0.5 * show));
+        const bx = L + 70 * u;
+        rr(ctx, bx, by - 4 * u, bw * f, 8 * u, 4 * u);
+        if (col) ctx.fillStyle = col;
+        else { const g = ctx.createLinearGradient(bx, 0, bx + bw * f, 0); g.addColorStop(0, rgba(C.sage, 0.5)); g.addColorStop(1, rgba(C.sageB, 0.95)); ctx.fillStyle = g; }
+        ctx.globalAlpha = a5 * show; ctx.fill(); ctx.globalAlpha = a5;
+        txt(ctx, val, bx + bw * f + 8 * u, by, F(8.8, 7.2), rgba(k ? C.sageB : C.ink, (k ? 0.95 : 0.55) * show));
+      });
+      const dA = prog(t, 14.4, 14.7);
+      if (dA > 0) txt(ctx, '▼ 57%', L + CW - 18 * u, ly, F(9, 7.5), rgba(C.sageB, 0.95 * dA), 'right', MONO, 600);
+      const fy = T + ch - 22 * u;
+      ctx.fillStyle = rgba(C.ink, 0.07); ctx.fillRect(L, fy - 14 * u, CW, 1);
+      txt(ctx, done > 0 ? 'ALL TESTS PASSED' : 'RUNNING TESTS…', L + 18 * u, fy, F(9, 7.5), rgba(done > 0 ? C.sageB : C.ink, done > 0 ? 0.95 : 0.45), 'left', MONO, done > 0 ? 600 : 400);
+      if (done > 0) txt(ctx, '24 passed · 1.42s', L + CW - 18 * u, fy, F(8.8, 7.2), rgba(C.ink, 0.5 * done), 'right');
+      ctx.globalAlpha = 1;
+      const sw = prog(t, 14.35, 15.3);
+      if (sw > 0 && sw < 1) {
+        ctx.strokeStyle = rgba(C.sageB, (1 - sw) * 0.35); ctx.lineWidth = 1 * u;
+        rr(ctx, L - sw * 26 * u, T - sw * 26 * u, CW + sw * 52 * u, ch + sw * 52 * u, (14 + sw * 20) * u); ctx.stroke();
+      }
+    }
 
-        /* stacked labels above the core */
-        if (e3 > 0.01) {
-          const ly = cy - r;
-          let status = RING_LBL[i][1], col = C.sage;
-          let sa = 0;
-          if (i === 0) sa = prog(t, 6.85, 7.0);
-          if (i === 1) sa = prog(t, 7.15, 7.3);
-          if (i === 2) {
-            sa = prog(t, 7.45, 7.6);
-            if (t < 8.5) col = C.amber; else status = 'APPROVED';
-          }
-          const label = sa > 0 ? `${RING_LBL[i][0]}  ${status}` : RING_LBL[i][0];
-          pill(ctx, label, cx, ly, F(8.6, 7.5), rgba(sa > 0 ? col : C.ink, (sa > 0 ? 0.95 : 0.55) * e3), rgba(sa > 0 ? col : C.ink, (sa > 0 ? 0.45 : 0.14) * e3), 'center', `rgba(10,11,14,${0.88 * e3})`);
+    /* chapter 4 — editor split: the stage dims, gateway_engine.py opens as a real
+       code card, the retry block lifts into a new retry_policy.py, an import wires
+       them, FileHistory snapshots both, then they fold back into the constellation */
+    if (focus > 0.001) {
+
+      const fs = F(9, 7.5), lh = 17 * u, pad = 14 * u, head = 30 * u;
+      const CWd = mobile ? 440 * u : 290 * u, CHt = head + 6 * lh + 12 * u;
+      const gap = 44 * u;
+      const A0 = mobile ? [cx, cy - CHt / 2 - 14 * u] : [cx - CWd / 2 - gap / 2, cy - 6 * u];
+      const B0 = mobile ? [cx, cy + CHt / 2 + 14 * u] : [cx + CWd / 2 + gap / 2, cy - 6 * u];
+
+      const open = eout(prog(t, 9.35, 9.85)), bOpen = eout(prog(t, 10.0, 10.45));
+      const close = eio(prog(t, 11.95, 12.4));
+      const fadeOut = 1 - eout(prog(t, 11.95, 12.15));
+      const A = {
+        x: lerp(lerp(G.x, A0[0], open), G.x, close), y: lerp(lerp(G.y, A0[1], open), G.y, close),
+        s: lerp(lerp(0.2, 1, open), 0.12, close), a: clamp(open * 1.5) * fadeOut
+      };
+      const B = {
+        x: lerp(lerp(cx, B0[0], bOpen), RP.x, close), y: lerp(lerp(cy, B0[1], bOpen), RP.y, close),
+        s: lerp(lerp(0.2, 1, bOpen), 0.12, close), a: clamp(bOpen * 1.5) * fadeOut
+      };
+      const shot = bell(t, 11.55, 0.1);
+      /* world position of a code row's text origin inside a card */
+      const rowAt = (C0, r) => [C0.x + (-CWd / 2 + pad) * C0.s, C0.y + (-CHt / 2 + head + 12 * u + r * lh) * C0.s];
+
+      const card = (C0, title, tag, tagCol, body) => {
+        if (C0.a <= 0.01) return;
+        ctx.save();
+        ctx.globalAlpha = C0.a;
+        ctx.translate(C0.x, C0.y); ctx.scale(C0.s, C0.s);
+        /* soft drop shadow */
+        rr(ctx, -CWd / 2, -CHt / 2 + 10 * u, CWd, CHt, 12 * u);
+        ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fill();
+        rr(ctx, -CWd / 2, -CHt / 2, CWd, CHt, 12 * u);
+        const g = ctx.createLinearGradient(0, -CHt / 2, 0, CHt / 2);
+        g.addColorStop(0, 'rgba(25,27,33,0.98)'); g.addColorStop(1, 'rgba(12,13,17,0.98)');
+        ctx.fillStyle = g; ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = rgba(shot > 0.03 ? C.white : C.ink, shot > 0.03 ? 0.18 + 0.55 * shot : 0.15);
+        ctx.stroke();
+        /* top sheen */
+        const sh = ctx.createLinearGradient(-CWd / 2, 0, CWd / 2, 0);
+        sh.addColorStop(0, rgba(C.white, 0)); sh.addColorStop(0.5, rgba(C.white, 0.16)); sh.addColorStop(1, rgba(C.white, 0));
+        ctx.fillStyle = sh; ctx.fillRect(-CWd / 2 + 12 * u, -CHt / 2, CWd - 24 * u, 1);
+        /* header */
+        ['255,95,87', '254,188,46', '40,200,64'].forEach((c, k) => {
+          ctx.fillStyle = rgba(c, 0.55);
+          ctx.beginPath(); ctx.arc(-CWd / 2 + (14 + k * 9) * u, -CHt / 2 + head / 2, 2.4 * u, 0, Math.PI * 2); ctx.fill();
+        });
+        txt(ctx, title, -CWd / 2 + 48 * u, -CHt / 2 + head / 2, F(9.6, 8), rgba(C.ink, 0.9));
+        if (tag) txt(ctx, tag, CWd / 2 - pad, -CHt / 2 + head / 2, F(8.6, 7.2), rgba(tagCol, 0.9), 'right');
+        ctx.fillStyle = rgba(C.ink, 0.07); ctx.fillRect(-CWd / 2, -CHt / 2 + head, CWd, 1);
+        body(-CWd / 2 + pad, -CHt / 2 + head + 12 * u);
+        ctx.restore();
+      };
+      const codeRow = (s, x, y, kind, a) => {
+        if (a <= 0.01) return;
+        const col = kind === 'add' ? C.sageB : kind === 'hl' ? C.amber : C.ink;
+        txt(ctx, s, x, y, fs, rgba(col, (kind === 'ctx' ? 0.6 : 0.92) * a));
+      };
+      const strip = (x, y, col, a) => {
+        if (a <= 0.01) return;
+        ctx.fillStyle = rgba(col, 0.1 * a);
+        ctx.fillRect(-CWd / 2 + 6 * u, y - lh / 2 + 1 * u, CWd - 12 * u, lh - 2 * u);
+        ctx.fillStyle = rgba(col, 0.85 * a);
+        ctx.fillRect(-CWd / 2 + 6 * u, y - lh / 2 + 1 * u, 1.5 * u, lh - 2 * u);
+      };
+
+      const MOVE = [
+        ['    for attempt in range(3):', '+   for attempt in range(n):'],
+        ['      try: return await self._send(req)', '+     try: return await fn(*a)'],
+        ['      except Timeout: await sleep(2**attempt)', '+     except Timeout: await sleep(2**attempt)']
+      ];
+      const mv = (j) => eio(prog(t, 10.5 + j * 0.09, 11.05 + j * 0.09));
+      const hl = prog(t, 9.8, 10.05);
+      const after = eout(prog(t, 11.2, 11.45));
+
+      /* card A — original file */
+      card(A, 'gateway_engine.py', t < 11.2 ? 'editing' : 'M  +28 −14', C.amber, (lx, ly) => {
+        codeRow('class GatewayEngine:', lx, ly, 'ctx', 1);
+        codeRow('  async def dispatch(self, req):', lx, ly + lh, 'ctx', 1);
+        for (let j = 0; j < 3; j++) {
+          const left = clamp(mv(j) * 4);
+          strip(lx, ly + (2 + j) * lh, C.amber, hl * (1 - left));
+          codeRow(MOVE[j][0], lx, ly + (2 + j) * lh, hl > 0 ? 'hl' : 'ctx', 1 - left);
+        }
+        if (after > 0) {
+          strip(lx, ly + 2 * lh, C.sage, after);
+          codeRow('+   return await retry_async(self._send, req)', lx + (1 - after) * 8 * u, ly + 2 * lh, 'add', after);
+        }
+        codeRow('    raise GatewayTimeout(req.id)', lx, ly + lerp(5, 3, mv(2)) * lh, 'ctx', 1);
+      });
+
+      /* card B — the new module */
+      card(B, 'retry_policy.py', t >= 10.35 ? 'A  +16  new' : '', C.sageB, (lx, ly) => {
+        const sig = '+ async def retry_async(fn, *a, n=3):';
+        const n = Math.ceil(prog(t, 10.35, 10.7) * sig.length);
+        if (n > 0) { strip(lx, ly, C.sage, 1); codeRow(sig.slice(0, n), lx, ly, 'add', 1); }
+        for (let j = 0; j < 3; j++) {
+          const land = prog(mv(j), 0.9, 1);
+          strip(lx, ly + (1 + j) * lh, C.sage, land);
+          codeRow(MOVE[j][1], lx + (1 - land) * 6 * u, ly + (1 + j) * lh, 'add', land);
         }
       });
-    }
 
-    /* radar wedge */
-    if (t > beamT0 - 0.1 && t < beamT1 + 0.45) {
-      const ra = prog(t, beamT0 - 0.1, beamT0 + 0.2) * (1 - prog(t, beamT1, beamT1 + 0.45));
-      const beam = -Math.PI / 2 + prog(t, beamT0, beamT1) * Math.PI * 2 * turns;
-      const R = (mobile ? 200 : 285) * u;
-      if (ctx.createConicGradient) {
-        const span = 0.95;
-        const g = ctx.createConicGradient(beam - span, cx, cy);
-        const k = span / (Math.PI * 2);
-        g.addColorStop(0, rgba(C.sage, 0));
-        g.addColorStop(k * 0.999, rgba(C.sage, 0.2 * ra));
-        g.addColorStop(k, rgba(C.sage, 0));
-        g.addColorStop(1, rgba(C.sage, 0));
-        ctx.fillStyle = g;
-        ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fill();
-      }
-      const lg = ctx.createLinearGradient(cx, cy, cx + Math.cos(beam) * R, cy + Math.sin(beam) * R);
-      lg.addColorStop(0, rgba(C.sageB, 0.7 * ra));
-      lg.addColorStop(1, rgba(C.sageB, 0));
-      ctx.strokeStyle = lg;
-      ctx.lineWidth = 1.2 * u;
-      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(beam) * R, cy + Math.sin(beam) * R); ctx.stroke();
-    }
+      /* the lifted rows travel as light bars: text dissolves out of A, re-forms in B */
+      MOVE.forEach(([from, to], j) => {
+        const q = mv(j);
+        if (q <= 0 || q >= 1) return;
+        const [sx, sy] = rowAt(A, 2 + j), [tx, ty2] = rowAt(B, 1 + j);
+        const x = lerp(sx, tx, q), y = lerp(sy, ty2, q) - Math.sin(q * Math.PI) * (18 + j * 10) * u;
+        const s = lerp(A.s, B.s, q), a = lerp(A.a, B.a, q);
+        if (a <= 0.01) return;
+        ctx.font = `400 ${fs}px ${MONO}`;
+        const bw = lerp(ctx.measureText(from.trim()).width, ctx.measureText(to).width, q) * s * lerp(1, 0.55, Math.sin(q * Math.PI));
+        const col = q < 0.5 ? C.amber : C.sageB;
+        glow(ctx, q < 0.5 ? 'amber' : 'sage', x + bw / 2, y, 20 * u, 0.4 * Math.sin(q * Math.PI) * a);
+        ctx.globalAlpha = a * Math.min(1, Math.sin(q * Math.PI) * 3);
+        rr(ctx, x, y - 2 * u, bw, 4 * u, 2 * u);
+        const g = ctx.createLinearGradient(x, 0, x + bw, 0);
+        g.addColorStop(0, rgba(col, 0.95)); g.addColorStop(1, rgba(col, 0.15));
+        ctx.fillStyle = g; ctx.fill();
+        ctx.globalAlpha = 1;
+      });
 
-    /* file constellation */
-    const drawNode = (x, y, name, right, a, l, accent) => {
-      if (a <= 0.01) return;
-      if (l > 0) glow(ctx, accent === 'amber' ? 'amber' : 'sage', x, y, 16 * u, 0.4 * l * a);
-      ctx.beginPath(); ctx.arc(x, y, 4.2 * u, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(8,9,12,${a})`; ctx.fill();
-      ctx.lineWidth = 1.1 * u;
-      ctx.strokeStyle = l > 0 ? rgba(accent === 'amber' ? C.amber : C.sage, (0.5 + 0.5 * l) * a) : rgba(C.ink, 0.4 * a);
-      ctx.stroke();
-      if (l > 0) {
-        ctx.beginPath(); ctx.arc(x, y, 1.8 * u, 0, Math.PI * 2);
-        ctx.fillStyle = rgba(accent === 'amber' ? C.amber : C.sageB, l * a); ctx.fill();
-      }
-      if (name) {
-        const fs = F(10.5, 8.5);
-        ctx.font = `400 ${Math.max(fs, MINF)}px ${MONO}`;
-        const tw = ctx.measureText(name).width;
-        if (right && x + 11 * u + tw > w - 8) right = false;
-        else if (!right && x - 11 * u - tw < 8) right = true;
-        txt(ctx, name, x + (right ? 11 : -11) * u, y, fs, rgba(C.ink, (0.38 + 0.47 * l) * a), right ? 'left' : 'right');
-      }
-    };
-    const KEY = new Set(['gateway_engine.py', 'test_gateway.py', 'CODEPULSE.md']);
-    const lbl = (n) => (!mobile || KEY.has(n) ? n : '');
-    P.forEach((p, i) => {
-      const dim = i === 0 ? 1 : 1 - 0.68 * e3;
-      const target = i === 0 && t > 6.45 && t < 9.1;
-      drawNode(p.x, p.y, lbl(NODES[i][0]), p.right, nodeIn[i] * dim, target ? 1 : lit[i], target ? 'amber' : 'sage');
-      if (target) {
-        const pr = (9 + 5 * mod(t * 1.4, 1)) * u;
-        ctx.strokeStyle = rgba(C.amber, 0.5 * (1 - mod(t * 1.4, 1)));
-        ctx.lineWidth = 1 * u;
-        ctx.beginPath(); ctx.arc(p.x, p.y, pr, 0, Math.PI * 2); ctx.stroke();
-      }
-    });
-    if (rIn > 0) drawNode(rx, ry, RETRY[0], true, rIn, 1, 'sage');
-
-    /* diff badges after the split */
-    const bA = prog(t, 9.7, 10.0);
-    if (bA > 0) {
-      txt(ctx, 'M  +28 −14', G.x + 11 * u, G.y + F(14, 12), F(9, 7.5), rgba(C.amber, 0.85 * bA), 'left');
-      txt(ctx, 'A  +16', rx + 11 * u, ry + F(14, 12), F(9, 7.5), rgba(C.sageB, 0.85 * bA), 'left');
-    }
-    glow(ctx, 'white', G.x, G.y, 46 * u, 0.9 * bell(t, 9.1, 0.22));
-
-    /* write packet travelling through the gate */
-    if (t > 6.5 && t < 9.08) {
-      const D = Math.hypot(G.x - cx, G.y - cy);
-      const dx = (G.x - cx) / D, dy = (G.y - cy) / D;
-      const col = t < 8.5 ? 'amber' : 'sage';
-      for (let k = 6; k >= 1; k--) {
-        const sk = packetS(t - k * 0.035, u, D);
-        glow(ctx, col, cx + dx * sk, cy + dy * sk, (7 - k * 0.6) * u, 0.45 * (1 - k / 7));
-      }
-      const s = packetS(t, u, D);
-      const x = cx + dx * s, y = cy + dy * s;
-      glow(ctx, col, x, y, 22 * u, 0.9);
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(Math.atan2(dy, dx) + Math.PI / 4);
-      ctx.fillStyle = t < 8.5 ? rgba(C.amber, 1) : rgba(C.sageB, 1);
-      ctx.fillRect(-4 * u, -4 * u, 8 * u, 8 * u);
-      ctx.restore();
-    }
-
-    /* shockwaves */
-    [[3.0, C.sage, 270, 0.55], [9.1, C.white, 90, 0.5], [14.35, C.sage, 230, 0.5]].forEach(([t0, col, maxR, a0]) => {
-      const p = prog(t, t0, t0 + 1.1);
-      if (p <= 0 || p >= 1) return;
-      ctx.lineWidth = 1.2 * u;
-      ctx.strokeStyle = rgba(col, (1 - p) * a0);
-      ctx.beginPath(); ctx.arc(t0 === 9.1 ? G.x : cx, t0 === 9.1 ? G.y : cy, lerp(R0, maxR * u, eout(p)), 0, Math.PI * 2); ctx.stroke();
-    });
-
-    /* test ring (chapter 5) */
-    if (e5 > 0) {
-      const tr = 52 * u;
-      for (let i = 0; i < 24; i++) {
-        const a = -Math.PI / 2 + (i / 24) * Math.PI * 2;
-        const on = t >= 12.7 + i * 0.065;
-        ctx.strokeStyle = on ? rgba(C.sageB, 0.95 * e5) : rgba(C.ink, 0.14 * e5);
-        ctx.lineWidth = 2 * u;
-        ctx.lineCap = 'round';
+      /* import wire: call site in A ← definition in B */
+      const wire = prog(t, 11.3, 11.6) * fadeOut;
+      if (wire > 0) {
+        const [ax0, ay0] = mobile ? [A.x, A.y + (CHt / 2) * A.s] : [A.x + (CWd / 2) * A.s, rowAt(A, 2)[1]];
+        const [bx0, by0] = mobile ? [B.x, B.y - (CHt / 2) * B.s] : [B.x - (CWd / 2) * B.s, rowAt(B, 0)[1]];
+        ctx.save();
+        ctx.setLineDash([3 * u, 3 * u]);
+        ctx.lineDashOffset = t * 12 * u;
+        ctx.strokeStyle = rgba(C.sageB, 0.7 * wire);
+        ctx.lineWidth = 1.2 * u;
         ctx.beginPath();
-        ctx.moveTo(cx + Math.cos(a) * tr, cy + Math.sin(a) * tr);
-        ctx.lineTo(cx + Math.cos(a) * (tr + 7 * u), cy + Math.sin(a) * (tr + 7 * u));
+        ctx.moveTo(bx0, by0);
+        if (mobile) ctx.lineTo(ax0, ay0);
+        else ctx.bezierCurveTo(bx0 - gap * 0.6, by0, ax0 + gap * 0.6, ay0, ax0, ay0);
         ctx.stroke();
+        ctx.restore();
+        glow(ctx, 'sage', ax0, ay0, 12 * u, 0.8 * wire);
+        ctx.fillStyle = rgba(C.sageB, wire);
+        ctx.beginPath(); ctx.arc(ax0, ay0, 2.4 * u, 0, Math.PI * 2); ctx.fill();
+        if (!mobile) txt(ctx, 'import', (ax0 + bx0) / 2, Math.min(ay0, by0) - 12 * u, F(8, 7), rgba(C.ink, 0.45 * wire), 'center');
       }
-      ctx.lineCap = 'butt';
-      const done = prog(t, 14.3, 14.6);
-      txt(ctx, done > 0 ? 'ALL TESTS PASSED' : 'RUNNING TESTS', cx, cy + tr + F(24, 18), F(9, 7.5), rgba(done > 0 ? C.sageB : C.ink, 0.75 * e5), 'center');
-    }
 
-    /* the pulse core */
-    if (coreOn > 0) {
-      const r = R0 * coreOn * (1 + 0.07 * spike);
-      glow(ctx, 'sage', cx, cy, r * 4.4, 0.55 * Math.min(1, coreOn) * (0.85 + 0.15 * spike));
-      const g = ctx.createRadialGradient(cx - r * 0.3, cy - r * 0.35, r * 0.05, cx, cy, r);
-      g.addColorStop(0, 'rgba(255,255,255,0.97)');
-      g.addColorStop(0.38, rgba(C.sageB, 0.92));
-      g.addColorStop(0.82, rgba(C.sage, 0.6));
-      g.addColorStop(1, rgba(C.sage, 0.18));
-      ctx.fillStyle = g;
-      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
-      ctx.strokeStyle = rgba(C.ink, 0.22 * Math.min(1, coreOn));
-      ctx.lineWidth = 0.8 * u;
-      ctx.beginPath(); ctx.arc(cx, cy, r * 1.38, 0, Math.PI * 2); ctx.stroke();
-
-      if (t > 12.6) {
-        const n = clamp(Math.floor((t - 12.7) / 0.065) + 1, 0, 24);
-        txt(ctx, String(n), cx, cy + 1 * u, 17 * u, 'rgba(6,24,14,0.92)', 'center', SANS, 650);
-      } else {
-        /* heartbeat glyph inside the core */
-        const pts = [[-0.62, 0], [-0.22, 0], [-0.1, -0.42], [0.03, 0.46], [0.14, -0.18], [0.24, 0], [0.62, 0]];
-        ctx.strokeStyle = 'rgba(6,24,14,0.72)';
-        ctx.lineWidth = 1.6 * u;
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        pts.forEach(([px, py], k) => {
-          const X = cx + px * r, Y = cy + py * r * (0.75 + 0.5 * spike);
-          if (k) ctx.lineTo(X, Y); else ctx.moveTo(X, Y);
-        });
-        ctx.stroke();
+      /* snapshot: shutter, caption, checkpoint drops onto the timeline */
+      const sl = prog(t, 11.45, 11.6) * (1 - prog(t, 11.9, 12.05));
+      if (sl > 0) {
+        const topY = Math.min(A.y - (CHt / 2) * A.s, B.y - (CHt / 2) * B.s);
+        ctx.globalAlpha = sl;
+        pill(ctx, '◆  FileHistory 快照 #03  ·  2 个文件', mobile ? cx : (A.x + B.x) / 2, topY - 20 * u, F(8.6, 7.2), rgba(C.sageB, 0.95), rgba(C.sage, 0.45));
+        ctx.globalAlpha = 1;
+      }
+      const dq = prog(t, 11.55, 11.85);
+      if (dq > 0 && dq < 1) {
+        const tyy = h * 0.925 - 9 * u;
+        const tx0 = mobile ? w * 0.08 : w * 0.36, tx1 = mobile ? w * 0.92 : w * 0.955;
+        const ex2 = lerp(tx0, tx1, 11.85 / HERO_DUR);
+        const sx = mobile ? cx : (A.x + B.x) / 2, sy = mobile ? B.y + (CHt / 2) * B.s : A.y + (CHt / 2) * A.s;
+        const e = eio(dq);
+        const mx = (sx + ex2) / 2, my = sy + 10 * u;
+        const qx = (1 - e) * (1 - e) * sx + 2 * (1 - e) * e * mx + e * e * ex2;
+        const qy = (1 - e) * (1 - e) * sy + 2 * (1 - e) * e * my + e * e * tyy;
+        glow(ctx, 'sage', qx, qy, 16 * u, 0.9);
+        ctx.save();
+        ctx.translate(qx, qy); ctx.rotate(Math.PI / 4 + e * Math.PI);
+        ctx.fillStyle = rgba(C.sageB, 1);
+        ctx.fillRect(-3.5 * u, -3.5 * u, 7 * u, 7 * u);
+        ctx.restore();
       }
     }
 
@@ -528,8 +655,8 @@
   const CONSOLE = [
     [0, 3.2, [[0.3, 'dim', '›', '本地工作区', '~/StreamFlow'], [0.6, 'dim', '›', '模型', 'DeepSeek-R1 · 默认权限']]],
     [3.2, 6.4, [[3.7, '', '✓', 'repo_map', '18 个符号 · 0.3s'], [4.6, '', '✓', 'read', 'gateway_engine.py · L1–16'], [5.5, '', '✓', 'unittest', '基线 p99 = 142ms']]],
-    [6.4, 9.4, [[6.6, 'warn', '○', 'edit', 'gateway_engine.py  +28 −14'], [6.9, 'warn', '○', 'create', 'retry_policy.py  +16'], [7.5, 'warn', '⏸', 'L3', '等待本机授权…'], [8.55, '', '✓', '已批准', '本次写入 · 检查点 #03']]],
-    [9.4, 12.4, [[9.6, 'head', '◆', 'retry_policy.py', 'A  +16'], [9.9, 'add', '+', 'async def', 'retry_async(fn, *args):'], [10.25, 'add', '+', '  delay =', 'base * 2 ** attempt'], [10.6, 'add', '+', '  await', 'asyncio.sleep(delay)'], [11.05, 'head', '◆', 'gateway_engine.py', 'M  +28 −14']]],
+    [6.4, 9.4, [[6.6, 'warn', '○', 'edit', 'gateway_engine.py  +28 −14'], [6.9, 'warn', '○', 'create', 'retry_policy.py  +16'], [7.5, 'warn', '⏸', 'L3', '等待本机授权…'], [8.55, '', '✓', '已批准', '本次写入 · 2 个文件']]],
+    [9.4, 12.4, [[9.6, 'head', '◆', 'split', 'gateway_engine.py → retry_policy.py'], [10.4, 'add', '+', 'create', 'retry_policy.py  A +16'], [11.0, 'warn', '~', 'edit', 'gateway_engine.py  M +28 −14'], [11.85, '', '✓', 'checkpoint', '#03 · FileHistory · 2 files']]],
     [12.4, 16, [[13.0, '', '✓', 'unittest', '24 passed · 1.42s'], [13.8, '', '◆', 'p99', '142ms → 61ms  ▼57%'], [14.5, '', '✓', 'git diff', '--stat · 2 files changed']]]
   ];
 
@@ -666,17 +793,29 @@
   };
 
   /* ==========================================================================
-     THEATER 01 — Permission pipeline: three glass layers, three fates
+     THEATER 01 — Permission pipeline: three glass layers, three fates,
+     one verdict ledger
      ========================================================================== */
+  const LEDGER = [
+    { req: 'read  src/gates.py', v: [[2.8, '✓ ALLOW', '只读自动放行', C.sageB]] },
+    { req: 'edit  src/gates.py', v: [[3.3, '⏸ ASK', 'L3 · 等待批准', C.amber], [4.85, '✓ APPROVED', '检查点 #04', C.sageB]] },
+    { req: 'edit  src/billing.py', v: [[4.2, '✕ DENY', 'L2 · 越界', C.red]] }
+  ];
+
   const gateRender = (ctx, w, h, t) => {
     const u = h / 400;
-    ambient(ctx, w, h, w * 0.5, h * 0.5, w * 0.55, 'sage', 0.08);
+    const narrow = w < 520;
+    ambient(ctx, w, h, w * 0.5, h * 0.42, w * 0.55, 'sage', 0.08);
     const SL = [0.34, 0.5, 0.66].map((f) => f * w);
-    const top = h * 0.24, bot = h * 0.82, sk = 14 * u;
-    const lanes = [0.39, 0.54, 0.69].map((f) => f * h);
+    const top = h * 0.24, bot = h * 0.7, sk = 14 * u;
+    const lanes = [0.33, 0.47, 0.61].map((f) => f * h);
     const xA = w * 0.1, xD = w * 0.9;
 
     txt(ctx, 'PERMISSION PIPELINE  ·  固定顺序逐层裁决', 18 * u, 20 * u, 8.5 * u, rgba(C.ink, 0.38));
+    if (!narrow) {
+      const n = LEDGER.filter((r) => t >= r.v[r.v.length - 1][0]).length;
+      txt(ctx, `AUDIT  ${n} / 3 RESOLVED`, w - 18 * u, 20 * u, 8.5 * u, rgba(n === 3 ? C.sageB : C.ink, n === 3 ? 0.75 : 0.38), 'right');
+    }
 
     /* lane guides */
     ctx.save();
@@ -686,15 +825,30 @@
     lanes.forEach((y) => { ctx.beginPath(); ctx.moveTo(xA, y); ctx.lineTo(xD, y); ctx.stroke(); });
     ctx.restore();
 
-    /* source: agent */
+    /* source: agent, with a launch ring for every request */
     const ay = lanes[1];
     glow(ctx, 'sage', xA, ay, 34 * u, 0.5);
+    [0.4, 1.4, 2.6].forEach((t0) => {
+      const p = prog(t, t0, t0 + 0.7);
+      if (p <= 0 || p >= 1) return;
+      ctx.strokeStyle = rgba(C.sageB, (1 - p) * 0.55);
+      ctx.lineWidth = 1 * u;
+      ctx.beginPath(); ctx.arc(xA, ay, lerp(7, 28, eout(p)) * u, 0, Math.PI * 2); ctx.stroke();
+    });
     ctx.fillStyle = rgba(C.sageB, 0.95);
     ctx.beginPath(); ctx.arc(xA, ay, 7 * u, 0, Math.PI * 2); ctx.fill();
     txt(ctx, 'AGENT', xA, ay + 22 * u, 8.5 * u, rgba(C.ink, 0.45), 'center');
 
-    /* sink: disk */
+    /* sink: disk, ripples when a request lands */
     const dx = xD, dy = lanes[1];
+    [[2.8, 'sage'], [6.2, 'sage']].forEach(([t0, key]) => {
+      const p = prog(t, t0, t0 + 0.8);
+      glow(ctx, key, dx, dy, 34 * u, 0.55 * bell(t, t0 + 0.05, 0.18));
+      if (p <= 0 || p >= 1) return;
+      ctx.strokeStyle = rgba(C.sageB, (1 - p) * 0.6);
+      ctx.lineWidth = 1 * u;
+      ctx.beginPath(); ctx.ellipse(dx, dy, lerp(15, 36, eout(p)) * u, lerp(5, 13, eout(p)) * u, 0, 0, Math.PI * 2); ctx.stroke();
+    });
     for (let k = 2; k >= 0; k--) {
       const yy = dy - 10 * u + k * 9 * u;
       ctx.beginPath(); ctx.ellipse(dx, yy, 15 * u, 5 * u, 0, 0, Math.PI * 2);
@@ -714,7 +868,7 @@
     ];
 
     /* glass slabs */
-    const NAMES = [['L1', '规则层', 'deny > allow'], ['L2', '任务范围层', 'scope · src/gates.py'], ['L3', '权限档位层', '默认权限 · 写入需批准']];
+    const NAMES = [['L1', '规则层', 'deny > allow'], ['L2', '任务范围层', 'scope'], ['L3', '权限档位层', '写入需批准']];
     SL.forEach((x, i) => {
       ctx.beginPath();
       ctx.moveTo(x + 5 * u, top); ctx.lineTo(x + 5 * u + sk, top - 9 * u);
@@ -732,7 +886,7 @@
 
       txt(ctx, NAMES[i][0], x + sk / 2, top - 40 * u, 8.5 * u, rgba(C.sage, 0.9), 'center');
       txt(ctx, NAMES[i][1], x + sk / 2, top - 25 * u, 11.5 * u, rgba(C.ink, 0.86), 'center', SANS, 520);
-      if (w > 520) txt(ctx, NAMES[i][2], x, bot + 15 * u, 8 * u, rgba(C.ink, 0.38), 'center');
+      if (!narrow) txt(ctx, NAMES[i][2], x, bot + 15 * u, 8 * u, rgba(C.ink, 0.38), 'center');
     });
     flashes.forEach(([i, l, tc, col]) => {
       const f = bell(t, tc, 0.2);
@@ -751,36 +905,36 @@
       ctx.fillRect(SL[2] - 5 * u, lanes[1] - 15 * u, 10 * u, 30 * u);
     }
 
-    /* tokens */
+    /* tokens — labels retract before they reach the disk */
     const token = (x, y, col, glowKey, label, a, labelCol) => {
       if (a <= 0.01) return;
       glow(ctx, glowKey, x, y, 18 * u, 0.75 * a);
       ctx.fillStyle = rgba(col, a);
       ctx.beginPath(); ctx.arc(x, y, 4.5 * u, 0, Math.PI * 2); ctx.fill();
-      ctx.globalAlpha = a;
+      const la = a * (1 - prog(x, xD - 90 * u, xD - 45 * u));
+      if (la <= 0.01 || !label) return;
+      ctx.globalAlpha = la;
       pill(ctx, label, x, y - 16 * u, 8.2 * u, rgba(labelCol || col, 0.95), rgba(col, 0.4));
       ctx.globalAlpha = 1;
     };
 
     /* T1 — read: passes everything */
     {
-      const a = prog(t, 0.4, 0.6) * (1 - prog(t, 2.8, 3.2));
+      const a = prog(t, 0.4, 0.6) * (1 - prog(t, 2.75, 2.95));
       const x = lerp(xA, xD, prog(t, 0.4, 2.8));
       token(x, lanes[0], C.sageB, 'sage', 'read src/gates.py', a);
-      const la = prog(t, 2.8, 3.1) * (1 - prog(t, 8.2, 8.6));
-      if (la > 0) txt(ctx, '✓ 只读调查 · 自动放行', xD - 22 * u, lanes[0], 9 * u, rgba(C.sageB, 0.9 * la), 'right');
     }
 
     /* T2 — write: held at L3 until approved */
     {
-      const a = prog(t, 1.4, 1.6) * (1 - prog(t, 6.2, 6.6));
+      const a = prog(t, 1.4, 1.6) * (1 - prog(t, 6.1, 6.3));
       let x;
       if (t < 3.2) x = lerp(xA, SL[2] - 12 * u, prog(t, 1.4, 3.2));
       else if (t < 5.0) x = SL[2] - 12 * u + Math.sin(t * 30) * 0.6 * u;
       else x = lerp(SL[2] - 12 * u, xD, eio(prog(t, 5.0, 6.2)));
       const ok = t >= 4.85;
-      token(x, lanes[1], ok ? C.sageB : C.amber, ok ? 'sage' : 'amber', 'edit src/gates.py  +4 −2', a);
-      const ba = prog(t, 3.35, 3.6) * (1 - prog(t, 6.0, 6.3));
+      token(x, lanes[1], ok ? C.sageB : C.amber, ok ? 'sage' : 'amber', narrow && t > 3.3 && t < 5.9 ? '' : 'edit src/gates.py  +4 −2', a);
+      const ba = prog(t, 3.35, 3.6) * (1 - prog(t, 5.6, 5.9));
       if (ba > 0) {
         ctx.globalAlpha = ba;
         const by = lanes[1] - 40 * u;
@@ -796,8 +950,6 @@
         } else pill(ctx, '✓ 已批准 · 检查点 #04', SL[2], by, 8.6 * u, rgba(C.sageB, 0.95), rgba(C.sage, 0.5));
         ctx.globalAlpha = 1;
       }
-      const la = prog(t, 6.2, 6.5) * (1 - prog(t, 8.2, 8.6));
-      if (la > 0) txt(ctx, '✓ 已写入 · 可 /rewind', xD - 22 * u, lanes[1] - 2 * u, 9 * u, rgba(C.sageB, 0.9 * la), 'right');
     }
 
     /* T3 — out-of-scope write: blocked at L2 */
@@ -817,14 +969,42 @@
         }
       }
       const la = prog(t, 4.3, 4.6) * (1 - prog(t, 8.2, 8.6));
-      if (la > 0) txt(ctx, '✕ 超出本轮任务范围 · 已阻断', SL[1] + 22 * u, lanes[2], 9 * u, rgba(C.red, 0.9 * la), 'left');
+      if (la > 0) txt(ctx, '✕ 越界写入 · 已阻断', SL[1] + 22 * u, lanes[2], 9 * u, rgba(C.red, 0.9 * la), 'left');
     }
+
+    /* verdict ledger: what actually happened to each request */
+    const gx = w * 0.05, gap = 10 * u, cwid = (w * 0.9 - gap * 2) / 3;
+    const ly = h * 0.79, lh = 50 * u;
+    LEDGER.forEach((r, i) => {
+      const x = gx + i * (cwid + gap);
+      let cur = null;
+      r.v.forEach((v) => { if (t >= v[0]) cur = v; });
+      const ap = cur ? eout(prog(t, cur[0], cur[0] + 0.4)) : 0;
+      rr(ctx, x, ly, cwid, lh, 9 * u);
+      ctx.fillStyle = 'rgba(13,14,18,0.92)'; ctx.fill();
+      ctx.lineWidth = 1;
+      if (cur) {
+        ctx.strokeStyle = rgba(cur[3], 0.08 + 0.14 * ap); ctx.stroke();
+        glow(ctx, cur[3] === C.red ? 'red' : cur[3] === C.amber ? 'amber' : 'sage', x + 14 * u, ly + 34 * u, 26 * u, 0.5 * (1 - ap));
+      } else {
+        ctx.save(); ctx.setLineDash([3 * u, 4 * u]); ctx.strokeStyle = rgba(C.ink, 0.12); ctx.stroke(); ctx.restore();
+      }
+      txt(ctx, r.req, x + 12 * u, ly + 16 * u, 8.2 * u, rgba(C.ink, cur ? 0.6 : 0.3));
+      if (cur) {
+        ctx.fillStyle = rgba(cur[3], 0.85 * ap);
+        ctx.fillRect(x, ly + 13 * u, 2 * u, lh - 26 * u);
+        txt(ctx, cur[1], x + 12 * u + (1 - ap) * 6 * u, ly + 34 * u, 9.2 * u, rgba(cur[3], 0.95 * ap), 'left', MONO, 600);
+        if (!narrow) txt(ctx, cur[2], x + cwid - 12 * u, ly + 34 * u, 8.6 * u, rgba(C.ink, 0.5 * ap), 'right', SANS);
+      } else {
+        txt(ctx, 'pending', x + 12 * u, ly + 34 * u, 8.6 * u, rgba(C.ink, 0.22 + 0.1 * Math.sin(t * 5 + i)));
+      }
+    });
 
     fadeCanvas(ctx, w, h, Math.min(prog(t, 0, 0.3), 1 - prog(t, 8.5, 9)));
   };
 
   /* ==========================================================================
-     THEATER 02 — Time-travel: snapshot deck + /rewind
+     THEATER 02 — Time-travel: snapshot deck + workspace ledger + /rewind fork
      ========================================================================== */
   const CARDS = [
     { name: 'gateway.py', tag: 'T-2 · 基线', lines: [['ctx', 'class StreamGateway:'], ['ctx', '  async def handle(self, req):'], ['ctx', '    conn = await self._acquire()'], ['ctx', '    route = self._match(req.path)'], ['ctx', '    return await self._fwd(conn, req)']] },
@@ -832,23 +1012,71 @@
     { name: 'limiter.py', tag: 'T0 · 并发限流  +24 −2', lines: [['add', '+ class TokenBucketLimiter:'], ['add', '+   async def acquire(self, key):'], ['add', '+     return await self._bucket.take(key)'], ['del', '-   # TODO: no rate limiting'], ['ctx', '    # pytest → 24 passed']] }
   ];
   const CARD_IN = [0.3, 1.6, 3.2];
+  const TRACKED = [['gateway.py', 'base', 0.3], ['router.py', 'A +18', 2.0], ['limiter.py', 'A +24', 3.6]];
   const rwr = rng(77);
   const DUST = Array.from({ length: 46 }, () => ({ x: rwr(), y: rwr(), v: 0.5 + rwr(), d: rwr() * 0.5 }));
 
   const rewindRender = (ctx, w, h, t) => {
     const u = h / 400;
-    ambient(ctx, w, h, w * 0.5, h * 0.45, w * 0.5, 'blue', 0.07);
+    const narrow = w < 520;
+    ambient(ctx, w, h, w * 0.55, h * 0.45, w * 0.5, 'blue', 0.07);
     txt(ctx, 'FILEHISTORY  ·  逐轮快照与无损回退', 18 * u, 20 * u, 8.5 * u, rgba(C.ink, 0.38));
 
     const rw = eio(prog(t, 5.8, 6.8));
-    const cw = w * 0.5, chh = h * 0.5;
-    const fx = w * 0.55, fy = h * 0.47;
+    const cw = narrow ? w * 0.5 : w * 0.46, chh = Math.min(h * 0.5, 140 * u);
+    const fx = narrow ? w * 0.55 : w * 0.615, fy = h * 0.47;
     const enter = CARD_IN.map((a) => eout(prog(t, a, a + 0.75)));
     const depthOf = (k) => {
       let d = 0;
       for (let j = k + 1; j < 3; j++) d += enter[j] * (j === 2 ? 1 - rw : 1);
       return d;
     };
+
+    /* workspace ledger: tracked files + conversation turns roll back together */
+    if (!narrow) {
+      const px = w * 0.05, pw = w * 0.2;
+      const y0 = h * 0.2;
+      txt(ctx, 'TRACKED FILES', px, y0, 8 * u, rgba(C.ink, 0.34));
+      ctx.fillStyle = rgba(C.ink, 0.07); ctx.fillRect(px, y0 + 9 * u, pw, 1);
+      TRACKED.forEach(([name, badge, at], i) => {
+        const a = eout(prog(t, at, at + 0.35));
+        if (a <= 0.01) return;
+        const yy = y0 + (25 + i * 19) * u;
+        const gone = i === 2 ? rw : 0;
+        const reverted = gone > 0.5;
+        ctx.globalAlpha = a * (1 - 0.4 * gone);
+        ctx.beginPath(); ctx.arc(px + 3 * u, yy, 2.4 * u, 0, Math.PI * 2);
+        ctx.fillStyle = reverted ? rgba(C.amber, 0.9) : i === 0 ? rgba(C.ink, 0.45) : rgba(C.sageB, 0.9);
+        ctx.fill();
+        const fs = 9 * u;
+        txt(ctx, name, px + 12 * u, yy, fs, rgba(C.ink, 0.82));
+        if (gone > 0) {
+          ctx.font = `400 ${Math.max(fs, MINF)}px ${MONO}`;
+          const tw = ctx.measureText(name).width;
+          ctx.fillStyle = rgba(C.amber, 0.85);
+          ctx.fillRect(px + 12 * u, yy, tw * gone, 1.2 * u);
+        }
+        txt(ctx, reverted ? 'reverted' : badge, px + pw, yy, 8 * u, rgba(reverted ? C.amber : i === 0 ? C.ink : C.sageB, reverted ? 0.9 : i === 0 ? 0.35 : 0.85), 'right');
+        ctx.globalAlpha = 1;
+      });
+
+      const y1 = y0 + 96 * u;
+      const turns = CARD_IN.filter((a) => t >= a + 0.2).length - (rw > 0.5 ? 1 : 0);
+      txt(ctx, 'CONVERSATION', px, y1, 8 * u, rgba(C.ink, 0.34));
+      txt(ctx, `${Math.max(turns, 0)} 轮`, px + pw, y1, 8 * u, rgba(rw > 0.5 ? C.amber : C.ink, rw > 0.5 ? 0.85 : 0.5), 'right');
+      ctx.fillStyle = rgba(C.ink, 0.07); ctx.fillRect(px, y1 + 9 * u, pw, 1);
+      CARD_IN.forEach((at, k) => {
+        const a = eout(prog(t, at + 0.2, at + 0.7));
+        if (a <= 0.01) return;
+        const yy = y1 + (24 + k * 15) * u;
+        const gone = k === 2 ? rw : 0;
+        ctx.globalAlpha = 1 - 0.55 * gone;
+        rr(ctx, px, yy - 4 * u, pw * [0.88, 0.64, 0.78][k] * a, 8 * u, 4 * u);
+        ctx.fillStyle = gone > 0.3 ? rgba(C.amber, 0.28) : k === 2 ? rgba(C.sage, 0.22) : rgba(C.ink, 0.11);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      });
+    }
 
     CARDS.forEach((card, k) => {
       const e = enter[k];
@@ -874,13 +1102,15 @@
       txt(ctx, card.tag, cw / 2 - 14 * u, T + 17 * u, 8.6 * u, rgba(k === 2 && rw > 0 ? C.amber : C.sageB, 0.85), 'right');
       ctx.fillStyle = rgba(C.ink, 0.07); ctx.fillRect(-cw / 2, T + 31 * u, cw, 1);
       const nVis = k === 0 ? 5 : 5 * prog(t, CARD_IN[k] + 0.45, CARD_IN[k] + 1.5) * (k === 2 ? 1 - prog(t, 5.8, 6.5) : 1);
+      /* cards behind keep a faint echo of their code instead of going blank */
+      const depthA = lerp(1, 0.24, clamp(d)) * (1 - clamp(d - 1));
       card.lines.forEach(([type, s0], li) => {
-        const la = clamp(nVis - li) * (1 - clamp(d * 1.6));
+        const la = clamp(nVis - li) * depthA;
         if (la <= 0) return;
         const ly = T + 46 * u + li * 17 * u;
         if (type !== 'ctx') {
           ctx.fillStyle = type === 'add' ? rgba(C.sage, 0.13 * la) : rgba(C.red, 0.11 * la);
-          ctx.fillRect(-cw / 2 + 6 * u, ly - 8 * u, (cw - 12 * u) * eout(la), 16 * u);
+          ctx.fillRect(-cw / 2 + 6 * u, ly - 8 * u, (cw - 12 * u) * eout(clamp(la)), 16 * u);
           ctx.fillStyle = type === 'add' ? rgba(C.sage, 0.9 * la) : rgba(C.red, 0.9 * la);
           ctx.fillRect(-cw / 2 + 6 * u, ly - 8 * u, 2 * u, 16 * u);
         }
@@ -918,11 +1148,22 @@
       ctx.globalAlpha = 1;
     }
 
-    /* timeline */
+    /* timeline — the abandoned future forks off instead of being erased */
     const ty = h * 0.87;
     const X = [0.22, 0.5, 0.78].map((f) => f * w);
-    ctx.strokeStyle = rgba(C.ink, 0.12); ctx.lineWidth = 1 * u;
-    ctx.beginPath(); ctx.moveTo(w * 0.12, ty); ctx.lineTo(w * 0.88, ty); ctx.stroke();
+    const archY = ty - 26 * u * rw;
+    ctx.lineWidth = 1 * u;
+    ctx.strokeStyle = rgba(C.ink, 0.12);
+    ctx.beginPath(); ctx.moveTo(w * 0.12, ty); ctx.lineTo(X[1], ty); ctx.stroke();
+    ctx.strokeStyle = rgba(C.ink, 0.12 * (1 - 0.5 * rw));
+    ctx.beginPath(); ctx.moveTo(X[1], ty); ctx.lineTo(w * 0.88, ty); ctx.stroke();
+    if (rw > 0) {
+      ctx.save();
+      ctx.setLineDash([2 * u, 3 * u]);
+      ctx.strokeStyle = rgba(C.amber, 0.55 * rw);
+      ctx.beginPath(); ctx.moveTo(X[1], ty); ctx.bezierCurveTo(lerp(X[1], X[2], 0.45), ty, lerp(X[1], X[2], 0.55), archY, X[2], archY); ctx.stroke();
+      ctx.restore();
+    }
     let px = X[0];
     if (t >= 1.6) px = lerp(X[0], X[1], eio(prog(t, 1.6, 2.2)));
     if (t >= 3.2) px = lerp(X[1], X[2], eio(prog(t, 3.2, 3.8)));
@@ -937,14 +1178,16 @@
     ['T-2', 'T-1', 'T0'].forEach((lb, k) => {
       const on = enter[k] > 0.5;
       const archived = k === 2 && rw > 0.5;
-      ctx.beginPath(); ctx.arc(X[k], ty, 4.5 * u, 0, Math.PI * 2);
+      const ny = k === 2 ? archY : ty;
+      ctx.beginPath(); ctx.arc(X[k], ny, 4.5 * u, 0, Math.PI * 2);
       ctx.fillStyle = 'rgba(8,9,12,1)'; ctx.fill();
       ctx.lineWidth = 1.2 * u;
       if (archived) { ctx.setLineDash([2 * u, 2 * u]); ctx.strokeStyle = rgba(C.amber, 0.7); }
       else ctx.strokeStyle = on ? rgba(C.sageB, 0.9) : rgba(C.ink, 0.25);
       ctx.stroke(); ctx.setLineDash([]);
-      if (on && !archived) { ctx.fillStyle = rgba(C.sageB, 0.9); ctx.beginPath(); ctx.arc(X[k], ty, 1.8 * u, 0, Math.PI * 2); ctx.fill(); }
-      txt(ctx, archived ? 'T0 · 已归档' : lb, X[k], ty + 16 * u, 8.6 * u, rgba(archived ? C.amber : C.ink, on ? 0.75 : 0.3), 'center');
+      if (on && !archived) { ctx.fillStyle = rgba(C.sageB, 0.9); ctx.beginPath(); ctx.arc(X[k], ny, 1.8 * u, 0, Math.PI * 2); ctx.fill(); }
+      if (archived) txt(ctx, 'T0 · 已归档分支', X[k] + 10 * u, ny, 8.6 * u, rgba(C.amber, 0.8), 'left');
+      else txt(ctx, lb, X[k], ny + 16 * u, 8.6 * u, rgba(C.ink, on ? 0.75 : 0.3), 'center');
     });
     glow(ctx, rw > 0 && t < 7.2 ? 'amber' : 'sage', px, ty, 16 * u, 0.9);
     ctx.fillStyle = 'rgba(255,255,255,0.95)';
@@ -954,47 +1197,87 @@
   };
 
   /* ==========================================================================
-     THEATER 03 — One core, two clients, an orbit of extensions
+     THEATER 03 — One core, two clients in lockstep, an orbit of extensions
      ========================================================================== */
   const SATS = ['MCP', 'Skill', 'Hook', 'Cron', 'Playwright', 'ComfyUI'];
   const TUI_LINES = [
-    [0.8, 'repo_map', 'permission/ · 24 符号', '0.4s'],
-    [1.8, 'read', 'src/permission_gate.py', '0.2s'],
-    [2.8, 'edit', 'permission_gate.py +4 −2', '1.1s', 4.2],
-    [4.6, 'pytest', 'tests/test_gate.py · 12 passed', '1.9s']
+    [0.8, 'repo_map', 'permission/', '0.4s'],
+    [1.8, 'read', 'permission_gate.py', '0.2s'],
+    [2.8, 'edit', 'gate.py  +4 −2', '1.1s', 4.2],
+    [4.6, 'pytest', '12 passed', '1.9s']
   ];
+  const BURSTS = [0.8, 1.8, 2.8, 4.2, 4.6];
 
-  const drawDesk = (ctx, R, u, light) => {
-    const bg = light ? '#f3f2ee' : '#111216';
-    const side = light ? '#e8e6df' : '#0c0d10';
-    const bar = light ? 'rgba(30,30,36,0.16)' : 'rgba(243,241,235,0.13)';
-    const bar2 = light ? 'rgba(30,30,36,0.09)' : 'rgba(243,241,235,0.07)';
-    ctx.fillStyle = bg; ctx.fillRect(R.x, R.y, R.w, R.h);
-    ctx.fillStyle = side; ctx.fillRect(R.x, R.y + 16 * u, R.w * 0.27, R.h - 16 * u);
+  const drawDesk = (ctx, R, u, light, t) => {
+    const ink = light ? '30,30,36' : C.ink;
+    const okCol = light ? '40,140,90' : C.sageB;
+    ctx.fillStyle = light ? '#f3f2ee' : '#111216'; ctx.fillRect(R.x, R.y, R.w, R.h);
+    ctx.fillStyle = light ? '#e8e6df' : '#0c0d10'; ctx.fillRect(R.x, R.y + 16 * u, R.w * 0.27, R.h - 16 * u);
     ['#ff5f57', '#febc2e', '#28c840'].forEach((c, k) => {
       ctx.fillStyle = c; ctx.beginPath(); ctx.arc(R.x + (9 + k * 8) * u, R.y + 8 * u, 2.4 * u, 0, Math.PI * 2); ctx.fill();
     });
-    for (let k = 0; k < 5; k++) { ctx.fillStyle = k === 0 ? bar : bar2; rr(ctx, R.x + 7 * u, R.y + (26 + k * 13) * u, R.w * 0.27 - 14 * u, 6 * u, 3 * u); ctx.fill(); }
+    /* sidebar: sessions */
+    for (let k = 0; k < 5; k++) {
+      ctx.fillStyle = rgba(ink, k === 0 ? 0.16 : 0.07);
+      rr(ctx, R.x + 7 * u, R.y + (26 + k * 13) * u, R.w * 0.27 - 14 * u, 6 * u, 3 * u); ctx.fill();
+    }
+    ctx.fillStyle = rgba(C.sage, 0.9);
+    ctx.beginPath(); ctx.arc(R.x + R.w * 0.27 - 10 * u, R.y + 29 * u, 1.8 * u, 0, Math.PI * 2); ctx.fill();
+
     const mx = R.x + R.w * 0.27 + 10 * u, mw = R.w * 0.73 - 20 * u;
-    ctx.fillStyle = light ? 'rgba(30,30,36,0.08)' : 'rgba(243,241,235,0.08)';
-    rr(ctx, mx + mw * 0.42, R.y + 26 * u, mw * 0.58, 18 * u, 9 * u); ctx.fill();
-    [0.9, 0.75, 0.82, 0.5].forEach((f, k) => { ctx.fillStyle = k === 0 ? bar : bar2; rr(ctx, mx, R.y + (56 + k * 12) * u, mw * f, 6 * u, 3 * u); ctx.fill(); });
-    ctx.fillStyle = light ? 'rgba(110,194,149,0.35)' : 'rgba(110,194,149,0.3)';
-    rr(ctx, mx, R.y + 108 * u, mw * 0.36, 6 * u, 3 * u); ctx.fill();
-    ctx.strokeStyle = light ? 'rgba(30,30,36,0.14)' : 'rgba(243,241,235,0.12)';
+    /* user message */
+    ctx.fillStyle = rgba(C.sage, light ? 0.2 : 0.16);
+    rr(ctx, mx + mw * 0.36, R.y + 24 * u, mw * 0.64, 16 * u, 8 * u); ctx.fill();
+    txt(ctx, '重构权限网关', mx + mw - 8 * u, R.y + 32.5 * u, 7.4 * u, rgba(ink, 0.78), 'right', SANS, 500);
+
+    /* tool chips — the same events the terminal shows, at the same instant */
+    const fade = 1 - prog(t, 9.2, 9.8);
+    TUI_LINES.forEach(([lt, name, , , doneAt], k) => {
+      const a = prog(t, lt, lt + 0.3) * fade;
+      if (a <= 0) return;
+      const y = R.y + (56 + k * 16) * u;
+      const done = doneAt ? t >= doneAt : true;
+      ctx.globalAlpha = a;
+      rr(ctx, mx + (1 - a) * 6 * u, y - 6.5 * u, mw * (R.w < 170 ? 0.95 : 0.66), 13 * u, 6.5 * u);
+      ctx.fillStyle = rgba(ink, 0.05); ctx.fill();
+      ctx.strokeStyle = done ? rgba(C.sage, 0.4) : rgba(C.amber, 0.55); ctx.lineWidth = 1; ctx.stroke();
+      if (done) txt(ctx, '✓', mx + 8 * u, y, 7.4 * u, rgba(okCol, 1), 'center');
+      else {
+        ctx.strokeStyle = rgba(C.amber, 1); ctx.lineWidth = 1.1 * u;
+        ctx.beginPath(); ctx.arc(mx + 8 * u, y, 2.8 * u, t * 8, t * 8 + 4.2); ctx.stroke();
+      }
+      txt(ctx, name, mx + 15 * u, y, 7.4 * u, rgba(ink, 0.82));
+      ctx.globalAlpha = 1;
+    });
+    /* assistant summary streams in after the tests pass */
+    const ans = prog(t, 5.0, 6.2) * fade;
+    if (ans > 0) {
+      [0.94, 0.72, 0.5].forEach((f, k) => {
+        const q = eout(clamp(ans * 3 - k));
+        if (q <= 0) return;
+        ctx.fillStyle = rgba(ink, k === 0 ? 0.16 : 0.1);
+        rr(ctx, mx, R.y + (126 + k * 10) * u, mw * f * q, 5 * u, 2.5 * u); ctx.fill();
+      });
+    }
+    ctx.strokeStyle = rgba(ink, light ? 0.14 : 0.12);
     ctx.lineWidth = 1;
     rr(ctx, mx, R.y + R.h - 32 * u, mw, 22 * u, 8 * u); ctx.stroke();
   };
 
   const dualRender = (ctx, w, h, t) => {
     const u = h / 400;
+    const narrow = w < 520;
     ambient(ctx, w, h, w * 0.5, h * 0.47, w * 0.4, 'sage', 0.09);
     txt(ctx, 'SHARED RUNTIME  ·  双端同核', 18 * u, 20 * u, 8.5 * u, rgba(C.ink, 0.38));
+    if (!narrow) {
+      const n = TUI_LINES.filter(([lt]) => t >= lt).length * (t < 9.2 ? 1 : 0);
+      txt(ctx, `EVENTS IN SYNC  ${n} / ${TUI_LINES.length}`, w - 18 * u, 20 * u, 8.5 * u, rgba(n === TUI_LINES.length ? C.sageB : C.ink, n === TUI_LINES.length ? 0.75 : 0.38), 'right');
+    }
     const cx = w * 0.5, cy = h * 0.47;
-    const L = { x: w * 0.045, y: h * 0.24, w: w * 0.31, h: h * 0.52 };
-    const R = { x: w * 0.645, y: h * 0.24, w: w * 0.31, h: h * 0.52 };
+    const L = { x: w * 0.045, y: h * 0.22, w: w * 0.31, h: h * 0.54 };
+    const R = { x: w * 0.645, y: h * 0.22, w: w * 0.31, h: h * 0.54 };
 
-    /* streams core ↔ clients */
+    /* streams core → clients: a quiet idle flow plus one bright packet per tool event */
     const bez = (p0, p1, p2, p3, q) => {
       const m = 1 - q;
       return [m * m * m * p0[0] + 3 * m * m * q * p1[0] + 3 * m * q * q * p2[0] + q * q * q * p3[0], m * m * m * p0[1] + 3 * m * m * q * p1[1] + 3 * m * q * q * p2[1] + q * q * q * p3[1]];
@@ -1010,8 +1293,19 @@
         let q = mod(t * 0.42 + k / 8, 1);
         if (k % 2) q = 1 - q;
         const [x, y] = bez(...p, q);
-        glow(ctx, k % 2 ? 'blue' : 'sage', x, y, 6 * u, 0.8 * Math.sin(q * Math.PI));
+        glow(ctx, k % 2 ? 'blue' : 'sage', x, y, 5 * u, 0.4 * Math.sin(q * Math.PI));
       }
+      BURSTS.forEach((lt) => {
+        const q = prog(t, lt - 0.55, lt);
+        if (q > 0 && q < 1) {
+          const e = eio(q);
+          for (let k = 5; k >= 0; k--) {
+            const [x, y] = bez(...p, clamp(e - k * 0.03));
+            glow(ctx, k ? 'sage' : 'white', x, y, (10 - k * 1.3) * u, 0.9 * (1 - k / 6));
+          }
+        }
+        glow(ctx, 'sage', p[3][0], p[3][1], 24 * u, 0.75 * bell(t, lt, 0.12));
+      });
     });
 
     /* desktop client with circular theme reveal */
@@ -1019,19 +1313,18 @@
     rr(ctx, L.x, L.y, L.w, L.h, 9 * u); ctx.clip();
     const diag = Math.hypot(L.w, L.h);
     const p1 = eio(prog(t, 2.4, 3.3)), p2 = eio(prog(t, 6.9, 7.8));
-    if (t < 2.4) drawDesk(ctx, L, u, false);
+    if (t < 2.4) drawDesk(ctx, L, u, false, t);
     else if (t < 3.3) {
-      drawDesk(ctx, L, u, false);
-      ctx.save(); ctx.beginPath(); ctx.arc(L.x + 10 * u, L.y + L.h - 10 * u, p1 * diag, 0, Math.PI * 2); ctx.clip(); drawDesk(ctx, L, u, true); ctx.restore();
-    } else if (t < 6.9) drawDesk(ctx, L, u, true);
+      drawDesk(ctx, L, u, false, t);
+      ctx.save(); ctx.beginPath(); ctx.arc(L.x + 10 * u, L.y + L.h - 10 * u, p1 * diag, 0, Math.PI * 2); ctx.clip(); drawDesk(ctx, L, u, true, t); ctx.restore();
+    } else if (t < 6.9) drawDesk(ctx, L, u, true, t);
     else if (t < 7.8) {
-      drawDesk(ctx, L, u, true);
-      ctx.save(); ctx.beginPath(); ctx.arc(L.x + L.w - 10 * u, L.y + 10 * u, p2 * diag, 0, Math.PI * 2); ctx.clip(); drawDesk(ctx, L, u, false); ctx.restore();
-    } else drawDesk(ctx, L, u, false);
+      drawDesk(ctx, L, u, true, t);
+      ctx.save(); ctx.beginPath(); ctx.arc(L.x + L.w - 10 * u, L.y + 10 * u, p2 * diag, 0, Math.PI * 2); ctx.clip(); drawDesk(ctx, L, u, false, t); ctx.restore();
+    } else drawDesk(ctx, L, u, false, t);
     ctx.restore();
     rr(ctx, L.x, L.y, L.w, L.h, 9 * u);
     ctx.strokeStyle = rgba(C.ink, 0.16); ctx.lineWidth = 1; ctx.stroke();
-    const narrow = w < 520;
     txt(ctx, 'PySide6 · Desktop', L.x, L.y - 13 * u, 9.2 * u, rgba(C.ink, 0.7));
     const themeLbl = t >= 2.85 && t < 7.35 ? '浅色主题' : '深色主题';
     if (!narrow) txt(ctx, themeLbl, L.x + L.w, L.y - 13 * u, 8.6 * u, rgba(C.sageB, 0.8), 'right');
@@ -1043,12 +1336,13 @@
     txt(ctx, narrow ? 'Textual · TUI' : 'Textual · Terminal', R.x, R.y - 13 * u, 9.2 * u, rgba(C.ink, 0.7));
     if (!narrow) txt(ctx, 'acceptEdits', R.x + R.w, R.y - 13 * u, 8.6 * u, rgba(C.amber, 0.8), 'right');
     txt(ctx, 'codepulse ›', R.x + 10 * u, R.y + 14 * u, 8.6 * u, rgba(C.sageB, 0.85));
+    if (!narrow) txt(ctx, '重构权限网关', R.x + 72 * u, R.y + 14 * u, 8.4 * u, rgba(C.ink, 0.6), 'left', SANS);
     ctx.fillStyle = rgba(C.ink, 0.07); ctx.fillRect(R.x, R.y + 25 * u, R.w, 1);
     const loopA = 1 - prog(t, 9.2, 9.8);
     TUI_LINES.forEach(([lt, name, path, dur, doneAt], k) => {
       const a = prog(t, lt, lt + 0.3) * loopA;
       if (a <= 0) return;
-      const y = R.y + (42 + k * 19) * u;
+      const y = R.y + (44 + k * 20) * u;
       const done = doneAt ? t >= doneAt : true;
       if (done) txt(ctx, '✓', R.x + 10 * u, y, 9 * u, rgba(C.sageB, a));
       else {
@@ -1058,38 +1352,42 @@
       txt(ctx, name, R.x + 24 * u, y, 8.8 * u, rgba(C.ink, 0.9 * a));
       if (!narrow) {
         ctx.save();
-        ctx.beginPath(); ctx.rect(R.x + 70 * u, y - 8 * u, R.w - 116 * u, 16 * u); ctx.clip();
-        txt(ctx, path, R.x + 70 * u, y, 8.4 * u, rgba(C.ink, 0.45 * a));
+        ctx.beginPath(); ctx.rect(R.x + 70 * u, y - 8 * u, R.w - 108 * u, 16 * u); ctx.clip();
+        txt(ctx, path, R.x + 70 * u, y, 8.2 * u, rgba(C.ink, 0.45 * a));
         ctx.restore();
       }
       const shown = done ? dur : (((t - lt) % 2) + 0.4).toFixed(1) + 's';
       txt(ctx, shown, R.x + R.w - 10 * u, y, 8.2 * u, rgba(C.ink, 0.4 * a), 'right');
     });
+    const sum = prog(t, 5.0, 5.4) * loopA;
+    if (sum > 0) txt(ctx, narrow ? '● 12 passed' : '● 2 files changed · 12 passed', R.x + 10 * u, R.y + 136 * u, 8.2 * u, rgba(C.sageB, 0.75 * sum));
     if (mod(t, 1) < 0.55) { ctx.fillStyle = rgba(C.sageB, 0.85); ctx.fillRect(R.x + 10 * u, R.y + R.h - 20 * u, 6 * u, 11 * u); }
     txt(ctx, '/rewind · /doctor', R.x + 22 * u, R.y + R.h - 14 * u, 8.2 * u, rgba(C.ink, 0.3));
 
     /* orbit of extensions + core */
     const sats = narrow ? SATS.slice(0, 4) : SATS;
+    const ORX = (narrow ? 64 : 80) * u, ORY = 28 * u;
     const orb = sats.map((name, k) => {
-      const a = t * 0.45 + (k / sats.length) * Math.PI * 2;
-      return { name, x: cx + Math.cos(a) * 72 * u, y: cy + Math.sin(a) * 24 * u - 2 * u, z: Math.sin(a) };
+      const a = t * 0.4 + (k / sats.length) * Math.PI * 2;
+      return { name, x: cx + Math.cos(a) * ORX, y: cy + Math.sin(a) * ORY - 2 * u, z: Math.sin(a) };
     });
     ctx.strokeStyle = rgba(C.ink, 0.08); ctx.lineWidth = 1 * u;
-    ctx.beginPath(); ctx.ellipse(cx, cy - 2 * u, 72 * u, 24 * u, 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(cx, cy - 2 * u, ORX, ORY, 0, 0, Math.PI * 2); ctx.stroke();
     const drawSat = (s) => {
-      const a = 0.45 + 0.55 * (s.z * 0.5 + 0.5);
+      const a = 0.4 + 0.6 * (s.z * 0.5 + 0.5);
       ctx.globalAlpha = a;
-      pill(ctx, s.name, s.x, s.y, (7.4 + s.z * 0.8) * u, rgba(C.ink, 0.9), rgba(C.sage, 0.35));
+      pill(ctx, s.name, s.x, s.y, (7.6 + s.z * 0.9) * u, rgba(C.ink, 0.92), rgba(C.sage, 0.3 + 0.2 * (s.z * 0.5 + 0.5)));
       ctx.globalAlpha = 1;
     };
     orb.filter((s) => s.z < 0).forEach(drawSat);
 
     const beat = Math.exp(-Math.pow((mod(t, 1.15) - 0.1) / 0.06, 2));
-    glow(ctx, 'sage', cx, cy, 70 * u, 0.5 + 0.2 * beat);
+    const emit = BURSTS.reduce((m, lt) => Math.max(m, bell(t, lt - 0.55, 0.1)), 0);
+    glow(ctx, 'sage', cx, cy, 70 * u, 0.5 + 0.2 * beat + 0.3 * emit);
     ctx.beginPath();
     for (let k = 0; k < 6; k++) {
       const a = Math.PI / 6 + (k / 6) * Math.PI * 2;
-      const r = 24 * u * (1 + 0.05 * beat);
+      const r = 24 * u * (1 + 0.05 * beat + 0.08 * emit);
       const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
       if (k) ctx.lineTo(x, y); else ctx.moveTo(x, y);
     }
@@ -1102,9 +1400,9 @@
 
     orb.filter((s) => s.z >= 0).forEach(drawSat);
 
-    txt(ctx, 'Shared Runtime', cx, cy + 52 * u, 11.5 * u, rgba(C.ink, 0.88), 'center', SANS, 520);
-    if (!narrow) txt(ctx, 'tools · models · CODEPULSE.md', cx, cy + 67 * u, 8.4 * u, rgba(C.ink, 0.42), 'center');
-    txt(ctx, '同一套运行时与模型配置  ·  会话按客户端分域隔离', w * 0.5, h * 0.92, 9 * u, rgba(C.ink, 0.42), 'center', SANS);
+    txt(ctx, 'Shared Runtime', cx, cy + 58 * u, 11.5 * u, rgba(C.ink, 0.88), 'center', SANS, 520);
+    if (!narrow) txt(ctx, 'tools · models · CODEPULSE.md', cx, cy + 73 * u, 8.4 * u, rgba(C.ink, 0.42), 'center');
+    txt(ctx, '同一套运行时与模型配置  ·  会话按客户端分域隔离', w * 0.5, h * 0.9, 9 * u, rgba(C.ink, 0.42), 'center', SANS);
   };
 
   /* ---------------- boot ---------------- */
@@ -1117,7 +1415,47 @@
     initHero();
     document.querySelectorAll('canvas[data-scene]').forEach((c) => {
       const def = SCENES[c.dataset.scene];
-      if (def) addScene(c, Object.assign({}, def));
+      if (!def) return;
+      const screen = c.closest('.arch-screen');
+      let bar = null;
+      if (screen) {
+        bar = document.createElement('div');
+        bar.className = 'screen-progress';
+        bar.setAttribute('aria-hidden', 'true');
+        bar.innerHTML = '<i></i>';
+        screen.appendChild(bar);
+      }
+      const pIdx = c.closest('[data-arch-panel]')?.dataset.archPanel;
+      const tabBar = pIdx != null ? document.querySelector(`[data-arch-tab="${pIdx}"] .arch-tab-p`) : null;
+      const s = addScene(c, Object.assign({}, def, {
+        onTime: (t) => {
+          const p = (t / def.dur).toFixed(4);
+          if (bar) bar.style.setProperty('--p', p);
+          if (tabBar) tabBar.style.setProperty('--tp', p);
+        }
+      }));
+      if (!screen) return;
+      /* click to pause / resume */
+      if (!reduce) {
+        screen.classList.add('is-interactive');
+        screen.addEventListener('click', () => {
+          s.playing = !s.playing; s.dirty = true;
+          screen.classList.toggle('is-paused', !s.playing);
+        });
+      }
+      /* every time its tab opens, the story starts from the beginning */
+      const panel = c.closest('[data-arch-panel]');
+      if (panel && 'MutationObserver' in window) {
+        let was = panel.classList.contains('active');
+        new MutationObserver(() => {
+          const on = panel.classList.contains('active');
+          if (on && !was && !reduce) {
+            s.t = 0; s.playing = true; s.dirty = true;
+            screen.classList.remove('is-paused');
+          }
+          was = on;
+        }).observe(panel, { attributes: true, attributeFilter: ['class'] });
+      }
     });
     requestAnimationFrame(loop);
     window.__motion = scenes;
