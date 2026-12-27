@@ -17,6 +17,7 @@ from pathlib import Path
 from codepulse.agent import Agent, ToolPhase
 from codepulse.conversation import Conversation
 from codepulse.llm import Provider, StreamEnd
+from codepulse.llm.errors import ResponseIncompleteError
 from codepulse.tool import new_default_registry
 
 from .spec import Task, TaskResult
@@ -43,31 +44,43 @@ class MeteredProvider:
         accounted = False
         req_started = time.monotonic()
         first_chunk_recorded = False
-        async for event in self.provider.stream(request):
-            if not first_chunk_recorded and not isinstance(event, StreamEnd):
-                first_chunk_recorded = True
-                if result.ttft_ms is None:
-                    result.ttft_ms = round((time.monotonic() - req_started) * 1000.0, 1)
-            if isinstance(event, StreamEnd) and not accounted:
-                accounted = True
-                cache_write = event.cache_write or event.cache_creation
-                if event.usage_available or event.input_tokens or event.output_tokens or event.cache_read or cache_write:
-                    result.usage_missing_requests -= 1
-                # Normalize Anthropic's uncached input vs OpenAI's inclusive input.
-                # Raw provider input remains available separately; this is not a price estimate.
-                input_tokens = event.input_tokens + (0 if event.input_includes_cache else event.cache_read + cache_write)
-                result.reported_input_tokens += event.input_tokens
-                result.input_tokens += input_tokens
-                result.output_tokens += event.output_tokens
-                result.cache_read += event.cache_read
-                result.cache_write += cache_write
-                receipt.update(usage_available=event.usage_available, cache_read_available=event.cache_read_available,
-                               input_tokens=input_tokens, output_tokens=event.output_tokens,
-                               cache_read=event.cache_read, cache_write=cache_write)
-                if input_tokens > result.max_request_tokens:
-                    result.max_request_tokens = input_tokens
-                    result.context_breakdown = dict(request.usage_by_category or self.breakdown)
-            yield event
+
+        def account(event):
+            nonlocal accounted
+            if accounted:
+                return
+            accounted = True
+            cache_write = event.cache_write or event.cache_creation
+            if event.usage_available or event.input_tokens or event.output_tokens or event.cache_read or cache_write:
+                result.usage_missing_requests -= 1
+            # Normalize Anthropic's uncached input vs OpenAI's inclusive input.
+            # Raw provider input remains available separately; this is not a price estimate.
+            input_tokens = event.input_tokens + (0 if event.input_includes_cache else event.cache_read + cache_write)
+            result.reported_input_tokens += event.input_tokens
+            result.input_tokens += input_tokens
+            result.output_tokens += event.output_tokens
+            result.cache_read += event.cache_read
+            result.cache_write += cache_write
+            receipt.update(usage_available=event.usage_available, cache_read_available=event.cache_read_available,
+                           input_tokens=input_tokens, output_tokens=event.output_tokens,
+                           cache_read=event.cache_read, cache_write=cache_write)
+            if input_tokens > result.max_request_tokens:
+                result.max_request_tokens = input_tokens
+                result.context_breakdown = dict(request.usage_by_category or self.breakdown)
+
+        try:
+            async for event in self.provider.stream(request):
+                if not first_chunk_recorded and not isinstance(event, StreamEnd):
+                    first_chunk_recorded = True
+                    if result.ttft_ms is None:
+                        result.ttft_ms = round((time.monotonic() - req_started) * 1000.0, 1)
+                if isinstance(event, StreamEnd):
+                    account(event)
+                yield event
+        except ResponseIncompleteError as exc:
+            if exc.usage is not None:
+                account(exc.usage)
+            raise
 
 
 async def _run_agent(task: Task, provider: Provider, root: Path, *, result: TaskResult | None = None,

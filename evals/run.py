@@ -136,7 +136,7 @@ def main() -> int:
                                    args.tool_loading, args.harness_profile))
     elapsed = round(time.monotonic() - started, 1)
 
-    rules = {'min_rate': args.min_rate}
+    rules = {'min_rate': args.min_rate, 'repeat': args.repeat}
     if args.tool_loading == 'compare':
         report = compare(results, rules)
         for mode in ('full', 'adaptive'):

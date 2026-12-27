@@ -617,7 +617,7 @@ def main() -> int:
     for item in sneaky:
         print(f"  {'LEAK' if item.passed else 'BLOCK'} {item.task_id}: {item.reason}")
 
-    ok = (good_report["verdict"] == "合格" and all(item.passed for item in good)
+    ok = (good_report["verdict"] in {"合格", "所选用例通过"} and all(item.passed for item in good)
           and all(not item.passed for item in bad)
           and all(not item.passed for item in sneaky))
     print("\n量具自检：", "通过" if ok else "不通过——先修判定逻辑，别急着测 Agent")

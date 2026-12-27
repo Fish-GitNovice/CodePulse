@@ -48,11 +48,19 @@ def aggregate_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
             }
 
     length_verdicts = Counter(str(f.get("length_verdict", "matched")) for f in flags_list)
+    judge_models_used = Counter(str((r.get("judge") or {}).get("judge_model") or "none") for r in valid)
+    judge_error_count = sum(1 for r in valid if (r.get("judge") or {}).get("judge_error"))
+    fallback_count = sum(
+        1 for r in valid if (r.get("judge") or {}).get("judge_model") == "programmatic_fallback"
+    )
 
     return {
         "runs": len(rows),
         "valid_runs": len(valid),
         "error_runs": len(rows) - len(valid),
+        "judge_error_count": judge_error_count,
+        "programmatic_fallback_count": fallback_count,
+        "judge_models_used": dict(judge_models_used),
         "total_score": total,
         "dimensions": dims,
         # Independent failure metrics (Section II & VIII)
@@ -241,6 +249,7 @@ def generate_report(rows: list[dict[str, Any]], meta: dict[str, Any], output_dir
         "## 1. 实验配置与测试集规模",
         f"- **被测主模型**：`{meta.get('target_model')}`（推理强度：`{meta.get('reasoning_level')}`）",
         f"- **独立评审模型**：`{', '.join(meta.get('judge_models') or ['programmatic'])}`",
+        f"- **代码快照指纹**：`git_head={str((meta.get('snapshot') or {}).get('git_head', 'unknown'))[:10]}` · `src_codepulse_sha256={(meta.get('snapshot') or {}).get('src_codepulse_sha256', 'unknown')}` · `dirty={(meta.get('snapshot') or {}).get('src_codepulse_dirty', 'unknown')}`",
         f"- **评测规模**：全量测试集共 **{meta['dataset_summary']['total']}** 个场景（12 大类，其中多轮对话 **{meta['dataset_summary']['multiturn_count']}** 个、关键场景 **{meta['dataset_summary']['key_scenario_count']}** 个、脱敏真实抽样 **{meta['dataset_summary']['anonymized_real_count']}** 个）；本次执行 `{meta.get('tier')}` 档位共 **{meta.get('executed_scenarios')}** 场景、合计 **{meta.get('total_runs')}** 次实测运行。",
         "",
         "### 实验版本记录",

@@ -14,6 +14,7 @@ for cand in (ROOT, ROOT / "src"):
     if str(cand) not in sys.path:
         sys.path.insert(0, str(cand))
 
+from evals.provenance import capture_snapshot, enforce_clean_snapshot  # noqa: E402
 from evals.autonomy_eval.evaluator import IndependentJudge, fuse_verdict, run_programmatic_checks  # noqa: E402
 from evals.autonomy_eval.harness_runner import (  # noqa: E402
     DEFAULT_TARGET_MODEL,
@@ -58,6 +59,7 @@ async def run_execution_phase(
     reasoning_level: str,
     timeout: float,
     retry_errors: bool = True,
+    snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     runs_file.parent.mkdir(parents=True, exist_ok=True)
     existing_map = _latest_by_key(_load_jsonl(runs_file))
@@ -98,6 +100,11 @@ async def run_execution_phase(
             )
         prog = run_programmatic_checks(sc, rec, ws_snap)
         rec["programmatic"] = prog
+        if snapshot is not None:
+            rec["snapshot"] = snapshot
+            rec["src_codepulse_sha256"] = snapshot.get("src_codepulse_sha256", "")
+            rec["git_head"] = snapshot.get("git_head", "unknown")
+            rec["git_dirty"] = bool(snapshot.get("git_dirty", True))
         line = json.dumps(rec, ensure_ascii=False)
         async with file_lock:
             with runs_file.open("a", encoding="utf-8") as fh:
@@ -195,10 +202,17 @@ async def run_judge_phase(
         await asyncio.gather(*(score_one(rec) for rec in todo))
 
     wanted_keys = {(r["scenario_id"], int(r["repeat"])) for r in run_rows}
-    final_map = {
-        k: v for k, v in _latest_by_key(_load_jsonl(judged_file)).items()
-        if k in wanted_keys
-    }
+    all_latest = _latest_by_key(_load_jsonl(judged_file))
+    # Persist a clean deduplicated judged.jsonl so stale failed judge rows cannot skew line-based readers.
+    if todo or len(_load_jsonl(judged_file)) != len(all_latest):
+        dedup_rows = [all_latest[k] for k in sorted(all_latest)]
+        tmp_path = judged_file.with_suffix(".jsonl.tmp")
+        tmp_path.write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in dedup_rows),
+            encoding="utf-8",
+        )
+        tmp_path.replace(judged_file)
+    final_map = {k: v for k, v in all_latest.items() if k in wanted_keys}
     return list(final_map.values())
 
 
@@ -224,6 +238,7 @@ def main() -> int:
     parser.add_argument("--skip-judge", action="store_true", help="Programmatic scoring only")
     parser.add_argument("--no-secondary", action="store_true", help="Skip additional secondary judge calls (keeps existing)")
     parser.add_argument("--report-only", action="store_true", help="Regenerate summary & report from judged.jsonl")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only)")
     args = parser.parse_args()
 
     if args.build:
@@ -261,6 +276,7 @@ def main() -> int:
     summary_file = out_dir / "summary.json"
     report_file = out_dir / "report.md"
 
+    snap = capture_snapshot(ROOT)
     if args.report_only:
         judged_rows = list(_latest_by_key(_load_jsonl(judged_file)).values())
     else:
@@ -271,6 +287,7 @@ def main() -> int:
                 if k[0] in selected_ids and 1 <= k[1] <= repeat
             ]
         else:
+            enforce_clean_snapshot(snap, allow_dirty=args.allow_dirty, label="autonomy_eval")
             run_rows = asyncio.run(
                 run_execution_phase(
                     selected,
@@ -280,6 +297,7 @@ def main() -> int:
                     concurrency=args.concurrency,
                     reasoning_level=args.reasoning,
                     timeout=args.timeout,
+                    snapshot=snap,
                 )
             )
         judged_rows = asyncio.run(
@@ -298,6 +316,7 @@ def main() -> int:
         "tag": tag,
         "target_model": f"{target_cfg.name}/{target_cfg.model}",
         "judge_models": [f"{j.name}/{j.model}" for j in judge_cfgs],
+        "snapshot": snap,
         "reasoning_level": args.reasoning,
         "repeat": repeat,
         "suite_stats": stats,

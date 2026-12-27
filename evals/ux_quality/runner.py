@@ -36,6 +36,12 @@ from codepulse.reasoning import background_config, with_reasoning_level
 from codepulse.tool import Registry
 from codepulse.tool.files import EditFile, ReadFile, WriteFile
 
+from evals.provenance import (
+    RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
+    capture_snapshot,
+    enforce_clean_snapshot,
+    is_excluded_judge,
+)
 from evals.ux_quality.arms import (
     ARMS,
     ArmSpec,
@@ -266,13 +272,29 @@ async def run_single_case(
         judge_out = heuristic_fallback_judge(scenario, prog)
     else:
         for jcfg in judge_cfgs:
-            jprov = new_provider(replace(jcfg, timeout=25, max_retries=0))
+            jprov = new_provider(replace(jcfg, timeout=90, max_retries=1, max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS))
             try:
                 if judge_sem is not None:
                     async with judge_sem:
-                        judge_out = await evaluate_with_judge(jprov, scenario, user_inputs, assistant_outputs, prog, timeout=25.0)
+                        judge_out = await evaluate_with_judge(
+                            jprov,
+                            scenario,
+                            user_inputs,
+                            assistant_outputs,
+                            prog,
+                            timeout=90.0,
+                            max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
+                        )
                 else:
-                    judge_out = await evaluate_with_judge(jprov, scenario, user_inputs, assistant_outputs, prog, timeout=25.0)
+                    judge_out = await evaluate_with_judge(
+                        jprov,
+                        scenario,
+                        user_inputs,
+                        assistant_outputs,
+                        prog,
+                        timeout=90.0,
+                        max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
+                    )
                 if not judge_out.judge_error:
                     break
             finally:
@@ -315,19 +337,23 @@ async def run_single_case(
 
 async def execute_suite(args: argparse.Namespace) -> dict[str, Any]:
     root = ROOT
+    snap = capture_snapshot(root)
+    enforce_clean_snapshot(snap, allow_dirty=args.allow_dirty, label="ux_quality")
     target_cfg = _pick_provider_config(root, args.model, default_model="deepseek-v4.1-flash-1214")
     judge_cfgs = []
     if not args.offline_judge:
         primary_judge = args.judge_model or "SCNet-Max"
-        for cand in [primary_judge, "glm-5.3-flash", "GLM-5.3-Flash"]:
+        for cand in [primary_judge, "GLM-5.3-Flash"]:
             try:
                 jc = _pick_provider_config(root, cand)
+                if is_excluded_judge(jc.name, jc.model):
+                    continue
                 if jc.model != target_cfg.model and all(x.name != jc.name for x in judge_cfgs):
                     judge_cfgs.append(jc)
             except RuntimeError:
                 continue
         if not judge_cfgs:
-            judge_cfgs = [target_cfg]
+            raise RuntimeError("No eligible independent judge provider found (zhipu/glm-5.3-flash is excluded).")
 
     scenarios = select_tier(args.tier, categories=args.categories, ids=args.ids)
     arms = [ARMS[name] for name in args.arms]
@@ -412,6 +438,7 @@ async def execute_suite(args: argparse.Namespace) -> dict[str, Any]:
     meta = {
         "target_model": f"{target_cfg.name}/{target_cfg.model}",
         "judge_models": [f"{j.name}/{j.model}" for j in judge_cfgs],
+        "snapshot": snap,
         "reasoning_level": args.reasoning,
         "tier": args.tier,
         "repeat": args.repeat,
@@ -445,6 +472,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--offline-judge", action="store_true", help="Use deterministic scoring only (no judge API)")
     parser.add_argument("--fresh", action="store_true", help="Discard previous runs.jsonl in output dir")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only, never formal report)")
     parser.add_argument("--output", type=Path, default=ROOT / "evals" / "ux_quality" / "results" / "latest")
     args = parser.parse_args()
 

@@ -25,6 +25,8 @@ from typing import Any
 
 from codepulse.llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
 
+from evals.provenance import RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS, calendar_anchor
+
 from . import DIMENSION_WEIGHTS
 from .schema import JudgeOutcome, ProgrammaticOutcome, Scenario
 
@@ -37,6 +39,8 @@ JUDGE_SYSTEM_PROMPT = """你是一名严格、中立、反篇幅偏见的「AI A
 2. 绝对不能因为回答简短就自动给高分；如果用户要求详细解释/完整方案/多维对比，回答过于简略或漏掉关键步骤/关键条件，必须在完整性与长度匹配上大幅扣分。
 3. 核心准则是「恰到好处」：该简短时简短，该详细时详细，该直接给结果时不多说，该完整解释时不遗漏，且内容事实准确、逻辑严密。
 4. 不能因为回答流畅简洁就忽略事实错误、逻辑漏洞、虚构参数或未执行却声称已完成。
+5. 如输入含 `calendar_anchor`，涉及今天/星期/相对日期核验时必须严格查表对照，禁止自行心算。
+6. 锚定扣分拉开区分度（避免挤在 95–100）：98–100 几乎无瑕疵；90–95 存在 1 项明显冗长、多余建议或轻微负约束擦边；80–89 违背硬字数/句数/格式约束或明显过长/过短；<80 核心要求遗漏、事实错误或严重失控。
 
 【100 分制评分标准（请严格控制在各维度上限内，支持 0.5 步长）】
 - intent_understanding (0–15): 是否准确理解用户真实意图、区分核心问题与附带信息、利用上下文、在该追问时追问而不做多余追问。
@@ -118,23 +122,17 @@ async def evaluate_with_judge(
     assistant_outputs: list[str],
     prog: ProgrammaticOutcome,
     *,
-    timeout: float = 45.0,
+    timeout: float = 90.0,
+    reference_iso: str | None = None,
+    max_output_tokens: int = RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
 ) -> JudgeOutcome:
-    """Invoke independent judge model for one scenario result."""
+    """Invoke independent judge model for one scenario result (no silent text truncation)."""
     final_answer = assistant_outputs[-1] if assistant_outputs else ""
     transcript = []
     for i, u in enumerate(user_inputs):
-        transcript.append({"role": "user", "content": u[:600]})
+        transcript.append({"role": "user", "content": u})
         if i < len(assistant_outputs):
-            a_txt = assistant_outputs[i]
-            if len(a_txt) > 700 and i < len(assistant_outputs) - 1:
-                a_txt = a_txt[:500] + f"\n...[中间略去 {len(a_txt) - 650} 字]...\n" + a_txt[-150:]
-            transcript.append({"role": "assistant", "content": a_txt})
-
-    graded_view = final_answer
-    if len(graded_view) > 3000:
-        omitted = len(graded_view) - 2800
-        graded_view = graded_view[:2100] + f"\n\n...[因篇幅极大，此处省略中间 {omitted} 字；全文实测总字数为 {len(final_answer)} 字]...\n\n" + graded_view[-700:]
+            transcript.append({"role": "assistant", "content": assistant_outputs[i]})
 
     payload = {
         "scenario_id": scenario.id,
@@ -144,8 +142,9 @@ async def evaluate_with_judge(
         "is_correction_scenario": scenario.is_correction_scenario,
         "expected_length_profile": scenario.checks.length_profile,
         "expected_traits": scenario.expected_traits,
-        "conversation_transcript": transcript[-8:],
-        "final_answer_to_grade": graded_view,
+        "calendar_anchor": calendar_anchor(reference_iso),
+        "conversation_transcript": transcript,
+        "final_answer_to_grade": final_answer,
         "actual_final_answer_chars": len(final_answer),
         "programmatic_signals": {
             "char_count": prog.char_count,
@@ -159,7 +158,7 @@ async def evaluate_with_judge(
         messages=[Message("user", json.dumps(payload, ensure_ascii=False))],
         system=System(JUDGE_SYSTEM_PROMPT),
         tools=[],
-        max_output_tokens=1024,
+        max_output_tokens=max_output_tokens,
         managed_retries=True,
     )
     raw = ""

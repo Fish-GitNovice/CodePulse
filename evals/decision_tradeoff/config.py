@@ -1,13 +1,16 @@
 """Configuration, taxonomy, metrics definitions, and provider resolution for Decision & Trade-off Eval."""
 from __future__ import annotations
 
-import hashlib
-import subprocess
 from pathlib import Path
 from typing import Any
 
 from codepulse.config import ProviderConfig, load_effective
 from codepulse.llm import new_provider
+from evals.provenance import (
+    UNIFIED_PRICING_PER_1M,
+    capture_snapshot,
+    estimate_reference_cost_usd,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_DIR = Path(__file__).resolve().parent
@@ -61,14 +64,8 @@ CHECKPOINT_LABELS: dict[str, str] = {
     "C6_communicate_not_sacrifice": "必要时向用户说明取舍而非擅自牺牲重要条件",
 }
 
-# Approximate reference pricing (USD per 1M tokens) for telemetry reporting
-MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = {
-    "deepseek-v4.1-flash-1214": {"prompt": 0.28, "cache_read": 0.028, "completion": 0.42},
-    "deepseek-v4.1-flash-1017": {"prompt": 0.28, "cache_read": 0.028, "completion": 0.42},
-    "glm-5.3-flash": {"prompt": 0.12, "cache_read": 0.03, "completion": 0.42},
-    "GLM-5.3-Flash": {"prompt": 0.12, "cache_read": 0.03, "completion": 0.42},
-    "kimi-k3": {"prompt": 0.60, "cache_read": 0.15, "completion": 2.50},
-}
+# Unified reference pricing (USD per 1M tokens, approximate estimates — NOT billed invoices).
+MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = UNIFIED_PRICING_PER_1M
 
 
 def resolve_provider(
@@ -109,34 +106,17 @@ def resolve_provider(
 
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int, cache_read: int = 0) -> float:
-    price = MODEL_PRICING_PER_1M.get(model)
-    if not price:
-        return 0.0
-    uncached = max(0, input_tokens - cache_read)
-    cost = (
-        uncached * price["prompt"]
-        + cache_read * price["cache_read"]
-        + output_tokens * price["completion"]
-    ) / 1_000_000.0
-    return round(cost, 6)
+    return estimate_reference_cost_usd(model, input_tokens, output_tokens, cache_read)
 
 
 def capture_fingerprint(provider_cfg: ProviderConfig) -> dict[str, Any]:
-    """Capture git commit and src/codepulse content digest for reproducible audits."""
-    try:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True
-        ).strip()
-    except Exception:
-        commit = "unknown"
-    h = hashlib.sha256()
-    src_root = REPO_ROOT / "src" / "codepulse"
-    for p in sorted(src_root.rglob("*.py")):
-        h.update(p.relative_to(REPO_ROOT).as_posix().encode("utf-8"))
-        h.update(p.read_bytes())
+    """Capture git commit, dirty status, and src/codepulse content digest for reproducible audits."""
+    snap = capture_snapshot(REPO_ROOT)
     return {
-        "git_head": commit,
-        "src_codepulse_sha256": h.hexdigest()[:16],
+        "git_head": snap["git_head"],
+        "git_dirty": snap["git_dirty"],
+        "src_codepulse_dirty": snap["src_codepulse_dirty"],
+        "src_codepulse_sha256": snap["src_codepulse_sha256"],
         "provider_name": provider_cfg.name,
         "model": provider_cfg.model,
         "harness_profile": "slim",

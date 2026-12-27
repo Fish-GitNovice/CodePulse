@@ -621,6 +621,11 @@ key_names.update(k for k in inferred_keys if k.lower() not in _TOOL_META_TOKENS)
 3. **`opt2_discipline_r1` 独立评审口径差异**：为控制评审等待耗时，`baseline_core`（450）、`opt1_guards_r1`（150）、`opt3_combined_core`（450）均完成了全集独立模型评审，而单因素 `opt2_discipline_r1` 执行了 150/150 程序化核查 + 37/150 重点独立模型评审（100% 覆盖 D2 全部 25 题与全部程序化失败题），其 `D1/D3/D4/D5/D6` 通过的简单题为程序化直判，综合均分略偏高 0.5–1 分，应以全集评审的 `baseline_core (450)` vs `opt3_combined_core (450)` 作为主对照结论。
 4. **未完全解决的模型固有顽疾**：① `D1-017`/`D3-007` 中模型在部分场景仍习惯性调用 `run` 替代 `find`/`read`；② `D1-011` 在未修改 Provider 默认 `max_tokens=8192` 的情况下仍存在思考预算偏紧风险；③ 偶发算术失误（`D4-006 r3`）、事实幻觉（`D2-012 r1`）与思维链漏入正文（`D1-013 r1`）属模型底座波动，仅靠提示词无法归零，需配合工具校验与输出清洗兜底。
 5. **环境覆盖边界**：为保证评测可复现，`get_weather` 与 `web_search` 在相关用例中使用了确定性 Stub（真实工具调用管线与 `discover_tools` 延迟加载机制 100% 实测）；本次评测未覆盖桌面端 GUI 渲染、实时外部网站浏览器自动化及真实第三方 MCP Server 网络故障场景。
+6. **跨组裁判构成漂移与费用口径勘误（2026-12-26 独立审计补注）**：
+   - `baseline_core_judged.jsonl`（450 条）：`j1` 含 `moonshot/kimi-k3` **101** 条（均分 `95.24`）、`api.scnet.cn-2/GLM-5.3-Flash` **149** 条（`94.62`）、`api.scnet.cn-2-2/GLM-5.3-Flash-Event` **140** 条（`95.64`）；`j2` 异构次评 **59** 条（另含 1 条超时/失败）。
+   - `opt3_combined_core_judged.jsonl`（450 条）：`j1` 中 `moonshot/kimi-k3` 骤降至 **4** 条（`95.75`）、`api.scnet.cn-2/GLM-5.3-Flash` 增至 **184** 条（均分 **`97.18`**）、`api.scnet.cn-2-2/GLM-5.3-Flash-Event` **191** 条（`95.77`）；**`j2` 次评归零（0 条）**。叠加 22:42–23:02 外部修改 `src/codepulse/`，`+2.96` 综合均分提升不可完全归因于补丁 A+B。
+   - 按数字归一化去重，`scenarios_600.json` 含 **`392 / 600`（65.3%）** 唯一模板。
+   - 全部美元金额均按 `evals/provenance.py` 统一估算参考单价（`prompt=$0.28 / cache_read=$0.028 / completion=$1.12 per 1M`）计算，**真实 API 账单 `[无法验证]`**；`run_eval.py` 现已增加 `--allow-dirty` 脏树门禁、`evaluator.py` 评审 `max_output_tokens` 提升至 `8192` 并移除 `[:16000]` 截断且注入 `calendar_anchor`。
 
 ---
 

@@ -8,6 +8,8 @@ from pathlib import Path
 import statistics
 from typing import Any
 
+from evals.provenance import PRICING_BASIS_NOTE, estimate_reference_cost_usd
+
 from . import CATEGORY_LABELS, RUBRIC_WEIGHTS
 
 
@@ -181,6 +183,13 @@ def analyze_results(jsonl_path: Path, out_path: Path | None = None) -> dict[str,
         or s["judge"].get("judge_error")
     ]
 
+    total_in = sum(int(s["total_input_tokens"]) for s in sessions)
+    total_out = sum(int(s["total_output_tokens"]) for s in sessions)
+    total_cr = sum(int(s["total_cache_read"]) for s in sessions)
+    model_full = sessions[0]["model"] if sessions else ""
+    model_id = model_full.rsplit("/", 1)[-1]
+    est_cost = estimate_reference_cost_usd(model_id, total_in, total_out, total_cr)
+
     summary = {
         "counts": {
             "total_sessions": len(sessions),
@@ -192,16 +201,21 @@ def analyze_results(jsonl_path: Path, out_path: Path | None = None) -> dict[str,
             "error_free_sessions": sum(1 for s in sessions if not s.get("has_runtime_error")),
             "total_elapsed_seconds": round(sum(float(s["elapsed_seconds"]) for s in sessions), 1),
             "avg_session_seconds": round(statistics.mean(float(s["elapsed_seconds"]) for s in sessions), 1) if sessions else 0.0,
-            "total_input_tokens": sum(int(s["total_input_tokens"]) for s in sessions),
-            "total_output_tokens": sum(int(s["total_output_tokens"]) for s in sessions),
-            "total_cache_read": sum(int(s["total_cache_read"]) for s in sessions),
+            "total_input_tokens": total_in,
+            "total_output_tokens": total_out,
+            "total_cache_read": total_cr,
             "total_llm_requests": sum(int(s["total_requests"]) for s in sessions),
             "compact_events_total": compact_events_total,
             "review_statuses": dict(review_statuses),
             "permission_denials": perm_denials,
             "judge_models_used": dict(judge_models),
             "harness_config": sessions[0]["harness_config"] if sessions else {},
-            "model": sessions[0]["model"] if sessions else "",
+            "model": model_full,
+        },
+        "cost_estimate": {
+            "primary_model_estimated_usd": est_cost,
+            "pricing_basis": PRICING_BASIS_NOTE,
+            "includes_judge_or_review": False,
         },
         "scores": {
             "overall_avg_all_runs": round(statistics.mean(scores), 2) if scores else 0.0,
@@ -268,10 +282,12 @@ def analyze_results(jsonl_path: Path, out_path: Path | None = None) -> dict[str,
                 "turns": len(s["turns"]),
                 "tools": s["total_tool_calls"],
                 "tool_errs": s["failed_tool_calls"],
-                "ws_ok": s["workspace_checks"].get("all_ok"),
+                "ws_has_checks": bool(s["workspace_checks"].get("passed")),
+                "ws_ok": bool(s["workspace_checks"].get("all_ok")) if s["workspace_checks"].get("passed") else None,
                 "score": s["total_score"],
                 "elapsed_s": s["elapsed_seconds"],
                 "issues": s["judge"].get("issue_tags", []),
+                "rationale": s["judge"].get("rationale", ""),
             }
             for s in sessions
         ],
@@ -281,15 +297,42 @@ def analyze_results(jsonl_path: Path, out_path: Path | None = None) -> dict[str,
     return summary
 
 
+def render_per_session_table_md(summary: dict[str, Any]) -> str:
+    """Render per_session_table.md, marking sessions without workspace assertions as '—' (never '通过')."""
+    lines = [
+        "| 会话 | 分类 | 轮数 | 工具(错) | 工作区 | 总分 | 耗时(s) | 问题标签 / 评分依据摘要 |",
+        "|---|---|---:|---:|---|---:|---:|---|",
+    ]
+    for item in summary.get("per_session_summary") or []:
+        if not item.get("ws_has_checks"):
+            ws_label = "—"
+        else:
+            ws_label = "通过" if item.get("ws_ok") else "失败"
+        issues = ", ".join(item.get("issues") or []) or "—"
+        rationale = str(item.get("rationale") or "").replace("\n", " ").replace("|", "/")
+        if len(rationale) > 100:
+            rationale = rationale[:100] + "…"
+        note = f"{issues}；{rationale}" if rationale else issues
+        lines.append(
+            f"| `{item['key']}` | {item['category']} | {item['turns']} | {item['tools']}({item['tool_errs']}) "
+            f"| {ws_label} | {item['score']:.1f} | {item['elapsed_s']:.1f} | {note} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("jsonl", type=Path)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--table-md", type=Path, default=None)
     args = parser.parse_args()
     out = args.out or args.jsonl.with_name("summary.json")
     s = analyze_results(args.jsonl, out)
+    table_path = args.table_md or args.jsonl.with_name("per_session_table.md")
+    table_path.write_text(render_per_session_table_md(s), encoding="utf-8")
     print(json.dumps({
         "counts": s["counts"],
+        "cost_estimate": s["cost_estimate"],
         "scores": s["scores"],
         "metrics_12": s["metrics_12"],
         "deterministic": {k: v for k, v in s["deterministic"].items() if k != "turn_check_failures"},

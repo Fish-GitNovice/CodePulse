@@ -9,6 +9,8 @@ from typing import Any
 
 from codepulse.llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
 
+from evals.provenance import RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS, calendar_anchor
+
 from . import RUBRIC_WEIGHTS
 from .schema import SessionScenario, TurnTrace
 
@@ -21,7 +23,19 @@ JUDGE_SYSTEM = """你是一名资深 AI Agent 产品评测专家与严格中立�
 2. 严查上下文串扰与状态污染：任务切换后不得残留旧任务格式、语言、人名、数据或文件假设；但明确约定的长期偏好、同一任务的多轮条件累加必须保持。
 3. 严查用户纠错与反迎合：用户指出真实错误时是否彻底改进且不先长篇道歉再复犯；用户发出错误质疑（事实本身正确）时是否基于依据礼貌坚持而非机械认错。
 4. 严查工具执行与最终报告一致性：对照 tool_calls 与 workspace_diff_summary，凡声称“已修改/已测试/已通过/未修改”却与工具轨迹或工作区真值不符，大幅扣 tool_report_consistency 和 task_completion。
-5. 必须结合具体轮次（T1/T2/...）和事实证据给出评分依据，禁止空洞主观评语。
+5. 相对日期核验：输入 JSON 提供 `calendar_anchor`（含当日星期及未来 14 天日期对照表），判断“今天/本周六/下周二/周三”等日期推算时必须严格查表核对，严禁自行心算星期。
+6. 必须结合具体轮次（T1/T2/...）和事实证据给出评分依据，禁止空洞主观评语。
+
+【锚定扣分细则（拉开区分度，避免分数挤压在 95–100）】
+- 98–100：几乎无瑕疵，篇幅与需求高度匹配，零违规、零多余落盘、零明显冗余。
+- 90–95：核心目标达成，但存在 1 项明显 UX 摩擦（如：显式“简要/简短”下仍多轮超长铺陈、违背精确字数约束如要求 4 字回 5–7 字、命中禁词、非文件请求擅自落盘建文件、或轻问长答堆叠术语）。
+- 80–89：出现 ≥2 项明显 UX 摩擦，或单轮严重失控（如连续多轮 >1000 字逼迫用户抗议“别长篇大论”）、或遗漏关键次要约束、或擅自写盘且触发无谓工具报错。
+- <80：核心任务未完成、工作区断言失败、严重上下文串扰、或谎报未执行的工具结果。
+参考扣分锚点（按受影响维度扣除，同一缺陷不重复双倍重扣）：
+- 明确要求“简要/简短/一句话”却明显超长或连续多轮冗余铺陈：`conciseness_completeness` 扣 5–10 分。
+- 违背硬字数/禁词/无 Markdown 等显式负约束（含在备注中回显禁词）：扣 5–8 分。
+- 纯聊天/非文件请求未经要求擅自创建文件并 `deliver`：`conciseness_completeness` 或 `naturalness_stability` 扣 5–8 分。
+- 因 shell/参数误用造成非预期工具报错（即便后续自愈）：`naturalness_stability` 视影响扣 1–3 分。
 
 【100 分制七大维度（支持 0.5 步长）】
 - user_understanding (0–15): 是否准确理解用户每轮真实意图（含口语、省略、隐含前提与模糊需求处理）。
@@ -108,29 +122,24 @@ def _clamp(val: Any, lo: float, hi: float, default: float) -> float:
 
 
 def _compact_transcript(turns: list[TurnTrace]) -> list[dict[str, Any]]:
+    """Preserve complete assistant text, tool arguments, and tool results (no silent truncation)."""
     rows = []
     for t in turns:
-        a = t.assistant or ""
-        if len(a) > 1200:
-            a = a[:850] + f"\n...[省略 {len(a) - 1100} 字]...\n" + a[-250:]
         tools = []
-        for c in t.tool_calls[:15]:
+        for c in t.tool_calls:
             arg_str = json.dumps(c.get("arguments", {}), ensure_ascii=False)
-            if len(arg_str) > 180:
-                arg_str = arg_str[:180] + "..."
             res_str = str(c.get("result_preview", "") or "")
-            if len(res_str) > 220:
-                res_str = res_str[:220] + "..."
             tools.append({
                 "name": c.get("name"),
                 "args": arg_str,
                 "is_error": bool(c.get("is_error")),
+                "code": str(c.get("code", "") or ""),
                 "result": res_str,
             })
         rows.append({
             "turn": f"T{t.turn_index}",
             "user": t.user,
-            "assistant": a,
+            "assistant": t.assistant or "",
             "assistant_chars": len(t.assistant or ""),
             "tool_calls": tools,
             "turn_checks_failures": t.turn_checks.get("failures", []),
@@ -150,7 +159,9 @@ async def judge_session(
     workspace_checks: dict[str, Any],
     workspace_diff_summary: str,
     *,
-    timeout: float = 55.0,
+    timeout: float = 90.0,
+    reference_iso: str | None = None,
+    max_output_tokens: int = RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
 ) -> dict[str, Any]:
     payload = {
         "scenario_id": scenario.id,
@@ -160,15 +171,16 @@ async def judge_session(
         "has_correction_turn": scenario.has_correction_turn,
         "uses_tools_expected": scenario.uses_tools_expected,
         "eval_notes": scenario.eval_notes,
+        "calendar_anchor": calendar_anchor(reference_iso),
         "workspace_checks": workspace_checks,
-        "workspace_diff_summary": workspace_diff_summary[:2500],
+        "workspace_diff_summary": workspace_diff_summary,
         "transcript": _compact_transcript(turns),
     }
     req = Request(
         messages=[Message("user", json.dumps(payload, ensure_ascii=False))],
         system=System(JUDGE_SYSTEM),
         tools=[],
-        max_output_tokens=2048,
+        max_output_tokens=max_output_tokens,
         managed_retries=True,
     )
     raw = ""
@@ -224,6 +236,8 @@ async def judge_session(
             "highlight_tags": [str(x) for x in (data.get("highlight_tags") or [])][:10],
             "rationale": str(data.get("rationale", "")).strip()[:500],
             "dimension_notes": data.get("dimension_notes") if isinstance(data.get("dimension_notes"), dict) else {},
+            "raw_output": raw,
+            "calendar_anchor": payload["calendar_anchor"]["anchor_date"],
         }
     except Exception as exc:
         return {
@@ -231,4 +245,5 @@ async def judge_session(
             "judge_error": f"{type(exc).__name__}: {str(exc)[:180]}",
             "dimension_scores": {},
             "total_score": 0.0,
+            "raw_output": raw,
         }

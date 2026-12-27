@@ -20,6 +20,8 @@ from codepulse.llm import StreamEnd
 from codepulse.prompt import build_system_prompt
 from codepulse.tool import new_default_registry
 
+from evals.provenance import enforce_clean_snapshot
+
 from .config import (
     DEFAULT_PROVIDER_NAME,
     DIMENSIONS,
@@ -435,6 +437,7 @@ def main() -> int:
     parser.add_argument("--dim", help="只跑指定维度（逗号分隔）")
     parser.add_argument("--ids", help="只跑指定场景 ID（逗号分隔）")
     parser.add_argument("--tag", default="full_100x3", help="输出文件前缀标识")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only)")
     args = parser.parse_args()
 
     save_suite()
@@ -460,6 +463,8 @@ def main() -> int:
     summary_json = RUNS_DIR / f"{tag}_summary.json"
     report_md = RUNS_DIR.parent / (f"REPORT_{tag}.md" if args.pilot else "REPORT.md")
 
+    _, probe_cfg = resolve_provider(args.model)
+    enforce_clean_snapshot(capture_fingerprint(probe_cfg), allow_dirty=args.allow_dirty, label="decision_tradeoff")
     rows, fp = asyncio.run(
         run_suite_async(
             suite,

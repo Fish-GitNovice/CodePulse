@@ -42,6 +42,12 @@ from codepulse.permission import PermissionEngine
 from codepulse.reasoning import background_config, with_reasoning_level
 from codepulse.tool import new_default_registry
 
+from evals.provenance import (
+    RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
+    capture_snapshot,
+    enforce_clean_snapshot,
+    is_excluded_judge,
+)
 from evals.user_simulation.checks import (
     check_turn_output,
     read_workspace_diff_summary,
@@ -157,6 +163,7 @@ async def run_one_session(
     max_iterations_per_turn: int = 20,
     judge_sem: asyncio.Semaphore | None = None,
     skip_judge: bool = False,
+    snapshot: dict[str, Any] | None = None,
 ) -> SessionRunResult:
     started_at = datetime.now(timezone.utc).isoformat()
     t_session = time.perf_counter()
@@ -265,7 +272,7 @@ async def run_one_session(
                                         res = ev.tool.result
                                         preview = ""
                                         if res is not None and res.content:
-                                            preview = str(res.content)[:800]
+                                            preview = str(res.content)
                                         calls.append({
                                             "name": ev.tool.name,
                                             "arguments": dict(ev.tool.arguments or {}),
@@ -291,7 +298,7 @@ async def run_one_session(
                         if turn_err:
                             has_runtime_error = True
 
-                        t_checks = check_turn_output(turn, assistant_text)
+                        t_checks = check_turn_output(turn, assistant_text, tool_calls=calls)
                         turns_out.append(TurnTrace(
                             turn_index=idx,
                             user=turn.user,
@@ -332,6 +339,7 @@ async def run_one_session(
     total_cr = sum(t.cache_read for t in turns_out)
     total_req = sum(t.requests for t in turns_out)
 
+    snap = snapshot if snapshot is not None else capture_snapshot(ROOT)
     harness_cfg = {
         "harness_profile": harness_profile,
         "reasoning_level": reasoning_level,
@@ -342,18 +350,40 @@ async def run_one_session(
         "reply_review_enabled": True,
         "summary_provider_enabled": summary_provider is not None,
         "system_prompt_mode": "default_unmodified",
+        "git_head": snap.get("git_head", "unknown"),
+        "git_dirty": bool(snap.get("git_dirty", True)),
+        "src_codepulse_sha256": snap.get("src_codepulse_sha256", ""),
+        "src_codepulse_dirty": bool(snap.get("src_codepulse_dirty", True)),
     }
 
     judge_out: dict[str, Any] = {}
     if not skip_judge:
         for jcfg in judge_cfgs:
-            jprov = new_provider(replace(jcfg, timeout=50, max_retries=1))
+            jprov = new_provider(replace(jcfg, timeout=90, max_retries=1, max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS))
             try:
                 if judge_sem is not None:
                     async with judge_sem:
-                        judge_out = await judge_session(jprov, scenario, turns_out, ws_checks, ws_diff, timeout=70.0)
+                        judge_out = await judge_session(
+                            jprov,
+                            scenario,
+                            turns_out,
+                            ws_checks,
+                            ws_diff,
+                            timeout=100.0,
+                            reference_iso=started_at,
+                            max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
+                        )
                 else:
-                    judge_out = await judge_session(jprov, scenario, turns_out, ws_checks, ws_diff, timeout=70.0)
+                    judge_out = await judge_session(
+                        jprov,
+                        scenario,
+                        turns_out,
+                        ws_checks,
+                        ws_diff,
+                        timeout=100.0,
+                        reference_iso=started_at,
+                        max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
+                    )
                 if not judge_out.get("judge_error"):
                     break
             finally:
@@ -388,13 +418,17 @@ async def run_one_session(
 
 
 async def execute_simulation(args: argparse.Namespace) -> None:
+    snap = capture_snapshot(ROOT)
+    enforce_clean_snapshot(snap, allow_dirty=args.allow_dirty, label="user_simulation")
     cfg = load_effective(ROOT)
     target_cfg = _pick_cfg(cfg, args.model)
     judge_cfgs = []
     if not args.skip_judge:
-        for cand in (args.judge_model, "glm-5.3-flash", "GLM-5.3-Flash"):
+        for cand in (args.judge_model, "api.scnet.cn-2"):
             try:
                 jc = _pick_cfg(cfg, cand)
+                if is_excluded_judge(jc.name, jc.model):
+                    continue
                 if jc.model != target_cfg.model and all(x.name != jc.name for x in judge_cfgs):
                     judge_cfgs.append(jc)
             except RuntimeError:
@@ -457,6 +491,7 @@ async def execute_simulation(args: argparse.Namespace) -> None:
                 session_timeout=args.session_timeout,
                 judge_sem=judge_sem,
                 skip_judge=args.skip_judge,
+                snapshot=snap,
             )
             row = res.to_dict()
             async with write_lock:
@@ -497,6 +532,7 @@ def main() -> int:
     parser.add_argument("--session-timeout", type=float, default=420.0)
     parser.add_argument("--skip-judge", action="store_true")
     parser.add_argument("--fresh", action="store_true")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only, never formal report)")
     parser.add_argument("--output", type=Path, default=ROOT / "evals" / "user_simulation" / "results" / "run_20261226")
     args = parser.parse_args()
     if not args.live:

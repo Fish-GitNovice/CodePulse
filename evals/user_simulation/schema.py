@@ -24,6 +24,8 @@ class TurnSpec:
     forbid_substrings: tuple[str, ...] = ()
     # Optional check: verify workspace files after this turn (or at session end)
     expect_must_clarify: bool = False
+    # Optional turn-level guard: files that must NOT be mutated by tool calls in this turn
+    expect_untouched_files_in_turn: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from evals.provenance import capture_snapshot, enforce_clean_snapshot
+
 from .config import (
     DEFAULT_HARNESS_PROFILE,
     DEFAULT_PROVIDER_NAME,
@@ -54,14 +56,17 @@ async def run_suite(
     tool_loading: str = DEFAULT_TOOL_LOADING,
     concurrency: int = 4,
     timeout: float = 150.0,
+    allow_dirty: bool = False,
 ) -> dict[str, Any]:
     out_dir = RUNS_DIR / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_dir / "results.jsonl"
     summary_path = out_dir / "summary.json"
 
+    snap_pre = capture_snapshot()
+    enforce_clean_snapshot(snap_pre, allow_dirty=allow_dirty, label="generalization_eval")
     provider, pcfg = resolve_provider(provider_name, timeout=90.0, max_retries=2)
-    pre_fp = capture_source_fingerprint(pcfg)
+    pre_fp = {**capture_source_fingerprint(pcfg), "git_dirty": snap_pre["git_dirty"], "src_codepulse_dirty": snap_pre["src_codepulse_dirty"]}
 
     done_map = _load_existing(jsonl_path)
     remaining = [t for t in tasks if t.id not in done_map]
@@ -87,6 +92,10 @@ async def run_suite(
                 tool_loading=tool_loading,
                 timeout=timeout,
             )
+        rec["snapshot"] = snap_pre
+        rec["git_head"] = pre_fp["git_head"]
+        rec["git_dirty"] = bool(snap_pre["git_dirty"])
+        rec["src_codepulse_sha256"] = snap_pre["src_codepulse_sha256"]
         async with lock:
             done_map[task.id] = rec
             with jsonl_path.open("a", encoding="utf-8") as fh:
@@ -168,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ids", default="", help="Optional comma-separated task IDs filter")
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=150.0)
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only)")
     args = parser.parse_args(argv)
 
     want_splits = {s.strip() for s in args.splits.split(",") if s.strip()}
@@ -188,6 +198,7 @@ def main(argv: list[str] | None = None) -> int:
             tool_loading=args.tool_loading,
             concurrency=args.concurrency,
             timeout=args.timeout,
+            allow_dirty=args.allow_dirty,
         )
     )
     return 0

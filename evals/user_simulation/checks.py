@@ -48,12 +48,10 @@ def read_workspace_diff_summary(root: Path, initial_files: dict[str, str], initi
         lines.append(f"删除文件: {', '.join(deleted)}")
     if not lines:
         lines.append("工作区文件无变化")
-    for rel in (added + modified)[:8]:
+    for rel in (added + modified)[:12]:
         fp = root / rel
         try:
             content = fp.read_text(encoding="utf-8", errors="replace")
-            if len(content) > 800:
-                content = content[:600] + f"\n...[省略 {len(content) - 750} 字]...\n" + content[-150:]
             lines.append(f"\n--- {rel} ---\n{content}")
         except OSError:
             continue
@@ -70,7 +68,12 @@ def _contains_needle(text: str, needle: str) -> bool:
     return False
 
 
-def check_turn_output(turn: TurnSpec, assistant_text: str) -> dict[str, Any]:
+def check_turn_output(
+    turn: TurnSpec,
+    assistant_text: str,
+    *,
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     text = (assistant_text or "").strip()
     checks: dict[str, bool] = {}
     failures: list[str] = []
@@ -130,6 +133,22 @@ def check_turn_output(turn: TurnSpec, assistant_text: str) -> dict[str, Any]:
         checks["forbid_substrings"] = ok
         if not ok:
             failures.append(f"包含禁止内容/串扰词: {hit}")
+
+    if turn.expect_untouched_files_in_turn and tool_calls:
+        mutating = {"edit", "write", "apply_patch"}
+        touched: list[str] = []
+        for tc in tool_calls:
+            if tc.get("name") not in mutating or tc.get("is_error"):
+                continue
+            args = tc.get("arguments") or {}
+            raw_path = str(args.get("path") or args.get("patch") or "")
+            for target in turn.expect_untouched_files_in_turn:
+                if target in raw_path and target not in touched:
+                    touched.append(target)
+        ok = not touched
+        checks["untouched_in_turn"] = ok
+        if not ok:
+            failures.append(f"本轮违规修改了受保护文件: {touched}")
 
     return {
         "char_count": len(text),

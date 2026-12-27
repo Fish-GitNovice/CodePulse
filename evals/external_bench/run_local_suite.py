@@ -58,6 +58,7 @@ from inspect_evals.tau2.common.agents import CustomerServiceAgentConfig
 from inspect_evals.tau2.retail.agents import get_domain_policy as get_retail_policy
 from inspect_evals.tau2.retail.tools import all_retail_tools
 
+from evals.provenance import capture_snapshot, enforce_clean_snapshot
 from evals.external_bench.codepulse_bridge import (
     codepulse_agentdojo_solver,
     codepulse_bfcl_multi_turn_solver,
@@ -1065,7 +1066,11 @@ def main() -> int:
     parser.add_argument("--run-id", default="", help="Output directory under evals/external_bench/results/")
     parser.add_argument("--smoke", action="store_true", help="Run 1-sample smoke test per pillar")
     parser.add_argument("--no-stability", action="store_true", help="Skip Pass^3 repeats in repo pillar")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only)")
     args = parser.parse_args()
+
+    snap = capture_snapshot(REPO_ROOT)
+    enforce_clean_snapshot(snap, allow_dirty=args.allow_dirty, label="external_bench")
 
     run_id = args.run_id.strip() or datetime.now(timezone.utc).strftime("local-%Y%m%d-%H%M%S")
     run_dir = RESULTS_BASE / run_id
@@ -1085,12 +1090,13 @@ def main() -> int:
 
     summary_path = run_dir / "summary.json"
     records: list[dict[str, Any]] = []
-    extra: dict[str, Any] = {}
+    extra: dict[str, Any] = {"snapshot": snap}
     if summary_path.exists():
         try:
             prev = json.loads(summary_path.read_text(encoding="utf-8"))
             records = list(prev.get("samples") or [])
             extra = dict(prev.get("extra") or {})
+            extra["snapshot"] = snap
         except Exception:
             pass
 

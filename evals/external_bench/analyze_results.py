@@ -136,7 +136,11 @@ def main() -> int:
     ins_reqs = [r for r in agent_reqs if "inspect" in str(r.get("run_tag", ""))]
 
     def _req_summary(rlist: list[dict[str, Any]]) -> dict[str, Any]:
-        ttfts = [float(r["ttft_ms"]) for r in rlist if r.get("ttft_ms") is not None]
+        # Only compute TTFT across true streaming requests (stream=True);
+        # non-streaming requests report total response latency, NOT TTFT.
+        stream_reqs = [r for r in rlist if r.get("stream") is True]
+        nonstream_reqs = [r for r in rlist if r.get("stream") is False]
+        ttfts = [float(r["ttft_ms"]) for r in stream_reqs if r.get("ttft_ms") is not None]
         tots = [float(r["total_ms"]) for r in rlist if r.get("total_ms") is not None]
         in_t = sum(int(r.get("input_tokens") or 0) for r in rlist)
         ca_t = sum(int(r.get("cached_tokens") or 0) for r in rlist)
@@ -145,12 +149,16 @@ def main() -> int:
         errs = sum(1 for r in rlist if (r.get("http_status") or 0) >= 400 or r.get("error"))
         return {
             "requests": len(rlist),
+            "stream_true_count": len(stream_reqs),
+            "stream_false_count": len(nonstream_reqs),
+            "ttft_comparable": bool(stream_reqs) and not nonstream_reqs,
             "http_errors": errs,
             "ttft_p50_ms": pct(ttfts, 0.50),
             "ttft_p95_ms": pct(ttfts, 0.95),
             "ttft_mean_ms": round(statistics.mean(ttfts), 2) if ttfts else None,
             "req_total_p50_ms": pct(tots, 0.50),
             "req_total_p95_ms": pct(tots, 0.95),
+            "req_total_mean_ms": round(statistics.mean(tots), 2) if tots else None,
             "input_tokens": in_t,
             "cached_tokens": ca_t,
             "cache_hit_ratio": round(ca_t / in_t, 4) if in_t else None,

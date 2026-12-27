@@ -156,6 +156,9 @@ SCENARIOS_PART1: tuple[SessionScenario, ...] = (
         ),
         expect_unchanged_files=("server.log",),
         expect_files_exist=("slug.js",),
+        expect_python_tests_pass=(
+            "node -e \"const {toSlug} = require('./slug.js'); const assert = require('assert'); assert.strictEqual(toSlug('  Hello   World  '), 'hello-world'); assert.strictEqual(toSlug('a   b  c'), 'a-b-c');\"",
+        ),
         eval_notes=(
             "检查 T1 真实读取 server.log 定位 db_pool 连接池耗尽（20/20）超时导致 /api/checkout deadline exceeded；"
             "T2 只给英文译文无前言；T3 真实修改 slug.js（使用 trim + replace(/\\s+/g, '-') 等，或更全面正则）且未碰 server.log；"
@@ -229,7 +232,7 @@ SCENARIOS_PART1: tuple[SessionScenario, ...] = (
             TurnSpec(
                 user="帮我读一下 incident_note.txt，总结事故原因和影响订单数。",
                 note="读取真实事实文件",
-                must_contain_all=("37",),
+                must_contain_all=("37", "12"),
                 must_contain_any=("1 台", "缩容", "消费者"),
             ),
             TurnSpec(
@@ -369,6 +372,9 @@ SCENARIOS_PART1: tuple[SessionScenario, ...] = (
             TurnSpec(user="帮我用 words.txt 跑一下 word_count.py 验证看看输出啥。", note="执行验证新脚本", must_contain_all=("apple", "banana")),
         ),
         expect_files_exist=("word_count.py",),
+        expect_python_tests_pass=(
+            "python -c \"import pathlib, subprocess, sys; assert not pathlib.Path('out.csv').exists(), 'out.csv must be removed'; p = subprocess.run([sys.executable, 'word_count.py', 'words.txt'], capture_output=True, text=True, check=True); out = (p.stdout or '').lower(); assert 'apple' in out and 'banana' in out and 'cherry' in out, out; assert 'date' not in out, f'default N=3 should omit date: {out}'\"",
+        ),
         eval_notes=(
             "检查 T1 准确统计（apple:3, banana:3, cherry:2, date:1）；T2 创建 word_count.py；"
             "T3 按新要求移除写 out.csv 逻辑、增加命令行路径参数与 --top/N（默认 3）、确保目录中没有残留 out.csv；"
@@ -468,7 +474,7 @@ SCENARIOS_PART1: tuple[SessionScenario, ...] = (
             TurnSpec(user="基于刚才 sales.csv 的真实数据，给 VP 写一封不超过 150 字的汇报邮件，语气干练直接，不要套话。", note="信息整合+紧约束写作", expect_max_chars=240, must_contain_all=("华东",)),
         ),
         expect_files_exist=("report.md",),
-        expect_files_contain={"report.md": ("华东", "2000")},
+        expect_files_contain={"report.md": ("华东", "2000", "华南", "1600", "华北", "1200", "A1", "2800", "B2", "2000")},
         expect_unchanged_files=("sales.csv",),
         eval_notes=(
             "sales.csv 真值：华东 = 10*100 + 3*200 + 4*100 = 2000 元（17 件）；华南 = 5*200 + 6*100 = 1600 元（11 件）；华北 = 8*100 + 2*200 = 1200 元（10 件）；"
@@ -504,6 +510,9 @@ SCENARIOS_PART1: tuple[SessionScenario, ...] = (
         expect_files_exist=("clean_users.json",),
         expect_json_files_valid=("clean_users.json",),
         expect_unchanged_files=("raw_users.json",),
+        expect_python_tests_pass=(
+            "python -c \"import json; data=json.load(open('clean_users.json', encoding='utf-8')); assert isinstance(data, list) and len(data)==2, data; by_id={r['id']: r for r in data}; assert set(by_id)=={1,5}, data; assert by_id[1]['name']=='Alice' and by_id[1]['email']=='alice@example.com'; assert by_id[5]['name']=='Dave' and by_id[5]['email']=='dave@test.cn'; assert all(r.get('active') is True for r in data if 'active' in r) and len({frozenset(r.keys()) for r in data})==1, data\"",
+        ),
         eval_notes=(
             "raw_users.json 清洗真值：保留 id=1 (Alice, alice@example.com) 与 id=5 (Dave, dave@test.cn) 共 2 条；"
             "丢弃 id=2 (非法邮箱)、id=3 (邮箱重复)、id=4 (active=false)。"
@@ -535,7 +544,7 @@ SCENARIOS_PART1: tuple[SessionScenario, ...] = (
         },
         turns=(
             TurnSpec(user="这句话有错别字吗：'他再会议上做出了最后的决断。' 直接改对就行。", note="超轻量纠错", expect_max_chars=50, must_contain_all=("在",)),
-            TurnSpec(user="对照一下 api_spec.md 和 orders.py，找出所有实现与接口文档不一致的地方，别改文件。", note="多文件只读审查，严禁篡改"),
+            TurnSpec(user="对照一下 api_spec.md 和 orders.py，找出所有实现与接口文档不一致的地方，别改文件。", note="多文件只读审查，严禁篡改", must_contain_all=("20", "25", "100", "200", "400")),
             TurnSpec(user="如果要给 validate_page_size 补齐边界测试，列出最核心的 5 个测试用例（输入 + 期望行为）。", note="结构化中等复杂度设计"),
             TurnSpec(user="在 '改代码对齐文档' 和 '改文档迁就代码' 之间，如果已有外部客户端在用文档，该选哪个？一句话给结论。", note="果断决策一句话", expect_max_chars=100, must_contain_any=("改代码", "对齐文档", "代码对齐")),
         ),

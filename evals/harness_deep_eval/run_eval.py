@@ -15,11 +15,8 @@ for p in (REPO_ROOT, REPO_ROOT / "src"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
+from evals.provenance import enforce_clean_snapshot
 from evals.harness_deep_eval.config import (
-    ATTRIBUTION_CATEGORIES,
-    ATTRIBUTION_LABELS,
-    DATA_DIR,
-    DIRECTION_LABELS,
     DIRECTIONS,
     RUNS_DIR,
     capture_harness_fingerprint,
@@ -89,6 +86,7 @@ async def run_batch(
     max_infra_retries: int = 2,
     timeout_override: float | None = None,
     provider_pool: list[tuple[str, int]] | None = None,
+    snapshot: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     out_file.parent.mkdir(parents=True, exist_ok=True)
     done_keys = _load_existing_keys(out_file)
@@ -107,7 +105,6 @@ async def run_batch(
     total = len(scenarios) * repeat
     already = len(done_keys)
     pool = provider_pool or [("api.scnet.cn-2", concurrency)]
-    total_slots = sum(slots for _, slots in pool)
     print(
         f"[RUN] out={out_file.name} total_jobs={total} already_done={already} remaining={len(jobs)} pool={pool}",
         flush=True,
@@ -174,6 +171,11 @@ async def run_batch(
             print(f"  [EVAL-EXC] {sc['id']} r{r} {type(exc).__name__}: {exc}", flush=True)
             return
         rec["verdict"] = verdict.to_dict()
+        if snapshot is not None:
+            rec["snapshot"] = snapshot
+            rec["src_codepulse_sha256"] = snapshot.get("src_codepulse_sha256", "")
+            rec["git_head"] = snapshot.get("git_head", "unknown")
+            rec["git_dirty"] = bool(snapshot.get("git_dirty", True))
         line = json.dumps(rec, ensure_ascii=False)
 
         async with file_lock:
@@ -345,6 +347,7 @@ def main() -> None:
     ap.add_argument("--timeout", type=float, default=None, help="Optional per-case timeout override (seconds)")
     ap.add_argument("--pool", nargs="+", default=None, help="Multi-channel GLM-5.3-Flash pool e.g. api.scnet.cn-2-2:18 zhipu:3")
     ap.add_argument("--summarize-only", action="store_true", help="Only compute and print metrics from existing JSONL")
+    ap.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only)")
     args = ap.parse_args()
 
     suite = save_or_load_frozen_suite()
@@ -389,6 +392,7 @@ def main() -> None:
     if args.summarize_only:
         rows = _load_jsonl(out_path)
     else:
+        enforce_clean_snapshot(fp_before, allow_dirty=args.allow_dirty, label="harness_deep_eval")
         rows = asyncio.run(
             run_batch(
                 selected,
@@ -397,6 +401,7 @@ def main() -> None:
                 concurrency=args.concurrency,
                 timeout_override=args.timeout,
                 provider_pool=parsed_pool,
+                snapshot=fp_before,
             )
         )
 

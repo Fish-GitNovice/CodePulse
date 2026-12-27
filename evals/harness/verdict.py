@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import statistics
+from collections import Counter
 
 from .spec import DIMENSIONS, TaskResult
 
@@ -24,6 +25,15 @@ DEFAULT_RULES = {
 
 def evaluate(results: list[TaskResult], rules: dict | None = None) -> dict:
     rules = {**DEFAULT_RULES, **(rules or {})}
+    from .tasks import TASKS
+
+    # The canonical suite, not a CLI filter, defines release coverage.
+    repeat = max(1, int(rules.get("repeat", 1)))
+    planned = Counter({(task.id, task.dimension): repeat for task in TASKS})
+    actual = Counter((item.task_id, item.dimension) for item in results)
+    missing = sorted(task_id for (task_id, dim), n in planned.items() if actual[task_id, dim] < n)
+    absent = [d for d in DIMENSIONS if not any(item.dimension == d for item in results)]
+    complete = actual == planned and not absent
     by_dimension: dict[str, dict] = {}
     for dimension, label in DIMENSIONS.items():
         items = [item for item in results if item.dimension == dimension]
@@ -49,8 +59,17 @@ def evaluate(results: list[TaskResult], rules: dict | None = None) -> dict:
     passed = sum(1 for item in results if item.passed)
     tokens = [item.input_tokens + item.output_tokens for item in results]
     successes = [item.input_tokens + item.output_tokens for item in results if item.passed]
+    qualified = bool(by_dimension) and all(v["ok"] for v in by_dimension.values())
+    verdict = "不合格"
+    if complete and qualified:
+        verdict = "合格"
+    elif qualified and passed == total and actual <= planned:
+        verdict = "所选用例通过"
     return {
-        "verdict": "合格" if by_dimension and all(v["ok"] for v in by_dimension.values()) else "不合格",
+        "verdict": verdict,
+        "coverage": {"complete": complete, "expected": sum(planned.values()), "executed": total,
+                     "missing_tasks": missing, "missing_dimensions": absent,
+                     "selected_tasks": sorted({item.task_id for item in results})},
         "passed": passed,
         "total": total,
         "rate": round(passed / total, 4) if total else 0.0,
@@ -107,6 +126,11 @@ def render(results: list[TaskResult], report: dict) -> str:
     lines.append("")
     lines.append(f"  判定：{report['verdict']}   通过 {report['passed']}/{report['total']}"
                  f"（{report['rate']:.0%}）")
+    coverage = report.get("coverage")
+    if coverage and not coverage["complete"]:
+        lines.append(f"  已执行 {coverage['executed']}/{coverage['expected']} 项，不能判定完整套件合格。")
+        if coverage["missing_dimensions"]:
+            lines.append("  未覆盖维度 " + "、".join(coverage["missing_dimensions"]))
     if report["blocking"]:
         names = "、".join(report["dimensions"][key]["label"].split("：")[0] for key in report["blocking"])
         lines.append(f"  卡在：{names}")
@@ -179,8 +203,12 @@ def compare(results: list[TaskResult], rules: dict | None = None, *, group_by: s
     regressions = [pair for pair in pairs if pair['regressed']]
     usage_complete = not any(s['usage_missing_requests'] for s in strategies.values())
     observed_reduction = round(1 - candidate / baseline, 4) if baseline else None
-    return {'verdict': '合格' if not unpaired and not regressions
-            and all(s['verdict'] == '合格' for s in strategies.values()) else '不合格',
+    outcomes = {s['verdict'] for s in strategies.values()}
+    comparable = not unpaired and not regressions and len(results) == 2 * len(pairs)
+    verdict = '不合格'
+    if comparable and len(outcomes) == 1:
+        verdict = next(iter(outcomes))
+    return {'verdict': verdict,
             'strategies': strategies, 'pairs': pairs, 'unpaired': unpaired, 'regressions': regressions,
             'token_reduction_rate': observed_reduction if usage_complete else None,
             'observed_token_reduction_rate': observed_reduction,

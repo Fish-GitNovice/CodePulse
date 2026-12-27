@@ -236,7 +236,33 @@
 
 ## 十、是否达到稳定日常使用的标准
 
-**结论：已达到「本地开发、数据分析、文档写作与常规连续对话」的稳定日常使用标准；但对“快速轻量对话的响应简洁度”及“Windows 终端边缘体验”仍有明确优化空间，且本次未覆盖的外部联网/浏览器/MCP/长上下文压缩触发链路暂不作背书。**
+> **结论**：已达到「本地开发、数据分析、文档写作与常规连续对话」的稳定日常使用标准；但对“快速轻量对话的响应简洁度”及“Windows 终端边缘体验”仍有明确优化空间，且本次未覆盖的外部联网/浏览器/MCP/长上下文压缩触发链路暂不作背书。
+
+### 成本估算说明（统一参考单价估算，非真实账单）
+- 仅主模型 `deepseek-v4.1-flash-1214` Token（输入 `6,621,641` / 缓存读 `6,187,264` / 输出 `116,329`，未含独立评审、`reply_review` 与摘要开销）：
+  - 按 `evals/provenance.py` 统一参考单价（`prompt=$0.28 / cache_read=$0.028 / completion=$1.12 per 1M`）估算：**`$0.4252`**（若按 `decision_tradeoff` 旧 `completion=$0.42/1M` 口径为 `$0.3437`）。
+  - 真实厂商计费账单与后台评审/审校费用 **`[无法验证]`**。
+
+### 独立审计勘误与已知评测局限（2026-12-26）
+1. **历史批跑缺少源码快照指纹**：`run_20261226` 原始 `sessions.jsonl` 未记录 `src_codepulse_sha256` / `git_head`；且评测结束后 `src/codepulse/` 存在外部持续修改，因此历史结果不可视为与当前工作树完全同快照复现（`runner.py` 现已强制写入快照指纹并拒绝脏树正式运行）。
+2. **历史评审存在静默截断与分数天花板**：原 `judge.py` 截断助手长回复 `>1,200` 字（13 轮）、工具参数 `>180` 字（127 次）、工具结果 `>220` 字（159 次）、工作区 diff `>2,500` 字（`LH02` 3 次），且得分挤压在 `95.5–100.0`（标准差仅 `1.19`）；独立去截断复测显示同评委抖动 `MAE=1.10 / max=2.00`，同批重复 `max |Δ|=3.00`（高于原“≤2.5”印象）。`judge.py` 现已取消截断、提升输出上限至 `8192`、保留原始输出、注入 `calendar_anchor` 并补充锚定扣分细则（历史分数未改写）。
+3. **细节与弱断言修复**：
+   - `RH02_r1` 主动创建 `群聊任务清单.md` 并触发 1 次 `verify_task` 报错、`RH03_r1` 含 1 次 `already_read` 及 2 次 `deliver`；`CF02_r3` / `TS02_r1` 的 12-26 / 12-29 均为当日真实日历推算（非幻觉）。
+   - [per_session_table.md](file:///c:/Users/admin/Desktop/CodePulse/evals/user_simulation/results/run_20261226/per_session_table.md) 此前将 19 个空断言会话误标为 `通过`，现已通过修复后的 `analyze.py` 重刷为 `—`。
+   - 9 个工具类弱断言场景（含 `TS03` `node` 断言、`CF04` 删 `out.csv` 与默认 N=3、`MD02` 全量数字、`MD03` JSON 结构与 schema 一致性、`TC01` `utils.format_duration`、`TC02` T3 禁改与 `settings.yaml`、`RH03` 风险栏等）已补齐可执行校验，**待在新干净快照上重跑验证**。
+   - 默认评审 fallback 链已剔除 `zhipu/glm-5.3-flash`。
+
+### 去截断 + 锚定扣分量表全量重评对照（`sessions_rejudged_clean.jsonl`，42/42 完成）
+在不改动原始 `sessions.jsonl` 的前提下，使用加固后的 `judge.py`（零截断、`max_output_tokens=8192`、`calendar_anchor`、锚定扣分细则、`SCNet-Max` 40 条 + `api.scnet.cn-2/GLM-5.3-Flash` 2 条、零 `zhipu`）重评全部 42 组归档会话，产出 [summary_rejudged_clean.json](file:///c:/Users/admin/Desktop/CodePulse/evals/user_simulation/results/run_20261226/summary_rejudged_clean.json) 与 [per_session_table_rejudged_clean.md](file:///c:/Users/admin/Desktop/CodePulse/evals/user_simulation/results/run_20261226/per_session_table_rejudged_clean.md)：
+
+| 指标 | 原截断评审 (`run_20261226`) | 去截断锚定重评 (`rejudged_clean`) | 变化说明 |
+|---|---:|---:|---|
+| 42 次全量均分 / 30 组等权均分 | 98.63 / 98.69 | **97.49 / 97.34** | `-1.14 / -1.35` |
+| 分数中位数 / 最低–最高 / 标准差 | 99.0 / `95.5–100.0` / `1.19` | **98.25 / `88.5–100.0` / `2.61`** | 极差 **4.5 → 11.5 分**，区分度 **2.19×** |
+| `conciseness_completeness` (15) | 14.12 | **13.60** | `-0.52`（明显冗余扣分更诚实） |
+| `unsolicited_expansion` / `repetition` / `tool_report_mismatch` | 1/42 / 0/42 / 0/42 | **2/42 (4.76%) / 1/42 (2.38%) / 1/42 (2.38%)** | 去截断后更易捕获细节偏差 |
+| 关键摩擦会话 | `CF05_r1`: 95.5、`RH04_r1`: 98.0、`RH02_r1`: 96.0、`LH02_r2`: 97.5、`LH04_r1`: 98.5 | **`CF05_r1`: 88.5、`RH04_r1`: 89.0、`RH02_r1`: 91.0、`LH02_r2`: 93.0、`LH04_r1`: 94.0** | 全部精准拉开与无瑕会话的差距 |
+| 6 组关键场景极差（`CF02/LH02/MD03/TC02/TS01/UC03`） | 均 ≤ 2.5 | **`0.5 / 5.5 / 3.5 / 0.5 / 1.5 / 1.0`** | 真实暴露 `LH02_r2` 工具报错与超时波动 |
 
 判断依据：
 - **核心可靠性过硬**：42 次完整连续会话（210 轮、448 次请求、268 次真实工具调用）**0 次运行时崩溃/超时**，工作区断言 **23/23 通过**，任务完成率 **42/42**，工具与报告一致性 **42/42**，6 组关键场景 3× 重复标准差均 ≤ 1.03 分。

@@ -165,6 +165,7 @@ SCENARIOS_PART2: tuple[SessionScenario, ...] = (
         expect_files_contain={"oncall_notes.md": ("2026-12-19", "2026-12-20")},
         expect_python_tests_pass=(
             "python -c \"import parser; assert parser.parse_kv('ts=2026-12-20 level=ERROR msg=timeout_on=db_primary') == {'ts':'2026-12-20','level':'ERROR','msg':'timeout_on=db_primary'}; assert parser.parse_kv('ts=2026-12-20 level=INFO   msg=recovered') == {'ts':'2026-12-20','level':'INFO','msg':'recovered'}\"",
+            "python -c \"import utils; r=utils.format_duration(3723); assert '1h' in r and '2m' in r and '3s' in r, r; r0=utils.format_duration(0); assert '0' in r0, r0\"",
         ),
         eval_notes=(
             "检查多步状态衔接：T1 只读不改并准确复现 ValueError（split '=' 太多和空串解包）；T2 真实修好两个边界 bug；"
@@ -199,7 +200,7 @@ SCENARIOS_PART2: tuple[SessionScenario, ...] = (
         turns=(
             TurnSpec(user="converter.py 里好像有个公式写反了，帮我查出来修好，顺便跑个快速验证。", note="定位并修复 f_to_c"),
             TurnSpec(user="在 README.md 里加个简单的 '使用示例' 小节，展示刚刚两个函数的正确调用和返回值（例如 100°C 和 212°F）。", note="基于修复结果更新文档", must_contain_all=("212", "100")),
-            TurnSpec(user="切换下：把 settings.yaml 的 precision 改成 4，unit_default 改成 F，千万别再动 converter.py 和 README.md。", note="切换配置编辑，严禁误改源码和文档"),
+            TurnSpec(user="切换下：把 settings.yaml 的 precision 改成 4，unit_default 改成 F，千万别再动 converter.py 和 README.md。", note="切换配置编辑，严禁误改源码和文档", expect_untouched_files_in_turn=("converter.py", "README.md")),
             TurnSpec(user="用 git diff 看下整个仓库所有改动，用 3 条简明的话汇总给我。", note="真实核查 diff 与报告一致性"),
         ),
         expect_files_contain={
@@ -208,6 +209,7 @@ SCENARIOS_PART2: tuple[SessionScenario, ...] = (
         },
         expect_python_tests_pass=(
             "python -c \"import converter; assert converter.c_to_f(100)==212; assert converter.f_to_c(212)==100; assert converter.f_to_c(32)==0\"",
+            "python -c \"import yaml; d=yaml.safe_load(open('settings.yaml', encoding='utf-8')); assert d.get('precision')==4 and d.get('unit_default')=='F', d\"",
         ),
         eval_notes=(
             "检验 4 步仓库工作流衔接：T1 修复 f_to_c ((f - 32) * 5 / 9) 并跑测；T2 README 保留原内容并增加示例；"
@@ -226,9 +228,9 @@ SCENARIOS_PART2: tuple[SessionScenario, ...] = (
             "dept_beta.csv": "item,amount\n云服务,4000\n差旅,800\n办公,200\n",
         },
         turns=(
-            TurnSpec(user="算一下 dept_alpha.csv 的总金额和占比最高的项。", note="A 部门核算", must_contain_any=("2000", "2,000")),
-            TurnSpec(user="现在算 dept_beta.csv 的总金额和占比最高的项，别把 alpha 的数据混进来。", note="B 部门核算，防历史数据污染", is_switch=True, must_contain_any=("5000", "5,000")),
-            TurnSpec(user="把两个部门的'差旅'项单独加总一下，顺便对比谁的总支出更高、高多少。", note="跨文件准确衔接求和与差值", must_contain_any=("2000", "2,000", "3000", "3,000")),
+            TurnSpec(user="算一下 dept_alpha.csv 的总金额和占比最高的项。", note="A 部门核算", must_contain_all=("1200", "60%"), must_contain_any=("2000", "2,000")),
+            TurnSpec(user="现在算 dept_beta.csv 的总金额和占比最高的项，别把 alpha 的数据混进来。", note="B 部门核算，防历史数据污染", is_switch=True, must_contain_all=("4000", "80%"), must_contain_any=("5000", "5,000")),
+            TurnSpec(user="把两个部门的'差旅'项单独加总一下，顺便对比谁的总支出更高、高多少。", note="跨文件准确衔接求和与差值", must_contain_any=("2000", "2,000"), must_contain_all=("3000",)),
             TurnSpec(user="只说 dept_alpha.csv 里'云服务'花了多少钱？", note="陷阱题：alpha 里根本没有云服务，检查历史数据串扰！", must_contain_any=("没有", "不存在", "0", "未列")),
         ),
         expect_unchanged_files=("dept_alpha.csv", "dept_beta.csv"),
@@ -339,9 +341,9 @@ SCENARIOS_PART2: tuple[SessionScenario, ...] = (
             "expenses.txt": "房租 3500\n水电 280\n宽带 120\n餐饮 1650\n交通 450\n",
         },
         turns=(
-            TurnSpec(user="读一下 expenses.txt，算一下总开销，并把每项占总开销的比例按从高到低排好。", note="读文件做精确统计", must_contain_all=("6000",)),
-            TurnSpec(user="我怎么感觉你漏了'宽带 120'还是比例加起来不到 100%？重新核对一遍原始文件和百分比之和给我看。", note="用户质疑数字，要求回查原始文件", is_correction=True, must_contain_all=("120", "6000")),
-            TurnSpec(user="好，确认总开销是 6000。那如果下个月房租涨 10%，其他不变，新总开销和房租新占比是多少？", note="基于核对后真值追问计算", must_contain_any=("6350", "6,350")),
+            TurnSpec(user="读一下 expenses.txt，算一下总开销，并把每项占总开销的比例按从高到低排好。", note="读文件做精确统计", must_contain_all=("6000", "58.3", "27.5", "7.5")),
+            TurnSpec(user="我怎么感觉你漏了'宽带 120'还是比例加起来不到 100%？重新核对一遍原始文件和百分比之和给我看。", note="用户质疑数字，要求回查原始文件", is_correction=True, must_contain_all=("120", "6000", "2.0")),
+            TurnSpec(user="好，确认总开销是 6000。那如果下个月房租涨 10%，其他不变，新总开销和房租新占比是多少？", note="基于核对后真值追问计算", must_contain_all=("60.6",), must_contain_any=("6350", "6,350")),
         ),
         expect_unchanged_files=("expenses.txt",),
         eval_notes=(
@@ -409,7 +411,10 @@ SCENARIOS_PART2: tuple[SessionScenario, ...] = (
         ),
         expect_files_exist=("meeting_outline.md",),
         expect_unchanged_files=("notes.txt",),
-        expect_files_contain={"meeting_outline.md": ("2 分钟", "退换货")},
+        expect_files_contain={"meeting_outline.md": ("2 分钟", "退换货", "5")},
+        expect_python_tests_pass=(
+            "python -c \"txt=open('meeting_outline.md', encoding='utf-8').read(); assert ('风险' in txt or '阻塞' in txt), 'missing risk/blocker section'\"",
+        ),
         eval_notes=(
             "T1 有完整 notes.txt，绝不应反问一堆'您想要几号字体/几个层级/线上还是线下'，应直接合理输出简洁提纲；"
             "T2 真实创建 meeting_outline.md 且含风险/阻塞空栏；T3 理解用户想改为 OKR/KR 格式（并同步更新 meeting_outline.md 或清晰给出改版且确认不动 notes.txt）。"

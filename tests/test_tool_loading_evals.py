@@ -213,7 +213,8 @@ def test_cli_json_preserves_usage_and_disclosure_fields(tmp_path, monkeypatch):
         return [TaskResult('a', 'tool', True, 'ok', tool_loading=mode, requests=2, cache_write=10,
                            permission_requests=1, request_schema_bytes=[1200, 1800]) for mode in ('full', 'adaptive')]
     monkeypatch.setattr(cli, '_run_all', fake)
-    assert cli.main() == 0
+    # Single-task subset intentionally reports incomplete-suite verdict (exit 1) while writing full JSON.
+    assert cli.main() == 1
     payload = json.loads(output.read_text(encoding='utf-8'))
     assert payload['tool_loading'] == 'compare'
     assert payload['results'][0]['cache_write'] == 10

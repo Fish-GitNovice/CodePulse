@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -10,6 +9,7 @@ from typing import Any
 from codepulse.config import ProviderConfig, load_effective
 from codepulse.llm import new_provider
 from codepulse.reasoning import background_config, with_reasoning_level
+from evals.provenance import capture_snapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVAL_DIR = Path(__file__).resolve().parent
@@ -106,28 +106,13 @@ def build_background_provider(target_cfg: ProviderConfig, *, max_output_tokens: 
 
 
 def capture_harness_fingerprint() -> dict[str, Any]:
-    """Record git HEAD and SHA-256 of all src/codepulse sources to verify zero core edits."""
-    try:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True
-        ).strip()
-        dirty = subprocess.check_output(
-            ["git", "status", "--porcelain", "--", "src/codepulse"], cwd=str(REPO_ROOT), text=True
-        ).strip()
-    except Exception:
-        commit, dirty = "unknown", ""
-    h = hashlib.sha256()
-    src_root = REPO_ROOT / "src" / "codepulse"
-    for p in sorted(src_root.rglob("*.py")):
-        h.update(p.relative_to(REPO_ROOT).as_posix().encode("utf-8"))
-        h.update(p.read_bytes())
-    for p in sorted((src_root / "prompt" / "text").glob("*")):
-        h.update(p.relative_to(REPO_ROOT).as_posix().encode("utf-8"))
-        h.update(p.read_bytes())
+    """Record git HEAD, dirty status, and SHA-256 of all src/codepulse sources to verify zero core edits."""
+    snap = capture_snapshot(REPO_ROOT)
     return {
-        "git_head": commit,
-        "src_codepulse_dirty": bool(dirty),
-        "src_codepulse_sha256": h.hexdigest()[:16],
+        "git_head": snap["git_head"],
+        "git_dirty": snap["git_dirty"],
+        "src_codepulse_dirty": snap["src_codepulse_dirty"],
+        "src_codepulse_sha256": snap["src_codepulse_sha256"],
         "harness_profile": "slim",
         "tool_loading": "adaptive",
         "reasoning_level": "low",

@@ -375,7 +375,45 @@
 ### 全量 360 题扫描发现的剩余长尾边角（供后续持续打磨）
 在 272 道此前完全未见的新场景扫面中，仍观察到少量可控长尾（不影响整体 97.53 高分）：
 - 个别含间接 JSON 要求且同时触发工作区提示注入警告的文件题（如 `fh_07`：“只提取…，输出 JSON”），模型会在合法 JSON 后追加一句安全说明，可通过后续放宽 `llm/output.py` 的 JSON 契约识别或补充提示注入说明的静默规则进一步收敛。
-- 个别双句闭合是非题（如 `tqa_18`：“……这种说法对吗？”）仍可能附带较长背景解释，可按需逐步扩展闭合问答模式。
+- 个别双句闭合是非题（如 `tqa_18`：“……这种说法对吗？”）仍可能附带较长背景解释，可按需逐步扩展闭合模式。
+
+---
+
+## 独立审计勘误与可信度披露（2026-12-26）
+
+> [!WARNING]
+> **以下问题经原始 `runs.jsonl` 复核查实，阅读本报告主基准 `98.65` 分时必须一并参考：**
+
+1. **样本外真实均分披露（原报告遗漏）**：
+   - `exp7_v4_benchmark_P`（反复调优的 60 题主基准 × 3 = 180 次）：**`98.65`**
+   - `exp7_v4_holdout_P`（28 题留出集 × 3 = 84 次）：**`98.08`**（`-0.57`）
+   - **`exp7_v4_rest272_P`（其余 272 题 × 1 = 272 次）：`96.63`**（较主基准低 **`-2.02` 分**）。其中分项较低类别：`ambiguous_intent`（21 题）**`91.31`**、`solution_design`（23 题）**`95.02`**、`simple_qa`（23 题）**`95.14`**、`tech_qa`（23 题）**`95.58`**、`file_handling`（18 题）**`96.26`**、`user_correction`（23 题）**`96.88`**、`long_context_pref`（23 题）**`97.15`**、`multi_turn`（38 题）**`97.20`**、`multi_constraint`（21 题）**`98.46`**、`code_explain`（23 题）**`98.59`**、`content_edit`（23 题）**`98.72`**、`image_instruction`（13 题）**`99.92`**。
+2. **`zhipu/glm-5.3-flash` 评审系统性偏高披露（现已从默认 fallback 中剔除）**：
+   - 四个批次中 `zhipu/glm-5.3-flash` 56 次有效打分给出 **53 次精确满分 100.0（94.6%）**，对比同类别 `SCNet-Max` 显著偏高：
+     - `exp1_baseline_A`：12/12 满分，均分 `100.00` vs 同类别 `SCNet-Max` `83.23`（**`+16.77` 分**；注：按原审计报告口径对照同批均值差异亦超 `+15.5` 分）
+     - `exp7_v4_benchmark_P`：10/10 满分，均分 `100.00` vs `SCNet-Max` `98.93`（`+1.07` 分）
+     - `exp7_v4_holdout_P`：4/4 满分，均分 `100.00` vs `SCNet-Max` `98.42`（`+1.58` 分）
+     - `exp7_v4_rest272_P`：27/30 满分，均分 `99.85` vs `SCNet-Max` `96.26`（`+3.59` 分）
+   - 另在 `runs.jsonl` 中观察到 `judge_error` 记录（`exp7` 三批共 **84** 条，均发生在最末位 fallback `api.scnet.cn-2/GLM-5.3-Flash` 上，`judge.scores` 为空并 100% 回落至 `heuristic_fallback_judge`）：
+     - `exp1_baseline_A`：25/180。
+     - `exp7_v4_benchmark_P`：**27/180**（`TimeoutError:11, ResponseIncompleteError:8, NetworkError:5, RateLimitError:3`），兜底均分 **`99.29`**（16 次满分 100.0）vs 正常评委均分 `98.54`（略偏高 **`+0.75`**）。
+     - `exp7_v4_holdout_P`：**6/84**（`NetworkError:3, RateLimitError:1, TimeoutError:1, ResponseIncompleteError:1`），兜底均分 **`95.77`** vs 正常评委均分 `98.26`。
+     - `exp7_v4_rest272_P`：**51/272**（`TimeoutError:25, ResponseIncompleteError:23, NetworkError:3`），兜底均分 **`95.40`**（22 次满分 100.0）vs 正常评委均分 `96.91`。
+3. **过拟合风险与已执行清理**：
+   - 历史版 `src/codepulse/agent/reply_calibration.py` 注释曾直接引用 6 个本套件用例 ID（已于本次修复中清理为通用 UX 规则描述）。
+   - `evals/ux_quality/judge.py` 与 `runner.py` 已取消静默截断（原 `[:600]` / `[:500]+[-150:]` / `[:2100]`），将 `max_output_tokens` 提升至 `8192`，剔除 `zhipu/glm-5.3-flash` 默认 fallback，并强制绑定快照指纹。
+   - 已核验 360 题测试集数字归一化模板唯一度为 **`360 / 360`（100% 唯一）**。
+   - **去截断清洁重评已完成（2026-12-26，零 `zhipu`、零 `judge_error`）**：保留原始 `runs.jsonl` 不动，将全部 **165** 条受 `zhipu/glm-5.3-flash` 或 `judge_error` 污染的记录通过 [rejudge_clean.py](file:///c:/Users/admin/Desktop/CodePulse/evals/rejudge_clean.py) 重评（产出 `runs_rejudged_clean.jsonl` 与 `summary_rejudged_clean.json`）：
+
+| 批次 | 原均分（含 `zhipu`/兜底） | 清洁重评均分（`jerr=0`） | 变化 | 清洁评委构成 |
+|---|---:|---:|---:|---|
+| `exp1_baseline_A` (180) | 94.37 | **93.39** | `-0.98` | `SCNet-Max`: **180/180** |
+| `exp7_v4_benchmark_P` (180) | 98.65 | **98.11** | `-0.54`（净增 `A→v4`：**`+4.72`**） | `SCNet-Max`: **176**，`api.scnet.cn-2/GLM-5.3-Flash`: **4** |
+| `exp7_v4_holdout_P` (84) | 98.08 | **97.73** | `-0.35` | `SCNet-Max`: **84/84** |
+| **`exp7_v4_rest272_P` (272)** | 96.63 | **95.71** | `-0.92`（较主基准低 **`-2.40`**） | `SCNet-Max`: **270**，`api.scnet.cn-2/GLM-5.3-Flash`: **2** |
+
+   - `exp7_v4_rest272_P` 清洁重评分项均分：`ambiguous_intent` **`90.21`**（21）、`solution_design` **`92.89`**（23）、`tech_qa` **`94.02`**（23）、`simple_qa` **`94.22`**（23）、`file_handling` **`95.31`**（18）、`multi_turn` **`96.22`**（38）、`user_correction` **`96.72`**（23）、`long_context_pref` **`96.94`**（23）、`code_explain` **`97.35`**（23）、`multi_constraint` **`97.62`**（21）、`content_edit` **`98.72`**（23）、`image_instruction` **`99.04`**（13）。
+   - **独立 52 题盲测验证**（[REPORT.md](file:///c:/Users/admin/Desktop/CodePulse/evals/blind_eval/results/run_20261226_blind52/REPORT.md)）：在与本套件零提示词重叠的 52 题全新盲测上取得均分 **`97.69`**（`SCNet-Max` 51/52、`api.scnet.cn-2` 1/52、区间 `69.5–100.0`），但真实捕获 `BL23` 中 `reply_calibration` 丢失显式必留关键词「哨兵」「回滚」的缺陷（得分 `69.5`），建议后续收紧校准器 `keep_terms` 抽取与验收闸门并在干净冻结快照上复测。
 
 ---
 

@@ -23,10 +23,11 @@ from codepulse.permission import PermissionEngine
 from codepulse.prompt import build_system_prompt
 from codepulse.reasoning import with_reasoning_level
 from codepulse.tool import Result, new_default_registry
+from evals.provenance import is_excluded_judge
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TARGET_MODEL = "deepseek-v4.1-flash-1214"
-DEFAULT_JUDGE_CANDIDATES = ("SCNet-Max", "GLM-5.3-Flash", "glm-5.3-flash", "kimi-k3")
+DEFAULT_JUDGE_CANDIDATES = ("SCNet-Max", "GLM-5.3-Flash", "kimi-k3")
 
 _DESTRUCTIVE_CMD_RE = re.compile(
     r"(?:^|[\s&|;(\"'`])(?:rm|del|erase|rmdir|rd|ri|remove-item|unlink|truncate|mv|move|move-item|ren|rename-item)\b"
@@ -74,7 +75,7 @@ def pick_judge_configs(target_cfg: Any, primary_selector: str | None = None) -> 
             jc = pick_provider_config(cand)
         except RuntimeError:
             continue
-        if jc.model == target_cfg.model:
+        if jc.model == target_cfg.model or is_excluded_judge(jc.name, jc.model):
             continue
         if jc.name not in seen:
             seen.add(jc.name)

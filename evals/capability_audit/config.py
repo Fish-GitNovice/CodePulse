@@ -1,8 +1,6 @@
 """Fixed experimental configuration, provider wiring, and cost accounting."""
 from __future__ import annotations
 
-import hashlib
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -11,6 +9,12 @@ import yaml
 
 from codepulse.config import ProviderConfig, load_effective
 from codepulse.llm import new_provider
+from evals.provenance import (
+    RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
+    UNIFIED_PRICING_PER_1M,
+    capture_snapshot,
+    estimate_reference_cost_usd,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AUDIT_DIR = Path(__file__).resolve().parent
@@ -30,15 +34,8 @@ FALLBACK_JUDGE_PRIMARY_SPEC_2 = ("config", "api.scnet.cn-2-2")   # GLM-5.3-Flash
 SECONDARY_JUDGE_SPEC = ("config", "api.scnet.cn-2")              # GLM-5.3-Flash
 FALLBACK_JUDGE_SECONDARY_SPEC = ("config", "api.scnet.cn-2-2")   # GLM-5.3-Flash-Event
 
-# Reference pricing (USD per 1M tokens, approximate DashScope/reference estimates when applicable)
-MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = {
-    "deepseek-v4.1-flash-1214": {"prompt": 0.28, "cache_read": 0.028, "completion": 1.12},
-    "raccoon/sn-deepseek-v4-1-flash-1214": {"prompt": 0.30, "cache_read": 0.006, "completion": 1.20},
-    "opencode-go/hy4-flash-free": {"prompt": 0.0, "cache_read": 0.0, "completion": 0.0},
-    "opencode-go/mimo-v2.6-flash-free": {"prompt": 0.0, "cache_read": 0.0, "completion": 0.0},
-    "GLM-5.3-Flash": {"prompt": 0.12, "cache_read": 0.03, "completion": 0.42},
-    "Kimi-K3.1-Pro": {"prompt": 2.00, "cache_read": 0.20, "completion": 10.00},
-}
+# Unified reference pricing (USD per 1M tokens, approximate estimates — NOT billed invoices).
+MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = UNIFIED_PRICING_PER_1M
 
 DIMENSIONS: tuple[str, ...] = (
     "D1_intent_following",
@@ -146,7 +143,7 @@ def build_judge_provider(spec: tuple[str, str]):
             ident,
             timeout=90.0,
             max_retries=1,
-            max_output_tokens=4096,
+            max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
             name=f"judge-{ident}",
         )
     if kind == "config":
@@ -154,45 +151,23 @@ def build_judge_provider(spec: tuple[str, str]):
             ident,
             timeout=90.0,
             max_retries=1,
-            max_output_tokens=4096,
+            max_output_tokens=RECOMMENDED_JUDGE_MAX_OUTPUT_TOKENS,
         )
     raise ValueError(f"Unknown judge spec: {spec}")
 
 
 def estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int, cache_read: int = 0) -> float:
-    price = MODEL_PRICING_PER_1M.get(model_id)
-    if not price:
-        return 0.0
-    uncached = max(0, input_tokens - cache_read)
-    cost = (
-        uncached * price["prompt"]
-        + cache_read * price["cache_read"]
-        + output_tokens * price["completion"]
-    ) / 1_000_000.0
-    return round(cost, 6)
+    return estimate_reference_cost_usd(model_id, input_tokens, output_tokens, cache_read)
 
 
 def capture_harness_fingerprint() -> dict[str, Any]:
-    """Record fixed repository commit and src/codepulse content hash for reproducibility."""
-    try:
-        commit = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True
-        ).strip()
-    except Exception:
-        commit = "unknown"
-    h = hashlib.sha256()
-    src_root = REPO_ROOT / "src" / "codepulse"
-    for p in sorted(src_root.rglob("*.py")):
-        rel = p.relative_to(REPO_ROOT).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(p.read_bytes())
-    for p in sorted((src_root / "prompt" / "text").glob("*")):
-        rel = p.relative_to(REPO_ROOT).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(p.read_bytes())
+    """Record fixed repository commit, dirty status, and src/codepulse content hash for reproducibility."""
+    snap = capture_snapshot(REPO_ROOT)
     return {
-        "git_head": commit,
-        "src_codepulse_sha256": h.hexdigest()[:16],
+        "git_head": snap["git_head"],
+        "git_dirty": snap["git_dirty"],
+        "src_codepulse_dirty": snap["src_codepulse_dirty"],
+        "src_codepulse_sha256": snap["src_codepulse_sha256"],
         "harness_profile": "slim",
         "tool_loading": "adaptive",
         "target_provider": TARGET_PROVIDER_NAME,

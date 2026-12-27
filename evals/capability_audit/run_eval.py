@@ -10,6 +10,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from evals.provenance import enforce_clean_snapshot
+
 from .config import (
     DATA_DIR,
     DIMENSION_LABELS,
@@ -385,6 +387,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=150.0, help="Per-scenario timeout seconds")
     parser.add_argument("--skip-run", action="store_true", help="Skip execution, only judge/analyze existing runs")
     parser.add_argument("--skip-judge", action="store_true", help="Skip independent LLM judging")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow running against dirty src/codepulse/ (dev only)")
     args = parser.parse_args()
 
     if args.build:
@@ -414,6 +417,7 @@ def main() -> int:
     summary_file = RUNS_DIR / f"{tag}_summary.json"
 
     if not args.skip_run:
+        enforce_clean_snapshot(capture_harness_fingerprint(), allow_dirty=args.allow_dirty, label="capability_audit")
         asyncio.run(run_batch(selected, arm=args.arm, repeat=args.repeat, out_file=runs_file, concurrency=args.concurrency, timeout=args.timeout))
 
     if not args.skip_judge:
