@@ -58,7 +58,11 @@ def test_missing_and_empty_lookup_are_observations_with_next_steps(tmp_path):
     for tool in [search.Glob(tmp_path), search.Grep(tmp_path)]:
         for path in ['.', 'missing']:
             result = asyncio.run(tool.execute({'pattern': '*.txt' if tool.name == 'find' else 'needle', 'path': path}))
-            assert not result.is_error and '继续' in result.content
+            assert '继续' in result.content
+            if path == 'missing':
+                assert result.is_error and result.code == 'file_not_found'
+            else:
+                assert not result.is_error and '未找到匹配' in result.content
 
 
 def test_unavailable_tool_name_falls_back_only_to_authorized_catalog():

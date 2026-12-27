@@ -50,7 +50,7 @@ def _filter_overrides(work_dir: str | Path, env: dict[str, str], git: str) -> li
         result = subprocess.run(
             [git, "config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
             cwd=work_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=2, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=10, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode == 1 and not result.stdout:
             return []

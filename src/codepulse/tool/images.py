@@ -59,33 +59,45 @@ def _prepare_wire_image(
         if getattr(opened, "is_animated", False) or getattr(opened, "n_frames", 1) > 1:
             return data, media_type, width, height, ""
         image = ImageOps.exif_transpose(opened)
-        resized = False
-        if max(image.width, image.height) > max_side:
-            image = image.copy()
-            image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-            resized = True
-        transparent = _has_transparency(image)
-        best_data, best_type = data, media_type
-        out_w, out_h = (image.width, image.height) if resized else (width, height)
-        if resized:
-            png_buf = BytesIO()
-            image.save(png_buf, format="PNG", optimize=True)
-            png_bytes = png_buf.getvalue()
-            if len(png_bytes) <= len(data):
-                best_data, best_type = png_bytes, "image/png"
-            elif transparent:
+        owned_images = [image] if image is not opened else []
+        try:
+            resized = False
+            if max(image.width, image.height) > max_side:
+                thumb = image.copy()
+                owned_images.append(thumb)
+                thumb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                image = thumb
+                resized = True
+            transparent = _has_transparency(image)
+            best_data, best_type = data, media_type
+            out_w, out_h = (image.width, image.height) if resized else (width, height)
+            if resized:
+                png_buf = BytesIO()
+                image.save(png_buf, format="PNG", optimize=True)
+                png_bytes = png_buf.getvalue()
+                if len(png_bytes) <= len(data):
+                    best_data, best_type = png_bytes, "image/png"
+                elif transparent:
+                    return data, media_type, width, height, ""
+            if not transparent and (len(best_data) > _REENCODE_MIN_BYTES or (resized and best_data is data)):
+                baseline = len(best_data) if resized else len(data)
+                jpg_buf = BytesIO()
+                rgb = image.convert("RGB")
+                owned_images.append(rgb)
+                rgb.save(jpg_buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
+                jpg_bytes = jpg_buf.getvalue()
+                if len(jpg_bytes) < baseline * _JPEG_MIN_SAVINGS_RATIO:
+                    best_data, best_type = jpg_bytes, "image/jpeg"
+            if best_data is data:
                 return data, media_type, width, height, ""
-        if not transparent and (len(best_data) > _REENCODE_MIN_BYTES or (resized and best_data is data)):
-            baseline = len(best_data) if resized else len(data)
-            jpg_buf = BytesIO()
-            image.convert("RGB").save(jpg_buf, format="JPEG", quality=_JPEG_QUALITY, optimize=True)
-            jpg_bytes = jpg_buf.getvalue()
-            if len(jpg_bytes) < baseline * _JPEG_MIN_SAVINGS_RATIO:
-                best_data, best_type = jpg_bytes, "image/jpeg"
-        if best_data is data:
-            return data, media_type, width, height, ""
-        note = f"已为传输优化：{width}x{height}（{len(data)} 字节）→ {out_w}x{out_h}（{len(best_data)} 字节，{best_type}），原图未改动"
-        return best_data, best_type, out_w, out_h, note
+            note = f"已为传输优化：{width}x{height}（{len(data)} 字节）→ {out_w}x{out_h}（{len(best_data)} 字节，{best_type}），原图未改动"
+            return best_data, best_type, out_w, out_h, note
+        finally:
+            for derived in owned_images:
+                try:
+                    derived.close()
+                except Exception:
+                    pass
 
 
 def _media_type(data: bytes) -> str | None:

@@ -27,7 +27,8 @@ is not delivered to peers. Use TaskCreate/TaskList/TaskGet/TaskUpdate for the sh
 task board. Report blockers and mark your assigned tasks completed when done.
 Before reporting completion, self-verify your changed files (syntax, unit/render sanity,
 including balanced Canvas save/restore and complete fill/stroke for rendering code) and
-list exact modified files plus verified scope.
+concisely report the result, exact modified files, verified scope, and any unresolved blockers
+(omit solved intermediate retries, tool logs, and redundant filler).
 After finishing, you remain idle and can receive follow-up work.
 """
 
@@ -517,3 +518,5 @@ class TeamRuntime:
             if self.watchers:
                 await asyncio.gather(*self.watchers, return_exceptions=True)
             self._member_locks.clear()
+            if getattr(self.manager, "runtime", None) is self:
+                self.manager.runtime = None

@@ -282,10 +282,14 @@ class StaticPreviews:
                 self._servers.move_to_end(root)
             else:
                 if item is not None:
-                    self._servers.pop(root, None)
+                    dead = self._servers.pop(root, None)
+                    if dead is not None:
+                        evicted.append(dead)
                 # Drop any dead server entries before checking capacity.
                 for cand_root in [k for k, (_srv, thr) in self._servers.items() if not thr.is_alive()]:
-                    self._servers.pop(cand_root, None)
+                    dead = self._servers.pop(cand_root, None)
+                    if dead is not None:
+                        evicted.append(dead)
                 # Evict least-recently-used idle preview servers (e.g. closed UI preview tabs)
                 # so long desktop sessions never silently fall back to scriptless file:// previews.
                 while len(self._servers) >= self.MAX_SERVERS:
@@ -328,6 +332,16 @@ class StaticPreviews:
                     if existing is None:
                         created_service_id = service_id
                     changed_scope = norm_scope
+                if len(self._records) > 128:
+                    stale = sorted(
+                        (
+                            (rec.ended_at or rec.started_at, key)
+                            for key, rec in self._records.items()
+                            if rec.status != running and key != service_id
+                        )
+                    )
+                    for _ts, stale_key in stale[: max(0, len(self._records) - 128)]:
+                        self._records.pop(stale_key, None)
         for old_server, old_thread in evicted:
             old_server.shutdown()
             old_server.server_close()

@@ -234,6 +234,8 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
     data = read_mapping(path)
     data = apply_config_trust(data, path=path, project_root=project_root,
                               trust_path=trust_path, dropped=dropped)
+    if "image_generation.provider" in dropped:
+        raise ConfigError("项目指定的图片模型尚未确认。请在设置中确认图片生成模型后重试，未向其他模型发送请求。")
     raw = data.get("image_generation", {})
     if not isinstance(raw, dict):
         raise ConfigError("image_generation 需要为键值映射。")
@@ -243,6 +245,7 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
         return [item for item in items if isinstance(item, dict) and (item.get("protocol") or item.get("use"))] if isinstance(items, list) else []
 
     models = active_models(rows)
+    model_paths = {id(row): Path(path) for row in models}
     for other in fallbacks:
         if _same_file(other, path):
             continue
@@ -252,7 +255,9 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
             continue
         other_rows = other_data.get("providers", [])
         if isinstance(other_rows, list) and other_rows:
-            models = _merge_provider_rows(active_models(other_rows), models)
+            incoming = active_models(other_rows)
+            model_paths.update({id(row): Path(other) for row in incoming})
+            models = _merge_provider_rows(incoming, models)
         other_raw = other_data.get("image_generation")
         if isinstance(other_raw, dict):
             # Inherit missing image_generation fields from lower-priority layers
@@ -287,7 +292,7 @@ def load_image_config(path, *, project_root=None, trust_path=None, fallbacks=())
         item = next((item for item in models if (item.get("name") or item.get("use")) == selected), None)
         if item is None:
             raise ConfigError("所选图片生成模型已被删除，请在设置 → 模型中重新选择。")
-        provider = _config_from_mapping({"providers": [item]}).providers[0]
+        provider = _config_from_mapping({"providers": [item]}, config_path=model_paths[id(item)]).providers[0]
         if provider.protocol == "anthropic":
             raise ConfigError("图片生成模型需要使用兼容图片生成的接口地址。")
         raw = {key: value for key, value in raw.items()

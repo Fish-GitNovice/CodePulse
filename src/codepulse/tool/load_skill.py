@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+import weakref
 
 from typing import TYPE_CHECKING
 
@@ -38,7 +39,15 @@ class LoadSkillTool:
     def __init__(self, catalog: Catalog, active: ActiveSkills, registry: Registry) -> None:
         self.catalog = catalog
         self.active = active
-        self.registry = registry
+        self._registry_ref: weakref.ref[Registry] = weakref.ref(registry)
+
+    @property
+    def registry(self) -> Registry | None:
+        return self._registry_ref()
+
+    @registry.setter
+    def registry(self, value: Registry) -> None:
+        self._registry_ref = weakref.ref(value)
 
     def task_reference(self, name: str) -> dict[str, str] | None:
         """Read a catalog snapshot for this turn without activating tools/state."""
@@ -97,8 +106,11 @@ class LoadSkillTool:
             )
         except ValueError as exc:
             return Result(str(exc), True, "skill_modified")
+        registry = self.registry
+        if registry is None:
+            return Result("工具注册表已释放，无法激活 Skill。", True, "registry_closed")
         try:
-            self.registry.register_skill_bundle(
+            registry.register_skill_bundle(
                 (SkillTool(spec) for spec in skill.tool_specs),
                 lambda: self.active.activate(skill.meta.name, body, **provenance),
             )

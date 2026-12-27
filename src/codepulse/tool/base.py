@@ -12,6 +12,9 @@ from typing import Any, Protocol
 from ..mutations import atomic_write, win_long_path
 from ..permission.sandbox import PathSandbox, SandboxViolation as SandboxViolation
 from ..llm import ImageBlock, ToolResultBlock
+import logging
+import traceback
+
 from ..secret_guard import redact, redact_json_value
 from .ctx import resolve_path
 
@@ -337,6 +340,8 @@ class BaseTool:
             # 不是沙箱越界：不该进 execution.py 的"执行前可安全重试"白名单。
             return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
         except Exception as exc:
+            safe_tb = redact(traceback.format_exc())[0]
+            logging.getLogger(__name__).warning("工具 %s 执行异常（%s）\n%s", self.name, type(exc).__name__, safe_tb)
             return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
 
     async def _execute(self, args: dict[str, Any]) -> Result:

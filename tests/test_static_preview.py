@@ -241,6 +241,10 @@ def test_resumed_preview_probes_instead_of_replaying_old_port(frontend, tmp_path
                 assert data['status'] == 'ready' and ':1/' not in data['url']
                 with urlopen(data['url'], timeout=3) as response:
                     assert response.status == 200
+                # A terminal model response must contain text. Empty responses
+                # deliberately trigger the independent transport retry policy.
+                from codepulse.llm import TextDelta
+                yield TextDelta('预览已就绪。')
                 yield StreamEnd(stop_reason='stop')
 
     provider = Provider()
@@ -330,7 +334,7 @@ def test_static_preview_security_guards_host_mime_and_directory_fallback(fronten
     res_out = asyncio.run(tool.execute({'path': str(outside)}))
     assert res_out.is_error and res_out.code == 'path_outside_project'
     res_miss = asyncio.run(tool.execute({'path': 'missing.html'}))
-    assert res_miss.is_error and res_miss.code == 'invalid_arguments' and '不存在' in res_miss.content
+    assert res_miss.is_error and res_miss.code == 'file_not_found' and '不存在' in res_miss.content
 
 
 def test_static_preview_records_lru_eviction_and_shared_server_stop(tmp_path):

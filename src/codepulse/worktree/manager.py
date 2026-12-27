@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -465,27 +466,44 @@ class Manager:
 
     async def _remove_path(self, path: Path, branch: str, *, prune: bool = True) -> None:
         """底层删除：git worktree remove + 分支删除 + prune 兜底。"""
+        from ..mutations import win_long_path
+
+        def _rmtree_safe(target: Path) -> None:
+            def _on_error(func, item, _exc):
+                try:
+                    os.chmod(item, stat.S_IWRITE)
+                    func(item)
+                except OSError:
+                    raise
+
+            shutil.rmtree(win_long_path(target, force=True), onerror=_on_error)
+
+        io_path = win_long_path(path)
         try:
             await run_git(self.repo_root, "worktree", "remove", "--force", str(path))
         except RuntimeError as exc:
             # 目录还在但 git 已经不认它（例如手工删过）——退化成直接删目录。
-            if path.is_symlink():
+            if io_path.is_symlink():
                 try:
-                    path.unlink()
+                    io_path.unlink()
                 except OSError as rm_exc:
                     with contextlib.suppress(RuntimeError):
                         await run_git(self.repo_root, "worktree", "prune")
                     raise RuntimeError(f"无法删除 Worktree 符号链接（{rm_exc}）：{path}") from rm_exc
-            elif path.exists():
+            elif io_path.exists():
                 try:
-                    shutil.rmtree(path)
+                    _rmtree_safe(path)
                 except OSError as rm_exc:
                     with contextlib.suppress(RuntimeError):
                         await run_git(self.repo_root, "worktree", "prune")
                     raise RuntimeError(f"无法彻底删除 Worktree 目录（{rm_exc}）：{path}") from rm_exc
             warn(f"worktree remove {path.name}: {exc}")
         await asyncio.sleep(REMOVE_DELAY_SECONDS)
-        if path.exists():
+        if io_path.exists():
+            # On Windows, git worktree remove may leave deep nested files (>260 chars) behind.
+            with contextlib.suppress(OSError):
+                _rmtree_safe(path)
+        if io_path.exists():
             with contextlib.suppress(RuntimeError):
                 await run_git(self.repo_root, "worktree", "prune")
             raise RuntimeError(f"无法彻底删除 Worktree 目录（可能被其他进程占用）：{path}")

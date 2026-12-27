@@ -84,7 +84,8 @@ def test_fork_only_offers_and_executes_explicit_tools(tmp_path, allowed):
     opts = ForkLaunchOpts(provider, new_default_registry(tmp_path), conv,
                           origin="skill", allowed_tools=allowed, cwd=str(tmp_path),
                           permission_engine=PermissionEngine(tmp_path, mode="bypassPermissions"))
-    asyncio.run(launch_fork(opts))
+    with pytest.raises(RuntimeError, match="blocked"):
+        asyncio.run(launch_fork(opts))
     assert not (tmp_path / "blocked.txt").exists()
     assert {tool["name"] for tool in provider.requests[0].tools} == set(allowed)
     assert any(b.is_error and "tool_filtered" in b.content for m in conv.history for b in m.tool_results)

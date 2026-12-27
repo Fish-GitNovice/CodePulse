@@ -435,7 +435,9 @@ def test_load_skill_strips_zero_width_chars_and_lists_available_skills(tmp_path)
     )
     catalog = Catalog()
     catalog.register(skill)
-    tool = LoadSkillTool(catalog, ActiveSkills(), new_default_registry(tmp_path))
+    registry = new_default_registry(tmp_path)
+    tool = LoadSkillTool(catalog, ActiveSkills(), registry)
+    assert tool.registry is registry
 
     ok = asyncio.run(tool.execute({'name': 'de\u200bmo-skill'}))
     assert not ok.is_error
@@ -443,6 +445,14 @@ def test_load_skill_strips_zero_width_chars_and_lists_available_skills(tmp_path)
     missing = asyncio.run(tool.execute({'name': 'nonexistent'}))
     assert missing.is_error and missing.code == 'unknown_skill'
     assert 'demo-skill' in missing.content
+
+    # LoadSkillTool must not keep its owning session registry alive.
+    import gc
+    del registry
+    gc.collect()
+    assert tool.registry is None
+    closed = asyncio.run(tool.execute({'name': 'demo-skill'}))
+    assert closed.is_error and closed.code == 'registry_closed'
 
 
 def test_base_tool_validates_number_and_union_schema_types(tmp_path):

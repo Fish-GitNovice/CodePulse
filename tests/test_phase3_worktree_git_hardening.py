@@ -162,7 +162,12 @@ def test_worktree_lifecycle_auto_cleanup_rollback_and_merge_back(tmp_path: Path,
         return await orig_run_git(work_dir, *args)
 
     monkeypatch.setattr(wt_manager_mod, "run_git", spy_run_git)
-    monkeypatch.setattr(wt_manager_mod.shutil, "rmtree", lambda _p: (_ for _ in ()).throw(PermissionError("busy")))
+    def locked_tree(path, **kwargs):
+        # The Windows removal path supplies a read-only-file callback.
+        # Model an actual lock, even after retrying the file permissions.
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(wt_manager_mod.shutil, "rmtree", locked_tree)
     with pytest.raises(RuntimeError):
         asyncio.run(mgr._remove_path(Path(wt.path), wt.branch))
     assert ("worktree", "prune") in pruned

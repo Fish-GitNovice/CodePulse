@@ -31,12 +31,18 @@ when confident; otherwise run git merge --abort and report the blocker while ret
 work. Fix any integration or visual defects before concluding. Shut down members and
 delete the team when the user goal is complete. TeamDelete retains Worktrees and
 transcripts; use the Worktree commands for deliberate cleanup after review.
+When delivering the final answer to the user, synthesize and deduplicate teammate findings
+into one concise, result-first response without pasting raw member reports or narrating
+internal delegation/tool logs; clearly disclose any failed, blocked, or incomplete subtask.
 """
 _LEAD_PROMPT_TAIL_NO_WORKTREE = """
 Review results and run end-to-end integration verification in the shared workspace
 (build + real runtime/UI screenshot checks on the integrated product, never relying
 solely on isolated syntax checks). Fix any integration or visual defects before
 concluding. Shut down members and delete the team when the user goal is complete.
+When delivering the final answer to the user, synthesize and deduplicate teammate findings
+into one concise, result-first response without pasting raw member reports or narrating
+internal delegation/tool logs; clearly disclose any failed, blocked, or incomplete subtask.
 """
 
 

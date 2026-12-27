@@ -266,17 +266,19 @@ def test_file_lock_does_not_grow_and_failed_publish_skips_history_commit(tmp_pat
     import tempfile
     from pathlib import Path
     from codepulse.filehistory import FileHistory
-    from codepulse.mutations import FileConflict, Operation, file_lock, mutation_history
+    from codepulse.mutations import FileConflict, Operation, _LOCK_BUCKETS, file_lock, mutation_history
     from codepulse.tool.files import WriteFile
 
     target = tmp_path / "doc.txt"
     target.write_text("v1", encoding="utf-8")
     key = hashlib.sha256(os.path.normcase(str(target.resolve())).encode()).hexdigest()
-    lock_file = Path(tempfile.gettempdir()) / "codepulse-file-locks" / key
+    bucket = int(key[:8], 16) % _LOCK_BUCKETS
+    lock_file = Path(tempfile.gettempdir()) / "codepulse-file-locks" / f"bucket-{bucket:03d}.lock"
     for _ in range(4):
         with file_lock(target):
             pass
-    assert lock_file.stat().st_size == 1
+    assert lock_file.is_file()
+    assert lock_file.stat().st_size <= 1
 
     history = FileHistory(tmp_path, "hist-atomic")
     history.make_snapshot([], "init")
@@ -353,7 +355,7 @@ def test_headless_daemon_flags_and_model_validation(tmp_path, monkeypatch):
             closed.append("closed")
 
     monkeypatch.setattr("codepulse.llm.new_provider", lambda p: DummyProvider())
-    monkeypatch.setattr("codepulse.llm.summary_provider_for", lambda p: DummyProvider())
+    monkeypatch.setattr("codepulse.llm.lazy_summary_provider_for", lambda p: DummyProvider())
     service, cleanup = _build_daemon_service(tmp_path, model="main")
     assert service.agent.system
     asyncio.run(cleanup())

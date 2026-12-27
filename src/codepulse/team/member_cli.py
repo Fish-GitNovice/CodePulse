@@ -158,4 +158,8 @@ def main(argv):
     parser.add_argument("--team", required=True)
     parser.add_argument("--member", required=True)
     args = parser.parse_args(argv)
+    from .. import userdirs
+    from ..runtime_logging import configure_app_logging
+
+    configure_app_logging("team-member.log", userdirs.path("logs"), handler_tag="_codepulse_team_member_log")
     asyncio.run(run(args))

@@ -774,6 +774,9 @@ def test_agent_tool_isolated_run_keeps_main_dir_clean(repo):
     catalog = _trusted_catalog(repo)
     provider = ScriptedProvider([
         [ToolCallComplete("a", "write", {"path": "scratch.txt", "content": "SUBAGENT"}), StreamEnd(stop_reason="tool_calls")],
+        [ToolCallComplete("check", "verify_task", {"checks": [
+            {"kind": "file_contains", "path": "scratch.txt", "contains": "SUBAGENT"}
+        ]}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("已覆盖 scratch.txt"), StreamEnd()],
     ])
     manager = Manager(repo)

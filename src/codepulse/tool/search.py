@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from contextlib import nullcontext
 from collections import Counter, deque
 from collections.abc import Generator, Iterator, Iterable
 from typing import Any
@@ -24,7 +25,7 @@ from ..secret_guard import redact_with_notice
 from ..safe_paths import assert_no_reparse_chain, check_hardlink_safety, verify_opened_handle
 from ..permission.rule import secret_file_name
 from .base import BaseTool, MAX_CONTENT, MAX_RESULTS, Result, schema
-from .search_cache import file_lists
+from .search_cache import FileListCache, file_lists
 from ..permission.sandbox import PathSandbox
 from ..git_safety import git_executable, inspection_environment
 
@@ -44,6 +45,9 @@ class ScanBudget:
     deadline: float = field(default_factory=lambda: monotonic() + SCAN_SECONDS)
     reasons: set[str] = field(default_factory=set)
     skipped: int = 0
+    workspace: Path | None = None
+    local_ignores: bool = False
+    scope_unavailable: bool = False
 
     def available(self) -> bool:
         if monotonic() >= self.deadline:
@@ -56,10 +60,17 @@ class ScanBudget:
             self.reasons.add(f'{self.skipped} 个无法访问的目录或文件')
         if self.reasons:
             result.truncated = True
-            result.content += ('\n[truncated: ' + '、'.join(sorted(self.reasons))
-                               + '；以上仅为已扫描部分。请优先查找已知项目/附件目录，或指定更小的 path 继续，勿重复扫描同一大目录。]')
+            if result.content.startswith('未找到匹配') and (self.scope_unavailable or '扫描时间预算' in self.reasons):
+                result.content = '搜索未完成，无法判断文件是否存在。请稍后重试一次，保留原搜索范围，勿猜路径。'
+                result.is_error = True
+                result.code = 'search_incomplete'
+            advice = ('搜索范围未确认。' if result.code == 'search_incomplete' else
+                      '以上仅为已扫描部分。请优先查找已知项目/附件目录，或指定更小的 path 继续，勿重复扫描同一大目录。')
+            result.content += '\n[truncated: ' + '、'.join(sorted(self.reasons)) + '；' + advice + ']'
         elif result.content.startswith('未找到匹配'):
             result.content += '\n请调整文件名/关键词，或换到已知项目、附件所在目录继续查找；本次未命中不代表其他目录也不存在。'
+        if self.local_ignores and (result.truncated or result.content.startswith('未找到匹配')):
+            result.content += '\n[工作区根被上层 Git 忽略，搜索范围以当前工作区及其内部的忽略规则为准。]'
         return result
 
 
@@ -222,6 +233,12 @@ def iter_files(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path
             yield candidate
 
 
+@lru_cache(maxsize=4)
+def _workspace_lists(workspace: Path) -> FileListCache:
+    """A listing relative to one ignored workspace is invalid for all other roots."""
+    return FileListCache(capacity=2)
+
+
 def _iter_paths_checked(root: Path, *, budget: ScanBudget | None = None) -> Iterator[tuple[Path, str | None]]:
     if root.is_file():
         yield root, None
@@ -230,11 +247,21 @@ def _iter_paths_checked(root: Path, *, budget: ScanBudget | None = None) -> Iter
         raise FileNotFoundError(f"搜索路径不存在：{root}")
     sandbox = PathSandbox(root)
     root_str, root_prefix = _root_prefix_pair(root)
+    # A parent repository's cached empty listing must not shadow an explicitly
+    # opened workspace. Never publish this scope into the shared cache.
+    listings = file_lists
+    if budget is not None:
+        budget.local_ignores = _ignored_workspace(root, budget)
+        if budget.scope_unavailable:
+            budget.reasons.add('工作区忽略规则检查未完成')
+            return
+        if budget.local_ignores and budget.workspace:
+            listings = _workspace_lists(Path(budget.workspace).resolve())
     # 带 budget 的调用（Glob/Grep 每次都传）同样走缓存：清单命中就省掉一次
     # git ls-files 子进程（每次工具调用 0.1–0.5s）。budget 只是时间上限——
     # loader 提前收工时 reasons 非空，FileListCache 据此不缓存部分清单
     # （2026-11-19 性能审计：此前带 budget 永远绕开缓存）。
-    for candidate, from_cache in file_lists.stream(
+    for candidate, from_cache in listings.stream(
             root, lambda r: _iter_files_uncached(r, budget=budget),
             ignored=IGNORED_DIRS, limit=MAX_SCAN_FILES, budget=budget):
         if not from_cache:
@@ -291,6 +318,42 @@ def _may_be_git_worktree(root: Path) -> bool:
     return False
 
 
+def _ignored_workspace(root: Path, budget: ScanBudget) -> bool:
+    if not budget.workspace or not budget.available():
+        return False
+    try:
+        workspace = Path(budget.workspace).resolve()
+        root = root.resolve()
+        if not root.is_relative_to(workspace) or (workspace / ".git").exists():
+            return False
+        if not _may_be_git_worktree(workspace):
+            return False
+        # Never rebase an arbitrary ignored subdirectory or a nested repository.
+        while root != workspace:
+            if (root / ".git").exists():
+                return False
+            root = root.parent
+        command = [git_executable(), "-C", str(workspace), "check-ignore", "-q", "--", "."]
+        # A temporary Git timeout is not evidence of a non-ignored root.
+        # Retry only within the existing scan budget, never cache this failure.
+        for _ in range(2):
+            if not budget.available():
+                break
+            try:
+                check = subprocess.run(
+                    command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=inspection_environment(), timeout=min(2., max(.01, budget.deadline - monotonic())),
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                return check.returncode == 0
+            except subprocess.TimeoutExpired:
+                continue
+        budget.scope_unavailable = True
+        return False
+    except (OSError, RuntimeError):
+        return False
+
+
 def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Iterator[Path]:
     sandbox = PathSandbox(root)
     if budget is not None and not budget.available():
@@ -304,9 +367,29 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
         with tempfile.TemporaryFile() as output:
             git_exe = git_executable()
             options: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-            result = subprocess.run([git_exe, "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
-                                    stdout=output, stderr=subprocess.DEVNULL, timeout=min(5, max(.01, budget.deadline - monotonic())) if budget else 5,
-                                    env=inspection_environment(), **options)
+            command = [git_exe, "-C", str(root)]
+            env = inspection_environment()
+            local = budget is not None and budget.local_ignores
+            with tempfile.TemporaryDirectory() if local else nullcontext() as scratch:
+                if scratch and budget and budget.workspace:
+                    # The parent index could mask real files with coinciding names.
+                    command += ["--work-tree=" + str(Path(budget.workspace).resolve()), "ls-files"]
+                    env = {**env, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+                else:
+                    command += ["ls-files", "--cached"]
+                for attempt in range(2):
+                    try:
+                        result = subprocess.run([*command, "--others", "--exclude-standard", "-z", "--", "."],
+                                                stdout=output, stderr=subprocess.DEVNULL,
+                                                timeout=min(5, max(.01, budget.deadline - monotonic())) if budget else 5,
+                                                env=env, **options)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if attempt or not local or not budget or not budget.available():
+                            raise
+                        # A killed process can leave a partial NUL-terminated list.
+                        output.seek(0)
+                        output.truncate()
             if result.returncode == 0:
                 output.seek(0)
                 raw = output.read(MAX_PATH_LIST_BYTES + 1)
@@ -334,8 +417,12 @@ def _iter_files_uncached(root: Path, *, budget: ScanBudget | None = None) -> Ite
                         yield candidate
                 return
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        if budget is not None:
+        if budget is not None and not budget.local_ignores:
             budget.reasons.add('git 文件枚举不可用，已回退目录遍历（未应用 .gitignore）')
+    if budget is not None and budget.local_ignores:
+        budget.scope_unavailable = True
+        budget.reasons.add('无法安全枚举工作区内的 Git 忽略规则')
+        return
     yield from _walk_files(root, sandbox, budget)
 
 
@@ -420,7 +507,7 @@ class Glob(BaseTool):
     def _repo_map(self, root: Path, pattern: str, focus: str, max_chars: int) -> Result:
         from .repo_map import build_repo_map
 
-        budget = ScanBudget()
+        budget = ScanBudget(workspace=self.cwd)
         directory = root.is_dir()
         if not directory and not root.is_file():
             return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。', True, 'file_not_found')
@@ -443,7 +530,7 @@ class Glob(BaseTool):
         results: list[str] = []
         clipped = False
         count = 0
-        budget = ScanBudget()
+        budget = ScanBudget(workspace=self.cwd)
         directory = root.is_dir()
         if not directory and not root.is_file():
             return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。', True, 'file_not_found')
@@ -763,7 +850,7 @@ class Grep(BaseTool):
         from .search_worker import search_pool
 
         root = self.path(args.get("path", "."))
-        budget = ScanBudget()
+        budget = ScanBudget(workspace=self.cwd)
         if not root.exists():
             return Result(f'搜索目录或文件不存在：{root}。请检查上级目录或换到已知项目/附件目录继续查找。', True, 'file_not_found')
         glob_pattern = args.get("glob")
@@ -793,6 +880,10 @@ class Grep(BaseTool):
                 files = await asyncio.to_thread(collect)
             except Exception as exc:
                 return Result(f"{type(exc).__name__}: {exc}", True, "search_error")
+            # Empty discovery needs no IPC for plain literals. Other patterns
+            # still use the isolated compiler so malformed regexes stay errors.
+            if not files and re.fullmatch(r"[\w -]{1,1000}", str(args["pattern"])):
+                return budget.annotate(Result("未找到匹配内容"))
             if _can_use_rg(args, root_is_dir, len(files), budget):
                 cancel = threading.Event()
                 try:

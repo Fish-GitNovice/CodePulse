@@ -441,6 +441,8 @@ class ApplyPatch(BaseTool):
                                 "deliverable_conflict",
                             )
 
+                    if io_src.stat().st_size > MAX_EDIT_BYTES:
+                        return Result(f"文件超过 16 MiB 编辑上限：{action.path}", True, "size_limit")
                     raw = io_src.read_bytes()
                     if len(raw) > MAX_EDIT_BYTES:
                         return Result(f"文件超过 16 MiB 编辑上限：{action.path}", True, "size_limit")
@@ -540,8 +542,10 @@ class ApplyPatch(BaseTool):
                     "deleted": deleted_list,
                 }
                 import hashlib
-                postimage = {str(path): hashlib.sha256(data).hexdigest()
-                             for path, data, _, _ in staged_writes}
+                postimage: dict[str, str | None] = {
+                    str(path): hashlib.sha256(data).hexdigest()
+                    for path, data, _, _ in staged_writes
+                }
                 postimage.update({str(path): None for path in staged_deletes})
                 return Result(json.dumps(payload, ensure_ascii=False), verification={
                     'scope': 'written_content', 'status': 'passed', 'postimage': postimage,

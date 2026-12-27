@@ -4,11 +4,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable
 import json
+import logging
 import threading
+import traceback
 from pathlib import Path
 from typing import Any
 
 from ..permission.sandbox import PathSandbox
+from ..secret_guard import redact
 from .base import BaseTool, DEFAULT_BASH_TIMEOUT, DEFAULT_TIMEOUT, MAX_BASH_TIMEOUT, Result, Tool
 from .bash import Bash
 from .processes import KillProcess, ReadProcess
@@ -366,6 +369,8 @@ class Registry:
         except TimeoutError:
             return Result(f"工具 {name} 执行超过 {limit:g} 秒，已超时", True, "timeout")
         except Exception as exc:
+            safe_tb = redact(traceback.format_exc())[0]
+            logging.getLogger(__name__).warning("工具 %s 执行异常（%s）\n%s", name, type(exc).__name__, safe_tb)
             return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
 
 

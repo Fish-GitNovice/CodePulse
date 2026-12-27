@@ -634,7 +634,7 @@ class Bash(BaseTool):
         def _routed_shell_allowed(target_shell: str) -> bool:
             if caller_engine is None:
                 return True
-            return caller_engine.check("run", {**args, "shell": target_shell}).effect != "deny"
+            return bool(caller_engine.check("run", {**args, "shell": target_shell}).effect != "deny")
 
         py_inline: tuple[str, list[str], str] | None = None
         py_inline_reason = ""
