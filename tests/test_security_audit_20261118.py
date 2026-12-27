@@ -107,7 +107,9 @@ def test_accept_edits_no_longer_silently_writes_permission_files(tmp_path):
     assert "权限规则文件" in decision.reason
     edit = engine.check("edit", {"path": ".codepulse/config.yaml",
                                  "old_string": "a", "new_string": "b"})
-    assert edit.effect == "ask"
+    # The credential-bearing project configuration is settings-only.
+    assert edit.effect == "deny" and edit.code == "rule"
+    assert "设置" in edit.reason
 
 
 def test_bypass_mode_still_writes_sensitive_files(tmp_path):

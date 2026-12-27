@@ -43,11 +43,78 @@ def _is_noncanonical_ipv4(hostname: str) -> bool:
     return False
 
 
+_NET_ERR_RE = re.compile(r"\bnet::ERR_[A-Z0-9_]+\b")
+_TIMEOUT_MS_RE = re.compile(r"\bTimeout\s+\d+(?:\.\d+)?\s*ms\s+exceeded\b", re.I)
+_PRECONDITION_NET_ERRORS = frozenset({
+    "net::ERR_ACCESS_DENIED",
+    "net::ERR_BLOCKED_BY_CLIENT",
+    "net::ERR_BLOCKED_BY_RESPONSE",
+    "net::ERR_NAME_NOT_RESOLVED",
+    "net::ERR_INVALID_URL",
+    "net::ERR_CONNECTION_REFUSED",
+    "net::ERR_ADDRESS_UNREACHABLE",
+    "net::ERR_INTERNET_DISCONNECTED",
+})
+
+
+def _allow_fake_ip_browser(hostname: str = "") -> bool:
+    """Permit domain-resolved TUN fake-ip in Playwright browser while preserving strict SSRF checks."""
+    from ..public_http import is_public_domain_name, is_tun_fake_ip_environment
+
+    if hostname and not is_public_domain_name(hostname):
+        return False
+    raw = os.environ.get("CODEPULSE_BROWSER_ALLOW_FAKE_IP", "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return is_tun_fake_ip_environment()
+
+
 def _host_classification(hostname: str, *, resolve: bool = True) -> str:
     """Classify a hostname/IP into ``metadata``, ``loopback``, ``private_lan``, or ``public``."""
-    from ..public_http import classify_browser_host
+    from ..public_http import classify_browser_host, is_public_domain_name
 
-    return classify_browser_host(hostname, resolve=resolve, empty_kind="metadata", split_local=True)
+    kind = classify_browser_host(hostname, resolve=resolve, empty_kind="metadata", split_local=True)
+    if resolve and kind == "metadata" and is_public_domain_name(hostname) and _allow_fake_ip_browser(hostname):
+        return classify_browser_host(
+            hostname,
+            resolve=True,
+            empty_kind="metadata",
+            allow_fake_ip_domain=True,
+            split_local=True,
+        )
+    return kind
+
+
+def _safe_navigation_error(exc: Exception, *, route_reason: str = "") -> tuple[str, bool]:
+    """Extract a bounded, form-safe browser error diagnostic and whether it is a precondition error."""
+    from ..secret_guard import redact
+
+    raw = str(exc) or type(exc).__name__
+    net_match = _NET_ERR_RE.search(raw)
+    timeout_match = _TIMEOUT_MS_RE.search(raw)
+    reason = redact(" ".join(route_reason.split())[:200])[0] if route_reason else ""
+    if net_match:
+        code = net_match.group(0)
+        is_pre = code in _PRECONDITION_NET_ERRORS or code.startswith(("net::ERR_CERT_", "net::ERR_SSL_"))
+        if code == "net::ERR_ACCESS_DENIED":
+            detail = f"：{reason}" if reason else ""
+            return (
+                f"页面导航被网络访问策略拒绝（{code}）{detail}；请检查目标地址是否受限或更换可访问来源，勿盲目重试同一链接。",
+                True,
+            )
+        if code == "net::ERR_NAME_NOT_RESOLVED":
+            return f"页面域名无法解析（{code}），请核对链接是否正确或更换来源。", True
+        if code.startswith(("net::ERR_CERT_", "net::ERR_SSL_")):
+            return f"目标站点 TLS 证书校验失败（{code}），已拒绝不安全连接。", True
+        detail = f"（{reason}）" if reason else ""
+        return f"页面加载失败（{code}）{detail}，请更换来源或稍后重试。", is_pre
+    if timeout_match:
+        return f"页面加载超时（{timeout_match.group(0)}），目标站点响应过慢或被限制访问。", False
+    if reason:
+        return f"页面加载失败：{reason}", False
+    return f"页面加载失败（{type(exc).__name__}），请读取最新页面状态或更换来源。", False
 
 
 def _host_allowed(
@@ -122,40 +189,65 @@ def _allow_websocket(
         return False
 
 
-def _serve_public_route(route, req) -> None:
+def _serve_public_route(route, req, *, error_sink: list[str] | None = None) -> None:
     """Fetch through the pinned transport, without buffering an unbounded browser response."""
     from urllib.parse import urljoin
-    from ..public_http import open_public_stream
+    from ..public_http import PublicAddressError, open_public_stream
 
     limit = 16 * 1024 * 1024
     headers = {k: v for k, v in req.all_headers().items() if k.lower() not in {
         "host", "connection", "proxy-authorization", "transfer-encoding", "content-length", "accept-encoding",
     }}
     headers["accept-encoding"] = "identity"
-    with open_public_stream(req.url, method=req.method, headers=headers, timeout=20,
-                            content=req.post_data_buffer, allow_custom_ports=True) as response:
-        if 300 <= response.status_code < 400 and response.headers.get("location"):
-            try:
-                dest = urlsplit(http_url(urljoin(req.url, response.headers["location"])))
-            except ValueError:
-                route.abort("accessdenied")
-                return
-            if _host_classification(dest.hostname or "") != "public":
-                route.abort("accessdenied")
-                return
-        if int(response.headers.get("content-length") or 0) > limit:
-            route.abort("failed")
-            return
-        body = bytearray()
-        for chunk in response.iter_raw(65536):
-            if len(body) + len(chunk) > limit:
+    req_host = urlsplit(req.url).hostname or ""
+    allow_fake_ip = _allow_fake_ip_browser(req_host)
+    try:
+        stream_ctx = open_public_stream(
+            req.url,
+            method=req.method,
+            headers=headers,
+            timeout=20,
+            content=req.post_data_buffer,
+            allow_custom_ports=True,
+            allow_fake_ip=allow_fake_ip,
+        )
+    except PublicAddressError as exc:
+        if error_sink is not None:
+            error_sink.append(str(exc))
+        route.abort("accessdenied")
+        return
+    try:
+        with stream_ctx as response:
+            if 300 <= response.status_code < 400 and response.headers.get("location"):
+                try:
+                    dest = urlsplit(http_url(urljoin(req.url, response.headers["location"])))
+                except ValueError as exc:
+                    if error_sink is not None:
+                        error_sink.append(str(exc))
+                    route.abort("accessdenied")
+                    return
+                if _host_classification(dest.hostname or "") != "public":
+                    if error_sink is not None:
+                        error_sink.append(f"重定向目标 {dest.hostname or ''} 不属于允许的公网地址")
+                    route.abort("accessdenied")
+                    return
+            if int(response.headers.get("content-length") or 0) > limit:
                 route.abort("failed")
                 return
-            body.extend(chunk)
-        out = {k: v for k, v in response.headers.items() if k.lower() not in {
-            "transfer-encoding", "connection", "content-length", "keep-alive",
-        }}
-        route.fulfill(status=response.status_code, headers=out, body=bytes(body))
+            body = bytearray()
+            for chunk in response.iter_raw(65536):
+                if len(body) + len(chunk) > limit:
+                    route.abort("failed")
+                    return
+                body.extend(chunk)
+            out = {k: v for k, v in response.headers.items() if k.lower() not in {
+                "transfer-encoding", "connection", "content-length", "keep-alive",
+            }}
+            route.fulfill(status=response.status_code, headers=out, body=bytes(body))
+    except PublicAddressError as exc:
+        if error_sink is not None:
+            error_sink.append(str(exc))
+        route.abort("accessdenied")
 
 
 def _serve_local_route(
@@ -340,13 +432,26 @@ class BrowserWorker:
         self.last_used = {}
         self.policies = {}
         self.profile_dirs = {}
+        self._route_errors = {}
         self._reaper = threading.Thread(target=self._reap_loop, name='codepulse-browser-reaper', daemon=True)
         self._reaper.start()
 
     @staticmethod
-    def _context_key(project: str, owner: str = "interactive", session_id: str = "default") -> tuple[str, str, str]:
+    def _context_key(
+        project: str,
+        owner: str = "interactive",
+        session_id: str = "default",
+        *,
+        tenant_id: str = "",
+        user_id: str = "",
+    ) -> tuple[str, ...]:
+        from ..user_scope import resolve_user_key
+
         safe_owner = "scheduled" if owner == "scheduled" else "interactive"
         safe_session = str(session_id or "default").strip() or "default"
+        tid, uid = resolve_user_key(user_id=user_id or None, tenant_id=tenant_id or None)
+        if uid:
+            return (str(project), safe_owner, safe_session, tid, uid)
         return (str(project), safe_owner, safe_session)
 
     def _capture_pw_proc(self) -> None:
@@ -367,6 +472,7 @@ class BrowserWorker:
         self.last_used.clear()
         self.policies.clear()
         self.profile_dirs.clear()
+        self._route_errors.clear()
         self.playwright = None
         with self._state_lock:
             self._pw_proc = None
@@ -536,6 +642,7 @@ class BrowserWorker:
             self.headless.pop(project, None)
             self.last_used.pop(project, None)
             self.policies.pop(project, None)
+            self._route_errors.pop(project, None)
             pdir = self.profile_dirs.pop(project, None)
             if pdir is not None and pdir.exists():
                 try:
@@ -550,6 +657,39 @@ class BrowserWorker:
             return None
         return context
 
+    def _evict_lru_context(self) -> bool:
+        """Reclaim disconnected, idle, or least-recently-used contexts when MAX_CONTEXTS is reached."""
+        # 1) Drop dead contexts first.
+        for key, ctx in list(self.contexts.items()):
+            try:
+                if ctx.browser is not None and not ctx.browser.is_connected():
+                    self._forget(key, ctx)
+            except Exception:
+                self._forget(key, ctx)
+        if len(self.contexts) < MAX_CONTEXTS:
+            return True
+        # 2) Drop expired idle contexts next.
+        self._reap_idle_and_profiles()
+        if len(self.contexts) < MAX_CONTEXTS:
+            return True
+        # 3) Evict the least-recently-used context, preferring headless contexts over
+        #    visible user login windows so active desktop sessions stay intact.
+        while len(self.contexts) >= MAX_CONTEXTS and self.contexts:
+            victim_key = min(
+                self.contexts,
+                key=lambda k: (0 if self.headless.get(k, True) else 1, self.last_used.get(k, 0.0)),
+            )
+            victim_ctx = self.contexts.get(victim_key)
+            if victim_ctx is None:
+                break
+            try:
+                victim_ctx.close()
+            except Exception:
+                logging.getLogger(__name__).debug("LRU 回收浏览器上下文关闭失败：%s", victim_key, exc_info=True)
+            self._forget(victim_key, victim_ctx)
+            logging.getLogger(__name__).info("浏览器上下文达到上限，已按 LRU 回收空闲上下文：%s", victim_key)
+        return len(self.contexts) < MAX_CONTEXTS
+
     def _start(self, project, headless, policy=None):
         context = self._context(project)
         if context is not None:
@@ -557,7 +697,7 @@ class BrowserWorker:
                 raise AutomationPreconditionError('当前浏览器的显示模式不同，请先 close 再 open')
             self.last_used[project] = time.monotonic()
             return context
-        if len(self.contexts) >= MAX_CONTEXTS:
+        if len(self.contexts) >= MAX_CONTEXTS and not self._evict_lru_context():
             raise AutomationPreconditionError('最多同时打开四个工作区浏览器，请先关闭不再使用的工作区浏览器')
         try:
             from playwright.sync_api import sync_playwright
@@ -570,7 +710,7 @@ class BrowserWorker:
             raise AutomationPreconditionError('尚未安装 Chromium。请在项目虚拟环境运行：python -m playwright install chromium')
         effective_headless = True if headless is None else bool(headless)
         if isinstance(project, tuple):
-            raw_key = f"{project[0]}::{project[1]}::{project[2]}"
+            raw_key = "::".join(str(part) for part in project)
         else:
             raw_key = str(project)
         key_hash = hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:24]
@@ -586,6 +726,14 @@ class BrowserWorker:
         # action. A blocked action can be completed by the user in the window.
         context.on('dialog', lambda dialog: dialog.dismiss())
 
+        def _record_route_error(reason: str) -> None:
+            if not reason:
+                return
+            sink = self._route_errors.setdefault(project, [])
+            if len(sink) >= 8:
+                del sink[:-7]
+            sink.append(reason)
+
         def _guard_route(route):
             req = route.request
             parsed = urlsplit(req.url)
@@ -594,18 +742,22 @@ class BrowserWorker:
                 route.continue_()
                 return
             if scheme not in {'http', 'https'}:
+                _record_route_error(f'不支持的协议 {scheme}')
                 route.abort('accessdenied')
                 return
             host = parsed.hostname or ''
             if _is_noncanonical_ipv4(host):
+                _record_route_error(f'拒绝非规范 IP 地址 {host}')
                 route.abort('accessdenied')
                 return
             target_kind = _host_classification(host)
             if not _host_allowed(target_kind, host, owner=owner, allow_loopback=allow_loopback, allowed_lan_hosts=allowed_lan_hosts):
+                _record_route_error(f'目标主机 {host} 被分类为 {target_kind}，策略禁止访问')
                 route.abort('accessdenied')
                 return
             if target_kind in {'loopback', 'private_lan'}:
                 if not _fixed_browser_host(host):
+                    _record_route_error(f'本地目标 {host} 必须使用固定回环/白名单地址')
                     route.abort("accessdenied")
                     return
                 frame = getattr(req, 'frame', None)
@@ -629,12 +781,15 @@ class BrowserWorker:
                         sources.append(val)
                 for src_url in sources:
                     if src_url != "about:blank" and not _local_source(src_url):
+                        _record_route_error('禁止公网页面跨源请求本地地址')
                         route.abort('accessdenied')
                         return
             if target_kind == "public":
+                sink = self._route_errors.setdefault(project, [])
                 try:
-                    _serve_public_route(route, req)
-                except Exception:
+                    _serve_public_route(route, req, error_sink=sink)
+                except Exception as exc:
+                    _record_route_error(f'{type(exc).__name__}')
                     route.abort("failed")
                 return
             try:
@@ -645,7 +800,8 @@ class BrowserWorker:
                     allow_loopback=allow_loopback,
                     allowed_lan_hosts=allowed_lan_hosts,
                 )
-            except Exception:
+            except Exception as exc:
+                _record_route_error(f'{type(exc).__name__}')
                 route.abort("failed")
 
         def _guard_ws(ws_route):
@@ -831,16 +987,44 @@ class BrowserWorker:
             # Give callers a usable page ID even if navigation later times out.
             self._sync_pages(project)
             self.current[project] = next(key for key, candidate in self.pages[project].items() if candidate is page)
-            page.goto(url, wait_until='domcontentloaded')
+            self._route_errors.pop(project, None)
+            try:
+                page.goto(url, wait_until='domcontentloaded')
+            except Exception as exc:
+                if type(exc).__name__ == 'TargetClosedError' or isinstance(exc, ValueError):
+                    raise
+                reasons = self._route_errors.pop(project, [])
+                detail, is_pre = _safe_navigation_error(exc, route_reason=reasons[-1] if reasons else '')
+                if is_pre:
+                    raise AutomationPreconditionError(detail) from exc
+                raise AutomationError(detail) from exc
             return self._after_action(project)
         key, page = self._page(project, args.get('page_id'))
         if action == 'navigate':
-            page.goto(
-                http_url(args['url'], owner=owner, allow_loopback=allow_loopback, allowed_lan_hosts=allowed_lan_hosts),
-                wait_until='domcontentloaded',
-            )
+            nav_url = http_url(args['url'], owner=owner, allow_loopback=allow_loopback, allowed_lan_hosts=allowed_lan_hosts)
+            self._route_errors.pop(project, None)
+            try:
+                page.goto(nav_url, wait_until='domcontentloaded')
+            except Exception as exc:
+                if type(exc).__name__ == 'TargetClosedError' or isinstance(exc, ValueError):
+                    raise
+                reasons = self._route_errors.pop(project, [])
+                detail, is_pre = _safe_navigation_error(exc, route_reason=reasons[-1] if reasons else '')
+                if is_pre:
+                    raise AutomationPreconditionError(detail) from exc
+                raise AutomationError(detail) from exc
         elif action == 'back':
-            page.go_back(wait_until='domcontentloaded')
+            self._route_errors.pop(project, None)
+            try:
+                page.go_back(wait_until='domcontentloaded')
+            except Exception as exc:
+                if type(exc).__name__ == 'TargetClosedError' or isinstance(exc, ValueError):
+                    raise
+                reasons = self._route_errors.pop(project, [])
+                detail, is_pre = _safe_navigation_error(exc, route_reason=reasons[-1] if reasons else '')
+                if is_pre:
+                    raise AutomationPreconditionError(detail) from exc
+                raise AutomationError(detail) from exc
         elif action in {'click', 'fill', 'press', 'select', 'download'}:
             locator = self._locator(page, args['locator'])
             if action == 'click':

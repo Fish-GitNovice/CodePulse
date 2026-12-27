@@ -134,7 +134,7 @@ def load_execution_config(project, policy):
     safe = apply_config_trust(raw, path=path, project_root=_config_project_root(path, None))
     if isinstance(raw, dict) and raw.get('providers') != safe.get('providers'):
         raise ConfigError('模型连接的路由信任已失效，请确认配置后重新授权任务')
-    return _config_from_mapping(safe)
+    return _config_from_mapping(safe, config_path=path)
 
 
 def is_user_level(path: str | Path | None, user_config: str | Path | None = None) -> bool:

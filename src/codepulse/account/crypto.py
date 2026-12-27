@@ -63,6 +63,28 @@ if _dpapi_available():
 
     _crypt32 = ctypes.windll.crypt32
     _kernel32 = ctypes.windll.kernel32
+    _crypt32.CryptProtectData.argtypes = (
+        ctypes.POINTER(_DATA_BLOB),
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    )
+    _crypt32.CryptProtectData.restype = wintypes.BOOL
+    _crypt32.CryptUnprotectData.argtypes = (
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.POINTER(wintypes.LPWSTR),
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    )
+    _crypt32.CryptUnprotectData.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    _kernel32.LocalFree.restype = ctypes.c_void_p
 
     def _dpapi_protect(data: bytes) -> bytes:
         in_buf = ctypes.create_string_buffer(data, len(data))

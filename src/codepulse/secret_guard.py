@@ -59,25 +59,25 @@ def registered_count() -> int:
 # 命中）。贪婪会把紧跟的句子句号一并掩进 [redacted]——多掩一个无害，漏掩
 # 才是事故。
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\b(?:cpa|cpr)_[A-Za-z0-9_-]{16,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])(?:cpa|cpr)_[A-Za-z0-9_-]{16,}"), MASK),
     (re.compile(r"(?im)^([ \t]*(?:set-cookie|cookie|proxy-authorization):[ \t]*)(?!\[redacted\])\S[^\r\n]*"), r"\1" + MASK),
     (re.compile(r"""(?i)(["'](?:set-cookie|cookie|proxy-authorization)["']\s*:\s*["'])(?!\[redacted\])([^"'\r\n]{4,})"""), r"\1" + MASK),
     (re.compile(r"""(?i)((?:^|[\s"'`{,;])(?:set-cookie|cookie|proxy-authorization)\s*:\s*)(?!\[redacted\])(?:[^"'\r\n,}]*(?:=|basic\s+|bearer\s+)[^"'\r\n,}]*)"""), r"\1" + MASK),
-    (re.compile(r"\bsk-[A-Za-z0-9_.\-]{16,}"), MASK),
-    (re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9_.\-]{15,}"), MASK),
-    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), MASK),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), MASK),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), MASK),
-    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{15,}"), MASK),
-    (re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_.\-]{16,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])sk_(?:live|test)_[A-Za-z0-9_.\-]{15,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_\-]{15,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])xox[abprs]-[A-Za-z0-9\-]{10,}"), MASK),
     (re.compile(r"\bhooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+"), MASK),
-    (re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), MASK),
-    (re.compile(r"\bya29\.[A-Za-z0-9_\-]{20,}"), MASK),
-    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), MASK),
-    (re.compile(r"\bnpm_[A-Za-z0-9]{20,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9])"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9_\-]{20,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{20,}"), MASK),
     # 阿里云 AccessKey ID / 腾讯云 SecretId 前缀。
-    (re.compile(r"\bLTAI[A-Za-z0-9]{12,}"), MASK),
-    (re.compile(r"\bAKID[A-Za-z0-9]{16,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])LTAI[A-Za-z0-9]{12,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])AKID[A-Za-z0-9]{16,}"), MASK),
     # Azure 共享访问签名。
     (re.compile(r"(?i)[?&]sig=[A-Za-z0-9%\-_.+/]{20,}"), MASK),
     # URL 查询参数凭据（保留 & / # 分隔符，避免误伤后续正常 query 参数）。
@@ -86,7 +86,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"|client[_-]?secret|token|secret|password|passwd|pass|pwd|credential|key|x-amz-signature)=)"
         r"(?!\[redacted\])([^&\s\"'#]{8,})"
     ), r"\1" + MASK),
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"), MASK),
+    (re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}"), MASK),
     # 兼容完整 PEM 与截断输出（只有 BEGIN 没有 END）的私钥体，同时避免截断正则吞掉后续正常文本。
     (re.compile(r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"), MASK),
     (re.compile(r"-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[ \t]*(?:\r?\n[ \t]*(?:[A-Za-z0-9+/=]{4,}(?:\.\.\.)?|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|Version:[^\r\n]*|Comment:[^\r\n]*)[ \t]*(?=\r?\n|\Z)|\r?\n[ \t]*(?=\r?\n))*"), MASK),
@@ -115,9 +115,10 @@ _FIELD_ENDINGS = {
     "token": r"(?:(?:auth|access|refresh)[_-]?)?",
     "authorization": "", "password": "", "passwd": "", "pwd": "", "credential": "",
 }
+_CN_SECRET_FIELD = r"[\u4e00-\u9fffA-Za-z0-9_.\-]*(?:密码|口令|密钥)"
 _SECRET_FIELD = re.compile(
-    r"[A-Za-z0-9_.\-]*(?:" + "|".join(prefix + end for end, prefix in _FIELD_ENDINGS.items()) + ")"
-    r"(?:[_-](?:v\d+|prod|dev|test|live|staging|primary|secondary|backup))?",
+    r"(?:[A-Za-z0-9_.\-]*(?:" + "|".join(prefix + end for end, prefix in _FIELD_ENDINGS.items()) + ")"
+    r"(?:[_-](?:v\d+|prod|dev|test|live|staging|primary|secondary|backup))?|" + _CN_SECRET_FIELD + ")",
     re.IGNORECASE,
 )
 _ASSIGNMENT = re.compile(
@@ -187,10 +188,17 @@ def redact(text: str) -> tuple[str, int]:
     return text, hits + assignment_hits
 
 
+def is_secret_field(key: str) -> bool:
+    """Return True when a JSON/mapping key name represents a credential or secret."""
+    normalized = str(key or "").strip()
+    if not normalized:
+        return False
+    return normalized.lower() in {"cookie", "set-cookie", "x-amz-signature"} or bool(_SECRET_FIELD.fullmatch(normalized))
+
+
 def redact_json_value(value: Any, *, key: str = "") -> Any:
     """保留 JSON 值类型与容器结构，单独替换敏感字段。"""
-    if key and (key.lower() in {"cookie", "set-cookie", "x-amz-signature"}
-                or _SECRET_FIELD.fullmatch(key)):
+    if key and is_secret_field(key):
         return MASK
     if isinstance(value, dict):
         return {name: redact_json_value(item, key=str(name)) for name, item in value.items()}

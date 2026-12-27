@@ -131,4 +131,4 @@ def test_browser_defaults_to_headless_and_headless_login_handoff_avoids_popup(tm
 
     assert '不要自行弹出桌面浏览器窗口' in LOGIN_HANDOFF_HEADLESS
     cap = render_capabilities({'web_search', 'web_fetch', 'browser'})
-    assert 'headless=true' in cap and '禁止弹出桌面浏览器窗口' in cap
+    assert 'headless=true' in cap and ('未经要求不弹窗' in cap or '禁止弹出桌面浏览器窗口' in cap)

@@ -29,11 +29,16 @@ def _baseline_path(root: Path, kind: str) -> Path:
     return userdirs.path("context_trust_baselines") / f"{key}_{kind}.txt"
 
 
+_MAX_BASELINE_BYTES = max(INSTRUCTION_BYTES * 8, 512 * 1024)
+
+
 def _read_baseline(root: Path, kind: str) -> str | None:
     path = _baseline_path(root, kind)
     try:
+        if path.stat().st_size > _MAX_BASELINE_BYTES:
+            return None
         return path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return None
 
 

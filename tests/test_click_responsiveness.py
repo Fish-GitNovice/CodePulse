@@ -199,7 +199,7 @@ def test_terminal_close_returns_before_slow_cleanup_and_ignores_retired_output(w
 
 
 def test_mcp_layer_and_skill_dir_caches_invalidate_on_change(tmp_path, monkeypatch):
-    import yaml
+    from codepulse import bounded_yaml
     from codepulse import config as cfg
     from codepulse.skills import parser as skill_parser
     from codepulse.skills.types import SkillSource
@@ -210,14 +210,14 @@ def test_mcp_layer_and_skill_dir_caches_invalidate_on_change(tmp_path, monkeypat
     mcp_file = tmp_path / ".codepulse.yaml"
     mcp_file.write_text("mcp_servers:\n  alpha:\n    command: echo\n", encoding="utf-8")
     load_calls = 0
-    orig_safe_load = yaml.safe_load
+    orig_loads = bounded_yaml.loads
 
     def counted_load(text):
         nonlocal load_calls
         load_calls += 1
-        return orig_safe_load(text)
+        return orig_loads(text)
 
-    monkeypatch.setattr(yaml, "safe_load", counted_load)
+    monkeypatch.setattr(bounded_yaml, "loads", counted_load)
     assert cfg.project_mcp_server_names(tmp_path) == {"alpha"}
     assert cfg.project_mcp_server_names(tmp_path) == {"alpha"}
     assert load_calls == 1
@@ -236,6 +236,7 @@ def test_mcp_layer_and_skill_dir_caches_invalidate_on_change(tmp_path, monkeypat
 
     s1 = skill_parser.parse_skill_dir(skill_dir, SkillSource.PROJECT)
     assert s1.meta.description == "first"
+    assert load_calls == 3
     before_calls = load_calls
     s2 = skill_parser.parse_skill_dir(skill_dir, SkillSource.PROJECT)
     assert s2.meta.description == "first"
@@ -244,6 +245,7 @@ def test_mcp_layer_and_skill_dir_caches_invalidate_on_change(tmp_path, monkeypat
     skill_md.write_text("---\nname: demo-skill\ndescription: updated description\n---\nBody 2\n", encoding="utf-8")
     s3 = skill_parser.parse_skill_dir(skill_dir, SkillSource.PROJECT)
     assert s3.meta.description == "updated description"
+    assert load_calls == before_calls + 1
 
 
 def test_first_click_lazyload_and_overview_dock_premount(window):

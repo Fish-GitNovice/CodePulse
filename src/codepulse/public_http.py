@@ -13,6 +13,8 @@ from contextlib import contextmanager
 import ipaddress
 import re
 import socket
+import threading
+import time
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -101,7 +103,7 @@ def classify_browser_host(
         ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
         for ip in ips
     ]
-    skip_fake_ip = allow_fake_ip_domain and not _is_literal_ip(host)
+    skip_fake_ip = allow_fake_ip_domain and is_public_domain_name(host)
     for check in normalized:
         is_fake_ip = any(check in net for net in _FAKE_IP_NETWORKS)
         if is_fake_ip and skip_fake_ip:
@@ -200,6 +202,65 @@ def _is_fake_ip_address(value: str) -> bool:
     return any(address in network for network in _FAKE_IP_NETWORKS)
 
 
+_INTERNAL_DOMAIN_SUFFIXES = (".internal", ".local", ".lan", ".corp", ".home", ".arpa", ".localhost")
+_TUN_FAKE_IP_CANARIES = ("example.com", "iana.org")
+_TUN_CACHE_TTL_SECONDS = 30.0
+_TUN_CACHE_LOCK = threading.Lock()
+_TUN_CACHE: tuple[int, float, bool] | None = None
+
+
+def is_public_domain_name(hostname: str) -> bool:
+    """Return True only for multi-label non-literal domain names outside local/internal suffixes."""
+    host = (hostname or "").strip("[]").rstrip(".").lower()
+    if not host or "." not in host or host == "localhost" or host.endswith(_INTERNAL_DOMAIN_SUFFIXES):
+        return False
+    return not _is_literal_ip(host)
+
+
+def is_tun_fake_ip_environment(*, force_refresh: bool = False) -> bool:
+    """Detect whether host DNS is intercepted by a local TUN proxy fake-ip pool.
+
+    Probes two independent public canary domains and requires both to resolve cleanly
+    to distinct addresses inside the fake-ip pool (``198.18.0.0/15`` or ``2001:2::/48``).
+    Real Clash/Surge/sing-box TUN resolvers allocate unique fake IPs per domain so TCP
+    connections can reverse-map back to the hostname, whereas a single-host DNS spoof
+    or static fake-ip override cannot satisfy distinct per-domain pool allocation.
+    """
+    global _TUN_CACHE
+    resolver_id = id(socket.getaddrinfo)
+    now = time.monotonic()
+    if not force_refresh:
+        with _TUN_CACHE_LOCK:
+            if _TUN_CACHE is not None and _TUN_CACHE[0] == resolver_id and _TUN_CACHE[1] > now:
+                return _TUN_CACHE[2]
+    detected = False
+    try:
+        per_canary: list[set[str]] = []
+        for canary in _TUN_FAKE_IP_CANARIES:
+            answers = socket.getaddrinfo(canary, 443, type=socket.SOCK_STREAM)
+            addrs = list(dict.fromkeys(item[4][0].split("%", 1)[0] for item in answers))
+            if not addrs:
+                per_canary = []
+                break
+            fake_addrs = {addr for addr in addrs if _is_fake_ip_address(addr)}
+            has_non_public_non_fake = any(
+                not _is_fake_ip_address(addr) and bool(_address_reason(addr))
+                for addr in addrs
+            )
+            if not fake_addrs or has_non_public_non_fake:
+                per_canary = []
+                break
+            per_canary.append(fake_addrs)
+        if len(per_canary) == len(_TUN_FAKE_IP_CANARIES):
+            union_fake = set().union(*per_canary)
+            detected = len(union_fake) >= 2 and per_canary[0] != per_canary[1]
+    except (OSError, ValueError):
+        detected = False
+    with _TUN_CACHE_LOCK:
+        _TUN_CACHE = (resolver_id, now + _TUN_CACHE_TTL_SECONDS, detected)
+    return detected
+
+
 def _is_literal_ip(hostname: str) -> bool:
     try:
         host = (hostname or "").strip("[]")
@@ -259,7 +320,7 @@ def public_target(url: str, *, allow_custom_ports: bool = False, allow_fake_ip: 
     parsed = urlsplit(http_url(url, allow_custom_ports=allow_custom_ports))
     answers = socket.getaddrinfo(
         parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    allow_domain_fake_ip = allow_fake_ip and not _is_literal_ip(parsed.hostname or "")
+    allow_domain_fake_ip = allow_fake_ip and is_public_domain_name(parsed.hostname or "")
     return parsed.hostname, _checked(
         list(dict.fromkeys(answer[4][0] for answer in answers)),
         allow_fake_ip=allow_domain_fake_ip,
@@ -275,7 +336,7 @@ async def public_target_async(
     parsed = urlsplit(http_url(url, allow_custom_ports=allow_custom_ports))
     answers = await asyncio.get_running_loop().getaddrinfo(
         parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    allow_domain_fake_ip = allow_fake_ip and not _is_literal_ip(parsed.hostname or "")
+    allow_domain_fake_ip = allow_fake_ip and is_public_domain_name(parsed.hostname or "")
     return parsed.hostname, _checked(
         list(dict.fromkeys(answer[4][0] for answer in answers)),
         allow_fake_ip=allow_domain_fake_ip,
@@ -329,10 +390,13 @@ def open_public_stream(
     headers: dict[str, str] | None = None,
     content: bytes | None = None,
     allow_custom_ports: bool = False,
+    allow_fake_ip: bool = False,
 ):
     """Only connect to a validated address, including on DNS and transport failures."""
     validated = http_url(url, allow_custom_ports=allow_custom_ports)
-    host, address = public_target(validated, allow_custom_ports=allow_custom_ports)
+    host, address = public_target(
+        validated, allow_custom_ports=allow_custom_ports, allow_fake_ip=allow_fake_ip,
+    )
     with httpx.Client(
         transport=PinnedTransport(host, address), trust_env=False,
         timeout=timeout, follow_redirects=False, headers=headers,

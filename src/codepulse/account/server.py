@@ -37,12 +37,14 @@ from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
 from ..http_redirects import same_http_origin
+from ..public_http import _address_reason, _is_literal_ip
+from ..user_scope import DEFAULT_TENANT_ID, VALID_ROLES, normalize_role, normalize_tenant_id
 from .auth_page import render_authorize_page
 
 SERVICE_NAME = "codepulse-auth-sqlite"
 COOKIE_NAME = "cp_sso_session"
 
-ACCESS_TTL_SECONDS = 7 * 86_400       # 7 days
+ACCESS_TTL_SECONDS = 3600             # 1 hour
 REFRESH_TTL_SECONDS = 30 * 86_400     # 30 days
 TICKET_TTL_SECONDS = 300              # 5 minutes
 BROWSER_SESSION_TTL_SECONDS = 30 * 86_400
@@ -90,29 +92,76 @@ def verify_password(password: str, encoded: str) -> bool:
         return False
 
 
+def _has_image_magic(fmt: str, data: bytes) -> bool:
+    if fmt == "png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if fmt == "jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if fmt == "webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+def _ticket_bind_cookie_name(ticket_id: str) -> str:
+    return "cp_tb_" + _sha256_hex(ticket_id)[:12]
+
+
 def validate_avatar_url(value: str) -> str:
     cleaned = str(value or "").strip()
     if not cleaned:
         return ""
     if cleaned.startswith("data:"):
-        if not AVATAR_DATA_RE.match(cleaned):
+        match = AVATAR_DATA_RE.match(cleaned)
+        if not match:
             raise ValueError("头像仅支持 PNG / JPEG / WebP 图片")
         if len(cleaned) > int(MAX_AVATAR_BYTES * 1.4) + 128:
             raise ValueError("头像图片过大（请控制在 256 KB 以内）")
+        fmt = match.group(1)
+        raw_b64 = cleaned.split(",", 1)[1]
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError("头像图片编码无效") from exc
+        if not decoded or len(decoded) > MAX_AVATAR_BYTES:
+            raise ValueError("头像图片过大（请控制在 256 KB 以内）")
+        if not _has_image_magic(fmt, decoded):
+            raise ValueError("头像图片内容与声明格式不匹配")
         return cleaned
+    if "\\" in cleaned or any(ord(c) < 33 or ord(c) == 127 for c in cleaned) or len(cleaned) > 2048:
+        raise ValueError("头像地址格式不正确")
     parsed = urlsplit(cleaned)
-    if parsed.scheme in {"http", "https"} and parsed.netloc and len(cleaned) <= 2048:
-        return cleaned
-    raise ValueError("头像地址格式不正确")
+    hostname = (parsed.hostname or "").strip("[]").lower().rstrip(".")
+    if (
+        parsed.scheme != "https"
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("头像地址仅支持不含账号密码的 HTTPS 链接或图片 Data URL")
+    if (
+        hostname == "localhost"
+        or hostname.endswith((".localhost", ".local", ".internal"))
+        or (not _is_literal_ip(hostname) and "." not in hostname)
+    ):
+        raise ValueError("头像地址不允许指向本机或内网域名")
+    if _is_literal_ip(hostname) and _address_reason(hostname):
+        raise ValueError("头像地址不允许指向内网、回环或保留地址")
+    return cleaned
 
 
 def _row_to_account(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    raw_role = str(row["role"] if "role" in keys else "user") or "user"
+    role = raw_role if raw_role in VALID_ROLES else "user"
+    tenant_id = str(row["tenant_id"] if "tenant_id" in keys else DEFAULT_TENANT_ID) or DEFAULT_TENANT_ID
     return {
         "uid": row["id"],
         "username": row["username"],
         "nickname": row["nickname"] or row["username"],
         "email": row["email"] or "",
         "avatar_url": row["avatar_url"] or "",
+        "role": role,
+        "tenant_id": tenant_id,
     }
 
 
@@ -162,6 +211,8 @@ class AuthDatabase:
                     avatar_url TEXT NOT NULL DEFAULT '',
                     password_hash TEXT NOT NULL,
                     auth_version INTEGER NOT NULL DEFAULT 1,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
                     created_at REAL NOT NULL
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower
@@ -184,7 +235,8 @@ class AuthDatabase:
                     refresh_digest TEXT NOT NULL UNIQUE,
                     access_expires_at REAL NOT NULL,
                     refresh_expires_at REAL NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    browser_session_digest TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_grants_family ON grants(family);
 
@@ -194,7 +246,8 @@ class AuthDatabase:
                     status TEXT NOT NULL DEFAULT 'pending',
                     user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
                     auth_version INTEGER NOT NULL DEFAULT 0,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    cancel_digest TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS rate_limits (
@@ -204,6 +257,19 @@ class AuthDatabase:
                 );
                 """
             )
+            grant_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(grants)").fetchall()}
+            if "browser_session_digest" not in grant_cols:
+                self._conn.execute("ALTER TABLE grants ADD COLUMN browser_session_digest TEXT NOT NULL DEFAULT ''")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_grants_browser_session ON grants(browser_session_digest)")
+            ticket_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(tickets)").fetchall()}
+            if "cancel_digest" not in ticket_cols:
+                self._conn.execute("ALTER TABLE tickets ADD COLUMN cancel_digest TEXT NOT NULL DEFAULT ''")
+            user_cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "role" not in user_cols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+            if "tenant_id" not in user_cols:
+                self._conn.execute("ALTER TABLE users ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id)")
 
     def _prune_locked(self, now: float) -> None:
         self._conn.execute("DELETE FROM browser_sessions WHERE expires_at <= ?", (now,))
@@ -237,7 +303,16 @@ class AuthDatabase:
             return True
 
     # ── Users ───────────────────────────────────────────────────────────
-    def register_user(self, username: str, password: str, *, nickname: str = "", email: str = "") -> dict[str, Any]:
+    def register_user(
+        self,
+        username: str,
+        password: str,
+        *,
+        nickname: str = "",
+        email: str = "",
+        role: str = "user",
+        tenant_id: str = DEFAULT_TENANT_ID,
+    ) -> dict[str, Any]:
         uname = str(username or "").strip()
         if not USERNAME_RE.match(uname):
             raise ValueError("用户名需为 2-32 位字母、数字、下划线或连字符")
@@ -246,6 +321,8 @@ class AuthDatabase:
         mail = str(email or "").strip()
         if mail and not EMAIL_RE.match(mail):
             raise ValueError("邮箱格式不正确")
+        eff_role = normalize_role(role)
+        eff_tenant = normalize_tenant_id(tenant_id)
         nick = str(nickname or "").strip()[:40] or uname
         uid = "u-" + secrets.token_hex(12)
         pw_hash = hash_password(password, n=self._scrypt_n)
@@ -257,13 +334,64 @@ class AuthDatabase:
                 raise ValueError("邮箱已被注册")
             self._conn.execute(
                 """
-                INSERT INTO users (id, username, username_lower, email, email_lower, nickname, avatar_url, password_hash, auth_version, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, '', ?, 1, ?)
+                INSERT INTO users (
+                    id, username, username_lower, email, email_lower, nickname,
+                    avatar_url, password_hash, auth_version, role, tenant_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, '', ?, 1, ?, ?, ?)
                 """,
-                (uid, uname, uname.lower(), mail, mail.lower() if mail else None, nick, pw_hash, now),
+                (uid, uname, uname.lower(), mail, mail.lower() if mail else None, nick, pw_hash, eff_role, eff_tenant, now),
             )
             row = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
             return _row_to_account(row)
+
+    def _revoke_user_sessions_locked(self, uid: str) -> None:
+        self._conn.execute("UPDATE grants SET revoked = 1 WHERE user_id = ?", (uid,))
+        self._conn.execute("DELETE FROM browser_sessions WHERE user_id = ?", (uid,))
+        rows = self._conn.execute("SELECT id FROM tickets WHERE user_id = ?", (uid,)).fetchall()
+        user_tids = {str(r["id"]) for r in rows}
+        self._conn.execute("UPDATE tickets SET status = 'denied' WHERE user_id = ? AND status = 'pending'", (uid,))
+        self._conn.execute("DELETE FROM tickets WHERE user_id = ? AND status = 'approved'", (uid,))
+        self._evict_user_deliveries_locked(uid, user_tids)
+
+    def set_user_role(self, uid: str, role: str) -> dict[str, Any]:
+        eff_role = normalize_role(role)
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            if row is None:
+                raise LookupError("用户不存在")
+            self._conn.execute(
+                "UPDATE users SET role = ?, auth_version = auth_version + 1 WHERE id = ?",
+                (eff_role, uid),
+            )
+            self._revoke_user_sessions_locked(uid)
+            updated = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            return _row_to_account(updated)
+
+    def set_user_tenant(self, uid: str, tenant_id: str) -> dict[str, Any]:
+        eff_tenant = normalize_tenant_id(tenant_id)
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            if row is None:
+                raise LookupError("用户不存在")
+            self._conn.execute(
+                "UPDATE users SET tenant_id = ?, auth_version = auth_version + 1 WHERE id = ?",
+                (eff_tenant, uid),
+            )
+            self._revoke_user_sessions_locked(uid)
+            updated = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            return _row_to_account(updated)
+
+    def list_users(self, *, tenant_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if tenant_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM users WHERE tenant_id = ? ORDER BY created_at ASC",
+                    (normalize_tenant_id(tenant_id),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM users ORDER BY created_at ASC").fetchall()
+            return [_row_to_account(row) for row in rows]
 
     def authenticate_user(self, identifier: str, password: str) -> dict[str, Any] | None:
         ident = str(identifier or "").strip().lower()
@@ -278,6 +406,14 @@ class AuthDatabase:
             return None
         return _row_to_account(row)
 
+    def _evict_user_deliveries_locked(self, uid: str, ticket_ids: set[str] | None = None) -> None:
+        tids = ticket_ids or set()
+        for tid, delivery in list(self._deliveries.items()):
+            acct = delivery.payload.get("account") if isinstance(delivery.payload, dict) else None
+            delivery_uid = acct.get("uid") if isinstance(acct, dict) else None
+            if tid in tids or delivery_uid == uid:
+                self._deliveries.pop(tid, None)
+
     def change_password(self, uid: str, new_password: str) -> None:
         if len(new_password or "") < 6:
             raise ValueError("密码至少需要 6 位")
@@ -287,9 +423,7 @@ class AuthDatabase:
                 "UPDATE users SET password_hash = ?, auth_version = auth_version + 1 WHERE id = ?",
                 (pw_hash, uid),
             )
-            self._conn.execute("UPDATE grants SET revoked = 1 WHERE user_id = ?", (uid,))
-            self._conn.execute("DELETE FROM browser_sessions WHERE user_id = ?", (uid,))
-            self._conn.execute("UPDATE tickets SET status = 'denied' WHERE user_id = ? AND status = 'pending'", (uid,))
+            self._revoke_user_sessions_locked(uid)
 
     def get_user(self, uid: str) -> dict[str, Any] | None:
         with self._lock:
@@ -311,19 +445,22 @@ class AuthDatabase:
             return _row_to_account(updated)
 
     # ── Browser Sessions ────────────────────────────────────────────────
-    def create_browser_session(self, uid: str) -> tuple[str, str]:
+    def _create_browser_session_locked(self, uid: str) -> tuple[str, str]:
         now = time.time()
         sid = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
-        with self._lock, self._conn:
-            row = self._conn.execute("SELECT auth_version FROM users WHERE id = ?", (uid,)).fetchone()
-            if row is None:
-                raise LookupError("用户不存在")
-            self._conn.execute(
-                "INSERT INTO browser_sessions (id_digest, user_id, auth_version, csrf_token, expires_at) VALUES (?, ?, ?, ?, ?)",
-                (_sha256_hex(sid), uid, row["auth_version"], csrf, now + BROWSER_SESSION_TTL_SECONDS),
-            )
+        row = self._conn.execute("SELECT auth_version FROM users WHERE id = ?", (uid,)).fetchone()
+        if row is None:
+            raise LookupError("用户不存在")
+        self._conn.execute(
+            "INSERT INTO browser_sessions (id_digest, user_id, auth_version, csrf_token, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (_sha256_hex(sid), uid, row["auth_version"], csrf, now + BROWSER_SESSION_TTL_SECONDS),
+        )
         return sid, csrf
+
+    def create_browser_session(self, uid: str) -> tuple[str, str]:
+        with self._lock, self._conn:
+            return self._create_browser_session_locked(uid)
 
     def resolve_browser_session(self, sid: str) -> tuple[dict[str, Any] | None, str]:
         if not sid:
@@ -343,14 +480,32 @@ class AuthDatabase:
                 return None, ""
             return _row_to_account(row), row["csrf_token"]
 
-    def delete_browser_session(self, sid: str) -> None:
+    def delete_browser_session(self, sid: str, *, revoke_grants: bool = False) -> None:
         if not sid:
             return
+        digest = _sha256_hex(sid)
         with self._lock, self._conn:
-            self._conn.execute("DELETE FROM browser_sessions WHERE id_digest = ?", (_sha256_hex(sid),))
+            self._conn.execute("DELETE FROM browser_sessions WHERE id_digest = ?", (digest,))
+            if revoke_grants:
+                families = {
+                    row["family"]
+                    for row in self._conn.execute(
+                        "SELECT family FROM grants WHERE browser_session_digest = ?",
+                        (digest,),
+                    ).fetchall()
+                }
+                for fam in families:
+                    self._conn.execute("UPDATE grants SET revoked = 1 WHERE family = ?", (fam,))
+                self._conn.execute("UPDATE grants SET revoked = 1 WHERE browser_session_digest = ?", (digest,))
 
     # ── Grants / Tokens ─────────────────────────────────────────────────
-    def _issue_grant_locked(self, uid: str, *, family: str | None = None) -> dict[str, Any]:
+    def _issue_grant_locked(
+        self,
+        uid: str,
+        *,
+        family: str | None = None,
+        browser_session_digest: str = "",
+    ) -> dict[str, Any]:
         now = time.time()
         user_row = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
         if user_row is None:
@@ -361,8 +516,11 @@ class AuthDatabase:
         fam = family or str(uuid.uuid4())
         self._conn.execute(
             """
-            INSERT INTO grants (id, family, user_id, auth_version, access_digest, refresh_digest, access_expires_at, refresh_expires_at, revoked)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+            INSERT INTO grants (
+                id, family, user_id, auth_version, access_digest, refresh_digest,
+                access_expires_at, refresh_expires_at, revoked, browser_session_digest
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 grant_id,
@@ -373,6 +531,7 @@ class AuthDatabase:
                 _sha256_hex(refresh_token),
                 now + ACCESS_TTL_SECONDS,
                 now + REFRESH_TTL_SECONDS,
+                browser_session_digest,
             ),
         )
         return {
@@ -426,30 +585,72 @@ class AuthDatabase:
                 self._conn.execute("UPDATE grants SET revoked = 1 WHERE family = ?", (row["family"],))
                 return None
             self._conn.execute("UPDATE grants SET revoked = 1 WHERE id = ?", (row["id"],))
-            return self._issue_grant_locked(row["user_id"], family=row["family"])
+            return self._issue_grant_locked(
+                row["user_id"],
+                family=row["family"],
+                browser_session_digest=str(row["browser_session_digest"] or ""),
+            )
 
     def revoke_tokens(self, *, access_token: str = "", refresh_token: str = "") -> None:
         with self._lock, self._conn:
-            for token, col in ((access_token, "access_digest"), (refresh_token, "refresh_digest")):
-                if not token:
+            access_row = (
+                self._conn.execute(
+                    "SELECT family, user_id, browser_session_digest FROM grants WHERE access_digest = ?",
+                    (_sha256_hex(access_token),),
+                ).fetchone()
+                if access_token
+                else None
+            )
+            refresh_row = (
+                self._conn.execute(
+                    "SELECT family, user_id, browser_session_digest FROM grants WHERE refresh_digest = ?",
+                    (_sha256_hex(refresh_token),),
+                ).fetchone()
+                if refresh_token
+                else None
+            )
+            if access_token and refresh_token:
+                if access_row is None:
+                    raise PermissionError("令牌不属于同一账号")
+                if refresh_row is not None and access_row["user_id"] != refresh_row["user_id"]:
+                    raise PermissionError("令牌不属于同一账号")
+            families: set[str] = set()
+            session_digests: set[str] = set()
+            for row in (access_row, refresh_row):
+                if row is None:
                     continue
-                row = self._conn.execute(f"SELECT family FROM grants WHERE {col} = ?", (_sha256_hex(token),)).fetchone()
-                if row is not None:
-                    self._conn.execute("UPDATE grants SET revoked = 1 WHERE family = ?", (row["family"],))
+                families.add(str(row["family"]))
+                if row["browser_session_digest"]:
+                    session_digests.add(str(row["browser_session_digest"]))
+            for fam in families:
+                for linked in self._conn.execute(
+                    "SELECT browser_session_digest FROM grants WHERE family = ?",
+                    (fam,),
+                ).fetchall():
+                    if linked["browser_session_digest"]:
+                        session_digests.add(str(linked["browser_session_digest"]))
+                self._conn.execute("UPDATE grants SET revoked = 1 WHERE family = ?", (fam,))
+            for sess_digest in session_digests:
+                self._conn.execute("DELETE FROM browser_sessions WHERE id_digest = ?", (sess_digest,))
 
     # ── Tickets (PKCE) ──────────────────────────────────────────────────
-    def create_ticket(self, code_challenge: str) -> str:
+    def create_ticket_with_nonce(self, code_challenge: str) -> tuple[str, str]:
         challenge = str(code_challenge or "").strip()
         if not challenge.isascii() or not 32 <= len(challenge) <= 128:
             raise ValueError("无效的 code_challenge")
         now = time.time()
         tid = secrets.token_urlsafe(24)
+        cancel_nonce = secrets.token_urlsafe(24)
         with self._lock, self._conn:
             self._prune_locked(now)
             self._conn.execute(
-                "INSERT INTO tickets (id, code_challenge, status, expires_at) VALUES (?, ?, 'pending', ?)",
-                (tid, challenge, now + TICKET_TTL_SECONDS),
+                "INSERT INTO tickets (id, code_challenge, status, expires_at, cancel_digest) VALUES (?, ?, 'pending', ?, ?)",
+                (tid, challenge, now + TICKET_TTL_SECONDS, _sha256_hex(cancel_nonce)),
             )
+        return tid, cancel_nonce
+
+    def create_ticket(self, code_challenge: str) -> str:
+        tid, _nonce = self.create_ticket_with_nonce(code_challenge)
         return tid
 
     def get_ticket(self, ticket_id: str) -> sqlite3.Row | None:
@@ -462,25 +663,136 @@ class AuthDatabase:
                 return None
             return row
 
-    def approve_ticket(self, ticket_id: str, uid: str) -> dict[str, Any]:
+    def _approve_ticket_locked(
+        self,
+        ticket_id: str,
+        uid: str,
+        *,
+        browser_session_digest: str = "",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        now = time.time()
+        row = self._conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if row is None or row["expires_at"] <= now or row["status"] != "pending":
+            raise ValueError("登录票据已失效，请重新发起登录")
+        user = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        if user is None:
+            raise LookupError("用户不存在")
+        issued = self._issue_grant_locked(uid, browser_session_digest=browser_session_digest)
+        self._conn.execute(
+            "UPDATE tickets SET status = 'approved', user_id = ?, auth_version = ?, expires_at = ? WHERE id = ?",
+            (uid, user["auth_version"], now + TICKET_DELIVERY_TTL_SECONDS, ticket_id),
+        )
+        return issued, {"status": "approved", **issued}
+
+    def approve_ticket(self, ticket_id: str, uid: str, *, browser_session_digest: str = "") -> dict[str, Any]:
         now = time.time()
         with self._lock, self._conn:
-            row = self._conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
-            if row is None or row["expires_at"] <= now or row["status"] != "pending":
-                raise ValueError("登录票据已失效，请重新发起登录")
-            user = self._conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
-            if user is None:
-                raise LookupError("用户不存在")
-            issued = self._issue_grant_locked(uid)
-            self._conn.execute(
-                "UPDATE tickets SET status = 'approved', user_id = ?, auth_version = ?, expires_at = ? WHERE id = ?",
-                (uid, user["auth_version"], now + TICKET_DELIVERY_TTL_SECONDS, ticket_id),
+            issued, delivery_payload = self._approve_ticket_locked(
+                ticket_id,
+                uid,
+                browser_session_digest=browser_session_digest,
             )
             self._deliveries[ticket_id] = _TicketDelivery(
-                payload={"status": "approved", **issued},
+                payload=delivery_payload,
                 expires_at=now + TICKET_DELIVERY_TTL_SECONDS,
             )
             return issued["account"]
+
+    def register_and_approve(
+        self,
+        username: str,
+        password: str,
+        ticket_id: str,
+        *,
+        nickname: str = "",
+        email: str = "",
+        old_sid: str = "",
+    ) -> tuple[dict[str, Any], str, str]:
+        uname = str(username or "").strip()
+        if not USERNAME_RE.match(uname):
+            raise ValueError("用户名需为 2-32 位字母、数字、下划线或连字符")
+        if len(password or "") < 6:
+            raise ValueError("密码至少需要 6 位")
+        mail = str(email or "").strip()
+        if mail and not EMAIL_RE.match(mail):
+            raise ValueError("邮箱格式不正确")
+        nick = str(nickname or "").strip()[:40] or uname
+        uid = "u-" + secrets.token_hex(12)
+        pw_hash = hash_password(password, n=self._scrypt_n)
+        now = time.time()
+        with self._lock, self._conn:
+            trow = self._conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            if trow is None or trow["expires_at"] <= now or trow["status"] != "pending":
+                raise ValueError("登录票据已失效，请重新发起登录")
+            if self._conn.execute("SELECT 1 FROM users WHERE username_lower = ?", (uname.lower(),)).fetchone():
+                raise ValueError("用户名已被占用")
+            if mail and self._conn.execute("SELECT 1 FROM users WHERE email_lower = ?", (mail.lower(),)).fetchone():
+                raise ValueError("邮箱已被注册")
+            self._conn.execute(
+                """
+                INSERT INTO users (id, username, username_lower, email, email_lower, nickname, avatar_url, password_hash, auth_version, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, '', ?, 1, ?)
+                """,
+                (uid, uname, uname.lower(), mail, mail.lower() if mail else None, nick, pw_hash, now),
+            )
+            new_sid, new_csrf = self._create_browser_session_locked(uid)
+            issued, delivery_payload = self._approve_ticket_locked(
+                ticket_id,
+                uid,
+                browser_session_digest=_sha256_hex(new_sid),
+            )
+            if old_sid:
+                self._conn.execute("DELETE FROM browser_sessions WHERE id_digest = ?", (_sha256_hex(old_sid),))
+        with self._lock:
+            self._deliveries[ticket_id] = _TicketDelivery(
+                payload=delivery_payload,
+                expires_at=now + TICKET_DELIVERY_TTL_SECONDS,
+            )
+        return issued["account"], new_sid, new_csrf
+
+    def approve_with_new_session(
+        self,
+        ticket_id: str,
+        uid: str,
+        *,
+        old_sid: str = "",
+    ) -> tuple[dict[str, Any], str, str]:
+        now = time.time()
+        with self._lock, self._conn:
+            new_sid, new_csrf = self._create_browser_session_locked(uid)
+            issued, delivery_payload = self._approve_ticket_locked(
+                ticket_id,
+                uid,
+                browser_session_digest=_sha256_hex(new_sid),
+            )
+            if old_sid:
+                self._conn.execute("DELETE FROM browser_sessions WHERE id_digest = ?", (_sha256_hex(old_sid),))
+        with self._lock:
+            self._deliveries[ticket_id] = _TicketDelivery(
+                payload=delivery_payload,
+                expires_at=now + TICKET_DELIVERY_TTL_SECONDS,
+            )
+        return issued["account"], new_sid, new_csrf
+
+    def deny_ticket_scoped(self, ticket_id: str, nonce: str) -> bool:
+        if not ticket_id or not nonce or not nonce.isascii():
+            return False
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT status, expires_at, cancel_digest FROM tickets WHERE id = ?",
+                (ticket_id,),
+            ).fetchone()
+            if row is None or row["expires_at"] <= now or row["status"] != "pending":
+                return False
+            expected = str(row["cancel_digest"] or "")
+            if not expected or not hmac.compare_digest(_sha256_hex(nonce), expected):
+                return False
+            self._conn.execute(
+                "UPDATE tickets SET status = 'denied' WHERE id = ? AND status = 'pending'",
+                (ticket_id,),
+            )
+            return True
 
     def deny_ticket(self, ticket_id: str) -> None:
         with self._lock, self._conn:
@@ -526,6 +838,12 @@ class _AuthHTTPServer(ThreadingHTTPServer):
         if not self.public_base_url:
             self.public_base_url = f"http://{address[0]}:{self.server_port}"
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _exc_type, exc, _tb = sys.exc_info()
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTTPRequestHandler]:
     class AuthHandler(BaseHTTPRequestHandler):
@@ -536,6 +854,18 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             return (public_base_url or getattr(self.server, "public_base_url", "")
                     or f"http://127.0.0.1:{self.server.server_port}").rstrip("/")
 
+        def _drain_unread_body(self) -> None:
+            """Drain small unread request bodies before closing on 4xx to avoid Windows TCP RST (WinError 10053)."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return
+            if 0 < length <= 65536:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
+
         def _check_request(self, *, write: bool = False) -> bool:
             base = self._base_url()
             hosts = self.headers.get_all("Host", [])
@@ -543,18 +873,24 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             browser_write = write and self.path.startswith("/sso/api/")
             if (len(hosts) != 1 or any(c in hosts[0] for c in "/?#")
                     or not same_http_origin(f"{urlsplit(base).scheme}://{hosts[0]}", base)):
+                if write:
+                    self._drain_unread_body()
                 self._send_json(403, {"error": "非法服务地址"})
                 return False
             if (browser_write and not origins) or (origins and (
                     len(origins) != 1 or not same_http_origin(origins[0], base)
                     or origins[0].count("/") != 2 or "?" in origins[0] or "#" in origins[0])):
+                if write:
+                    self._drain_unread_body()
                 self._send_json(403, {"error": "非法请求来源"})
                 return False
             if write and (len(self.headers.get_all("Content-Type", [])) != 1
                           or self.headers.get_content_type() != "application/json"):
+                self._drain_unread_body()
                 self._send_json(415, {"error": "请求必须使用 application/json"})
                 return False
             if write and not db.check_rate_limit(f"write:{self.client_address[0]}", limit=60):
+                self._drain_unread_body()
                 self._send_json(429, {"error": "操作过于频繁，请稍后再试"})
                 return False
             return True
@@ -571,7 +907,10 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             for header in cookies or []:
                 self.send_header("Set-Cookie", self._cookie_header(header))
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
         def _send_html(self, code: int, html: str, *, cookies: list[str] | None = None) -> None:
             raw = html.encode("utf-8")
@@ -584,7 +923,10 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             for header in cookies or []:
                 self.send_header("Set-Cookie", self._cookie_header(header))
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
         def _read_json(self) -> dict[str, Any]:
             try:
@@ -638,21 +980,34 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
 
             if path == "/sso/authorize":
                 ticket_id = (query.get("ticket") or [""])[0].strip()
+                nonce = (query.get("nonce") or [""])[0].strip()
                 force_switch = (query.get("switch") or ["0"])[0] in {"1", "true", "yes"}
                 ticket = db.get_ticket(ticket_id)
+                nonce_ok = False
+                if ticket is not None and ticket["status"] == "pending":
+                    expected_nonce = str(ticket["cancel_digest"] or "")
+                    if not expected_nonce:
+                        nonce_ok = True
+                    elif nonce and nonce.isascii() and hmac.compare_digest(_sha256_hex(nonce), expected_nonce):
+                        nonce_ok = True
                 sid = self._cookie_value(COOKIE_NAME)
                 account, csrf = db.resolve_browser_session(sid)
                 if not csrf:
                     csrf = secrets.token_urlsafe(24)
+                valid_ticket = ticket is not None and ticket["status"] == "pending" and nonce_ok
                 context = {
-                    "valid": ticket is not None and ticket["status"] == "pending",
+                    "valid": valid_ticket,
                     "ticket": ticket_id,
                     "force_switch": force_switch,
                     "account": account,
                     "csrf": csrf,
-                    "error": "登录票据已过期或无效，请回到桌面端重试。" if (ticket is None or ticket["status"] != "pending") else "",
+                    "error": "登录票据已过期或无效，请回到桌面端重试。" if not valid_ticket else "",
                 }
                 cookies = [f"cp_csrf={csrf}; Path=/; HttpOnly; SameSite=Lax"]
+                if valid_ticket and nonce and nonce.isascii():
+                    cookies.append(
+                        f"{_ticket_bind_cookie_name(ticket_id)}={nonce}; Path=/sso/api; HttpOnly; SameSite=Lax; Max-Age={TICKET_TTL_SECONDS}"
+                    )
                 self._send_html(200, render_authorize_page(context), cookies=cookies)
                 return
 
@@ -671,6 +1026,18 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                 self._send_json(200, {"account": account})
                 return
 
+            if path == "/api/admin/users":
+                account = db.resolve_access_token(self._bearer_token())
+                if account is None:
+                    self._send_json(401, {"error": "未登录或令牌已过期"})
+                    return
+                if account.get("role") != "admin":
+                    self._send_json(403, {"error": "需要管理员权限"})
+                    return
+                users = db.list_users(tenant_id=str(account.get("tenant_id") or DEFAULT_TENANT_ID))
+                self._send_json(200, {"users": users})
+                return
+
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -682,12 +1049,15 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             if path == "/api/auth/tickets":
                 data = self._read_json()
                 try:
-                    tid = db.create_ticket(str(data.get("code_challenge") or ""))
+                    tid, cancel_nonce = db.create_ticket_with_nonce(str(data.get("code_challenge") or ""))
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                     return
                 switch_flag = "1" if data.get("switch") else "0"
-                authorize_url = f"{self._base_url()}/sso/authorize?ticket={quote(tid)}&switch={switch_flag}"
+                authorize_url = (
+                    f"{self._base_url()}/sso/authorize?ticket={quote(tid)}"
+                    f"&switch={switch_flag}&nonce={quote(cancel_nonce)}"
+                )
                 self._send_json(200, {
                     "ticket_id": tid,
                     "authorize_url": authorize_url,
@@ -707,10 +1077,14 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
 
             if path == "/api/auth/logout":
                 data = self._read_json()
-                db.revoke_tokens(
-                    access_token=self._bearer_token(),
-                    refresh_token=str(data.get("refresh_token") or "").strip(),
-                )
+                try:
+                    db.revoke_tokens(
+                        access_token=self._bearer_token(),
+                        refresh_token=str(data.get("refresh_token") or "").strip(),
+                    )
+                except PermissionError as exc:
+                    self._send_json(403, {"error": str(exc)})
+                    return
                 self._send_json(200, {"ok": True})
                 return
 
@@ -735,27 +1109,22 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                         self._send_json(429, {"error": "操作过于频繁，请稍后再试"})
                         return
                     try:
-                        account = db.register_user(
+                        approved, new_sid, new_csrf = db.register_and_approve(
                             str(data.get("username") or ""),
                             str(data.get("password") or ""),
+                            ticket_id,
                             nickname=str(data.get("nickname") or ""),
                             email=str(data.get("email") or ""),
+                            old_sid=sid,
                         )
-                    except ValueError as exc:
-                        self._send_json(400, {"error": str(exc)})
-                        return
-                    try:
-                        approved = db.approve_ticket(ticket_id, account["uid"])
                     except (ValueError, LookupError) as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
-                    if sid:
-                        db.delete_browser_session(sid)
-                    new_sid, new_csrf = db.create_browser_session(account["uid"])
+                    clear_bind = f"{_ticket_bind_cookie_name(ticket_id)}=; Path=/sso/api; HttpOnly; SameSite=Lax; Max-Age=0"
                     self._send_json(
                         200,
                         {"approved": True, "account": approved, "csrf": new_csrf},
-                        cookies=[self._set_session_cookie(new_sid)],
+                        cookies=[self._set_session_cookie(new_sid), clear_bind],
                     )
                     return
 
@@ -774,17 +1143,19 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                         self._send_json(401, {"error": "用户名或密码不正确"})
                         return
                     try:
-                        approved = db.approve_ticket(ticket_id, account["uid"])
+                        approved, new_sid, new_csrf = db.approve_with_new_session(
+                            ticket_id,
+                            account["uid"],
+                            old_sid=sid,
+                        )
                     except (ValueError, LookupError) as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
-                    if sid:
-                        db.delete_browser_session(sid)
-                    new_sid, new_csrf = db.create_browser_session(account["uid"])
+                    clear_bind = f"{_ticket_bind_cookie_name(ticket_id)}=; Path=/sso/api; HttpOnly; SameSite=Lax; Max-Age=0"
                     self._send_json(
                         200,
                         {"approved": True, "account": approved, "csrf": new_csrf},
-                        cookies=[self._set_session_cookie(new_sid)],
+                        cookies=[self._set_session_cookie(new_sid), clear_bind],
                     )
                     return
 
@@ -793,21 +1164,36 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                         self._send_json(401, {"error": "登录状态已失效，请重新登录"})
                         return
                     try:
-                        approved = db.approve_ticket(ticket_id, sess_account["uid"])
+                        approved = db.approve_ticket(
+                            ticket_id,
+                            sess_account["uid"],
+                            browser_session_digest=_sha256_hex(sid) if sid else "",
+                        )
                     except (ValueError, LookupError) as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
-                    self._send_json(200, {"approved": True, "account": approved, "csrf": sess_csrf})
+                    clear_bind = f"{_ticket_bind_cookie_name(ticket_id)}=; Path=/sso/api; HttpOnly; SameSite=Lax; Max-Age=0"
+                    self._send_json(
+                        200,
+                        {"approved": True, "account": approved, "csrf": sess_csrf},
+                        cookies=[clear_bind],
+                    )
                     return
 
                 if action == "deny":
-                    if ticket_id:
-                        db.deny_ticket(ticket_id)
-                    self._send_json(200, {"denied": True})
+                    if not ticket_id:
+                        self._send_json(400, {"error": "缺少登录票据"})
+                        return
+                    nonce_cookie = self._cookie_value(_ticket_bind_cookie_name(ticket_id))
+                    if not db.deny_ticket_scoped(ticket_id, nonce_cookie):
+                        self._send_json(403, {"error": "无权取消该登录票据"})
+                        return
+                    clear_bind = f"{_ticket_bind_cookie_name(ticket_id)}=; Path=/sso/api; HttpOnly; SameSite=Lax; Max-Age=0"
+                    self._send_json(200, {"denied": True}, cookies=[clear_bind])
                     return
 
                 if action == "logout":
-                    db.delete_browser_session(sid)
+                    db.delete_browser_session(sid, revoke_grants=True)
                     fresh_csrf = secrets.token_urlsafe(24)
                     self._send_json(
                         200,
@@ -844,6 +1230,29 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
                     return
                 self._send_json(200, {"account": updated})
                 return
+
+            if parsed.path.startswith("/api/admin/users/") and parsed.path.endswith("/role"):
+                account = db.resolve_access_token(self._bearer_token())
+                if account is None:
+                    self._send_json(401, {"error": "未登录或令牌已过期"})
+                    return
+                if account.get("role") != "admin":
+                    self._send_json(403, {"error": "需要管理员权限"})
+                    return
+                target_uid = parsed.path[len("/api/admin/users/"):-len("/role")].strip("/")
+                target = db.get_user(target_uid)
+                if target is None or target.get("tenant_id") != account.get("tenant_id"):
+                    self._send_json(404, {"error": "用户不存在"})
+                    return
+                data = self._read_json()
+                try:
+                    updated = db.set_user_role(target_uid, str(data.get("role") or ""))
+                except (ValueError, LookupError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, {"account": updated})
+                return
+
             self._send_json(404, {"error": "not found"})
 
     return AuthHandler

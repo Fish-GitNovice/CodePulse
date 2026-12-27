@@ -86,24 +86,29 @@ class AutomationService:
             url=URL.create('sqlite', database=str(jobs_db)),
             engine_options={'connect_args': {'timeout': 15.0}},
         )
+        self._jobstore_engine = jobstore.engine
         try:
             with jobstore.engine.connect() as conn:
                 conn.exec_driver_sql('PRAGMA journal_mode=WAL')
                 conn.exec_driver_sql('PRAGMA busy_timeout=15000')
         except Exception:
             logging.getLogger(__name__).debug('配置 jobs.sqlite3 WAL 失败', exc_info=True)
-        self.scheduler = BackgroundScheduler(
-            executors={'default': ThreadPoolExecutor(10), 'reminders': ThreadPoolExecutor(2)},
-            jobstores={'default': jobstore},
-            job_defaults={'coalesce': True, 'max_instances': 1, 'misfire_grace_time': 300},
-            timezone=timezone.utc,
-        )
-        self.scheduler.add_listener(self._missed, EVENT_JOB_MISSED)
-        for db_name in ('tasks.sqlite3', 'jobs.sqlite3'):
-            db_path = self.home / db_name
-            if not db_path.exists():
-                db_path.touch()
-            _restrict_to_current_user(db_path)
+        try:
+            self.scheduler = BackgroundScheduler(
+                executors={'default': ThreadPoolExecutor(10), 'reminders': ThreadPoolExecutor(2)},
+                jobstores={'default': jobstore},
+                job_defaults={'coalesce': True, 'max_instances': 1, 'misfire_grace_time': 300},
+                timezone=timezone.utc,
+            )
+            self.scheduler.add_listener(self._missed, EVENT_JOB_MISSED)
+            for db_name in ('tasks.sqlite3', 'jobs.sqlite3'):
+                db_path = self.home / db_name
+                if not db_path.exists():
+                    db_path.touch()
+                _restrict_to_current_user(db_path)
+        except Exception:
+            self._dispose_jobstore_engine()
+            raise
 
     def start(self):
         self.store.recover_interrupted()
@@ -187,6 +192,21 @@ class AutomationService:
                 self.scheduler.remove_job(task['id'])
 
     def dispatch(self, method, project, arguments):
+        from contextlib import nullcontext
+        from ..user_scope import UserScope, bind_user_scope
+
+        raw_args = dict(arguments) if isinstance(arguments, dict) else {}
+        raw_uid = str(raw_args.pop('_user_id', '') or '').strip()
+        raw_tid = str(raw_args.pop('_tenant_id', '') or '').strip()
+        user_ctx = (
+            bind_user_scope(UserScope(user_id=raw_uid, tenant_id=raw_tid or 'default', role='user'))
+            if raw_uid
+            else nullcontext()
+        )
+        with user_ctx:
+            return self._dispatch_scoped(method, project, raw_args)
+
+    def _dispatch_scoped(self, method, project, arguments):
         project = str(Path(project).resolve())
         if method == 'health':
             return {'status': 'ok', 'pid': os.getpid(), 'scheduler_running': self.scheduler.running, 'windowless_spawn': True}
@@ -370,6 +390,15 @@ class AutomationService:
             policy['reasoning_level'] = value['reasoning_level']
         return policy
 
+    def _dispose_jobstore_engine(self) -> None:
+        engine = getattr(self, '_jobstore_engine', None)
+        if engine is not None:
+            self._jobstore_engine = None
+            try:
+                engine.dispose()
+            except Exception:
+                logging.getLogger(__name__).debug('释放 jobs.sqlite3 引擎失败', exc_info=True)
+
     def close(self):
         try:
             if self.workers is not None:
@@ -377,6 +406,7 @@ class AutomationService:
             if self.scheduler.running:
                 self.scheduler.shutdown(wait=True)
         finally:
+            self._dispose_jobstore_engine()
             if self.workers is not None:
                 self.workers.unregister()
             self.browser.close()
@@ -425,9 +455,24 @@ def _serve_locked(home):
                 result = service.dispatch(data['method'], data['project'], data['arguments'])
                 payload = {'ok': True, 'result': result}
             except Exception as exc:
-                # Browser failures contain useful locator diagnostics but may
-                # also echo form values; expose a bounded, safe failure message.
-                message = str(exc) if isinstance(exc, ValueError) else f'{type(exc).__name__}：操作未确认成功。请读取最新页面/任务状态后处理；不要自动重放写操作。'
+                # Browser failures contain useful network/locator diagnostics but may
+                # also echo form values; expose only safe, structured error codes/hints.
+                if isinstance(exc, ValueError):
+                    message = str(exc)
+                else:
+                    import re
+                    raw = str(exc) or ''
+                    hints: list[str] = []
+                    net_m = re.search(r'\bnet::ERR_[A-Z0-9_]+\b', raw)
+                    if net_m:
+                        hints.append(net_m.group(0))
+                    timeout_m = re.search(r'\bTimeout\s+\d+(?:\.\d+)?\s*ms\s+exceeded\b', raw, re.I)
+                    if timeout_m:
+                        hints.append(timeout_m.group(0))
+                    if 'strict mode violation' in raw.lower():
+                        hints.append('strict mode violation（定位命中多个元素）')
+                    hint_suffix = f"（{'；'.join(hints)}）" if hints else ''
+                    message = f'{type(exc).__name__}{hint_suffix}：操作未确认成功。请读取最新页面/任务状态后处理；不要自动重放写操作。'
                 payload = {'ok': False, 'error': message[:2000]}
                 if isinstance(exc, AutomationError):
                     payload['code'] = exc.code

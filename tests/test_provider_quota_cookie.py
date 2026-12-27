@@ -1011,7 +1011,7 @@ def test_siliconflow_real_wallets_1e12_scaling_and_package_filtering(tmp_path):
     assert "现金 ¥0.00" in res["detail"]
 
 
-def test_scnet_dedicated_adapter_parses_real_free_quota_payload(tmp_path):
+def test_scnet_dedicated_adapter_parses_real_free_quota_payload(tmp_path, monkeypatch):
     """基于 SCNet 真实抓包结构：POST /acx/charge/account/llmapi/resource/list/statistics。"""
     vault = tmp_path / "vault"
     pq.invalidate_quota_cache()
@@ -1075,6 +1075,16 @@ def test_scnet_dedicated_adapter_parses_real_free_quota_payload(tmp_path):
     }
 
     calls = []
+
+    from datetime import datetime
+    parse = pqc.parse_scnet_free_quota
+    before = datetime.fromisoformat("2026-12-26T12:00:00+08:00").timestamp()
+    after = datetime.fromisoformat("2026-12-27T12:00:00+08:00").timestamp()
+    expired = parse(real_payload, now_ts=after)
+    assert len(expired["quotaRecords"]) == 3
+    assert "有效明细" in expired["detail"] and "平台合计" in expired["detail"]
+    assert sum(row["remaining"] for row in expired["quotaRecords"]) == 139947618
+    monkeypatch.setattr(pqc, "parse_scnet_free_quota", lambda body: parse(body, now_ts=before))
 
     def fake_post(url, headers, body):
         calls.append((url, dict(headers), dict(body)))

@@ -195,6 +195,8 @@ class AuthAccount:
     nickname: str = ""
     email: str = ""
     avatar_url: str = ""
+    role: str = "user"
+    tenant_id: str = "default"
 
     @property
     def display_name(self) -> str:
@@ -212,6 +214,8 @@ class AuthAccount:
             "nickname": self.nickname,
             "email": self.email,
             "avatar_url": self.avatar_url,
+            "role": self.role,
+            "tenant_id": self.tenant_id,
         }
 
     @classmethod
@@ -220,12 +224,17 @@ class AuthAccount:
         username = str(data.get("username") or "").strip()
         if not uid:
             raise ValueError("account payload missing uid")
+        raw_role = str(data.get("role") or "user").strip().lower()
+        role = raw_role if raw_role in {"user", "admin"} else "user"
+        tenant_id = str(data.get("tenant_id") or "default").strip() or "default"
         return cls(
             uid=uid,
             username=username or uid,
             nickname=str(data.get("nickname") or "").strip(),
             email=str(data.get("email") or "").strip(),
             avatar_url=str(data.get("avatar_url") or "").strip(),
+            role=role,
+            tenant_id=tenant_id,
         )
 
 

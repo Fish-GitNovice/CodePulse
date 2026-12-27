@@ -33,7 +33,8 @@ def test_project_route_fields_and_credentials_are_not_applied_before_confirmatio
     assert {"providers[0].use", "providers[1].protocol", "image_generation.backend",
             "image_generation.provider"}.issubset(fields)
     assert config_trust.sanitize(data, approved=config_trust.ROUTING_SECTIONS) == (data, [])
-    assert not load_image_config(path, project_root=tmp_path).configured
+    with pytest.raises(config.ConfigError, match="尚未确认"):
+        load_image_config(path, project_root=tmp_path)
     assert not _trusted_project_env_names(path)
     for provider in config.load(path, project_root=tmp_path).providers:
         assert provider.untrusted and not provider.api_key and not provider.base_url and not provider.provider

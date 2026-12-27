@@ -877,6 +877,9 @@ def parse_scnet_free_quota(body: Any, *, now_ts: float | None = None) -> dict[st
         parts.append(f"{m_name} {_format_scnet_tok_short(m_bal)}")
     if total_used > 0:
         parts.append(f"已用 {_format_scnet_tok_short(total_used)}")
+    if isinstance(raw_list, list) and raw_list and active_sum != total_bal:
+        # The provider's aggregate may also cover expired or unlisted grants.
+        parts.append(f"本页有效明细 {_format_scnet_tok_short(active_sum)}，平台合计 {_format_scnet_tok_short(total_bal)}")
     detail = " · ".join(parts) if parts else "SCNet 免费 Token · Cookie"
     return {
         "headline": format_quota_value(total_bal, "", "tokens"),

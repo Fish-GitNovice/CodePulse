@@ -14,6 +14,7 @@ from typing import Any
 from ..llm import ImageBlock, Message
 from ..mutations import atomic_write, atomic_write_bytes, file_lock, win_long_path
 from ..safe_paths import is_link, plain_child
+from ..secret_guard import redact, redact_json_value
 from .state import SessionRuntime
 
 
@@ -167,10 +168,29 @@ class ImageArchive:
                 if written is not None:
                     digest, path = written
                     item.update(data='', archive_image=path.name, sha256=digest)
-            rows.append(row)
+            rows.append(_sanitize_history_row(row))
         data = json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
         self.reserve(len(data.encode('utf-8')))
         return data
+
+
+def _sanitize_history_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Redact credentials in archived message payloads while keeping IDs and image refs intact."""
+    if 'content' in row:
+        row['content'] = redact_json_value(row['content'])
+    for tb in row.get('thinking_blocks') or []:
+        if isinstance(tb, dict):
+            if isinstance(tb.get('thinking'), str):
+                tb['thinking'] = redact(tb['thinking'])[0]
+            if isinstance(tb.get('text'), str):
+                tb['text'] = redact(tb['text'])[0]
+    for use in row.get('tool_uses') or []:
+        if isinstance(use, dict) and 'input' in use:
+            use['input'] = redact_json_value(use['input'])
+    for result in row.get('tool_results') or []:
+        if isinstance(result, dict) and isinstance(result.get('content'), str):
+            result['content'] = redact(result['content'])[0]
+    return row
 
 
 def _image_fields(row: dict[str, Any]) -> Iterator[dict[str, Any]]:

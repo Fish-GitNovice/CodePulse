@@ -31,13 +31,19 @@ from ..child_env import runtime_environment
 from ..git_safety import git_executable, inspection_environment
 from ..http_redirects import same_http_origin
 from ..provider_catalog import is_loopback_url, normalize_base_url, resolve_provider
+from ..turn_presentation import WebTurn, action, command_exit, verification_hint
+from ..verification import display_outcome
+from ..agent.types import CANCELLED_NOTICE
+from ..agent.runner_helpers import result_code_from_content
 from ..agent.headless_runtime import CoreSessionService, _build_daemon_service, event_to_dict
 from ..agent.types import PlanMode
 from ..config import load_effective
 from ..llm import ImageBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
 from ..mutations import atomic_write, atomic_write_bytes, file_lock, win_long_path
 from ..permission.rule import secret_file_name
+from ..secret_guard import MASK, redact, redact_json_value
 from ..session.lease import SessionLease, SessionLeaseBusy, inspect_session_lease
+from ..user_scope import UserScope, bind_user_scope, current_user_scope, resolve_user_key
 from ..tool.search import IGNORED_DIRS
 from ..tool.static_preview import (
     DESKTOP_PREVIEW_TOKEN,
@@ -65,6 +71,63 @@ _SKIP_DIR_NAMES = frozenset(IGNORED_DIRS) | frozenset({
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _API_KEY_CHARSET = re.compile(r"[\x21-\x7E]+")
 _VALID_PROTOCOLS = frozenset({"anthropic", "openai", "openai-compat"})
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"(?:api[_-]?key|apikey|auth[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token"
+    r"|client[_-]?secret|token|secret|password|passwd|pass|pwd|credential|x-amz-signature|sig|key)$",
+    re.IGNORECASE,
+)
+_ABS_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s\"'<>|,;)\]]+|\\\\[^\s\"'<>|,;)\]]+|/(?:Users|home|tmp|var|etc|opt|mnt|root)/[^\s\"'<>|,;)\]]+)"
+)
+
+
+def _safe_error_text(text: str) -> str:
+    masked, _ = redact(str(text or ""))
+    return _ABS_PATH_RE.sub("<path>", masked)
+
+
+def _safe_error_message(prefix: str, exc: BaseException) -> str:
+    if isinstance(exc, FileNotFoundError):
+        return f"{prefix}: 资源不存在"
+    if isinstance(exc, PermissionError):
+        return f"{prefix}: 权限不足"
+    _LOG.warning("%s", prefix, exc_info=True)
+    return f"{prefix}: {type(exc).__name__}"
+
+
+def _sanitize_target_display(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        netloc = parsed.netloc
+        if "@" in netloc:
+            _userinfo, host_part = netloc.rsplit("@", 1)
+            netloc = f"{MASK}@{host_part}"
+        query = parsed.query
+        if query:
+            pairs = []
+            for key, val in parse_qsl(query, keep_blank_values=True):
+                if _SENSITIVE_QUERY_PARAM_RE.search(key):
+                    pairs.append((key, MASK))
+                else:
+                    pairs.append((key, redact(val)[0]))
+            query = urlencode(pairs, doseq=True)
+        rebuilt = urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+        return redact(rebuilt)[0]
+    return redact(raw)[0]
+
+
+def _display_config_path(config_path: Path) -> str:
+    try:
+        resolved = config_path.expanduser().resolve()
+        home_dir = userdirs.home().expanduser().resolve()
+        if resolved.is_relative_to(home_dir):
+            return f"~/.codepulse/{resolved.relative_to(home_dir).as_posix()}"
+    except (OSError, ValueError):
+        pass
+    return config_path.name
 
 
 def _valid_session_id(session_id: str) -> bool:
@@ -167,7 +230,7 @@ def _serialize_block(block: Any) -> dict[str, Any] | None:
     if isinstance(block, str):
         return {"type": "text", "text": block}
     if isinstance(block, ThinkingBlock):
-        return {"type": "thinking", "text": block.thinking}
+        return None
     if isinstance(block, ToolUseBlock):
         return {
             "type": "tool_use",
@@ -181,19 +244,27 @@ def _serialize_block(block: Any) -> dict[str, Any] | None:
             "tool_use_id": block.tool_use_id,
             "content": block.content,
             "is_error": bool(block.is_error),
+            "execution_status": block.execution_status,
         }
     if isinstance(block, ImageBlock):
         return {"type": "image", "media_type": block.media_type}
     return None
 
 
+def _is_hidden_transcript_message(message: Any) -> bool:
+    """Hide internal repair-retry placeholders and compacted summary blocks from web transcript view."""
+    if getattr(message, "turn_status", "") == "repair_retry":
+        return True
+    role = str(getattr(message, "role", "") or "")
+    content = str(getattr(message, "content", "") or "")
+    if role == "user" and not getattr(message, "tool_results", None) and content.lstrip().startswith("<context-summary>"):
+        return True
+    return False
+
+
 def serialize_message(message: Any) -> dict[str, Any]:
     """Serialize one ``codepulse.llm.Message`` into JSON-friendly transcript blocks."""
     blocks: list[dict[str, Any]] = []
-    for tb in getattr(message, "thinking_blocks", ()) or ():
-        text = getattr(tb, "thinking", "") or getattr(tb, "text", "")
-        if text:
-            blocks.append({"type": "thinking", "text": str(text)})
     raw_content = getattr(message, "content", "")
     if isinstance(raw_content, str):
         if raw_content:
@@ -218,8 +289,24 @@ def serialize_message(message: Any) -> dict[str, Any]:
             "tool_use_id": str(getattr(tr, "tool_use_id", "")),
             "content": str(getattr(tr, "content", "")),
             "is_error": bool(getattr(tr, "is_error", False)),
+            "execution_status": getattr(tr, "execution_status", ""),
         })
+    for block in blocks:
+        if block["type"] == "tool_use":
+            block["label"] = action(block["name"], block["arguments"])[1]
+        elif block["type"] == "tool_result":
+            if block["is_error"]:
+                code = result_code_from_content(block["content"])
+                if code in {"timeout", "cancelled"}:
+                    block["execution_status"] = code
+            # Avoid parsing large non-command outputs.
+            if '"exit_code"' in block["content"] or 'exit_code_accepted' in block["content"]:
+                block["exit_code"] = command_exit(block["content"])
+    outcome = display_outcome(message)
     return {
+        "turn_status": outcome,
+        "verification_hint": verification_hint(getattr(message, "completion_report", None)) if outcome == "partial" else "",
+        "turn_error": getattr(message, "turn_error", ""),
         "role": str(getattr(message, "role", "user")),
         "content": blocks,
     }
@@ -373,6 +460,8 @@ def _put_bounded_nowait(
 class ServerState:
     """Owns auth token, workspace registry, terminals, active turns, and pending permissions."""
 
+    DEFAULT_MAX_ACTIVE_TURNS = 16
+
     def __init__(
         self,
         *,
@@ -384,9 +473,45 @@ class ServerState:
         service_builder: Callable[..., tuple[CoreSessionService, Callable[[], Any]]] | None = None,
         shutdown_callback: Callable[[], None] | None = None,
         session_client: str = sessions.CLIENT_DESKTOP,
+        allow_bypass_permissions: bool = False,
+        max_active_turns: int | None = None,
+        auth_verifier: Callable[[str], dict[str, Any] | None] | None = None,
+        auth_db: Any | None = None,
+        auth_server_url: str | None = None,
+        user_projects_resolver: Callable[[UserScope], list[Path]] | None = None,
+        workspaces_root: Path | None = None,
+        idle_sweep_interval_seconds: float = 60.0,
     ) -> None:
         sessions.set_client(session_client)
         self.token = token or secrets.token_urlsafe(32)
+        self.allow_bypass_permissions = bool(allow_bypass_permissions)
+        self.auth_db = auth_db
+        self.auth_server_url = (auth_server_url or "").strip().rstrip("/")
+        if auth_verifier is not None:
+            self._auth_verifier: Callable[[str], dict[str, Any] | None] | None = auth_verifier
+        elif auth_db is not None:
+            self._auth_verifier = auth_db.resolve_access_token
+        elif self.auth_server_url:
+            self._auth_verifier = self._make_http_verifier(self.auth_server_url)
+        else:
+            self._auth_verifier = None
+        self.user_projects_resolver = user_projects_resolver
+        self.workspaces_root = (
+            Path(workspaces_root).expanduser().resolve()
+            if workspaces_root is not None
+            else userdirs.path("workspaces").resolve()
+        )
+        self._user_configs_root = self.workspaces_root.parent / "user_configs"
+        if max_active_turns is None:
+            raw_limit = os.environ.get("CODEPULSE_MAX_ACTIVE_TURNS", "").strip()
+            try:
+                resolved_limit = int(raw_limit) if raw_limit else self.DEFAULT_MAX_ACTIVE_TURNS
+            except ValueError:
+                resolved_limit = self.DEFAULT_MAX_ACTIVE_TURNS
+        else:
+            resolved_limit = int(max_active_turns)
+        self.max_active_turns = max(0, resolved_limit)
+        self.rejected_turns_total = 0
         self.extra_projects = [Path(p).resolve() for p in (extra_projects or ())]
         self.allowed_hosts = set(allowed_hosts) if allowed_hosts is not None else None
         self.web_dir = (web_dir or STATIC_WEB_DIR).resolve()
@@ -395,6 +520,8 @@ class ServerState:
         self._custom_service_builder = service_builder is not None
         from ..session.runtime_pool import ProjectRuntimePool
         self.runtime_pool = ProjectRuntimePool(max_projects=3, idle_ttl_seconds=300.0)
+        self.idle_sweep_interval_seconds = max(0.0, float(idle_sweep_interval_seconds))
+        self._sweep_task: asyncio.Task[None] | None = None
         self.shutdown_callback = shutdown_callback
         self.terminals = TerminalManager()
         self.hub = TurnEventHub()
@@ -407,27 +534,119 @@ class ServerState:
         self._shutdown_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
+    @staticmethod
+    def _make_http_verifier(base_url: str) -> Callable[[str], dict[str, Any] | None]:
+        import httpx
+        from ..account.session import normalize_server_url
+
+        clean_url = normalize_server_url(base_url)
+
+        def _verify(token: str) -> dict[str, Any] | None:
+            if not token:
+                return None
+            try:
+                with httpx.Client(base_url=clean_url, timeout=5.0, trust_env=False) as client:
+                    resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+                if resp.status_code != 200:
+                    return None
+                acct = resp.json().get("account")
+                return acct if isinstance(acct, dict) else None
+            except Exception:
+                return None
+
+        return _verify
+
+    @property
+    def multi_user(self) -> bool:
+        return self._auth_verifier is not None
+
+    def verify_bearer_account(self, token: str) -> dict[str, Any] | None:
+        if self._auth_verifier is None or not token:
+            return None
+        try:
+            acct = self._auth_verifier(token)
+            return acct if isinstance(acct, dict) and acct.get("uid") else None
+        except Exception:
+            _LOG.warning("账号令牌校验异常", exc_info=True)
+            return None
+
+    def can_bypass_permissions(self, scope: UserScope | None = None) -> bool:
+        if not self.allow_bypass_permissions:
+            return False
+        if self.multi_user:
+            eff = current_user_scope() if scope is None else scope
+            return bool(eff is not None and eff.is_admin)
+        return True
+
+    def user_workspace(self, scope: UserScope) -> Path:
+        root = self.workspaces_root / scope.digest
+        root.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                root.chmod(0o700)
+            except OSError:
+                pass
+        return root.resolve()
+
+    def config_file_for(self, scope: UserScope | None = None) -> Path:
+        if not self.multi_user:
+            return self.user_config_file
+        eff = current_user_scope() if scope is None else scope
+        if eff is None:
+            raise PermissionError("未登录")
+        if eff.is_admin:
+            return self.user_config_file
+        return (self._user_configs_root / eff.digest / "config.yaml").resolve()
+
     def register_frame_ancestor(self, origin: str) -> None:
         register_desktop_frame_ancestor(origin)
         with self._lock:
             self._registered_frame_ancestors.add(origin)
 
-    def projects(self) -> list[Path]:
-        return discover_projects(self.extra_projects)
+    def projects(self, scope: UserScope | None = None) -> list[Path]:
+        if not self.multi_user:
+            return discover_projects(self.extra_projects)
+        eff = current_user_scope() if scope is None else scope
+        if eff is None:
+            return []
+        if self.user_projects_resolver is not None:
+            ordered: list[Path] = []
+            seen: set[str] = set()
+            for raw_p in self.user_projects_resolver(eff) or ():
+                try:
+                    resolved = Path(raw_p).expanduser().resolve()
+                except (OSError, ValueError):
+                    continue
+                if not resolved.is_dir():
+                    continue
+                key = str(resolved).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    ordered.append(resolved)
+            return ordered
+        if eff.is_admin:
+            items = discover_projects(self.extra_projects)
+            ws = self.user_workspace(eff)
+            if all(str(p).casefold() != str(ws).casefold() for p in items):
+                items.append(ws)
+            return items
+        return [self.user_workspace(eff)]
 
     def resolve_project(self, raw: str | None) -> Path:
         available = self.projects()
+        if not available:
+            raise PermissionError("无可用工作区权限")
         if not raw:
             return available[0]
         try:
             target = Path(raw).expanduser().resolve()
         except (OSError, ValueError) as exc:
-            raise ValueError(f"无效的项目路径: {exc}") from exc
+            raise ValueError("无效的项目路径") from exc
         if not target.is_dir():
-            raise FileNotFoundError(f"项目目录不存在: {target}")
+            raise FileNotFoundError("项目目录不存在")
         if any(str(p).casefold() == str(target).casefold() for p in available):
             return target
-        raise PermissionError(f"项目目录不在已注册工作区范围内: {target}")
+        raise PermissionError("项目目录不在已注册工作区范围内")
 
     def resolve_sandbox_path(self, project: Path, rel: str) -> Path:
         clean = (rel or "").replace("\\", "/").lstrip("/")
@@ -545,12 +764,18 @@ class ServerState:
         session_id: str | None = None,
         project: Path | str | None = None,
         run_id: str | None = None,
+        require_scope: bool = False,
     ) -> bool:
+        if require_scope and (not session_id or project is None or not run_id):
+            raise PermissionError("permission_scope_required")
         normalized = decision if decision in VALID_PERMISSION_DECISIONS else "deny"
+        tid, uid = resolve_user_key()
         for turn in self.hub.all_active():
             entry = turn.pending_permissions.get(perm_id)
             if entry is None:
                 continue
+            if uid and (len(entry.key) != 4 or entry.key[2] != tid or entry.key[3] != uid):
+                raise PermissionError("permission_scope_mismatch")
             if session_id and entry.key[1] != session_id:
                 raise PermissionError("permission_scope_mismatch")
             if project is not None and entry.key[0] != make_turn_key(project, entry.key[1])[0]:
@@ -562,12 +787,15 @@ class ServerState:
                 return False
             entry.future.set_result(normalized)
             return True
-        entry_legacy = self._pending_permissions.pop(perm_id, None)
+        entry_legacy = self._pending_permissions.get(perm_id)
         if entry_legacy is None:
             return False
+        if require_scope or uid:
+            raise PermissionError("permission_scope_mismatch")
         sid, fut = entry_legacy
         if session_id and sid != session_id:
             raise PermissionError("permission_scope_mismatch")
+        self._pending_permissions.pop(perm_id, None)
         if fut.done():
             return False
         fut.set_result(normalized)
@@ -611,10 +839,27 @@ class ServerState:
                 if not fut.done():
                     fut.set_result("deny")
 
+    async def _idle_sweep_loop(self) -> None:
+        while not self._shutting_down:
+            try:
+                await asyncio.sleep(self.idle_sweep_interval_seconds)
+                if self._shutting_down:
+                    return
+                await self.runtime_pool.sweep_idle()
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                _LOG.debug("清扫空闲项目运行时失败", exc_info=True)
+
     async def shutdown(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True
+        sweep_task = self._sweep_task
+        self._sweep_task = None
+        if sweep_task is not None and not sweep_task.done():
+            sweep_task.cancel()
+            await asyncio.gather(sweep_task, return_exceptions=True)
         for turn in self.hub.all_active():
             turn.cancelled = True
             self.cancel_permissions_for(turn, reason="cancelled")
@@ -639,12 +884,25 @@ class ServerState:
             self.shutdown_callback()
 
 
-def _provider_summary(project: Path) -> list[dict[str, Any]]:
+def _provider_summary(project: Path, *, user_config_file: Path | None = None) -> list[dict[str, Any]]:
     try:
+        if user_config_file is not None:
+            raw = _read_raw_user_config(user_config_file)
+            out: list[dict[str, Any]] = []
+            for item in raw.get("providers") or []:
+                if not isinstance(item, dict):
+                    continue
+                out.append({
+                    "name": str(item.get("name") or item.get("use") or ""),
+                    "model": str(item.get("model") or ""),
+                    "protocol": str(item.get("protocol") or ""),
+                    "context_window": int(item.get("context_window", 0) or 0),
+                })
+            return out
         cfg = load_effective(project)
     except Exception:
         return []
-    out: list[dict[str, Any]] = []
+    out = []
     for item in getattr(cfg, "providers", ()):
         out.append({
             "name": str(getattr(item, "name", "")),
@@ -681,43 +939,152 @@ def _auth_ok(request: Request, expected_token: str) -> bool:
         supplied = header[7:].strip()
         if supplied and hmac.compare_digest(supplied, expected_token):
             return True
-    query_tok = (request.query_params.get("token") or "").strip()
-    if query_tok and hmac.compare_digest(query_tok, expected_token):
-        return True
     return False
 
 
 def create_app(state: ServerState) -> Starlette:
     """Construct the Starlette ASGI app serving REST, SSE, PTY terminal, and the desktop Web SPA."""
 
-    def _guard(request: Request, *, require_auth: bool = True) -> Response | None:
+    def _bearer_from_request(request: Request) -> str:
+        header = (request.headers.get("authorization") or "").strip()
+        if header.lower().startswith("bearer "):
+            return header[7:].strip()
+        return ""
+
+    def _guard_with_scope(request: Request, *, require_auth: bool = True) -> tuple[UserScope | None, Response | None]:
         if not _is_loopback_host(request.headers.get("host", ""), state.allowed_hosts):
-            return JSONResponse({"error": "host_not_allowed"}, status_code=403)
+            return None, JSONResponse({"error": "host_not_allowed"}, status_code=403)
         if not _origin_allowed(request, state.allowed_hosts):
-            return JSONResponse({"error": "origin_not_allowed"}, status_code=403)
-        if require_auth and not _auth_ok(request, state.token):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
-        return None
+            return None, JSONResponse({"error": "origin_not_allowed"}, status_code=403)
+        if not require_auth:
+            return None, None
+        if state.multi_user:
+            supplied = _bearer_from_request(request)
+            acct = state.verify_bearer_account(supplied)
+            if acct is None:
+                return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+            try:
+                scope = UserScope.from_account(acct)
+            except ValueError:
+                return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+            return scope, None
+        if not _auth_ok(request, state.token):
+            return None, JSONResponse({"error": "unauthorized"}, status_code=401)
+        return None, None
+
+    def _guard(request: Request, *, require_auth: bool = True) -> Response | None:
+        if require_auth and request.scope.get("cp_auth_verified"):
+            return None
+        _scope, blocked = _guard_with_scope(request, require_auth=require_auth)
+        return blocked
+
+    def _auth_route(endpoint: Callable[[Request], Any]) -> Callable[[Request], Any]:
+        async def _wrapped(request: Request) -> Response:
+            if not _is_loopback_host(request.headers.get("host", ""), state.allowed_hosts):
+                return JSONResponse({"error": "host_not_allowed"}, status_code=403)
+            if not _origin_allowed(request, state.allowed_hosts):
+                return JSONResponse({"error": "origin_not_allowed"}, status_code=403)
+            if state.multi_user:
+                supplied = _bearer_from_request(request)
+                acct = await asyncio.to_thread(state.verify_bearer_account, supplied)
+                if acct is None:
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                try:
+                    scope = UserScope.from_account(acct)
+                except ValueError:
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                request.scope["cp_user_scope"] = scope
+                request.scope["cp_auth_verified"] = True
+                with bind_user_scope(scope):
+                    return await endpoint(request)
+            if not _auth_ok(request, state.token):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            request.scope["cp_auth_verified"] = True
+            return await endpoint(request)
+
+        return _wrapped
+
+    async def auth_me(request: Request) -> Response:
+        scope = current_user_scope()
+        if not state.multi_user or scope is None:
+            return JSONResponse({"mode": "single_user"})
+        return JSONResponse({
+            "mode": "multi_user",
+            "user_id": scope.user_id,
+            "tenant_id": scope.tenant_id,
+            "role": scope.role,
+            "username": scope.username,
+        })
 
     async def health(request: Request) -> Response:
         blocked = _guard(request, require_auth=False)
         if blocked is not None:
             return blocked
         from .. import __version__
+        from ..llm.concurrency import concurrency_stats
+        from ..observability import runtime_metrics_snapshot
 
-        return JSONResponse({"status": "ok", "version": __version__, "backend": "codepulse.server"})
+        llm = concurrency_stats()
+        snap = runtime_metrics_snapshot()
+        return JSONResponse({
+            "status": "ok",
+            "version": __version__,
+            "backend": "codepulse.server",
+            "auth_mode": "multi_user" if state.multi_user else "single_user",
+            "uptime_s": snap["uptime_s"],
+            "active_runs": sum(1 for rec in list(state._active_turns.values()) if not getattr(rec, "done", False)),
+            "max_active_turns": state.max_active_turns,
+            "rejected_turns_total": state.rejected_turns_total,
+            "open_handles": snap.get("open_handles"),
+            "private_bytes": snap.get("private_bytes"),
+            "llm_in_flight": llm["total_in_flight"],
+            "llm_queued": llm["total_queued"],
+        })
+
+    async def metrics_endpoint(request: Request) -> Response:
+        blocked = _guard(request, require_auth=True)
+        if blocked is not None:
+            return blocked
+        if state.multi_user:
+            scope = current_user_scope()
+            if scope is None or not scope.is_admin:
+                return JSONResponse({"error": "需要管理员权限"}, status_code=403)
+        from ..observability import format_prometheus_metrics, measure_event_loop_lag_ms, runtime_metrics_snapshot
+
+        active_runs = sum(1 for rec in list(state._active_turns.values()) if not getattr(rec, "done", False))
+        lag_ms = await measure_event_loop_lag_ms()
+        snap = runtime_metrics_snapshot(extra={
+            "active_runs": active_runs,
+            "active_sessions": len(state._active_turns),
+            "max_active_turns": state.max_active_turns,
+            "rejected_turns_total": state.rejected_turns_total,
+            "runtime_pool_size": state.runtime_pool.size(),
+            "tasks": state.runtime_pool.task_metrics_snapshot(),
+            "pending_permissions": len(state._pending_permissions),
+            "event_loop_lag_ms": lag_ms,
+        })
+        if (request.query_params.get("format") or "").strip().lower() == "prometheus":
+            return Response(format_prometheus_metrics(snap), media_type="text/plain; version=0.0.4; charset=utf-8")
+        return JSONResponse(snap)
 
     async def bootstrap(request: Request) -> Response:
         blocked = _guard(request)
         if blocked is not None:
             return blocked
         projects = state.projects()
-        active = projects[0]
+        active = projects[0] if projects else None
+        allowed_modes = (
+            VALID_PERMISSION_MODES
+            if state.can_bypass_permissions()
+            else (VALID_PERMISSION_MODES - {"bypassPermissions"})
+        )
+        scope = current_user_scope()
+        scoped_cfg = state.config_file_for(scope) if (state.multi_user and scope is not None and not scope.is_admin) else None
         return JSONResponse({
             "projects": [{"path": str(p), "name": p.name or str(p)} for p in projects],
-            "active_project": str(active),
-            "providers": _provider_summary(active),
-            "permission_modes": sorted(VALID_PERMISSION_MODES),
+            "active_project": str(active) if active is not None else "",
+            "providers": _provider_summary(active, user_config_file=scoped_cfg) if active is not None else [],
+            "permission_modes": sorted(allowed_modes),
             "has_chromium_app": _find_chromium_executable() is not None,
         })
 
@@ -740,7 +1107,9 @@ def create_app(state: ServerState) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, FileNotFoundError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        return JSONResponse({"providers": _provider_summary(project)})
+        scope = current_user_scope()
+        scoped_cfg = state.config_file_for(scope) if (state.multi_user and scope is not None and not scope.is_admin) else None
+        return JSONResponse({"providers": _provider_summary(project, user_config_file=scoped_cfg)})
 
     # ---------- Sessions ----------
     async def list_sessions_endpoint(request: Request) -> Response:
@@ -757,13 +1126,13 @@ def create_app(state: ServerState) -> Starlette:
         items = [
             {
                 "session_id": m.session_id,
-                "title": m.title or m.preview or "未命名会话",
+                "title": redact(m.title or m.preview or "未命名会话")[0],
                 "updated_at": m.updated_at,
                 "message_count": m.message_count,
                 "model": m.model,
                 "provider": m.provider,
                 "size_bytes": m.size_bytes,
-                "preview": m.preview,
+                "preview": redact(m.preview or "")[0],
             }
             for m in metas
         ]
@@ -783,47 +1152,50 @@ def create_app(state: ServerState) -> Starlette:
         except (ValueError, FileNotFoundError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         turn_key = make_turn_key(project, session_id)
-        active = state.hub.get(turn_key)
         lease_holder = await asyncio.to_thread(inspect_session_lease, project, session_id)
-        try:
-            meta, conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
-        except Exception as exc:
-            if active is None:
-                return JSONResponse({"error": f"加载会话失败: {exc}"}, status_code=404)
-            live_conv = getattr(getattr(active, "service", None), "conversation", None)
-            live_msgs = [serialize_message(m) for m in live_conv.messages()] if live_conv is not None else []
+        active = state.hub.get(turn_key)
+        # Read prefix, projection and cursor together. Disk commits can trail live
+        # output by many frames, especially during model streaming or parallel tools.
+        if active is not None and active.display is not None:
+            live_msgs = [redact_json_value(serialize_message(m)) for m in active.display.prefix
+                         if not _is_hidden_transcript_message(m)]
             return JSONResponse({
                 "project": str(project),
                 "session": {
                     "session_id": session_id,
-                    "title": "新会话",
+                    "title": next((b["text"][:60] for m in live_msgs if m["role"] == "user"
+                                   for b in m["content"] if b["type"] == "text"), "新会话"),
                     "updated_at": time.time(),
-                    "model": "",
-                    "provider": "",
-                    "message_count": len(live_msgs),
+                    "model": "", "provider": "", "message_count": len(live_msgs),
                 },
                 "messages": live_msgs,
-                "running": True,
-                "active_run_id": active.run_id,
+                "display": redact_json_value(active.display.snapshot()),
+                "running": not active.terminal_status,
+                "active_run_id": active.run_id if not active.terminal_status else "",
+                "terminal_status": active.terminal_status,
                 "last_seq": active.last_seq,
-                "pending_permissions": active.pending_permission_payloads(),
+                "pending_permissions": redact_json_value(active.pending_permission_payloads()),
                 "locked_by": lease_holder.public_dict() if lease_holder is not None else None,
             })
+        try:
+            meta, conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
+        except Exception as exc:
+            return JSONResponse({"error": _safe_error_message("加载会话失败", exc)}, status_code=404)
         return JSONResponse({
             "project": str(project),
             "session": {
                 "session_id": meta.session_id,
-                "title": meta.title or meta.preview or "未命名会话",
+                "title": redact(meta.title or meta.preview or "未命名会话")[0],
                 "updated_at": meta.updated_at,
                 "model": meta.model,
                 "provider": meta.provider,
                 "message_count": meta.message_count,
             },
-            "messages": [serialize_message(m) for m in conv.messages()],
+            "messages": [redact_json_value(serialize_message(m)) for m in conv.messages() if not _is_hidden_transcript_message(m)],
             "running": active is not None,
             "active_run_id": active.run_id if active is not None else None,
             "last_seq": active.last_seq if active is not None else 0,
-            "pending_permissions": active.pending_permission_payloads() if active is not None else [],
+            "pending_permissions": redact_json_value(active.pending_permission_payloads()) if active is not None else [],
             "locked_by": lease_holder.public_dict() if lease_holder is not None else None,
         })
 
@@ -872,7 +1244,7 @@ def create_app(state: ServerState) -> Starlette:
         try:
             saved = await asyncio.to_thread(sessions.rename_session, str(project), session_id, title)
         except Exception as exc:
-            return JSONResponse({"error": f"重命名失败: {exc}"}, status_code=400)
+            return JSONResponse({"error": _safe_error_message("重命名失败", exc)}, status_code=400)
         return JSONResponse({"ok": True, "session_id": session_id, "title": saved})
 
     async def delete_session_endpoint(request: Request) -> Response:
@@ -924,10 +1296,26 @@ def create_app(state: ServerState) -> Starlette:
         perm_mode = str(body.get("permission_mode") or "default").strip()
         if perm_mode not in VALID_PERMISSION_MODES:
             perm_mode = "default"
+        if perm_mode == "bypassPermissions" and not state.can_bypass_permissions():
+            return JSONResponse({"error": "服务端未允许 bypassPermissions 模式"}, status_code=403)
         mode_raw = str(body.get("mode") or "normal").strip().lower()
         plan_mode = PlanMode.PLAN if mode_raw == "plan" else PlanMode.NORMAL
 
         turn_key = make_turn_key(project, session_id)
+        if (
+            turn_key not in state._active_turns
+            and state.max_active_turns > 0
+            and len(state._active_turns) >= state.max_active_turns
+        ):
+            state.rejected_turns_total += 1
+            return JSONResponse(
+                {
+                    "error": "当前并发任务已达上限，请稍后再试",
+                    "max_active_turns": state.max_active_turns,
+                },
+                status_code=429,
+                headers={"Retry-After": "5"},
+            )
         turn = state.hub.reserve(turn_key)
         if turn is None:
             return JSONResponse({"error": "该会话正在生成中，请先停止或使用插话"}, status_code=409)
@@ -981,14 +1369,35 @@ def create_app(state: ServerState) -> Starlette:
 
         existing_conv = None
         synced = False
-        try:
-            turn.lease = await asyncio.to_thread(
-                SessionLease.acquire,
+        lease_lock = threading.Lock()
+        lease_aborted = False
+
+        def _acquire_in_thread() -> None:
+            nonlocal lease_aborted
+            acquired = SessionLease.acquire(
                 project,
                 session_id,
                 client="desktop-web",
                 run_id=turn.run_id,
             )
+            with lease_lock:
+                if lease_aborted or turn.cancelled:
+                    should_release = True
+                else:
+                    turn.lease = acquired
+                    should_release = False
+            if should_release:
+                acquired.release()
+
+        def _release_lease() -> None:
+            with lease_lock:
+                lease = turn.lease
+                turn.lease = None
+            if lease is not None:
+                lease.release()
+
+        try:
+            await asyncio.to_thread(_acquire_in_thread)
         except SessionLeaseBusy as exc:
             state.hub.release_placeholder(turn_key, turn)
             return JSONResponse(
@@ -996,16 +1405,13 @@ def create_app(state: ServerState) -> Starlette:
                 status_code=409,
             )
         except BaseException as exc:
+            with lease_lock:
+                lease_aborted = True
+            await asyncio.to_thread(_release_lease)
             state.hub.release_placeholder(turn_key, turn)
             if isinstance(exc, Exception):
-                return JSONResponse({"error": f"获取会话租约失败: {exc}"}, status_code=500)
+                return JSONResponse({"error": _safe_error_message("获取会话租约失败", exc)}, status_code=500)
             raise
-
-        def _release_lease() -> None:
-            lease = turn.lease
-            if lease is not None:
-                turn.lease = None
-                lease.release()
 
         try:
             _meta, existing_conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
@@ -1016,10 +1422,14 @@ def create_app(state: ServerState) -> Starlette:
             await asyncio.to_thread(_release_lease)
             state.hub.release_placeholder(turn_key, turn)
             if isinstance(exc, Exception):
-                return JSONResponse({"error": f"加载会话失败: {exc}"}, status_code=500)
+                return JSONResponse({"error": _safe_error_message("加载会话失败", exc)}, status_code=500)
             raise
 
-        def _build_in_thread() -> tuple[CoreSessionService, Callable[[], Any]]:
+        build_lock = threading.Lock()
+        build_aborted = False
+        built_holder: list[tuple[CoreSessionService, Callable[[], Any]]] = []
+
+        def _build_in_thread() -> tuple[CoreSessionService, Callable[[], Any]] | None:
             extra_kwargs: dict[str, Any] = {} if state._custom_service_builder else {"runtime_pool": state.runtime_pool}
             result = state.service_builder(
                 project,
@@ -1031,25 +1441,38 @@ def create_app(state: ServerState) -> Starlette:
                 synced=synced,
                 **extra_kwargs,
             )
-            if turn.cancelled:
-                _schedule_orphan_cleanup(result[1])
+            with build_lock:
+                if build_aborted or turn.cancelled:
+                    orphan_cleanup: Callable[[], Any] | None = result[1]
+                else:
+                    built_holder.append(result)
+                    orphan_cleanup = None
+            if orphan_cleanup is not None:
+                _schedule_orphan_cleanup(orphan_cleanup)
+                return None
             return result
 
         try:
-            service, cleanup = await asyncio.to_thread(_build_in_thread)
+            built = await asyncio.to_thread(_build_in_thread)
         except BaseException as exc:
+            with build_lock:
+                build_aborted = True
+                leaked_build = built_holder.pop() if built_holder else None
+            if leaked_build is not None:
+                _schedule_orphan_cleanup(leaked_build[1])
             await asyncio.to_thread(_release_lease)
             state.hub.release_placeholder(turn_key, turn)
             if isinstance(exc, Exception):
-                return JSONResponse({"error": f"初始化 Agent 失败: {exc}"}, status_code=500)
+                return JSONResponse({"error": _safe_error_message("初始化 Agent 失败", exc)}, status_code=500)
             raise
 
-        if turn.cancelled:
+        if built is None or turn.cancelled:
             await asyncio.to_thread(_release_lease)
             state.hub.release_placeholder(turn_key, turn)
-            if _claim_cleanup():
-                await _run_cleanup_async(cleanup)
+            if built is not None and _claim_cleanup():
+                await _run_cleanup_async(built[1])
             return JSONResponse({"error": "回合已取消"}, status_code=409)
+        service, cleanup = built
 
         controller = getattr(service, "controller", None)
 
@@ -1064,24 +1487,30 @@ def create_app(state: ServerState) -> Starlette:
 
         try:
             await asyncio.to_thread(_append_user_msg)
+            display = turn.display = WebTurn(prompt, tuple(service.conversation.messages()))
         except BaseException as exc:
             await asyncio.to_thread(_release_lease)
             state.hub.release_placeholder(turn_key, turn)
             if _claim_cleanup():
                 await _run_cleanup_async(cleanup)
             if isinstance(exc, Exception):
-                return JSONResponse({"error": f"写入用户消息失败: {exc}"}, status_code=500)
+                return JSONResponse({"error": _safe_error_message("写入用户消息失败", exc)}, status_code=500)
             raise
 
         turn.service = service
         sub = state.hub.subscribe_new_turn(turn)
+
+        def _seal_operations(cancelled: bool) -> None:
+            if display.progress.pending:
+                for update in display.close_pending(service.conversation.messages(), cancelled=cancelled):
+                    state.hub.publish(turn, "agent", redact_json_value(update))
 
         async def _run_turn() -> None:
             try:
                 if turn.cancelled:
                     state.hub.publish(turn, "done", {"cancelled": True})
                     return
-                state.hub.publish(turn, "ready", {"project": str(project)})
+                state.hub.publish(turn, "ready", {"project": str(project), "stage": display.progress.stage})
                 turn_stream = (
                     controller.run(service.agent, mode=plan_mode, service=service)
                     if controller is not None
@@ -1089,9 +1518,12 @@ def create_app(state: ServerState) -> Starlette:
                 )
                 async with aclosing(turn_stream) as stream:
                     async for event in stream:
-                        data = event_to_dict(event)
+                        raw = event_to_dict(event)
+                        if raw.get("stop_reason") == "cancelled" and raw.get("text") == CANCELLED_NOTICE:
+                            raw.pop("text")
+                        data = display.project(raw)
                         if data:
-                            state.hub.publish(turn, "agent", data)
+                            state.hub.publish(turn, "agent", redact_json_value(data))
                 persist_error = ""
                 if controller is None and not turn.cancelled and service.conversation.on_append is None:
                     msgs = service.conversation.messages()
@@ -1108,16 +1540,23 @@ def create_app(state: ServerState) -> Starlette:
                     except Exception:
                         _LOG.warning("保存会话历史失败", exc_info=True)
                         persist_error = "保存会话历史失败"
-                done_frame = {"cancelled": turn.cancelled}
+                _seal_operations(turn.cancelled)
+                done_frame: dict[str, Any] = {"cancelled": turn.cancelled}
+                if "partial" in (display.meta.get("task_status"), display.meta.get("outcome")):
+                    done_frame["verification_hint"] = verification_hint(getattr(service.agent, "completion_report", None))
+                if display.meta.get("error") or display.meta.get("outcome") == "failed":
+                    done_frame["failed"] = True
                 if persist_error:
                     # The reply is already on screen: say plainly that it may
                     # not survive a reload instead of only logging it.
                     done_frame["persist_error"] = persist_error
                 state.hub.publish(turn, "done", done_frame)
             except asyncio.CancelledError:
+                _seal_operations(True)
                 state.hub.publish(turn, "done", {"cancelled": True})
             except Exception as exc:
-                state.hub.publish(turn, "error", {"type": type(exc).__name__, "message": str(exc)})
+                _seal_operations(False)
+                state.hub.publish(turn, "error", {"type": type(exc).__name__, "message": _safe_error_text(str(exc))})
             finally:
                 turn.cleaning_up = True
                 state.cancel_permissions_for(turn, reason="cancelled")
@@ -1129,6 +1568,8 @@ def create_app(state: ServerState) -> Starlette:
                         await asyncio.to_thread(_release_lease)
                     except Exception:
                         _LOG.debug("释放会话租约失败", exc_info=True)
+                    turn.service = None
+                    turn.task = None
                     state.hub.close_turn(turn)
 
         turn.task = asyncio.create_task(_run_turn())
@@ -1199,17 +1640,15 @@ def create_app(state: ServerState) -> Starlette:
                     raw_project = str(maybe_body["project"])
             except Exception:
                 pass
-        project: Path | None = None
-        if raw_project:
-            try:
-                project = state.resolve_project(raw_project)
-            except PermissionError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=403)
-            except (ValueError, FileNotFoundError) as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
-        turn, ambiguous = state.hub.find_by_session(session_id, project=project)
-        if ambiguous:
-            return JSONResponse({"error": "存在同名会话，请指定 project"}, status_code=409)
+        if not raw_project:
+            return JSONResponse({"error": "必须指定 project"}, status_code=400)
+        try:
+            project = state.resolve_project(raw_project)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        turn, _ambiguous = state.hub.find_by_session(session_id, project=project)
         if turn is None:
             return JSONResponse({"ok": True, "cancelled": False})
         turn.cancelled = True
@@ -1233,17 +1672,15 @@ def create_app(state: ServerState) -> Starlette:
         if err is not None or body is None:
             return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
         raw_project = body.get("project") or request.query_params.get("project")
-        project: Path | None = None
-        if raw_project:
-            try:
-                project = state.resolve_project(str(raw_project))
-            except PermissionError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=403)
-            except (ValueError, FileNotFoundError) as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
-        turn, ambiguous = state.hub.find_by_session(session_id, project=project)
-        if ambiguous:
-            return JSONResponse({"error": "存在同名会话，请指定 project"}, status_code=409)
+        if not raw_project:
+            return JSONResponse({"error": "必须指定 project"}, status_code=400)
+        try:
+            project = state.resolve_project(str(raw_project))
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        turn, _ambiguous = state.hub.find_by_session(session_id, project=project)
         if turn is None:
             return JSONResponse({"error": "当前没有运行中的任务"}, status_code=409)
         text = str(body.get("text") or "").strip()
@@ -1263,17 +1700,17 @@ def create_app(state: ServerState) -> Starlette:
         if err is not None or body is None:
             return err or JSONResponse({"error": "无效的 JSON 请求体"}, status_code=400)
         decision = str(body.get("decision") or "deny").strip()
-        session_id = str(body.get("session_id") or "").strip() or None
-        run_id = str(body.get("run_id") or "").strip() or None
-        project: Path | None = None
-        raw_project = body.get("project")
-        if raw_project:
-            try:
-                project = state.resolve_project(str(raw_project))
-            except PermissionError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=403)
-            except (ValueError, FileNotFoundError) as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
+        session_id = str(body.get("session_id") or "").strip()
+        run_id = str(body.get("run_id") or "").strip()
+        raw_project = str(body.get("project") or "").strip()
+        if not raw_project or not session_id or not run_id or not _valid_session_id(session_id):
+            return JSONResponse({"error": "必须指定有效的 project、session_id 和 run_id"}, status_code=400)
+        try:
+            project = state.resolve_project(raw_project)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         try:
             matched = state.resolve_permission(
                 perm_id,
@@ -1281,6 +1718,7 @@ def create_app(state: ServerState) -> Starlette:
                 session_id=session_id,
                 project=project,
                 run_id=run_id,
+                require_scope=True,
             )
         except PermissionError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
@@ -1342,7 +1780,7 @@ def create_app(state: ServerState) -> Starlette:
                     "ext": child.suffix.lower() if child.is_file() else "",
                 })
         except OSError as exc:
-            return JSONResponse({"error": f"读取目录失败: {exc}"}, status_code=500)
+            return JSONResponse({"error": _safe_error_message("读取目录失败", exc)}, status_code=500)
         return JSONResponse({
             "project": str(project),
             "rel": "" if target == project else target.relative_to(project).as_posix(),
@@ -1369,7 +1807,7 @@ def create_app(state: ServerState) -> Starlette:
             with io_target.open("rb") as fh:
                 raw = fh.read(MAX_FILE_READ_BYTES)
         except OSError as exc:
-            return JSONResponse({"error": f"读取文件失败: {exc}"}, status_code=500)
+            return JSONResponse({"error": _safe_error_message("读取文件失败", exc)}, status_code=500)
         if b"\x00" in raw[:4096]:
             return JSONResponse({
                 "project": str(project),
@@ -1379,7 +1817,7 @@ def create_app(state: ServerState) -> Starlette:
                 "size": size,
                 "ext": target.suffix.lower(),
             })
-        text = raw.decode("utf-8", errors="replace")
+        text, redacted_hits = redact(raw.decode("utf-8", errors="replace"))
         return JSONResponse({
             "project": str(project),
             "rel": target.relative_to(project).as_posix(),
@@ -1389,6 +1827,7 @@ def create_app(state: ServerState) -> Starlette:
             "truncated": size > MAX_FILE_READ_BYTES,
             "ext": target.suffix.lower(),
             "content": text,
+            "secrets_redacted": redacted_hits,
         })
 
     async def write_file_endpoint(request: Request) -> Response:
@@ -1419,7 +1858,7 @@ def create_app(state: ServerState) -> Starlette:
         try:
             atomic_write_bytes(target, encoded)
         except OSError as exc:
-            return JSONResponse({"error": f"保存文件失败: {exc}"}, status_code=500)
+            return JSONResponse({"error": _safe_error_message("保存文件失败", exc)}, status_code=500)
         return JSONResponse({
             "ok": True,
             "rel": target.relative_to(project).as_posix(),
@@ -1441,7 +1880,7 @@ def create_app(state: ServerState) -> Starlette:
             _run_git, project, ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-b"],
         )
         if rc != 0:
-            return JSONResponse({"is_repo": False, "branch": "", "files": [], "error": err.strip() or "非 Git 仓库"})
+            return JSONResponse({"is_repo": False, "branch": "", "files": [], "error": _safe_error_text(err.strip()) or "非 Git 仓库"})
         lines = out.splitlines()
         branch = ""
         files: list[dict[str, Any]] = []
@@ -1496,14 +1935,29 @@ def create_app(state: ServerState) -> Starlette:
         if rc != 0:
             args_fallback = ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--", *pathspecs]
             rc, out, err = await asyncio.to_thread(_run_git, project, args_fallback)
-        return JSONResponse({"path": rel, "diff": out[:MAX_FILE_READ_BYTES], "truncated": len(out) > MAX_FILE_READ_BYTES, "error": err.strip() if rc != 0 else ""})
+        if len(out) > MAX_FILE_READ_BYTES:
+            cut = out.rfind("\n", 0, MAX_FILE_READ_BYTES)
+            raw_diff = out[:cut] if cut > 0 else out[:MAX_FILE_READ_BYTES]
+            diff_truncated = True
+        else:
+            raw_diff = out
+            diff_truncated = False
+        safe_diff, redacted_hits = redact(raw_diff)
+        return JSONResponse({
+            "path": rel,
+            "diff": safe_diff,
+            "truncated": diff_truncated,
+            "secrets_redacted": redacted_hits,
+            "error": _safe_error_text(err.strip()) if rc != 0 else "",
+        })
 
     # ---------- Safe Settings (Masked Secrets) ----------
     async def get_settings_endpoint(request: Request) -> Response:
         blocked = _guard(request)
         if blocked is not None:
             return blocked
-        raw = await asyncio.to_thread(_read_raw_user_config, state.user_config_file)
+        cfg_file = state.config_file_for()
+        raw = await asyncio.to_thread(_read_raw_user_config, cfg_file)
         providers_out: list[dict[str, Any]] = []
         for item in raw.get("providers") or []:
             if not isinstance(item, dict):
@@ -1514,7 +1968,7 @@ def create_app(state: ServerState) -> Starlette:
                 "display_name": str(item.get("display_name") or ""),
                 "model": str(item.get("model") or ""),
                 "protocol": str(item.get("protocol") or ""),
-                "base_url": str(item.get("base_url") or ""),
+                "base_url": _sanitize_target_display(item.get("base_url") or ""),
                 "use": str(item.get("use") or ""),
                 "api_key_set": bool(str(key_val).strip()),
                 "api_key_masked": _mask_secret(key_val),
@@ -1529,7 +1983,7 @@ def create_app(state: ServerState) -> Starlette:
                     "name": str(name),
                     "type": str(cfg.get("type") or ("http" if cfg.get("url") else "stdio")),
                     "enabled": bool(cfg.get("enabled", True)),
-                    "target": str(cfg.get("url") or cfg.get("command") or ""),
+                    "target": _sanitize_target_display(cfg.get("url") or cfg.get("command") or ""),
                 })
         elif isinstance(raw_mcp, list):
             for cfg in raw_mcp:
@@ -1539,10 +1993,10 @@ def create_app(state: ServerState) -> Starlette:
                     "name": str(cfg.get("name") or ""),
                     "type": str(cfg.get("type") or ("http" if cfg.get("url") else "stdio")),
                     "enabled": bool(cfg.get("enabled", True)),
-                    "target": str(cfg.get("url") or cfg.get("command") or ""),
+                    "target": _sanitize_target_display(cfg.get("url") or cfg.get("command") or ""),
                 })
         return JSONResponse({
-            "config_path": str(state.user_config_file),
+            "config_path": _display_config_path(cfg_file),
             "providers": providers_out,
             "mcp_servers": mcp_out,
         })
@@ -1650,7 +2104,8 @@ def create_app(state: ServerState) -> Starlette:
             raw["providers"] = providers
             return True, None
 
-        err_msg = await asyncio.to_thread(_mutate_raw_user_config, state.user_config_file, _do_upsert)
+        cfg_file = state.config_file_for()
+        err_msg = await asyncio.to_thread(_mutate_raw_user_config, cfg_file, _do_upsert)
         if err_msg:
             return JSONResponse({"ok": False, "error": err_msg}, status_code=400)
         return JSONResponse({"ok": True, "name": name, "model": model})
@@ -1674,16 +2129,17 @@ def create_app(state: ServerState) -> Starlette:
             raw["providers"] = new_list
             return True, True
 
-        found = await asyncio.to_thread(_mutate_raw_user_config, state.user_config_file, _do_delete)
+        cfg_file = state.config_file_for()
+        found = await asyncio.to_thread(_mutate_raw_user_config, cfg_file, _do_delete)
         if not found:
             return JSONResponse({"ok": False, "error": "provider 不存在"}, status_code=404)
         return JSONResponse({"ok": True, "name": name})
 
     # ---------- Interactive PTY Terminal ----------
     def _check_terminal_project(tid: str, raw_proj: Any) -> Response | None:
-        if raw_proj or len(state.projects()) > 1:
+        if state.multi_user or raw_proj or len(state.projects()) > 1:
             if not raw_proj:
-                return JSONResponse({"error": "多工作区模式下必须指定 project"}, status_code=400)
+                return JSONResponse({"error": "必须指定 project"}, status_code=400)
             try:
                 project = state.resolve_project(str(raw_proj))
             except PermissionError as exc:
@@ -1691,7 +2147,7 @@ def create_app(state: ServerState) -> Starlette:
             except (ValueError, FileNotFoundError) as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
             if not state.terminals.belongs_to_project(tid, project):
-                return JSONResponse({"error": "终端不属于当前项目"}, status_code=403)
+                return JSONResponse({"error": "终端不属于当前项目或用户"}, status_code=403)
         return None
 
     async def spawn_terminal_endpoint(request: Request) -> Response:
@@ -1714,7 +2170,7 @@ def create_app(state: ServerState) -> Starlette:
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except Exception as exc:
-            return JSONResponse({"error": f"启动终端失败: {exc}"}, status_code=500)
+            return JSONResponse({"error": _safe_error_message("启动终端失败", exc)}, status_code=500)
         return JSONResponse(info)
 
     async def stream_terminal_endpoint(request: Request) -> Response:
@@ -1825,7 +2281,7 @@ def create_app(state: ServerState) -> Starlette:
         try:
             info = await asyncio.to_thread(previews.start, target)
         except Exception as exc:
-            return JSONResponse({"error": f"启动预览服务失败: {exc}"}, status_code=500)
+            return JSONResponse({"error": _safe_error_message("启动预览服务失败", exc)}, status_code=500)
         host_hdr = (request.headers.get("host") or "").strip()
         if host_hdr:
             state.register_frame_ancestor(f"http://{host_hdr}")
@@ -1867,13 +2323,17 @@ def create_app(state: ServerState) -> Starlette:
                 env=runtime_environment(),
             )
         except OSError as exc:
-            return JSONResponse({"error": f"启动独立窗口失败: {exc}"}, status_code=500)
+            return JSONResponse({"error": _safe_error_message("启动独立窗口失败", exc)}, status_code=500)
         return JSONResponse({"ok": True, "url": launch_url})
 
     async def shutdown_endpoint(request: Request) -> Response:
         blocked = _guard(request)
         if blocked is not None:
             return blocked
+        if state.multi_user:
+            scope = current_user_scope()
+            if scope is None or not scope.is_admin:
+                return JSONResponse({"error": "需要管理员权限"}, status_code=403)
         def _schedule_shutdown() -> None:
             if state._shutdown_task is None or state._shutdown_task.done():
                 state._shutdown_task = asyncio.create_task(state.shutdown())
@@ -1930,40 +2390,51 @@ def create_app(state: ServerState) -> Starlette:
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
-        yield
-        await state.shutdown()
+        if state.idle_sweep_interval_seconds > 0 and (state._sweep_task is None or state._sweep_task.done()):
+            state._sweep_task = asyncio.create_task(state._idle_sweep_loop())
+        try:
+            yield
+        finally:
+            sweep_task = state._sweep_task
+            state._sweep_task = None
+            if sweep_task is not None and not sweep_task.done():
+                sweep_task.cancel()
+                await asyncio.gather(sweep_task, return_exceptions=True)
+            await state.shutdown()
 
     routes = [
         Route("/api/health", health, methods=["GET"]),
-        Route("/api/bootstrap", bootstrap, methods=["GET"]),
-        Route("/api/projects", list_projects, methods=["GET"]),
-        Route("/api/providers", list_providers, methods=["GET"]),
-        Route("/api/sessions", list_sessions_endpoint, methods=["GET"]),
-        Route("/api/sessions", create_session_endpoint, methods=["POST"]),
-        Route("/api/sessions/{session_id}", get_session_endpoint, methods=["GET"]),
-        Route("/api/sessions/{session_id}", rename_session_endpoint, methods=["PATCH"]),
-        Route("/api/sessions/{session_id}", delete_session_endpoint, methods=["DELETE"]),
-        Route("/api/sessions/{session_id}/messages", post_message_sse, methods=["POST"]),
-        Route("/api/sessions/{session_id}/events", get_session_events_sse, methods=["GET"]),
-        Route("/api/sessions/{session_id}/cancel", cancel_turn, methods=["POST"]),
-        Route("/api/sessions/{session_id}/steer", steer_turn, methods=["POST"]),
-        Route("/api/permissions/{permission_id}", reply_permission, methods=["POST"]),
-        Route("/api/files", list_files_endpoint, methods=["GET"]),
-        Route("/api/files/content", read_file_endpoint, methods=["GET"]),
-        Route("/api/files/content", write_file_endpoint, methods=["PUT"]),
-        Route("/api/git/status", git_status_endpoint, methods=["GET"]),
-        Route("/api/git/diff", git_diff_endpoint, methods=["GET"]),
-        Route("/api/settings", get_settings_endpoint, methods=["GET"]),
-        Route("/api/settings/provider", upsert_provider_endpoint, methods=["POST"]),
-        Route("/api/settings/provider/{name}", delete_provider_endpoint, methods=["DELETE"]),
-        Route("/api/terminal", spawn_terminal_endpoint, methods=["POST"]),
-        Route("/api/terminal/{terminal_id}/stream", stream_terminal_endpoint, methods=["GET"]),
-        Route("/api/terminal/{terminal_id}/input", terminal_input_endpoint, methods=["POST"]),
-        Route("/api/terminal/{terminal_id}/resize", terminal_resize_endpoint, methods=["POST"]),
-        Route("/api/terminal/{terminal_id}", close_terminal_endpoint, methods=["DELETE"]),
-        Route("/api/preview/start", start_preview_endpoint, methods=["POST"]),
-        Route("/api/preview/open-external", open_external_preview, methods=["POST"]),
-        Route("/api/shutdown", shutdown_endpoint, methods=["POST"]),
+        Route("/api/auth/me", _auth_route(auth_me), methods=["GET"]),
+        Route("/api/metrics", _auth_route(metrics_endpoint), methods=["GET"]),
+        Route("/api/bootstrap", _auth_route(bootstrap), methods=["GET"]),
+        Route("/api/projects", _auth_route(list_projects), methods=["GET"]),
+        Route("/api/providers", _auth_route(list_providers), methods=["GET"]),
+        Route("/api/sessions", _auth_route(list_sessions_endpoint), methods=["GET"]),
+        Route("/api/sessions", _auth_route(create_session_endpoint), methods=["POST"]),
+        Route("/api/sessions/{session_id}", _auth_route(get_session_endpoint), methods=["GET"]),
+        Route("/api/sessions/{session_id}", _auth_route(rename_session_endpoint), methods=["PATCH"]),
+        Route("/api/sessions/{session_id}", _auth_route(delete_session_endpoint), methods=["DELETE"]),
+        Route("/api/sessions/{session_id}/messages", _auth_route(post_message_sse), methods=["POST"]),
+        Route("/api/sessions/{session_id}/events", _auth_route(get_session_events_sse), methods=["GET"]),
+        Route("/api/sessions/{session_id}/cancel", _auth_route(cancel_turn), methods=["POST"]),
+        Route("/api/sessions/{session_id}/steer", _auth_route(steer_turn), methods=["POST"]),
+        Route("/api/permissions/{permission_id}", _auth_route(reply_permission), methods=["POST"]),
+        Route("/api/files", _auth_route(list_files_endpoint), methods=["GET"]),
+        Route("/api/files/content", _auth_route(read_file_endpoint), methods=["GET"]),
+        Route("/api/files/content", _auth_route(write_file_endpoint), methods=["PUT"]),
+        Route("/api/git/status", _auth_route(git_status_endpoint), methods=["GET"]),
+        Route("/api/git/diff", _auth_route(git_diff_endpoint), methods=["GET"]),
+        Route("/api/settings", _auth_route(get_settings_endpoint), methods=["GET"]),
+        Route("/api/settings/provider", _auth_route(upsert_provider_endpoint), methods=["POST"]),
+        Route("/api/settings/provider/{name}", _auth_route(delete_provider_endpoint), methods=["DELETE"]),
+        Route("/api/terminal", _auth_route(spawn_terminal_endpoint), methods=["POST"]),
+        Route("/api/terminal/{terminal_id}/stream", _auth_route(stream_terminal_endpoint), methods=["GET"]),
+        Route("/api/terminal/{terminal_id}/input", _auth_route(terminal_input_endpoint), methods=["POST"]),
+        Route("/api/terminal/{terminal_id}/resize", _auth_route(terminal_resize_endpoint), methods=["POST"]),
+        Route("/api/terminal/{terminal_id}", _auth_route(close_terminal_endpoint), methods=["DELETE"]),
+        Route("/api/preview/start", _auth_route(start_preview_endpoint), methods=["POST"]),
+        Route("/api/preview/open-external", _auth_route(open_external_preview), methods=["POST"]),
+        Route("/api/shutdown", _auth_route(shutdown_endpoint), methods=["POST"]),
         Route("/", serve_spa, methods=["GET"]),
         Route("/{asset_path:path}", serve_spa, methods=["GET"]),
     ]

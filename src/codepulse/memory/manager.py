@@ -17,12 +17,23 @@ from ..permission.rule import secret_file_name
 from ..safe_paths import plain_child
 from ..secret_guard import redact, redact_json_value
 from ..prompt.budget import MEMORY_BYTES, bounded_data_text
+from ..user_scope import resolve_user_key, scope_hash
 from ..userdirs import path as user_path
 
 MAX_ENTRYPOINT_LINES = 200
 MAX_ENTRYPOINT_BYTES = 25_000
-TYPE_ALIASES = {"user_preference": "user", "correction_feedback": "feedback", "project_knowledge": "project", "reference_material": "reference"}
-MEMORY_TYPES = {"user", "feedback", "project", "reference"}
+TYPE_ALIASES = {
+    "user_preference": "user",
+    "correction_feedback": "feedback",
+    "project_knowledge": "project",
+    "reference_material": "reference",
+    "episodic_event": "episodic",
+    "event": "episodic",
+    "personal_fact": "fact",
+    "user_fact": "fact",
+}
+USER_SCOPED_TYPES = frozenset({"user", "feedback", "episodic", "fact"})
+MEMORY_TYPES = {"user", "feedback", "project", "reference", "episodic", "fact"}
 _LOCK = threading.RLock()
 MAX_NOTE_BYTES = 128 * 1024
 _EXPIRES = re.compile(r"^<!-- expires_at=([0-9T:.+-]{20,40}) --> ")
@@ -87,10 +98,25 @@ class MemoryFile:
 
 
 class MemoryManager:
-    def __init__(self, work_dir: str | Path, user_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        work_dir: str | Path,
+        user_dir: str | Path | None = None,
+        *,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
         self.project_root = Path(work_dir).resolve()
         self.project_dir = self.project_root / ".codepulse" / "memory"
-        self.user_dir = Path(user_dir or user_path("memory")).resolve()
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
+        self.tenant_id = tid
+        self.user_id = uid
+        if user_dir is not None:
+            self.user_dir = Path(user_dir).resolve()
+        elif uid:
+            self.user_dir = (user_path("memory") / "users" / scope_hash(tid, uid)).resolve()
+        else:
+            self.user_dir = Path(user_path("memory")).resolve()
         # 索引快照缓存：MEMORY.md 是 system prompt 的组成部分，桌面端每轮都会
         # 重建 system prompt。文本没变就复用上一份字符串，保证内容不变时
         # 逐字节一致——prompt cache 的前缀匹配才不会因为重新拼装而打断。
@@ -175,7 +201,9 @@ class MemoryManager:
     def index_line(cls, note: MemoryFile) -> str:
         deadline = _expiry(note.header.get("expires_at"))
         marker = f"<!-- expires_at={deadline.isoformat()} --> " if deadline else ""
-        return marker + f"- [{cls._one_line(note.name)}]({note.path.name}) ({note.type}) — {cls._one_line(note.description)}"
+        event_date = note.header.get("event_date")
+        date_tag = f", {cls._one_line(str(event_date))[:40]}" if isinstance(event_date, str) and event_date.strip() else ""
+        return marker + f"- [{cls._one_line(note.name)}]({note.path.name}) ({note.type}{date_tag}) — {cls._one_line(note.description)}"
 
     def rebuild_index(self, *, missing_only: bool = False, scopes: set[str] | None = None) -> None:
         with self._write_guard():
@@ -281,7 +309,7 @@ class MemoryManager:
                     if operation == "create":
                         if kind not in MEMORY_TYPES:
                             continue
-                        scope = "user" if kind in {"user", "feedback"} else "project"
+                        scope = "user" if kind in USER_SCOPED_TYPES else "project"
                         slug = action.get("slug") or action.get("name")
                         if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", slug):
                             continue
@@ -307,7 +335,7 @@ class MemoryManager:
                     if operation not in {"create", "update"} or (operation == "update" and not path.exists()):
                         continue
                     kind = kind or TYPE_ALIASES.get(old_header.get("type"), old_header.get("type"))
-                    if kind not in MEMORY_TYPES or scope != ("user" if kind in {"user", "feedback"} else "project"):
+                    if kind not in MEMORY_TYPES or scope != ("user" if kind in USER_SCOPED_TYPES else "project"):
                         continue
                     body = action.get("content") or action.get("body")
                     title = action.get("title") or action.get("name") or old_header.get("name")
@@ -319,6 +347,9 @@ class MemoryManager:
                     header = {**old_header, "name": redact(title)[0][:200],
                               "description": redact(str(description))[0][:300], "type": kind,
                               "created": old_header.get("created", now), "updated": now}
+                    raw_event_date = action.get("event_date")
+                    if isinstance(raw_event_date, str) and raw_event_date.strip():
+                        header["event_date"] = redact(self._one_line(raw_event_date.strip()))[0][:64]
                     if "ttl_days" in action:
                         days = action["ttl_days"]
                         if type(days) is not int or not 1 <= days <= 36500:
@@ -405,11 +436,20 @@ class MemoryManager:
 
 class Manager(MemoryManager):
     """Compatibility facade matching the provider-aware API."""
-    def __init__(self, project_dir, user_dir=None, provider=None, model: str = ""):
+    def __init__(
+        self,
+        project_dir,
+        user_dir=None,
+        provider=None,
+        model: str = "",
+        *,
+        user_id: str | None = None,
+        tenant_id: str | None = None,
+    ):
         project = Path(project_dir)
         # Accept either <work>/.codepulse/memory or a work root.
         work = project.parent.parent if project.name == "memory" and project.parent.name == ".codepulse" else project
-        super().__init__(work, user_dir=user_dir or user_path("memory"))
+        super().__init__(work, user_dir=user_dir, user_id=user_id, tenant_id=tenant_id)
         self.provider, self.model = provider, model
         self._extractor = None
 

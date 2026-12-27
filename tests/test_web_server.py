@@ -325,7 +325,12 @@ def test_sse_turn_streams_events_images_permission_and_session_crud(tmp_path):
                 if ev_name == "permission_request":
                     rep = client.post(
                         f"/api/permissions/{payload['permission_id']}",
-                        json={"decision": "allow_once"},
+                        json={
+                            "decision": "allow_once",
+                            "project": proj,
+                            "session_id": sid,
+                            "run_id": payload["run_id"],
+                        },
                         headers=auth,
                     )
                     assert rep.status_code == 200 and rep.json()["ok"] is True
@@ -355,14 +360,21 @@ def test_terminal_spawn_write_stream_and_close(tmp_path):
         assert client.post(f"/api/terminal/{tid}/input", json={"data": f"echo {marker}\r\n"}, headers=auth).json()["ok"] is True
         import time
         from codepulse.server.terminal import strip_ansi
-        deadline = time.monotonic() + 8.0
+        deadline = time.monotonic() + 18.0
+        next_resend = time.monotonic() + 3.0
         buf = ""
         while time.monotonic() < deadline:
             session = state.terminals._sessions.get(tid)
             if session is not None:
-                buf = strip_ansi("".join(session.history))
+                with session.history_lock:
+                    buf = strip_ansi("".join(session.history))
                 if marker in buf:
                     break
+            if time.monotonic() >= next_resend:
+                # Under heavy parallel CPU load on Windows, PowerShell cold start can
+                # drop input written before PSReadLine initializes; retry once ready.
+                client.post(f"/api/terminal/{tid}/input", json={"data": f"echo {marker}\r\n"}, headers=auth)
+                next_resend = time.monotonic() + 3.0
             time.sleep(0.15)
         assert marker in buf, repr(buf[:400])
     finally:

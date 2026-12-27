@@ -125,6 +125,9 @@ class AuthManager:
         except UnauthorizedError:
             return self._commit_session(None, expected=current, notify_expired=True)
         except UnreachableError:
+            with self._lock:
+                if not self._closed and self._auto_refresh and self._session == current:
+                    self._schedule_refresh_locked(current, retry=True)
             return current
         return self._commit_session(refreshed, expected=current)
 
@@ -220,15 +223,26 @@ class AuthManager:
             self._timer.cancel()
             self._timer = None
 
-    def _schedule_refresh_locked(self, session: AuthSession) -> None:
+    def _schedule_refresh_locked(self, session: AuthSession, *, retry: bool = False) -> None:
         self._cancel_timer_locked()
         if self._closed or not session.tokens.refresh_token or not session.tokens.expires_at:
             return
-        remaining = session.tokens.expires_at - self._clock()
-        if remaining > REFRESH_LEAD_SECONDS:
-            delay = remaining - REFRESH_LEAD_SECONDS + random.uniform(0, REFRESH_JITTER_SECONDS)
+        if retry:
+            delay = max(MIN_REFRESH_DELAY_SECONDS, REFRESH_FALLBACK_SECONDS) + random.uniform(0, REFRESH_JITTER_SECONDS * 0.25)
         else:
-            delay = max(MIN_REFRESH_DELAY_SECONDS, REFRESH_FALLBACK_SECONDS)
+            remaining = session.tokens.expires_at - self._clock()
+            ttl = (
+                session.tokens.expires_at - session.tokens.issued_at
+                if session.tokens.issued_at > 0 and session.tokens.expires_at > session.tokens.issued_at
+                else 0.0
+            )
+            lead = REFRESH_LEAD_SECONDS
+            if 0.0 < ttl <= REFRESH_LEAD_SECONDS:
+                lead = max(MIN_REFRESH_DELAY_SECONDS, ttl * 0.15)
+            if remaining > lead:
+                delay = remaining - lead + random.uniform(0, min(REFRESH_JITTER_SECONDS, lead * 0.25))
+            else:
+                delay = max(MIN_REFRESH_DELAY_SECONDS, REFRESH_FALLBACK_SECONDS)
         timer = threading.Timer(delay, self._background_refresh)
         timer.daemon = True
         timer.name = "codepulse-auth-refresh"
@@ -239,4 +253,10 @@ class AuthManager:
         with self._lock:
             if self._closed:
                 return
-        self.refresh_now()
+            current = self._session
+        try:
+            self.refresh_now()
+        except Exception:
+            with self._lock:
+                if not self._closed and self._auto_refresh and self._session is not None and self._session == current:
+                    self._schedule_refresh_locked(self._session, retry=True)

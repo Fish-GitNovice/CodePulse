@@ -10,6 +10,7 @@ import uuid
 
 from filelock import FileLock, Timeout
 
+from ..user_scope import resolve_user_key
 from .paths import ensure_home
 
 
@@ -37,13 +38,15 @@ class Store:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL, spec TEXT NOT NULL,
-                    state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL
+                    state TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project TEXT NOT NULL,
                     name TEXT NOT NULL, started TEXT NOT NULL, finished TEXT,
                     status TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0,
-                    artifacts TEXT NOT NULL DEFAULT '[]'
+                    artifacts TEXT NOT NULL DEFAULT '[]',
+                    tenant_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS once_claims (
                     task_id TEXT NOT NULL, revision TEXT NOT NULL, run_at TEXT NOT NULL,
@@ -57,9 +60,23 @@ class Store:
                 CREATE INDEX IF NOT EXISTS runs_started ON runs(started);
                 CREATE INDEX IF NOT EXISTS tasks_project_created ON tasks(project, created);
             ''')
-            # 老库没有 artifacts 列：CREATE TABLE IF NOT EXISTS 不会补列，得显式加。
-            if 'artifacts' not in {row['name'] for row in db.execute('PRAGMA table_info(runs)')}:
+            # 老库没有 artifacts / tenant_id / user_id 列：CREATE TABLE IF NOT EXISTS 不会补列，得显式加。
+            run_cols = {row['name'] for row in db.execute('PRAGMA table_info(runs)')}
+            if 'artifacts' not in run_cols:
                 db.execute("ALTER TABLE runs ADD COLUMN artifacts TEXT NOT NULL DEFAULT '[]'")
+            if 'tenant_id' not in run_cols:
+                db.execute("ALTER TABLE runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''")
+            if 'user_id' not in run_cols:
+                db.execute("ALTER TABLE runs ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+            task_cols = {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}
+            if 'tenant_id' not in task_cols:
+                db.execute("ALTER TABLE tasks ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''")
+            if 'user_id' not in task_cols:
+                db.execute("ALTER TABLE tasks ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
+            db.execute("CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(project, tenant_id, user_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS runs_owner ON runs(project, tenant_id, user_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS completed_history ON runs(project, tenant_id, user_id, started)"
+                       " WHERE finished IS NOT NULL")
 
     @contextmanager
     def connect(self):
@@ -71,16 +88,28 @@ class Store:
         finally:
             db.close()
 
-    def put(self, task_id, project, spec, state='active'):
+    def put(self, task_id, project, spec, state='active', *, user_id=None, tenant_id=None):
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         with self.connect() as db:
-            db.execute('''INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)
+            existing = db.execute('SELECT tenant_id, user_id FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if existing is not None and uid and (existing['tenant_id'] != tid or existing['user_id'] != uid):
+                raise ValueError('当前工作区没有这个定时任务')
+            eff_tid = existing['tenant_id'] if existing is not None and not uid else tid
+            eff_uid = existing['user_id'] if existing is not None and not uid else uid
+            db.execute('''INSERT INTO tasks(id, project, spec, state, created, updated, tenant_id, user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET spec=excluded.spec, state=excluded.state, updated=excluded.updated''',
-                       (task_id, str(project), json.dumps(spec, ensure_ascii=False), state, utc_now(), utc_now()))
+                       (task_id, str(project), json.dumps(spec, ensure_ascii=False), state, utc_now(), utc_now(), eff_tid, eff_uid))
 
-    def get(self, task_id, project=None):
+    def get(self, task_id, project=None, *, user_id=None, tenant_id=None):
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         with self.connect() as db:
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
-        if row is None or (project is not None and row['project'] != str(project)):
+        if (
+            row is None
+            or (project is not None and row['project'] != str(project))
+            or (uid and (row['tenant_id'] != tid or row['user_id'] != uid))
+        ):
             raise ValueError('当前工作区没有这个定时任务')
         try:
             spec = json.loads(row['spec'])
@@ -102,14 +131,28 @@ class Store:
                 decoded.append({**dict(row), 'spec': spec})
         return decoded
 
-    def tasks(self, project):
+    def tasks(self, project, *, user_id=None, tenant_id=None):
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         with self.connect() as db:
-            rows = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200', (str(project),)).fetchall()
+            if uid:
+                rows = db.execute(
+                    'SELECT * FROM tasks WHERE project=? AND tenant_id=? AND user_id=? ORDER BY created DESC LIMIT 200',
+                    (str(project), tid, uid),
+                ).fetchall()
+            else:
+                rows = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200', (str(project),)).fetchall()
         return self._decode_rows(rows)
 
-    def count_tasks(self, project) -> int:
+    def count_tasks(self, project, *, user_id=None, tenant_id=None) -> int:
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         with self.connect() as db:
-            row = db.execute('SELECT COUNT(*) AS cnt FROM tasks WHERE project=?', (str(project),)).fetchone()
+            if uid:
+                row = db.execute(
+                    'SELECT COUNT(*) AS cnt FROM tasks WHERE project=? AND tenant_id=? AND user_id=?',
+                    (str(project), tid, uid),
+                ).fetchone()
+            else:
+                row = db.execute('SELECT COUNT(*) AS cnt FROM tasks WHERE project=?', (str(project),)).fetchone()
         return int(row['cnt']) if row is not None else 0
 
     def all_tasks(self):
@@ -117,18 +160,38 @@ class Store:
             rows = db.execute('SELECT * FROM tasks').fetchall()
         return self._decode_rows(rows)
 
-    def state(self, task_id, state):
+    def state(self, task_id, state, *, user_id=None, tenant_id=None):
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         with self.connect() as db:
-            db.execute('UPDATE tasks SET state=?, updated=? WHERE id=?', (state, utc_now(), task_id))
+            if uid:
+                cur = db.execute(
+                    'UPDATE tasks SET state=?, updated=? WHERE id=? AND tenant_id=? AND user_id=?',
+                    (state, utc_now(), task_id, tid, uid),
+                )
+                if not cur.rowcount:
+                    raise ValueError('当前工作区没有这个定时任务')
+            else:
+                db.execute('UPDATE tasks SET state=?, updated=? WHERE id=?', (state, utc_now(), task_id))
 
-    def delete(self, task_id):
+    def delete(self, task_id, *, user_id=None, tenant_id=None):
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         with self.connect() as db:
-            db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
+            if uid:
+                cur = db.execute(
+                    'DELETE FROM tasks WHERE id=? AND tenant_id=? AND user_id=?',
+                    (task_id, tid, uid),
+                )
+                if not cur.rowcount:
+                    return
+            else:
+                db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
             db.execute('DELETE FROM once_claims WHERE task_id=?', (task_id,))
 
     def begin(self, task, *, scheduled=False):
         run_id = uuid.uuid4().hex
         name = str(task['spec'].get('name') or '定时任务')
+        task_tenant = str(task.get('tenant_id') or '')
+        task_user = str(task.get('user_id') or '')
         with self.connect() as db:
             if scheduled:
                 # Serialize claiming the run with pause, delete and reschedule.
@@ -144,8 +207,10 @@ class Store:
                                           task['spec'].get('run_at') or '', run_id))
                     if not claimed.rowcount:
                         return None
-            db.execute('INSERT INTO runs(id,task_id,project,name,started,status) VALUES (?,?,?,?,?,?)',
-                       (run_id, task['id'], task['project'], name, utc_now(), 'running'))
+            db.execute(
+                'INSERT INTO runs(id,task_id,project,name,started,status,tenant_id,user_id) VALUES (?,?,?,?,?,?,?,?)',
+                (run_id, task['id'], task['project'], name, utc_now(), 'running', task_tenant, task_user),
+            )
             db.execute('INSERT INTO run_specs VALUES (?,?)', (run_id, json.dumps(task['spec'], ensure_ascii=False)))
         return run_id
 
@@ -180,22 +245,44 @@ class Store:
         with self.connect() as db:
             db.execute('UPDATE runs SET finished=?,status=?,result=?,artifacts=? WHERE id=?',
                        (utc_now(), status, str(result)[:32000], payload, run_id))
-            # Retain recent reports, even after the originating schedule is deleted.
-            db.execute('DELETE FROM runs WHERE finished IS NOT NULL AND id NOT IN (SELECT id FROM runs ORDER BY started DESC LIMIT 1000)')
+            # Limit completed history per project and owner. A busy project must
+            # not evict another project's history, or displace active runs.
+            db.execute("""DELETE FROM runs WHERE id IN (
+                SELECT r.id FROM runs r JOIN runs current
+                  ON (r.project, r.tenant_id, r.user_id) =
+                     (current.project, current.tenant_id, current.user_id)
+                WHERE current.id=? AND r.finished IS NOT NULL
+                ORDER BY r.started DESC, r.rowid DESC LIMIT -1 OFFSET 1000
+            )""", (run_id,))
             db.execute('DELETE FROM run_specs WHERE run_id NOT IN (SELECT id FROM runs)')
 
-    def runs(self, project, task_id=None):
+    def runs(self, project, task_id=None, *, user_id=None, tenant_id=None):
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
+        clause = ' WHERE project=?'
+        params: list[object] = [str(project)]
+        if task_id:
+            clause += ' AND task_id=?'
+            params.append(task_id)
+        if uid:
+            clause += ' AND tenant_id=? AND user_id=?'
+            params.extend((tid, uid))
         with self.connect() as db:
-            rows = db.execute('SELECT * FROM runs WHERE project=?' + (' AND task_id=?' if task_id else '') + ' ORDER BY started DESC LIMIT 30',
-                              (str(project), task_id) if task_id else (str(project),)).fetchall()
+            rows = db.execute('SELECT * FROM runs' + clause + ' ORDER BY started DESC LIMIT 30', tuple(params)).fetchall()
         return [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in rows]
 
-    def unseen(self, project):
+    def unseen(self, project, *, user_id=None, tenant_id=None):
+        tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
             db.execute('BEGIN IMMEDIATE')
-            rows = db.execute("SELECT * FROM runs WHERE project=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20", (str(project),)).fetchall()
+            if uid:
+                rows = db.execute(
+                    "SELECT * FROM runs WHERE project=? AND tenant_id=? AND user_id=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20",
+                    (str(project), tid, uid),
+                ).fetchall()
+            else:
+                rows = db.execute("SELECT * FROM runs WHERE project=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20", (str(project),)).fetchall()
             if rows:
                 db.executemany('UPDATE runs SET seen=1 WHERE id=?', [(row['id'],) for row in rows])
             db.execute('COMMIT')

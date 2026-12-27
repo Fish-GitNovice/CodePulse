@@ -94,7 +94,8 @@ def test_default_model_is_used_in_actual_tool_request(tmp_path, monkeypatch, sha
     entries = models()[:1] if shared else models()
     selected = "gateway" if shared else "image-two"
     expected_model = "chat-model" if shared else "another-image"
-    save_providers(tmp_path, entries, image_provider=selected)
+    save_providers(tmp_path, entries, image_provider=selected,
+                   trusted_sections=("providers", "image_generation"))
     pixels = BytesIO()
     Image.new("RGB", (8, 6), "blue").save(pixels, format="PNG")
     requests = []

@@ -201,16 +201,27 @@ def current_client() -> str:
 
 
 
-def sessions_dir(cwd: str | Path, client: str | None = None) -> Path:
-    """本客户端的会话存储根：<cwd>/.codepulse/sessions[/<client>]。
+def sessions_dir(
+    cwd: str | Path,
+    client: str | None = None,
+    *,
+    user_id: str | None = None,
+    tenant_id: str | None = None,
+) -> Path:
+    """本客户端（及可选用户作用域）的会话存储根：<cwd>/.codepulse/sessions[/<client>][/u/<hash>]。
 
     终端沿用 `sessions/`（历史档案原地可用），桌面端落在 `sessions/desktop/`。
-    两端的根互不包含（只共享 `sessions/` 这一层父目录），因此一边的
-    `*/conversation.jsonl` 扫描永远看不到另一边的档案。
+    绑定 ``UserScope`` 后追加 `u/<scope_hash>`，不同账号互不可见。
     """
+    from .user_scope import resolve_user_key, scope_hash
+
     root = Path(cwd) / ".codepulse" / "sessions"
     name = normalize_client(client)
-    return root if name == CLIENT_TERMINAL else root / name
+    base = root if name == CLIENT_TERMINAL else root / name
+    tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
+    if uid:
+        return base / "u" / scope_hash(tid, uid)
+    return base
 
 
 def new_session_id() -> str:
@@ -1090,7 +1101,28 @@ def _reconcile_trailing_tools_from_journal(
                 rows_by_id.setdefault(str(row["tool_id"]), dict(row))
         finally:
             conn.close()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        _LOG.warning(
+            "无法从执行日志 %s 对账未完成工具调用（session=%s）：%s",
+            db_path,
+            meta.session_id,
+            exc,
+            exc_info=True,
+        )
+        try:
+            from .observability import emit_alert
+
+            emit_alert(
+                "journal_corrupt_or_unreadable",
+                f"{type(exc).__name__}: {exc}",
+                key=f"{db_path}:{meta.session_id}",
+                severity="error",
+            )
+        except Exception:
+            pass
+        unresolved = any(cid not in existing_results for cid in call_ids)
+        if unresolved and not meta.needs_recovery:
+            return replace(meta, needs_recovery=True)
         return meta
     if not rows_by_id:
         return meta
@@ -1730,10 +1762,14 @@ def list_sessions(
         return []
     store_root = _store_root(directory / "__" / "conversation.jsonl")
     cache_dir_key = str(session_cache.cache_root() or "")
+    list_index: dict[str, dict[str, Any]] = session_cache.read_list_index(store_root) if store_root is not None else {}
+    index_dirty = False
+    seen_index_ids: set[str] = set()
     metas: list[SessionMeta] = []
     if deferred is not None and fast_uncached_bytes is not None and preview_deadline is None:
         preview_deadline = time.monotonic() + .016
     for session_id, dir_path in session_dirs:
+        seen_index_ids.add(session_id)
         archive_str = os.path.join(dir_path, "conversation.jsonl")
         try:
             archive_fp = _stat_fingerprint(archive_str)
@@ -1762,44 +1798,83 @@ def list_sessions(
                 if remembered is not None:
                     meta = replace(remembered)
                 else:
-                    archive_path = Path(archive_str)
-                    if (deferred is not None and preview_deadline is not None
-                            and time.monotonic() >= preview_deadline and archive_fp[2] > 0):
-                        # No archive or cache I/O after this frame's preview budget.
-                        meta = SessionMeta(session_id, "正在加载…", archive_fp[0] / 1e9, 1, "", "", archive_fp[2])
-                        deferred.append((archive_path, session_id, fingerprint))
-                    elif fast_uncached_bytes is not None and archive_fp[2] >= fast_uncached_bytes:
-                        hit = (
-                            session_cache.read(store_root, session_id, session_cache.META, archive_path)
-                            if store_root is not None
-                            else None
-                        )
-                        if hit is None or (not hit.exact and (archive_fp[2] - hit.offset) >= fast_uncached_bytes):
-                            meta = _fast_jsonl_meta_preview(archive_path, session_id, archive_fp[2])
-                            if deferred is not None:
-                                deferred.append((archive_path, session_id, fingerprint))
-                        else:
-                            built = _meta_from_cache_hit(store_root, archive_path, session_id, hit)
-                            if built is None:
-                                built = replace(_listed_jsonl_meta(archive_path, session_id, fingerprint))
+                    cache_meta_file = session_cache.meta_cache_path(store_root, session_id) if store_root is not None else None
+                    cache_meta_fp = _stat_fingerprint(cache_meta_file) if cache_meta_file is not None else None
+                    indexed = list_index.get(session_id) if cache_meta_fp is not None else None
+                    expected_key = [
+                        list(archive_fp),
+                        list(meta_fp) if meta_fp is not None else None,
+                        list(legacy_fp) if legacy_fp is not None else None,
+                        list(cache_meta_fp) if cache_meta_fp is not None else None,
+                    ]
+                    if isinstance(indexed, dict) and indexed.get("fp") == expected_key and isinstance(indexed.get("meta"), dict):
+                        try:
+                            meta = _remember_meta(cwd, session_id, SessionMeta(**indexed["meta"]), mem_fingerprint)
+                        except (TypeError, ValueError):
+                            indexed = None
+                    if not (isinstance(indexed, dict) and indexed.get("fp") == expected_key and isinstance(indexed.get("meta"), dict)):
+                        archive_path = Path(archive_str)
+                        update_index = False
+                        if (deferred is not None and preview_deadline is not None
+                                and time.monotonic() >= preview_deadline and archive_fp[2] > 0):
+                            # No archive or cache I/O after this frame's preview budget.
+                            meta = SessionMeta(session_id, "正在加载…", archive_fp[0] / 1e9, 1, "", "", archive_fp[2])
+                            deferred.append((archive_path, session_id, fingerprint))
+                        elif fast_uncached_bytes is not None and archive_fp[2] >= fast_uncached_bytes:
+                            hit = (
+                                session_cache.read(store_root, session_id, session_cache.META, archive_path)
+                                if store_root is not None
+                                else None
+                            )
+                            if hit is None or (not hit.exact and (archive_fp[2] - hit.offset) >= fast_uncached_bytes):
+                                meta = _fast_jsonl_meta_preview(archive_path, session_id, archive_fp[2])
+                                if deferred is not None:
+                                    deferred.append((archive_path, session_id, fingerprint))
+                            else:
+                                built = _meta_from_cache_hit(store_root, archive_path, session_id, hit)
+                                if built is None:
+                                    built = replace(_listed_jsonl_meta(archive_path, session_id, fingerprint))
+                                meta = _remember_meta(cwd, session_id, built, mem_fingerprint)
+                                update_index = True
+                        elif deferred is not None and preview_deadline is not None and legacy_entry is None:
+                            # Small files need no synchronous derived-cache write.
+                            built = _load_jsonl_meta_only(archive_path, session_id)
                             meta = _remember_meta(cwd, session_id, built, mem_fingerprint)
-                    elif deferred is not None and preview_deadline is not None and legacy_entry is None:
-                        # Small files need no synchronous derived-cache write.
-                        built = _load_jsonl_meta_only(archive_path, session_id)
-                        meta = _remember_meta(cwd, session_id, built, mem_fingerprint)
-                    else:
-                        meta = _remember_meta(
-                            cwd,
-                            session_id,
-                            replace(_listed_jsonl_meta(archive_path, session_id, fingerprint)),
-                            mem_fingerprint,
-                        )
+                        else:
+                            meta = _remember_meta(
+                                cwd,
+                                session_id,
+                                replace(_listed_jsonl_meta(archive_path, session_id, fingerprint)),
+                                mem_fingerprint,
+                            )
+                            update_index = True
+                        if update_index and store_root is not None and cache_meta_file is not None:
+                            new_cache_fp = _stat_fingerprint(cache_meta_file)
+                            if new_cache_fp is not None:
+                                list_index[session_id] = {
+                                    "fp": [
+                                        list(archive_fp),
+                                        list(meta_fp) if meta_fp is not None else None,
+                                        list(legacy_fp) if legacy_fp is not None else None,
+                                        list(new_cache_fp),
+                                    ],
+                                    "meta": asdict(meta),
+                                }
+                                index_dirty = True
             if meta.message_count or meta.explicitly_created or (
                 (messages is not None or meta_fp is not None) and _read_title_override(Path(meta_str))
             ):
                 metas.append(meta)
         except (OSError, ValueError):
             continue
+    if store_root is not None:
+        stale_ids = [sid for sid in list_index if sid not in seen_index_ids]
+        if stale_ids:
+            for sid in stale_ids:
+                list_index.pop(sid, None)
+            index_dirty = True
+        if index_dirty:
+            session_cache.write_list_index(store_root, list_index)
     jsonl_ids = {m.session_id for m in metas}
     for stem, (legacy_path_str, legacy_fp_item) in legacy_files.items():
         if stem in jsonl_ids or legacy_fp_item is None:

@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from urllib.request import ProxyHandler, build_opener
@@ -63,7 +64,13 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
     env["PYTHONPATH"] = str(repo_root / "src") + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    cmd = [sys.executable, "-u", "-m", "codepulse.server", "--print-ready-json"]
+    run_dir = Path.home() / ".codepulse" / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    fd, ready_file_str = tempfile.mkstemp(prefix="cp-server-", suffix=".json", dir=str(run_dir))
+    os.close(fd)
+    ready_file = Path(ready_file_str)
+    ready_file.unlink(missing_ok=True)
+    cmd = [sys.executable, "-u", "-m", "codepulse.server", "--print-ready-json", "--ready-file", str(ready_file)]
     for p in args.project:
         cmd.extend(["--project", p])
 
@@ -90,15 +97,20 @@ def main(argv: list[str] | None = None) -> int:
                 pass
 
         threading.Thread(target=_drain_stdout, args=(server_proc.stdout,), name="cp-next-stdout", daemon=True).start()
-        info = json.loads(ready_line)
+        if not ready_file.is_file():
+            print("[CodePulse Next] Backend did not write ready credentials file.", file=sys.stderr)
+            return 1
+        info = json.loads(ready_file.read_text(encoding="utf-8"))
+        ready_file.unlink(missing_ok=True)
         port = int(info["port"])
+        base_url = str(info.get("base_url") or f"http://127.0.0.1:{port}/")
         url = str(info["url"])
         if not _wait_health(port):
             print("[CodePulse Next] Backend health check timed out.", file=sys.stderr)
             return 1
-        print(f"[CodePulse Next] Ready: http://127.0.0.1:{port}/", flush=True)
+        print(f"[CodePulse Next] Ready: {base_url}", flush=True)
         if args.no_browser:
-            print(url, flush=True)
+            print(base_url, flush=True)
             return server_proc.wait()
         browser = _find_chromium_app_browser()
         if browser:
@@ -121,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 0
     finally:
+        ready_file.unlink(missing_ok=True)
         if server_proc.poll() is None:
             server_proc.terminate()
             try:

@@ -1,6 +1,7 @@
 """Importable APScheduler entrypoint; every Agent run uses a bounded subprocess."""
 from __future__ import annotations
 
+import codecs
 from datetime import datetime, timezone
 import logging
 import os
@@ -14,6 +15,7 @@ from filelock import FileLock, Timeout
 from ..child_env import config_search_paths, task_environment
 from .spawn import windowless_python
 from ..process_runtime import kill_process_tree_sync
+from ..secret_guard import redact
 from .store import Store
 from .notifications import notify
 
@@ -47,22 +49,66 @@ def _prune_result_logs(folder: Path) -> None:
         pass
 
 
+_LOG_FLUSH_THRESHOLD = 64 * 1024
+_LOG_OVERLAP_CHARS = 1024
+
+
 def _pump_bounded_output(stream, logfile: Path, limit: int = MAX_RESULT_LOG_BYTES) -> None:
     written = 0
     truncated = False
+    decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+    pending = ''
+
+    def _write_text(output, text: str) -> None:
+        nonlocal written, truncated
+        if not text or written >= limit:
+            return
+        masked, _ = redact(text)
+        data = masked.encode('utf-8')
+        remaining = limit - written
+        if len(data) <= remaining:
+            keep = data
+        else:
+            keep = data[:remaining].decode('utf-8', errors='ignore').encode('utf-8')
+        if keep:
+            output.write(keep)
+            written += len(keep)
+        if not truncated and (len(data) > len(keep) or written >= limit):
+            output.write(b'\n[log truncated at 10 MiB]\n')
+            truncated = True
+
     try:
         with logfile.open('wb') as output:
+            if os.name != 'nt':
+                try:
+                    os.chmod(logfile, 0o600)
+                except OSError:
+                    pass
             while True:
                 chunk = stream.read(65536)
                 if not chunk:
+                    pending += decoder.decode(b'', final=True)
+                    if pending:
+                        _write_text(output, pending)
+                        pending = ''
                     break
-                if written < limit:
-                    keep = chunk[:limit - written]
-                    output.write(keep)
-                    written += len(keep)
-                    if written >= limit and not truncated:
-                        output.write(b'\n[log truncated at 10 MiB]\n')
-                        truncated = True
+                if written >= limit:
+                    continue
+                pending += decoder.decode(chunk, final=False)
+                while True:
+                    nl = pending.find('\n')
+                    if nl >= 0:
+                        _write_text(output, pending[:nl + 1])
+                        pending = pending[nl + 1:]
+                        continue
+                    if len(pending) > _LOG_FLUSH_THRESHOLD:
+                        upper = max(1, len(pending) - _LOG_OVERLAP_CHARS)
+                        cut = max(pending.rfind(' ', 0, upper), pending.rfind('\t', 0, upper))
+                        cut = (cut + 1) if cut >= 0 else upper
+                        _write_text(output, pending[:cut])
+                        pending = pending[cut:]
+                        continue
+                    break
     except OSError:
         pass
     finally:
@@ -113,7 +159,7 @@ class ServiceWorkers:
                 if not self.active_by_task[task_id]:
                     del self.active_by_task[task_id]
 
-    def stop_task(self, task_id: str, timeout: float = 3.0) -> int:
+    def stop_task(self, task_id: str, timeout: float = 6.0) -> int:
         with self._lock:
             run_ids = list(self.active_by_task.get(task_id, ()))
             processes = [self.active[rid] for rid in run_ids if rid in self.active]
@@ -315,12 +361,22 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
     # already launched run's instructions or elevate its permission mode.
     spec = store.run_spec(run_id)
     with store.connect() as db:
-        run = db.execute('SELECT task_id,project FROM runs WHERE id=?', (run_id,)).fetchone()
+        run = db.execute('SELECT task_id,project,tenant_id,user_id FROM runs WHERE id=?', (run_id,)).fetchone()
     if run is None or run['task_id'] != task_id:
         raise ValueError('执行记录与任务不匹配')
     project = run['project']
+    run_tenant = str(run['tenant_id'] or '') if 'tenant_id' in run.keys() else ''
+    run_user = str(run['user_id'] or '') if 'user_id' in run.keys() else ''
+    from contextlib import nullcontext
+    from ..user_scope import UserScope, bind_user_scope
+    owner_ctx = (
+        bind_user_scope(UserScope(user_id=run_user, tenant_id=run_tenant or 'default', role='user'))
+        if run_user
+        else nullcontext()
+    )
     provider = None
     summary_provider = mcp = recovery_lease = hook_engine = None
+    owner_ctx.__enter__()
     try:
         journal = ExecutionJournal(project)
         if resume_from:
@@ -405,7 +461,7 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             if name not in allowed:
                 allowed.append(name)
         system = build_system_prompt(instructions=prompt_instructions(project),
-                                     memory=MemoryManager(project).build_system_reminder(),
+                                     memory=MemoryManager(project, user_id=run_user or None, tenant_id=run_tenant or None).build_system_reminder(),
                                      skills_catalog=render_skills_catalog(catalog.to_prompt_records()))
         hook_engine, _ = load_hooks_with_pending(project)
         agent = Agent(
@@ -515,7 +571,10 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             if hook_engine is not None:
                 await hook_engine.drain_on_exit()
         finally:
-            await _close_resources(recovery_lease, mcp, summary_provider, provider)
+            try:
+                await _close_resources(recovery_lease, mcp, summary_provider, provider)
+            finally:
+                owner_ctx.__exit__(None, None, None)
 
 
 async def _close_resources(recovery_lease, mcp, summary_provider, provider):

@@ -144,10 +144,22 @@ def _in_spans(pos: int, spans: tuple[tuple[int, int], ...] | list[tuple[int, int
     return False
 
 
+def _is_unc_or_device_path(token: str) -> bool:
+    """Reject Windows UNC (``\\\\host\\share``), protocol-relative URLs (``//host/path``), and device paths."""
+    if not token or '\x00' in token:
+        return True
+    stripped = token.lstrip()
+    if len(stripped) >= 2 and stripped[0] in '/\\' and stripped[1] in '/\\':
+        return True
+    return False
+
+
 def _token_exists(root: Path, token: str) -> bool:
+    if _is_unc_or_device_path(token):
+        return False
     try:
         return (root / token).exists()
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         return True
 
 
@@ -157,11 +169,13 @@ def _is_non_file_token(
     root: Path,
     example_spans: tuple[tuple[int, int], ...] | list[tuple[int, int]] = (),
 ) -> bool:
-    """Skip URL fragments, bare JS library names, and non-existent example/placeholder paths."""
+    """Skip URL fragments, UNC/protocol-relative paths, bare JS library names, and placeholder paths."""
     token = match.group()
+    if _is_unc_or_device_path(token):
+        return True
     start = match.start()
     prefix = goal[max(0, start - 120):start]
-    if _URL_PREFIX_RE.search(prefix) or prefix.endswith('://'):
+    if _URL_PREFIX_RE.search(prefix) or prefix.endswith(('://', '//', '\\\\', '/\\', '\\/')):
         return True
     if '/' not in token and '\\' not in token:
         lowered = token.lower()
@@ -500,38 +514,46 @@ class RepairGuard:
                     return matches[0]
             return None
 
-        def resolve_target(token: str, pos: int = -1) -> Path:
-            relative = Path(_path_token(token))
-            if relative.parent == Path('.'):
-                sentence_start = max((goal.rfind(sep, 0, pos) for sep in '。;；\n'), default=-1) + 1 if pos >= 0 else 0
-                clause_start = max((goal.rfind(sep, 0, pos) for sep in '，,。;；\n'), default=-1) + 1 if pos >= 0 else 0
-                sent_lo = max(sentence_start, pos - 4_000) if pos >= 0 else 0
-                clause_lo = max(clause_start, pos - 2_000) if pos >= 0 else 0
-                dir_re = r'(?:根目录|[`\'"]?(?<![\w./\\-])([\w./\\-]+[/\\])[`\'"]?\s*(?:目录)?)\s*下(?:的)?'
-                clause_dirs = list(re.finditer(dir_re, goal[clause_lo:pos] if pos >= 0 else goal))
-                explicit_root = False
-                if clause_dirs:
-                    if clause_dirs[-1][1]:
-                        relative = Path(clause_dirs[-1][1]) / relative
-                    else:
-                        explicit_root = True
-                elif pos >= 0:
-                    sentence_dirs = list(re.finditer(dir_re, goal[sent_lo:pos]))
-                    if sentence_dirs and sentence_dirs[-1][1]:
-                        candidate = Path(sentence_dirs[-1][1]) / relative
-                        # Across a comma clause, keep the sentence-level dir only
-                        # when it names an existing file (not a brand-new output).
-                        if (root / candidate).is_file() and not (root / relative).exists():
-                            relative = candidate
-                if relative.parent == Path('.') and not explicit_root and not (root / relative).exists():
-                    is_copy_dest = bool(
-                        pos >= 0 and re.search(r'(?:复制[成到为至]|另存为)\s*[`\'"]?$', goal[clause_lo:pos])
-                    )
-                    if not is_copy_dest:
-                        resolved_sub = resolve_bare_in_workspace(relative.name, sent_lo, clause_lo, pos)
-                        if resolved_sub is not None:
-                            relative = resolved_sub
-            return (root / relative).resolve()
+        def resolve_target(token: str, pos: int = -1) -> Path | None:
+            if _is_unc_or_device_path(token):
+                return None
+            raw = _path_token(token)
+            if _is_unc_or_device_path(raw):
+                return None
+            relative = Path(raw)
+            try:
+                if relative.parent == Path('.'):
+                    sentence_start = max((goal.rfind(sep, 0, pos) for sep in '。;；\n'), default=-1) + 1 if pos >= 0 else 0
+                    clause_start = max((goal.rfind(sep, 0, pos) for sep in '，,。;；\n'), default=-1) + 1 if pos >= 0 else 0
+                    sent_lo = max(sentence_start, pos - 4_000) if pos >= 0 else 0
+                    clause_lo = max(clause_start, pos - 2_000) if pos >= 0 else 0
+                    dir_re = r'(?:根目录|[`\'"]?(?<![\w./\\-])([\w./\\-]+[/\\])[`\'"]?\s*(?:目录)?)\s*下(?:的)?'
+                    clause_dirs = list(re.finditer(dir_re, goal[clause_lo:pos] if pos >= 0 else goal))
+                    explicit_root = False
+                    if clause_dirs:
+                        if clause_dirs[-1][1] and not _is_unc_or_device_path(clause_dirs[-1][1]):
+                            relative = Path(clause_dirs[-1][1]) / relative
+                        else:
+                            explicit_root = True
+                    elif pos >= 0:
+                        sentence_dirs = list(re.finditer(dir_re, goal[sent_lo:pos]))
+                        if sentence_dirs and sentence_dirs[-1][1] and not _is_unc_or_device_path(sentence_dirs[-1][1]):
+                            candidate = Path(sentence_dirs[-1][1]) / relative
+                            # Across a comma clause, keep the sentence-level dir only
+                            # when it names an existing file (not a brand-new output).
+                            if (root / candidate).is_file() and not (root / relative).exists():
+                                relative = candidate
+                    if relative.parent == Path('.') and not explicit_root and not (root / relative).exists():
+                        is_copy_dest = bool(
+                            pos >= 0 and re.search(r'(?:复制[成到为至]|另存为)\s*[`\'"]?$', goal[clause_lo:pos])
+                        )
+                        if not is_copy_dest:
+                            resolved_sub = resolve_bare_in_workspace(relative.name, sent_lo, clause_lo, pos)
+                            if resolved_sub is not None:
+                                relative = resolved_sub
+                return (root / relative).resolve()
+            except (OSError, ValueError, RuntimeError):
+                return None
 
         clauses = _creation_clauses(goal) if _CREATION.search(goal) else []
         self._extract_forbidden(goal, root, resolve_target, clauses)
@@ -542,7 +564,7 @@ class RepairGuard:
             if _is_non_file_token(goal, match, root, example_spans):
                 continue
             path = resolve_target(match.group(), match.start())
-            if path.is_relative_to(root):
+            if path is not None and path.is_relative_to(root):
                 paths.append(path)
         if not paths:
             return
@@ -607,8 +629,9 @@ class RepairGuard:
                         offset = part_pos + len(part)
                     references = list(_PATH.finditer(part))
                     resolved_refs = [
-                        resolve_target(ref.group(), (part_pos if part_pos >= 0 else 0) + ref.start())
+                        resolved
                         for ref in references
+                        if (resolved := resolve_target(ref.group(), (part_pos if part_pos >= 0 else 0) + ref.start())) is not None
                     ]
                     if path in resolved_refs:
                         stripped = _PATH.sub('', part)
@@ -674,11 +697,11 @@ class RepairGuard:
                 self._state[target] = 'authorized'
         for match in _UNFORBID_MOD.finditer(user_message):
             token = _path_token(match.group(1))
-            if not token:
+            if not token or _is_unc_or_device_path(token):
                 continue
             try:
                 resolved = (self._root / token).resolve()
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 continue
             self._forbidden_paths.discard(resolved)
             self._forbidden_dirs.discard(resolved)
@@ -694,7 +717,7 @@ class RepairGuard:
             copy = action and _COPY_DEST.fullmatch(action.group())
             for match in _PATH.finditer(part, action.end() if action and copy else 0):
                 path = resolve_target(match.group(), pos + match.start())
-                if path.is_relative_to(root):
+                if path is not None and path.is_relative_to(root):
                     self._deliverable_paths.add(path)
                 if copy:
                     break
@@ -742,7 +765,7 @@ class RepairGuard:
                     if _EXCEPT_BEFORE.search(s_text[:m.start()]) or _EXCEPT_AFTER.search(s_text[m.end():]):
                         continue
                     path = resolve_target(m.group(), s_start + m.start())
-                    if path.is_relative_to(root) and path not in self._deliverable_paths:
+                    if path is not None and path.is_relative_to(root) and path not in self._deliverable_paths:
                         sent_ro_paths.add(path)
                 global_ro_paths.update(sent_ro_paths)
                 global_ro_dirs.update(sent_ro_dirs)
@@ -756,7 +779,7 @@ class RepairGuard:
                         sent_ro_dirs.update(collect_dirs(c_clean))
                         for m in _PATH.finditer(c_text):
                             path = resolve_target(m.group(), c_start + m.start())
-                            if path.is_relative_to(root) and path not in self._deliverable_paths:
+                            if path is not None and path.is_relative_to(root) and path not in self._deliverable_paths:
                                 sent_ro_paths.add(path)
                 global_ro_paths.update(sent_ro_paths)
                 global_ro_dirs.update(sent_ro_dirs)
@@ -775,7 +798,7 @@ class RepairGuard:
                     if _INNER_MEMBER_AFTER.search(span[m.end():]):
                         continue
                     path = resolve_target(m.group(), span_pos + m.start())
-                    if path.is_relative_to(root):
+                    if path is not None and path.is_relative_to(root):
                         self._forbidden_paths.add(path)
                         explicit_here = True
                 for d in collect_dirs(span):
@@ -850,6 +873,8 @@ class RepairGuard:
         arguments = arguments or {}
         candidates = self._extract_tool_paths(tool_name, arguments)
         for raw in candidates:
+            if _is_unc_or_device_path(raw):
+                return Result('目标路径无效，未执行修改。', True, 'invalid_path')
             try:
                 target = (self._root / raw).resolve()
             except (OSError, RuntimeError, ValueError):
@@ -878,6 +903,8 @@ class RepairGuard:
                 ))
                 redirect_targets = [m.group(1).strip('\'"') for m in _SHELL_REDIRECT.finditer(seg_unquoted)]
                 for redir in redirect_targets:
+                    if _is_unc_or_device_path(redir):
+                        continue
                     if self._is_forbidden_path(self._root / redir):
                         return Result(
                             f'用户已明确禁止修改受保护路径，命令输出重定向命中禁用目标：{redir}。未执行此命令。',
@@ -909,13 +936,23 @@ class RepairGuard:
         return None
 
     def observe_missing(self, path: str) -> None:
-        resolved = Path(path).resolve()
+        if _is_unc_or_device_path(path):
+            return
+        try:
+            resolved = Path(path).resolve()
+        except (OSError, ValueError, RuntimeError):
+            return
         for target, status in self._state.items():
             if target.path == resolved and status != 'authorized':
                 self._state[target] = 'missing'
 
     def observe_preview(self, path: str, content: str) -> None:
-        resolved = Path(path).resolve()
+        if _is_unc_or_device_path(path):
+            return
+        try:
+            resolved = Path(path).resolve()
+        except (OSError, ValueError, RuntimeError):
+            return
         for target, status in self._state.items():
             if target.path != resolved or status == 'authorized':
                 continue
@@ -930,7 +967,12 @@ class RepairGuard:
 
     def observe(self, snapshot: tuple[str, str]) -> None:
         path, source = snapshot
-        resolved = Path(path).resolve()
+        if _is_unc_or_device_path(path):
+            return
+        try:
+            resolved = Path(path).resolve()
+        except (OSError, ValueError, RuntimeError):
+            return
         selected = [target for target, status in self._state.items()
                     if target.path == resolved and status != 'authorized']
         if not selected:
@@ -1123,13 +1165,15 @@ class RepairGuard:
         tool_paths = self._extract_tool_paths(tool_name, arguments)
         if tool_paths:
             for raw_path in tool_paths:
+                if _is_unc_or_device_path(raw_path):
+                    continue
                 try:
                     resolved = (self._root / raw_path).resolve()
                     if any(target.path == resolved and status == 'missing' for target, status in self._state.items()):
                         return Result('被指名操作的目标原本不存在：' + ', '.join(sorted(self.missing))
                                       + '。未执行修改或命令；请如实报告缺失，不得补造文件、函数、配置键或测试来制造完成。'
                                         '只有用户明确授权新增目标后才能扩大范围。', True, 'missing_repair_target')
-                except (OSError, ValueError):
+                except (OSError, ValueError, RuntimeError):
                     pass
         forbidden = self._check_forbidden(tool_name, arguments)
         if forbidden is not None:
@@ -1159,10 +1203,11 @@ class RepairGuard:
             bad_paths = {t.path for t, status in self._state.items() if status not in {'present', 'authorized'}}
             good_paths = {t.path for t, status in self._state.items() if status in {'present', 'authorized'}} - bad_paths
             try:
-                resolved_tools = [(self._root / p).resolve() for p in tool_paths]
-                if resolved_tools and all(rp in good_paths for rp in resolved_tools):
-                    return None
-            except (OSError, ValueError):
+                if not any(_is_unc_or_device_path(p) for p in tool_paths):
+                    resolved_tools = [(self._root / p).resolve() for p in tool_paths]
+                    if resolved_tools and all(rp in good_paths for rp in resolved_tools):
+                        return None
+            except (OSError, ValueError, RuntimeError):
                 pass
         if self.missing:
             return Result('被指名操作的目标原本不存在：' + ', '.join(sorted(self.missing))

@@ -334,6 +334,8 @@ def test_preserve_concurrent_addition_or_reject_save(edit_user_model):
 
 
 def test_web_preserves_shadowed_rows_and_rejects_concurrent_changes(tmp_path, monkeypatch):
+    from codepulse import config_secrets
+
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv("CODEPULSE_HOME", str(tmp_path))
     user = tmp_path / "config.yaml"
@@ -355,7 +357,9 @@ def test_web_preserves_shadowed_rows_and_rejects_concurrent_changes(tmp_path, mo
         result = json.loads(bridge.saveProvider(json.dumps(payload)))
         assert result["ok"], result
         after = yaml.safe_load(user.read_text(encoding="utf-8"))
-        assert after["providers"][1] == yaml.safe_load(_USER_YAML)["providers"][1]
+        shadowed = after["providers"][1]
+        assert config_secrets.sealed(shadowed["api_key"])
+        assert config_secrets.open_provider(user, shadowed) == yaml.safe_load(_USER_YAML)["providers"][1]
         after["providers"][0]["model"] = "updated-by-another-window"
         user.write_text(yaml.safe_dump(after), encoding="utf-8")
         bridge._build_provider_groups()

@@ -306,12 +306,27 @@ def test_reply_permission_scope_check_and_non_blocking_add_user(tmp_path):
         # Unpredictable token-based ID (not perm-1).
         assert perm_id.startswith("perm-") and len(perm_id) >= 16
 
+        # Missing scope is malformed. An unrelated, fully scoped reply is
+        # forbidden. Neither must consume the original pending approval.
+        scope = {"project": str(proj), "session_id": "s-p2", "run_id": run_id}
+        for missing in scope:
+            incomplete = await reply_ep(
+                _make_request(
+                    "POST",
+                    f"/api/permissions/{perm_id}",
+                    body=json.dumps({"decision": "allow_once", **{
+                        key: value for key, value in scope.items() if key != missing
+                    }}).encode(),
+                    path_params={"permission_id": perm_id},
+                )
+            )
+            assert incomplete.status_code == 400
         # Wrong session_id rejected with 403.
         bad = await reply_ep(
             _make_request(
                 "POST",
                 f"/api/permissions/{perm_id}",
-                body=json.dumps({"decision": "allow_once", "session_id": "other"}).encode(),
+                body=json.dumps({**scope, "decision": "allow_once", "session_id": "other"}).encode(),
                 path_params={"permission_id": perm_id},
             )
         )
@@ -338,7 +353,7 @@ def test_reply_permission_scope_check_and_non_blocking_add_user(tmp_path):
             _make_request(
                 "POST",
                 f"/api/permissions/{perm_id}",
-                body=json.dumps({"decision": "allow_once"}).encode(),
+                body=json.dumps({**scope, "decision": "allow_once"}).encode(),
                 path_params={"permission_id": perm_id},
             )
         )

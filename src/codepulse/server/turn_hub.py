@@ -21,8 +21,9 @@ from typing import Any
 import uuid
 
 from ..session.projects import resolved_path
+from ..turn_presentation import WebTurn
 
-TurnKey = tuple[Path, str]
+TurnKey = tuple[Path, str] | tuple[Path, str, str, str]
 
 RING_MAX_EVENTS = 2048
 TOMBSTONE_MAX = 64
@@ -41,11 +42,22 @@ CONTROL_EVENTS = frozenset({
     "error",
     "resync_required",
 })
-_META_KEYS = frozenset({"run_id", "session_id", "seq"})
+_META_KEYS = frozenset({"run_id", "session_id", "seq", "first_seq", "sent_ms"})
 
 
-def make_turn_key(project: Path | str, session_id: str) -> TurnKey:
-    """Build canonical composite key matching desktop ``session_key`` semantics."""
+def make_turn_key(
+    project: Path | str,
+    session_id: str,
+    *,
+    tenant_id: str = "",
+    user_id: str = "",
+) -> TurnKey:
+    """Build canonical composite key scoped by project, session, and optional user."""
+    from ..user_scope import resolve_user_key
+
+    tid, uid = resolve_user_key(user_id=user_id or None, tenant_id=tenant_id or None)
+    if uid:
+        return (resolved_path(project), str(session_id), tid, uid)
     return (resolved_path(project), str(session_id))
 
 
@@ -108,6 +120,7 @@ class TurnRecord:
     session_id: str
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     service: Any = None
+    display: WebTurn | None = None
     task: asyncio.Task[None] | None = None
     cancelled: bool = False
     cleaning_up: bool = False
@@ -200,11 +213,21 @@ class TurnEventHub:
         self,
         session_id: str,
         project: Path | str | None = None,
+        *,
+        tenant_id: str = "",
+        user_id: str = "",
     ) -> tuple[TurnRecord | None, bool]:
-        """Resolve an active turn by exact ``(project, session_id)`` or unambiguous ``session_id``."""
+        """Resolve an active turn by exact ``(project, session_id[, tenant, user])`` or unambiguous ``session_id``."""
+        from ..user_scope import resolve_user_key
+
+        tid, uid = resolve_user_key(user_id=user_id or None, tenant_id=tenant_id or None)
         if project is not None:
-            return self._turns.get(make_turn_key(project, session_id)), False
-        matches = [rec for key, rec in self._turns.items() if key[1] == session_id]
+            return self._turns.get(make_turn_key(project, session_id, tenant_id=tid, user_id=uid)), False
+        matches = [
+            rec
+            for key, rec in self._turns.items()
+            if key[1] == session_id and (not uid or (len(key) == 4 and key[2] == tid and key[3] == uid))
+        ]
         if not matches:
             return None, False
         if len(matches) > 1:
@@ -262,6 +285,7 @@ class TurnEventHub:
         seq = record.seq
         stamped = {
             **payload,
+            "sent_ms": time.time_ns() // 1_000_000,
             "run_id": record.run_id,
             "session_id": record.session_id,
             "seq": seq,
@@ -278,7 +302,8 @@ class TurnEventHub:
         record.ring.append(frame)
         record.last_seq = seq
         if event_name == "done":
-            record.terminal_status = "cancelled" if stamped.get("cancelled") else "completed"
+            record.terminal_status = ("cancelled" if stamped.get("cancelled") else
+                                      "error" if stamped.get("failed") else "completed")
         elif event_name == "error":
             record.terminal_status = "error"
         for sub in list(record.subscribers):
@@ -325,6 +350,7 @@ class TurnEventHub:
                             **last.payload,
                             kind_curr: merged_text,
                             "seq": frame.seq,
+                            "first_seq": last.payload.get("first_seq", last.seq),
                         }
                         encoded = format_sse_frame("agent", merged_payload, event_id=frame.seq)
                         merged = HubFrame(
@@ -335,7 +361,11 @@ class TurnEventHub:
                             is_control=False,
                             size_bytes=len(encoded),
                         )
-                        sub.total_bytes = max(0, sub.total_bytes - last.size_bytes) + merged.size_bytes
+                        size = sub.total_bytes - last.size_bytes + merged.size_bytes
+                        if size > self.subscriber_max_bytes:
+                            self._evict_subscriber(record, sub, "slow_consumer")
+                            return
+                        sub.total_bytes = size
                         sub.items[-1] = merged
                         sub.wake.set()
                         return
@@ -397,6 +427,9 @@ class TurnEventHub:
                 sub.items.append(None)
                 sub.wake.set()
         record.subscribers.clear()
+        record.pending_permissions.clear()
+        record.service = None
+        record.task = None
 
     def subscribe_new_turn(self, record: TurnRecord) -> Subscriber:
         """Attach the initial subscriber for a newly activated turn before ``_run_turn`` starts."""

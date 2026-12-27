@@ -344,7 +344,12 @@ def test_t3_t14_disconnect_during_builder_and_load_unlocks_and_cleans_up(tmp_pat
             await asyncio.sleep(0.005)
         cancel_ep = _route(app, "/api/sessions/{session_id}/cancel", "POST")
         cresp = await cancel_ep(
-            _make_request("POST", "/api/sessions/s3b/cancel", path_params={"session_id": "s3b"})
+            _make_request(
+                "POST",
+                "/api/sessions/s3b/cancel",
+                query=f"project={quote(str(proj))}",
+                path_params={"session_id": "s3b"},
+            )
         )
         assert json.loads(cresp.body)["cancelled"] is True
         resp_c = await task_c
@@ -519,7 +524,12 @@ def test_t5_heartbeat_t6_permission_cancel_vs_expire_and_tombstone_replay(tmp_pa
         # Cancel turn: must emit permission_expired with REAL perm_id and reason="cancelled",
         # and _permission_prompt must NOT swallow CancelledError.
         await cancel_ep(
-            _make_request("POST", "/api/sessions/s5/cancel", path_params={"session_id": "s5"})
+            _make_request(
+                "POST",
+                "/api/sessions/s5/cancel",
+                query=f"project={quote(str(proj))}",
+                path_params={"session_id": "s5"},
+            )
         )
         tail = [_parse_sse(c) async for c in gen]
         expired = [
@@ -616,11 +626,11 @@ def test_t6b_direct_timeout_emits_expired_reason_and_t7_cross_project_isolation(
         )
         assert rb.status_code == 200
 
-        # Ambiguous cancel without project returns 409 instead of killing wrong project.
+        # Cancel without project is rejected (400) instead of targeting another project.
         amb = await cancel_ep(
             _make_request("POST", "/api/sessions/same/cancel", path_params={"session_id": "same"})
         )
-        assert amb.status_code == 409
+        assert amb.status_code == 400
 
         # Explicit project delete on proj_c (not running) would succeed; on proj_b returns 409.
         db = await del_ep(

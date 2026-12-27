@@ -208,7 +208,19 @@ def test_mature_agent_settings_controls_wire_real_runtime(window, monkeypatch):
         assert "请始终先运行 pytest 验证改动。" in prompt
 
         # 3. 权限与安全：OS 沙箱、规则与受信任目录
+        confirmations = []
+
+        def confirm(parent, *, full_access, disable_sandbox):
+            confirmations.append((full_access, disable_sandbox))
+            return len(confirmations) == 2
+
+        monkeypatch.setattr("codepulse.desktop.chat.desktop_full_access.confirm_access_change", confirm)
+        denied = json.loads(bridge.savePreferencesWithAck(json.dumps({"sandbox": False})))
+        assert denied["ok"] is False
+        assert window.preferences.os_sandbox_enabled is True
+        assert sandbox_enabled() is True
         ack_sb = json.loads(bridge.savePreferencesWithAck(json.dumps({"sandbox": False})))
+        assert confirmations == [(False, True), (False, True)]
         assert ack_sb["ok"] is True
         assert window.preferences.os_sandbox_enabled is False
         assert sandbox_enabled() is False

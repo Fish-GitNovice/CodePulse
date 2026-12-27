@@ -8,7 +8,7 @@ import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QApplication, QWidget
 
-from codepulse import model_scope
+from codepulse import bounded_yaml, config_trust, model_scope
 from codepulse.desktop import desktop_glass
 from codepulse.config import project_config_path
 from codepulse.session.projects import ProjectRegistry
@@ -43,10 +43,16 @@ providers:
 """
 
 
+def _write_reviewed_catalogue(project, text):
+    path = project_config_path(project)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    config_trust.remember_trust(None, project, config_trust.fingerprint(bounded_yaml.loads(text)))
+
+
 @pytest.fixture
 def client(app, tmp_path):
-    (tmp_path / ".codepulse").mkdir(parents=True, exist_ok=True)
-    project_config_path(tmp_path).write_text(WORKSPACE_CONFIG, encoding="utf-8")
+    _write_reviewed_catalogue(tmp_path, WORKSPACE_CONFIG)
     window = desktop_glass.SilverDesktopApp(tmp_path)
     window.show()
     window.activateWindow()
@@ -154,11 +160,9 @@ def test_workspace_scope_lists_only_this_workspace_models(client):
 def test_a_workspace_with_its_own_catalogue_never_borrows_another(app, tmp_path):
     """别处选过的模型不能把本工作区的清单顶掉——用户报的"模型老是换套"。"""
     project = tmp_path / "proj"
-    (project / ".codepulse").mkdir(parents=True)
-    project_config_path(project).write_text(WORKSPACE_CONFIG, encoding="utf-8")
+    _write_reviewed_catalogue(project, WORKSPACE_CONFIG)
     other = tmp_path / "other"
-    (other / ".codepulse").mkdir(parents=True)
-    project_config_path(other).write_text(GLOBAL_CONFIG, encoding="utf-8")
+    _write_reviewed_catalogue(other, GLOBAL_CONFIG)
 
     def open_window(path):
         window = desktop_glass.SilverDesktopApp(path)

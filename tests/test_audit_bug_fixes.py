@@ -685,7 +685,7 @@ def test_automation_home_follows_codepulse_home_and_store_rejects_bad_spec(monke
     store = Store(tmp_path / "auto_db")
     with store.connect() as db:
         db.execute(
-            "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks(id, project, spec, state, created, updated) VALUES (?, ?, ?, ?, ?, ?)",
             ("bad-1", str(tmp_path), "[]", "active", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
         )
     with pytest.raises(ValueError, match="任务配置格式不正确"):

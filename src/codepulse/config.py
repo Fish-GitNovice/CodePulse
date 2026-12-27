@@ -2,8 +2,7 @@
 
 校验原则：任何问题都抛带位置的 ConfigError（如 "providers[1].api_key 不能为空"），
 绝不带出崩溃堆栈——启动期配置错误要让人一眼看懂怎么改。
-密钥支持 ${ENV_VAR} 引用（见 _expand_api_key）；设置界面保存时用户直填的明文
-key 会按原样写回本机 config.yaml（该文件默认不入库），推荐改用 ${ENV_VAR} 引用。
+密钥支持 ${ENV_VAR} 引用。设置保存时对直接输入的模型密钥使用系统密钥库保护。
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from . import bounded_yaml, config_trust, git_exclude, userdirs
+from . import bounded_yaml, config_secrets, config_trust, git_exclude, userdirs
 from .child_env import ENV_REF_PATTERN, is_credential
 from .secret_guard import redact, register_secret
 from .provider_catalog import (
@@ -240,6 +239,10 @@ def _key_reference(value: str) -> re.Match[str] | None:
     return _ENV_VAR_PATTERN.fullmatch(value) or re.fullmatch(r"\$([A-Za-z_][A-Za-z0-9_]*)", value)
 
 
+_WARNED_PLAINTEXT_KEYS: set[tuple[int, str]] = set()
+_PLAINTEXT_WARN_LOCK = threading.Lock()
+
+
 def _expand_api_key(
     value: object,
     index: int,
@@ -272,12 +275,19 @@ def _expand_api_key(
         return resolved
     if warn_plaintext:
         # 明文 key 落盘即风险：配置文件会被备份/同步，同机其他账户也可能可读。
-        # 保持兼容（不报错），但明确提示迁移到环境变量引用。
+        # 保持兼容（不报错），但明确提示迁移到环境变量引用（同一进程内去重刷屏）。
         msg = (
             f"providers[{index}].api_key 是明文密钥，"
             "建议改为 \"${ENV_VAR}\" 引用环境变量，避免密钥随配置文件泄露"
         )
-        print(f"[config] warning: {msg}", file=sys.stderr)
+        dedup_key = (index, hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12])
+        should_print = False
+        with _PLAINTEXT_WARN_LOCK:
+            if dedup_key not in _WARNED_PLAINTEXT_KEYS:
+                _WARNED_PLAINTEXT_KEYS.add(dedup_key)
+                should_print = True
+        if should_print:
+            print(f"[config] warning: {msg}", file=sys.stderr)
         if warnings_out is not None:
             warnings_out.append(msg)
     # 明文 key 也登记：它本来就写在项目内的 config.yaml 里，只要有一次读取
@@ -535,6 +545,7 @@ def upsert_mcp_server(root: str | Path, name: str, definition: dict[str, Any], *
         # 明文 env/headers 一写进去 `git add .` 就推到远端。写前先把它加进本地排除，
         # 再做与 save_providers 同款的明文凭据守卫（被跟踪的文件直接拒绝明文）。
         _guard_secret_write(path, data, pattern=path.name)
+        data = config_secrets.protect_config(path, data, providers=False)
         _atomic_write_text(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
 
 
@@ -846,7 +857,7 @@ def _load_optional_layer(
     untrusted_indices: set[int] | frozenset[int] = (
         _untrusted_provider_indices(dropped) if project_root is not None else frozenset()
     )
-    cfg = _config_from_mapping(data, untrusted_indices=untrusted_indices)
+    cfg = _config_from_mapping(data, untrusted_indices=untrusted_indices, config_path=path)
     return _tag_config_origin(cfg, origin, untrusted_indices=untrusted_indices)
 
 
@@ -1206,9 +1217,10 @@ def _save_providers_locked(
         data["image_generation"]["provider"] = image_provider
     # Validate the complete replacement before touching a working config file.
     pending = {i for i, row in enumerate(data.get("providers") or []) if id(row) in pending_rows}
-    if not (allow_empty and not providers) and not _config_from_mapping(data, untrusted_indices=pending).providers:
+    if not (allow_empty and not providers) and not _config_from_mapping(data, untrusted_indices=pending, config_path=path).providers:
         raise ConfigError("至少要保留一个模型。")
     _guard_secret_write(path, data)
+    data = config_secrets.protect_config(path, data, skip=pending, servers=False)
     if project_root is not None:
         # 仅确认本次明确编辑的区域，保留但不授权其他媒体连接。
         # 先记录授权：信任库写入失败时不改变现有配置。
@@ -1232,7 +1244,7 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
         if not isinstance(value, str):
             return False
         text = value.strip()
-        if not text or text.lower() in {"local", "none"}:
+        if not text or text.lower() in {"local", "none"} or config_secrets.sealed(text):
             return False
         if header:
             text = re.sub(r"^(?:bearer|basic) +", "", text, flags=re.I)
@@ -1288,7 +1300,7 @@ def _plaintext_secret_fields(data: dict[str, Any]) -> list[str]:
             if not isinstance(values, dict):
                 continue
             for key, value in values.items():
-                if not plain(value):
+                if not plain(value, header=section == "headers"):
                     continue
                 if is_credential(str(key)) or _SECRET_HEADER.search(str(key)) \
                         or redact(str(value))[1] > 0:
@@ -1342,7 +1354,7 @@ def load(path: str | Path, *, project_root: str | Path | None = None,
     data = apply_config_trust(data, path=p, project_root=project_root, trust_path=trust_path, dropped=dropped)
     if dropped_fields is not None:
         dropped_fields.extend(dropped)
-    cfg = _config_from_mapping(data, untrusted_indices=_untrusted_provider_indices(dropped))
+    cfg = _config_from_mapping(data, untrusted_indices=_untrusted_provider_indices(dropped), config_path=p)
     if project_root is not None and _same_path(p, project_config_path(project_root)):
         cfg = _tag_config_origin(cfg, "project", untrusted_indices=_untrusted_provider_indices(dropped))
     elif _same_path(p, user_config_path()):
@@ -1470,7 +1482,8 @@ def _same_path(left: str | Path, right: str | Path) -> bool:
         return False
 
 
-def _config_from_mapping(data: Any, *, untrusted_indices: set[int] | frozenset[int] = frozenset()) -> Config:
+def _config_from_mapping(data: Any, *, untrusted_indices: set[int] | frozenset[int] = frozenset(),
+                         config_path: Path | None = None) -> Config:
 
     if not isinstance(data, dict) or "providers" not in data:
         raise ConfigError("配置缺少顶层 providers 列表")
@@ -1508,6 +1521,12 @@ def _config_from_mapping(data: Any, *, untrusted_indices: set[int] | frozenset[i
                 model_label=item.get("model_label") or "",
             ))
             continue
+
+        sealed_key = config_secrets.sealed(item.get("api_key"))
+        if config_path is not None:
+            item = config_secrets.open_provider(config_path, item)
+        elif sealed_key:
+            raise ConfigError("读取受保护的凭据需要原配置路径。")
 
         # ① 目录预设：`use: deepseek` 从内置目录补齐 protocol / base_url / 环境变量名。
         #    写错时列出可用项，而不是让人去翻文档。
@@ -1581,7 +1600,7 @@ def _config_from_mapping(data: Any, *, untrusted_indices: set[int] | frozenset[i
                 key_is_placeholder = True
         try:
             api_key = _expand_api_key(
-                raw_key, i, warn_plaintext=not key_is_placeholder, warnings_out=warnings
+                raw_key, i, warn_plaintext=not (key_is_placeholder or sealed_key), warnings_out=warnings
             )
         except ConfigError as exc:
             if key_from_preset and preset is not None:
@@ -1885,6 +1904,7 @@ def migrate_legacy_account_mcp_servers(user_config: str | Path | None = None) ->
                     migrated.append(name)
             if migrated:
                 _guard_secret_write(target, data)
+                data = config_secrets.protect_config(target, data, providers=False)
                 _atomic_write_text(target, yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
                 with _MCP_CACHE_LOCK:
                     _MCP_LAYER_CACHE.pop(target, None)
@@ -2010,9 +2030,11 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
         for plugin in PluginStore().enabled_plugins():
             for name, definition in (plugin.manifest.mcp_servers or {}).items():
                 merged[str(name)] = definition, plugin.approval
-    for layer in (_read_mcp_layer(user_path), _read_mcp_layer(project_root / ".codepulse.yaml")):
-        for name, definition in layer.items():
+    sources: dict[str, Path] = {}
+    for source in (user_path, project_root / ".codepulse.yaml"):
+        for name, definition in _read_mcp_layer(source).items():
             merged[str(name)] = definition, None
+            sources[str(name)] = source
     servers: list[MCPServerConfig] = []
     for name, (raw, approval) in merged.items():
         if "__" in name or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", name):
@@ -2028,6 +2050,12 @@ def load_mcp_servers(root: str | Path, *, user_config: str | Path | None = None,
         enabled = _read_mcp_enabled(raw)
         if not enabled and not include_disabled:
             continue
+        if name in sources:
+            try:
+                raw = config_secrets.open_server(sources[name], name, raw)
+            except ConfigError:
+                print(f"[mcp] warning: skip server {name}: cannot unlock credentials", file=sys.stderr)
+                continue
         try:
             call_timeout = _mcp_call_timeout(raw.get("call_timeout", DEFAULT_MCP_CALL_TIMEOUT))
         except ValueError as exc:

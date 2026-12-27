@@ -284,7 +284,7 @@ def test_which_without_cwd_and_mcp_cmd_injection_and_ssrf(tmp_path, monkeypatch)
     # HTTP MCP blocks metadata/private non-loopback targets (including custom ports).
     for url in ("http://169.254.169.254/mcp", "http://169.254.169.254:8443/mcp"):
         t = _HTTPTransport(MCPServerConfig(name="meta", type="http", url=url))
-        with pytest.raises(MCPError, match="rejected"):
+        with pytest.raises(MCPError, match="rejected|拒绝"):
             asyncio.run(t._request_pooled({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
 
     from codepulse.public_http import PublicAddressError, http_url
@@ -539,9 +539,16 @@ def test_deep_adversarial_bypasses_and_guards(tmp_path, monkeypatch):
             def continue_(self):
                 events.append(("continue", self.request.url))
 
-        guard_cb(FakeRoute("http://169.254.169.254/latest/meta-data/"))
-        guard_cb(FakeRoute("http://127.0.0.1:9000/secret", frame_url="https://example.com/attack"))
-        guard_cb(FakeRoute("http://127.0.0.1:9000/app.js", frame_url="http://127.0.0.1:9000/index.html"))
+        import codepulse.automation.browser as browser_mod
+
+        orig_serve_local = browser_mod._serve_local_route
+        browser_mod._serve_local_route = lambda route, req, **kw: route.continue_()
+        try:
+            guard_cb(FakeRoute("http://169.254.169.254/latest/meta-data/"))
+            guard_cb(FakeRoute("http://127.0.0.1:9000/secret", frame_url="https://example.com/attack"))
+            guard_cb(FakeRoute("http://127.0.0.1:9000/app.js", frame_url="http://127.0.0.1:9000/index.html"))
+        finally:
+            browser_mod._serve_local_route = orig_serve_local
         assert events[0] == ("abort", "http://169.254.169.254/latest/meta-data/", "accessdenied")
         assert events[1] == ("abort", "http://127.0.0.1:9000/secret", "accessdenied")
         assert events[2] == ("continue", "http://127.0.0.1:9000/app.js")
