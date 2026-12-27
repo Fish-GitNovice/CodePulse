@@ -174,6 +174,10 @@ def main() -> None:
     if argv:
         print(f"[codepulse v{__version__}] 不支持的参数：{' '.join(argv)}\n{_usage()}", file=sys.stderr)
         sys.exit(2)
+    from . import userdirs
+    from .runtime_logging import configure_app_logging
+
+    configure_app_logging("tui.log", userdirs.path("logs"), handler_tag="_codepulse_tui_log")
     # 后台子进程的落盘记录也要在 TUI 入口对账：只在桌面端对账的话，"只用终端"
     # 的用户一旦崩溃，孤儿要等到下次开桌面端才有人清。预算压到 1.5s——启动快
     # 比清干净更重要，没处理完的记录会留到下次。

@@ -455,7 +455,7 @@ class ContextManager:
         overhead_tokens: int = 0,
         output_tokens: int = 0,
     ) -> bool:
-        if not auto_compact_enabled() or not messages:
+        if not auto_compact_enabled(self.runtime) or not messages:
             return False
         if limit is None:
             out = output_tokens if output_tokens > 0 else int(getattr(self.provider, '_max_output_tokens', 0) or 0)
@@ -521,9 +521,10 @@ class ContextManager:
                     break
         except BaseException as exc:
             if record is not None and end_event is None and isinstance(exc, Exception):
+                from ..request_trace import error_metadata
                 record(
                     "request_error",
-                    error_type=type(exc).__name__,
+                    **error_metadata(exc),
                     purpose="compact",
                     model=summary_model,
                     provider=summary_provider_name,
@@ -565,11 +566,17 @@ class ContextManager:
         无关的原因。截断（ResponseIncompleteError）不在这里重试：同样的输入重试
         只会再截断一次，交给 request_summary 缩小输入。
         """
+        summary_thinking_cap = (
+            min(2_048, self.summary_output_budget // 2)
+            if getattr(self.summary_provider, "_reasoning_active", False) and self.summary_output_budget >= 2_048
+            else None
+        )
         request = Request(
             messages=[Message(role="user", content=text)],
             tools=[],
             system=System(stable=SUMMARY_SYSTEM_PROMPT),
             max_output_tokens=self.summary_output_budget,
+            max_thinking_tokens=summary_thinking_cap,
             managed_retries=True,
         )
         attempt = 0

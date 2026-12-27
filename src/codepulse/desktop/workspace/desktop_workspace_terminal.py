@@ -83,9 +83,16 @@ def ensure_hidden_console() -> bool:
                     if alloc_with_options(ctypes.byref(opts), ctypes.byref(result)) >= 0:
                         return True
             if kernel32.AllocConsole():
+                from ctypes import wintypes
+
+                kernel32.GetConsoleWindow.argtypes = ()
+                kernel32.GetConsoleWindow.restype = wintypes.HWND
+                user32 = ctypes.windll.user32
+                user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+                user32.ShowWindow.restype = wintypes.BOOL
                 hwnd = kernel32.GetConsoleWindow()
                 if hwnd:
-                    ctypes.windll.user32.ShowWindow(hwnd, _SW_HIDE)
+                    user32.ShowWindow(hwnd, _SW_HIDE)
                 return True
         except (AttributeError, OSError):
             return False

@@ -19,6 +19,7 @@ from typing import Any
 
 from .child_env import filtered_environment
 from .process_runtime import kill_process_tree
+from .worker_launch import worker_argv
 
 
 async def _kill_tree(process: asyncio.subprocess.Process) -> None:
@@ -45,11 +46,9 @@ def _publish(image_path: Path, target: Path) -> list[int]:
 
 
 async def capture_terminal(args: dict[str, Any], cwd: str, target: Path) -> dict[str, Any]:
-    executable = Path(sys.executable)
-    if executable.name.lower() == 'pythonw.exe':
-        executable = executable.with_name('python.exe')
+    worker = worker_argv('codepulse.terminal_capture')
     host = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'conhost.exe'
-    if not executable.is_file() or not host.is_file():
+    if not Path(worker[0]).is_file() or not host.is_file():
         return {'code': 'terminal_unavailable', 'command_started': False,
                 'error': '找不到终端截图所需的 Python 或 Windows Console Host。'}
     with tempfile.TemporaryDirectory(prefix='codepulse-terminal-') as directory:
@@ -57,11 +56,11 @@ async def capture_terminal(args: dict[str, Any], cwd: str, target: Path) -> dict
         request = root / 'request.json'
         request.write_text(json.dumps({**args, 'cwd': cwd, 'parent_pid': os.getpid()}, ensure_ascii=False), encoding='utf-8')
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-            str(host), '-ForceNoHandoff', '--', str(executable), '-u', str(Path(__file__).resolve()), str(request),
+            str(host), '-ForceNoHandoff', '--', *worker, str(request),
             cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE,
             # 承载进程同样过滤：worker 内部起命令时还会再过一遍，
             # 但这一层不能留"以后加一行日志就把环境打出来"的口子。
-            env=filtered_environment(),
+            env=filtered_environment(internal_worker=True),
         ))
         try:
             process = await asyncio.shield(spawn)
@@ -233,6 +232,4 @@ async def _worker(request: Path) -> None:
 
 
 if __name__ == '__main__':
-    # Works both in an installed wheel and an editable source checkout.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     asyncio.run(_worker(Path(sys.argv[1])))

@@ -15,6 +15,7 @@ from typing import Any, Callable, Literal, Sequence, cast
 
 from . import __version__, sessions
 from .agent import Agent, AgentOptions, AgentRuntime, CoreSessionService, Event, PlanMode
+from .agent.budget import TurnLimits
 from .agent.runner import make_hook_subagent_runner
 from .agent.agent_tool import SubAgentHost
 from .config import ConfigError, ProviderConfig, load_effective
@@ -401,11 +402,17 @@ async def run_headless_async(
         allowed_tools = list(options.allowed_tools) if options.allowed_tools is not None else None
         mode = PlanMode.PLAN if options.permission_mode == "plan" else PlanMode.NORMAL
 
+        wall_limits = None
+        if options.timeout is not None:
+            remaining_wall = max(0.0, options.timeout - (time.monotonic() - started))
+            if remaining_wall >= 5.0:
+                wall_limits = TurnLimits(task_wall_budget_s=remaining_wall)
         agent_options = AgentOptions(
             cwd=str(cwd),
             max_iterations=options.max_turns,
             allowed_tools=allowed_tools,
             denied_tools=denied_tools,
+            turn_limits=wall_limits,
         )
         agent_runtime = AgentRuntime(
             permission_engine=engine,
@@ -657,6 +664,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"[codepulse run] 参数错误：{exc}", file=sys.stderr)
         return 2
+    from . import userdirs
+    from .runtime_logging import configure_app_logging
+
+    configure_app_logging("cli.log", userdirs.path("logs"), handler_tag="_codepulse_cli_log")
 
     try:
         result = asyncio.run(run_headless_async(options))

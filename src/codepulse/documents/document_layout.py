@@ -229,14 +229,38 @@ def _convert(executable, source, output, cancelled=None, seconds=None):
     return pdf
 
 
-def _prune(root, keep):
+def _prune(root, keep, *, max_bytes=CACHE_BYTES, max_entries=CACHE_ENTRIES):
     entries = sorted((p for p in root.glob('*.pdf') if re.fullmatch(r'[0-9a-f]{64}\.pdf', p.name)),
                      key=lambda p: p.stat().st_mtime, reverse=True)
     used = 0
     for index, path in enumerate(entries):
         used += path.stat().st_size
-        if path != keep and (index >= CACHE_ENTRIES or used > CACHE_BYTES):
+        if path != keep and (index >= max_entries or used > max_bytes):
             path.unlink(missing_ok=True)
+    # Caller holds render.lock outside any active TemporaryDirectory, so render-* dirs are orphans.
+    for entry in root.glob('render-*'):
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def prune_cache(*, root: Path | None = None, max_bytes: int = CACHE_BYTES, max_entries: int = CACHE_ENTRIES) -> bool:
+    """Best-effort non-blocking cleanup of stale PDFs and orphaned ``render-*`` directories."""
+    target_root = _cache_root() if root is None else Path(root)
+    if not target_root.is_dir():
+        return False
+    lock = FileLock(target_root / 'render.lock')
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        return False
+    try:
+        _prune(target_root, None, max_bytes=max_bytes, max_entries=max_entries)
+        return True
+    finally:
+        lock.release()
 
 
 def _valid_pdf(path):

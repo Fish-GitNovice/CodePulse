@@ -19,6 +19,7 @@ import time
 
 from ..config import ProviderConfig
 from ..reasoning import can_disable_thinking, reasoning_options
+from ..runtime_services import close_provider
 from . import Message, Request, StreamEnd, new_provider, safe_error_text
 from .errors import (
     AuthenticationError,
@@ -74,22 +75,25 @@ async def _probe_async(cfg: ProviderConfig, timeout: float) -> None:
     async def consume() -> None:
         # 收到 StreamEnd 即算这一轮跑完；正文内容不重要，拿不到也无所谓
         # （有些中转站会吞掉极短回复，但连接与鉴权已经验证过了）。
-        async for event in provider.stream(request):
-            if isinstance(event, StreamEnd):
-                return
+        stream = provider.stream(request)
+        try:
+            async for event in stream:
+                if isinstance(event, StreamEnd):
+                    return
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                res = aclose()
+                if hasattr(res, "__await__"):
+                    await res
 
     try:
         await asyncio.wait_for(consume(), timeout=timeout)
     finally:
-        client = getattr(provider, "_client", None)
-        close = getattr(client, "close", None)
-        if callable(close):
-            try:
-                result = close()
-                if hasattr(result, "__await__"):
-                    await result
-            except Exception:
-                logging.getLogger(__name__).debug("关闭探测客户端失败", exc_info=True)
+        try:
+            await close_provider(provider)
+        except Exception:
+            logging.getLogger(__name__).debug("关闭探测客户端失败", exc_info=True)
 
 
 def probe_provider(

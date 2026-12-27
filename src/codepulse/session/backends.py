@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+import weakref
 from ..sessions import current_client
 
 from typing import Any
@@ -30,7 +31,13 @@ class ProjectBackend:
         self._host: ContextVar[Any] = ContextVar(f"subagent_host_{id(self)}", default=None)
         self._resources: list[Any] = []
         self.connections = ConnectionPool()
-        self.agent_tool = AgentTool(self.catalog, self.tasks, lambda: self.host,
+        backend_ref = weakref.ref(self)
+
+        def _get_host() -> Any:
+            backend = backend_ref()
+            return None if backend is None else backend.host
+
+        self.agent_tool = AgentTool(self.catalog, self.tasks, _get_host,
                                     worktree_mgr=worktree_manager, team_mgr=self.teams)
         self.runtime = TeamRuntime(self.teams, self.agent_tool)
         self.agent_tools: list[Tool] = [

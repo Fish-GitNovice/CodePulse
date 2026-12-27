@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -48,6 +49,27 @@ _pending_interrupts: dict[str, set[tuple[str, str]]] = {}
 _owner_tokens_lock = threading.RLock()
 _reconciled_paths: set[str] = set()
 _reconcile_lock = threading.RLock()
+_SQLITE_STATS_LOCK = threading.Lock()
+_SQLITE_ERRORS_TOTAL = 0
+_SQLITE_LOCK_ERRORS_TOTAL = 0
+
+
+def _record_sqlite_error(exc: BaseException) -> None:
+    global _SQLITE_ERRORS_TOTAL, _SQLITE_LOCK_ERRORS_TOTAL
+    is_lock = "locked" in str(exc).lower() or "busy" in str(exc).lower()
+    with _SQLITE_STATS_LOCK:
+        _SQLITE_ERRORS_TOTAL += 1
+        if is_lock:
+            _SQLITE_LOCK_ERRORS_TOTAL += 1
+
+
+def sqlite_stats() -> dict[str, int]:
+    """Return process-local SQLite error and lock-contention counters."""
+    with _SQLITE_STATS_LOCK:
+        return {
+            "errors_total": _SQLITE_ERRORS_TOTAL,
+            "lock_errors_total": _SQLITE_LOCK_ERRORS_TOTAL,
+        }
 
 
 class _ProcessGCRWLock:
@@ -259,7 +281,16 @@ def reconcile_on_startup(journal: 'ExecutionJournal') -> int:
         _reconciled_paths.add(key)
     try:
         return journal.reconcile_stale_runs()
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError) as exc:
+        if isinstance(exc, sqlite3.Error):
+            _record_sqlite_error(exc)
+        logging.getLogger(__name__).warning("启动对账过期执行记录失败（%s）：%s", journal.path, exc, exc_info=True)
+        try:
+            from .observability import emit_alert
+
+            emit_alert("journal_reconcile_failed", f"{type(exc).__name__}: {exc}", key=str(journal.path), severity="error")
+        except Exception:
+            pass
         with _reconcile_lock:
             _reconciled_paths.discard(key)
         return 0
@@ -584,7 +615,7 @@ class ExecutionJournal:
             try:
                 db.close()
             except sqlite3.Error:
-                pass
+                logging.getLogger(__name__).debug("关闭 SQLite 连接失败", exc_info=True)
 
     def close(self) -> None:
         self._finalize_resources(
@@ -653,7 +684,7 @@ class ExecutionJournal:
             try:
                 conn.close()
             except sqlite3.Error:
-                pass
+                logging.getLogger(__name__).debug("回收空闲 SQLite 连接失败", exc_info=True)
 
     @contextmanager
     def connect(self, *, timeout=10):
@@ -669,7 +700,8 @@ class ExecutionJournal:
         try:
             with db:
                 yield db
-        except sqlite3.Error:
+        except sqlite3.Error as exc:
+            _record_sqlite_error(exc)
             discard = True
             raise
         finally:
@@ -685,11 +717,42 @@ class ExecutionJournal:
             with self._gc_rwlock.shared():
                 yield
 
+    @contextmanager
+    def _history_transaction(self, run_id):
+        """Keep a rejected resume atomic even if the caller catches its error."""
+        nested = getattr(self._local, 'db', None) is not None
+        committed = False
+        try:
+            with self.connect() as db:
+                if nested:
+                    # An outermost SAVEPOINT would commit on RELEASE. Leave
+                    # the outer transaction under the caller's control.
+                    if not db.in_transaction:
+                        db.execute('BEGIN')
+                    db.execute('SAVEPOINT journal_history_write')
+                try:
+                    yield db
+                except BaseException:
+                    if nested and db.in_transaction:
+                        db.execute('ROLLBACK TO journal_history_write')
+                        db.execute('RELEASE journal_history_write')
+                    raise
+                if nested:
+                    db.execute('RELEASE journal_history_write')
+            committed = not nested
+        finally:
+            # A nested write can still be rolled back by its caller.
+            if not committed:
+                with self._messages_lock:
+                    discarded = self._prefixes.pop(run_id, None)
+                    if discarded is self._last_prefix:
+                        self._last_prefix = ([], [])
+
     def begin(self, messages, policy, run_id=None):
         self._retry_interrupts()
         run_id = run_id or uuid4().hex
         with self._gc_lock(exclusive=False):
-            with self.connect() as db:
+            with self._history_transaction(run_id) as db:
                 db.execute('INSERT INTO executions (id,project,status,messages,policy,report,updated,owner) '
                            'VALUES (?,?,?,?,?,?,?,?)',
                            (run_id, self.project, 'running', self._messages(db, run_id, messages), encoded(redact_json_value(policy)), '{}',
@@ -871,7 +934,7 @@ class ExecutionJournal:
         prune_error = None
         nested = getattr(self._local, 'db', None) is not None
         with self._gc_lock(exclusive=(status != 'running' and not nested)):
-            with self.connect() as db:
+            with self._history_transaction(run_id) as db:
                 updated = db.execute(
                     'UPDATE executions SET messages=?,status=?,report=?,updated=?,owner=? '
                     "WHERE id=? AND project=? AND status!='continued'",
@@ -902,7 +965,7 @@ class ExecutionJournal:
                         db.execute('ROLLBACK TO journal_retention')
                         prune_error = exc
                     db.execute('RELEASE journal_retention')
-            if newly_processed:
+            if newly_processed and not nested:
                 with self._messages_lock:
                     # SQLite records the durable state. Only remember a bounded
                     # working set here to avoid redundant conditional updates.
@@ -954,26 +1017,19 @@ class ExecutionJournal:
         """
         try:
             with self.connect(timeout=5) as db:
-                changed = db.execute(
-                    "UPDATE steps SET status='uncertain',updated=? WHERE run_id=? AND status='running' AND read_only=0",
-                    (stamp(), run_id),
-                ).rowcount
-                db.execute("UPDATE steps SET status='not_applied',updated=? "
-                           "WHERE run_id=? AND status='running' AND read_only=1", (stamp(), run_id))
-                db.execute("UPDATE executions SET status='interrupted',updated=? "
-                           "WHERE id=? AND project=? AND status='running'", (stamp(), run_id, self.project))
-            return changed
+                _, uncertain = self._mark_interrupted(db, run_id, owner_token(self.path))
+            return uncertain
         except (sqlite3.Error, OSError):
             # Both explicit cancellation and a failed terminal commit use
             # this path. Keep the failure visible to the caller.
-            with _owner_tokens_lock:
-                _pending_interrupts.setdefault(self._owner_key, set()).add((self.project, run_id))
+            self.defer_interrupt(run_id)
             raise
         finally:
             with self._messages_lock:
                 self._prefixes.pop(run_id, None)
 
-    def _mark_abandoned(self, db, run_id, owner) -> int:
+    def _mark_interrupted(self, db, run_id, owner) -> tuple[int, int]:
+        """Return counts of interrupted executions and unconfirmed mutations."""
         # Check the owner and status inside the write transaction before
         # touching steps. Another worker may have continued this execution.
         changed = db.execute(
@@ -981,10 +1037,15 @@ class ExecutionJournal:
             "WHERE id=? AND project=? AND owner=? AND status='running'",
             (stamp(), run_id, self.project, owner),
         ).rowcount
-        if changed:
-            db.execute("UPDATE steps SET status=CASE WHEN read_only=0 THEN 'uncertain' ELSE 'not_applied' END,"
-                       "updated=? WHERE run_id=? AND status='running'", (stamp(), run_id))
-        return changed
+        if not changed:
+            return 0, 0
+        uncertain = db.execute(
+            "UPDATE steps SET status='uncertain',updated=? WHERE run_id=? AND status='running' AND read_only=0",
+            (stamp(), run_id),
+        ).rowcount
+        db.execute("UPDATE steps SET status='not_applied',updated=? "
+                   "WHERE run_id=? AND status='running' AND read_only=1", (stamp(), run_id))
+        return changed, uncertain
 
     def _retry_interrupts(self) -> int:
         if getattr(self._local, 'db', None) is not None:
@@ -999,7 +1060,7 @@ class ExecutionJournal:
         for rid in runs:
             try:
                 with self.claim(rid), self.connect(timeout=0) as db:
-                    changed = self._mark_abandoned(db, rid, token)
+                    changed, _ = self._mark_interrupted(db, rid, token)
             except RecoveryBlocked:
                 continue  # The original execution lease is still held.
             except (sqlite3.Error, OSError):
@@ -1028,7 +1089,8 @@ class ExecutionJournal:
         with self.connect(timeout=5) as db:
             for row in rows:
                 if row['owner'] in stale:
-                    count += self._mark_abandoned(db, row['id'], row['owner'])
+                    changed, _ = self._mark_interrupted(db, row['id'], row['owner'])
+                    count += changed
         for owner in stale:
             _discard_owner_marker(self.path, owner)
         return count
@@ -1448,6 +1510,24 @@ def policy_for(agent, *, include_runtime=False):
         policy.update(system_prompt=agent.system, origin=agent.origin, max_iterations=agent.max_iterations)
         if plan_session_id:
             policy['plan_session_id'] = plan_session_id
+        trace = getattr(agent, '_trace', None)
+        trace_ctx = getattr(agent, 'trace_context', None) or {}
+        session_id = str(
+            getattr(getattr(getattr(agent, 'context_manager', None), 'runtime', None), 'session_id', '')
+            or getattr(trace, 'session_id', '')
+            or ''
+        )
+        link_fields = {
+            'session_id': session_id,
+            'turn_id': str(getattr(agent, 'turn_id', '') or getattr(trace, 'turn_id', '') or ''),
+            'trace_id': str(getattr(trace, 'trace_id', '') or trace_ctx.get('trace_id') or ''),
+            'parent_turn_id': str(trace_ctx.get('parent_turn_id') or getattr(trace, 'parent_turn_id', '') or ''),
+            'parent_session_id': str(trace_ctx.get('parent_session_id') or getattr(trace, 'parent_session_id', '') or ''),
+            'parent_execution_id': str(trace_ctx.get('parent_execution_id') or getattr(trace, 'parent_execution_id', '') or ''),
+        }
+        for key, value in link_fields.items():
+            if value:
+                policy[key] = value
     return policy
 
 

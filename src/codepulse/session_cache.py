@@ -76,20 +76,86 @@ def cache_root() -> Path | None:
     return result
 
 
+def _store_dir(project) -> Path | None:
+    root = cache_root()
+    if root is None:
+        return None
+    from .user_scope import resolve_user_key
+
+    tid, uid = resolve_user_key()
+    raw = f"{tid}\0{uid}\0{Path(project)}" if uid else str(Path(project))
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return root / "sessions" / digest[:16]
+
+
 def entry_dir(project, session_id: str) -> Path | None:
     """<root>/sessions/<存储根哈希>/<会话 ID>；会话 ID 的形状在这里也要挡一道。
 
     第一个参数是**会话存储根**（`sessions.sessions_dir(cwd)`），不是工程根：
     它已经带上客户端作用域，终端与桌面端在同一项目下的缓存因此天然分开。
     """
-    root = cache_root()
-    if root is None or not session_id:
+    if not session_id:
         return None
     if any(character not in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
            for character in session_id):
         return None
-    digest = hashlib.sha256(str(Path(project)).encode("utf-8")).hexdigest()
-    return root / "sessions" / digest[:16] / session_id
+    base = _store_dir(project)
+    return base / session_id if base is not None else None
+
+
+def meta_cache_path(project, session_id: str) -> Path | None:
+    directory = entry_dir(project, session_id)
+    return _entry_file(directory, META) if directory is not None else None
+
+
+_LIST_INDEX_NAME = "list_index.json"
+_LIST_INDEX_MAX_ENTRIES = 20000
+
+
+def read_list_index(project) -> dict[str, dict]:
+    """Read the per-store listing summary index; return ``{}`` on miss or mismatch."""
+    base = _store_dir(project)
+    if base is None:
+        return {}
+    path = win_long_path(base / _LIST_INDEX_NAME)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if (
+        not isinstance(data, dict)
+        or data.get("format") != FORMAT_VERSION
+        or data.get("schema") != schema_signature()
+        or data.get("python") != python_key()
+        or not isinstance(data.get("entries"), dict)
+    ):
+        return {}
+    return data["entries"]
+
+
+def write_list_index(project, entries: dict[str, dict]) -> bool:
+    """Atomically write the bounded per-store listing summary index."""
+    base = _store_dir(project)
+    if base is None:
+        return False
+    if len(entries) > _LIST_INDEX_MAX_ENTRIES:
+        items = sorted(entries.items(), key=lambda kv: float((kv[1].get("meta") or {}).get("updated_at") or 0.0), reverse=True)
+        entries = dict(items[:_LIST_INDEX_MAX_ENTRIES])
+    envelope = {
+        "format": FORMAT_VERSION,
+        "schema": schema_signature(),
+        "python": python_key(),
+        "entries": entries,
+    }
+    try:
+        from .mutations import atomic_write
+
+        text = json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+        win_long_path(base).mkdir(parents=True, exist_ok=True)
+        atomic_write(base / _LIST_INDEX_NAME, text, durable=False, mode=0o600 if os.name != "nt" else None)
+        return True
+    except Exception:
+        return False
 
 
 def _entry_file(directory: Path, name: str) -> Path:
@@ -263,7 +329,7 @@ def write(project, session_id: str, name: str, payload: dict, position_entry: di
             if max_bytes is not None and len(raw_bytes) > max_bytes:
                 return False
             win_long_path(directory).mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(path, raw_bytes, durable=False)
+            atomic_write_bytes(path, raw_bytes, durable=False, mode=0o600 if os.name != "nt" else None)
             written_bytes = len(raw_bytes)
         else:
             blob = dict(payload)
@@ -274,7 +340,7 @@ def write(project, session_id: str, name: str, payload: dict, position_entry: di
             win_long_path(directory).mkdir(parents=True, exist_ok=True)
             # Derived replay caches are validated by digest on read and can always be
             # rebuilt from source archives, so skip hardware fsync during directory scans.
-            atomic_write(path, text, durable=False)
+            atomic_write(path, text, durable=False, mode=0o600 if os.name != "nt" else None)
             written_bytes = win_long_path(path).stat().st_size
         if name in (STATE, STATE_COMPACT):
             _drop_legacy_pickle(directory)
@@ -341,14 +407,43 @@ def forget(project, session_id: str) -> None:
         shutil.rmtree(win_long_path(directory, force=True), ignore_errors=True)
 
 
+def _dir_tree_bytes(directory: Path) -> int:
+    total = 0
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(win_long_path(current)) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
 def prune_budget(*, root: Path | None = None) -> None:
     """超预算时按条目最近更新时间淘汰最旧的会话；正在写入的条目最新，不会被误删。"""
     root = cache_root() if root is None else root
     if root is None:
         return
+    total = 0
+    doc_dir = root / "document-layout"
+    if doc_dir.is_dir():
+        try:
+            from .documents.document_layout import prune_cache as prune_document_cache
+
+            prune_document_cache(root=doc_dir)
+        except Exception:
+            logging.getLogger(__name__).debug("文档排版缓存清理失败", exc_info=True)
+        total += _dir_tree_bytes(doc_dir)
     sessions = root / "sessions"
     entries: list[tuple[float, int, Path]] = []
-    total = 0
     try:
         with os.scandir(win_long_path(sessions)) as proj_it:
             for project_entry in proj_it:
@@ -388,4 +483,5 @@ def prune_budget(*, root: Path | None = None) -> None:
 
 
 __all__ = ["Hit", "STATE", "STATE_COMPACT", "META", "cache_root", "entry_dir", "forget", "fingerprint",
-           "guard_digest", "position", "prune_budget", "read", "schema_signature", "write"]
+           "guard_digest", "meta_cache_path", "position", "prune_budget", "read", "read_list_index",
+           "schema_signature", "write", "write_list_index"]

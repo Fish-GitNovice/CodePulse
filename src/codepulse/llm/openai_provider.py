@@ -43,6 +43,7 @@ from . import (
     normalize_request,
     request_context,
     safe_error_text,
+    sdk_client_options,
     stream_client,
 )
 from .errors import (
@@ -51,9 +52,11 @@ from .errors import (
     NetworkError,
     PromptTooLongError,
     RateLimitError,
+    RequestTimeoutError,
     ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
+    extract_status_and_code,
     looks_like_prompt_too_long,
     parse_retry_after,
     stream_failure_kind,
@@ -70,8 +73,9 @@ if TYPE_CHECKING:
 class OpenAIProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
         # base_url 非空时覆盖官方端点——接中转站就靠它
+        _opts = sdk_client_options(cfg, http_module=httpx) if AsyncOpenAI is _openai.AsyncOpenAI else client_options(cfg)
         self._client = disable_redirects(AsyncOpenAI(
-            api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
+            api_key=cfg.api_key, base_url=cfg.base_url or None, **_opts
         ))
         self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.openai.com"
         self._max_concurrency = configured_max_concurrency(cfg)
@@ -302,13 +306,23 @@ class OpenAIProvider:
         except asyncio.CancelledError:
             raise  # 取消语义：让上层正常结束任务
         except _openai.AuthenticationError as e:
+            status, code = extract_status_and_code(e)
             raise AuthenticationError(
-                f"认证失败（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+                f"认证失败（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                status_code=status or 401,
+                error_code=code,
             ) from e
         except _openai.RateLimitError as e:
+            status, code = extract_status_and_code(e)
             raise RateLimitError(
                 f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
                 retry_after=parse_retry_after(e),
+                status_code=status or 429,
+                error_code=code,
+            ) from e
+        except _openai.APITimeoutError as e:
+            raise RequestTimeoutError(
+                f"请求超时（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e
         except _openai.APIConnectionError as e:
             # 本机代理死亡、DNS 失败等都归这里
@@ -318,29 +332,50 @@ class OpenAIProvider:
         except _openai.APIStatusError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"请求超过上下文窗口（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
-            status = getattr(e, "status_code", None)
+            status, code = extract_status_and_code(e)
             if status in TRANSIENT_STATUS:
                 # 500/502/503/504 这类上游故障是瞬时的：归 UpstreamError（NetworkError
                 # 的子类）让 Agent 自动重试，而不是当作终态失败。措辞只说清故障本身，
                 # 「会自动重试」由 Agent 在决定重试时补——重试耗尽后那句承诺就是假的。
                 raise UpstreamError(
-                    f"上游返回 {status}（端点：{self._endpoint_host}）：服务暂时不可用。"
+                    f"上游返回 {status}（端点：{self._endpoint_host}）：服务暂时不可用。",
+                    status_code=status,
+                    error_code=code,
+                    is_timeout=(status in {408, 504}),
                 ) from e
-            raise LLMError(f"接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
+            raise LLMError(
+                f"接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                status_code=status,
+                error_code=code,
+            ) from e
         except _openai.APIError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"请求超过上下文窗口（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
+            status, code = extract_status_and_code(e)
             kind = stream_failure_kind(e)
             if kind == "rate_limit":
                 raise RateLimitError(
                     f"接口限流（端点：{self._endpoint_host}）：{safe_error_text(e)}",
                     retry_after=parse_retry_after(e),
+                    status_code=status or 429,
+                    error_code=code,
                 ) from e
             if kind == "upstream":
                 raise UpstreamError(
-                    f"流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+                    f"流式上游错误（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                    status_code=status,
+                    error_code=code,
+                    is_timeout=(status in {408, 504} or "timeout" in code.lower()),
                 ) from e
-            raise LLMError(f"接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}") from e
+            raise LLMError(
+                f"接口错误（端点：{self._endpoint_host}）：{safe_error_text(e)}",
+                status_code=status,
+                error_code=code,
+            ) from e
+        except httpx.TimeoutException as e:
+            raise RequestTimeoutError(
+                f"流式传输超时（端点：{self._endpoint_host}）：{safe_error_text(e)}"
+            ) from e
         except httpx.HTTPError as e:
             raise NetworkError(
                 f"流式传输中断（端点：{self._endpoint_host}）：{safe_error_text(e)}"

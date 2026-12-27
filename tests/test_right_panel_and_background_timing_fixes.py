@@ -169,6 +169,10 @@ def test_workspace_syncs_html_preview_root_across_project_switches(window, qapp,
         def unload(self):
             self._unloaded = True
 
+        def shutdown(self):
+            self.stop()
+            self.unload()
+
         def sync_theme(self):
             pass
 

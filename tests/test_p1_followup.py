@@ -489,7 +489,8 @@ def test_worker_launch_uses_isolated_runtime_and_bundled_dispatch(monkeypatch, t
     if os.name == "nt":
         expected["NoDefaultCurrentDirectoryInExePath"] = "1"
     assert child == expected
-    for module in ("codepulse.pdf_worker", "codepulse.formula_worker", "codepulse.tool._grep_worker"):
+    for module in ("codepulse.pdf_worker", "codepulse.formula_worker", "codepulse.tool._grep_worker",
+                   "codepulse.terminal_capture"):
         argv = worker_argv(module)
         assert "-I" in argv and Path(argv[-2]).is_absolute() and argv[-1] == module
     with pytest.raises(ValueError):
@@ -497,6 +498,11 @@ def test_worker_launch_uses_isolated_runtime_and_bundled_dispatch(monkeypatch, t
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     assert worker_argv("codepulse.tool._grep_worker", "--serve") == [
         sys.executable, "-m", "codepulse.tool._grep_worker", "--serve",
+    ]
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert worker_argv("codepulse.terminal_capture", "request.json") == [
+        str(Path(sys.executable).with_name("CodePulse-Terminal.exe")),
+        "-m", "codepulse.terminal_capture", "request.json",
     ]
 
 

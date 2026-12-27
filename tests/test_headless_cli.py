@@ -331,11 +331,13 @@ def test_headless_resume_blocked_turn_does_not_leak_prior_answer(tmp_path, monke
     )
     assert res1.exit_code == 0 and res1.answer == "第一轮答案"
 
+    from codepulse.agent.types import EMPTY_REPLY_MAX_RETRIES
+
     p2 = _FakeProvider(
         "fake-model-a",
         [
             [ToolCallComplete("call-w2", "write", {"path": "blocked.txt", "content": "x"}), StreamEnd("tool_use", 5, 3)],
-            [StreamEnd("end_turn", 5, 1)],
+            *[[StreamEnd("end_turn", 5, 1)] for _ in range(1 + EMPTY_REPLY_MAX_RETRIES)],
         ],
     )
     res2 = asyncio.run(
@@ -345,6 +347,7 @@ def test_headless_resume_blocked_turn_does_not_leak_prior_answer(tmp_path, monke
             summary_factory=lambda cfg: None,
         )
     )
+    assert len(p2.requests) <= 2 + EMPTY_REPLY_MAX_RETRIES
     assert res2.status == "blocked"
     assert res2.exit_code == 1
     assert res2.answer == ""

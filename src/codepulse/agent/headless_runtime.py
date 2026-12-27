@@ -115,12 +115,15 @@ def event_to_dict(event: Event) -> dict[str, Any]:
         if event.notice_kind:
             payload["notice_kind"] = event.notice_kind
     if event.retry is not None:
-        payload["retry"] = {
+        retry_payload: dict[str, Any] = {
             "reason": event.retry.reason,
             "attempt": event.retry.attempt,
             "limit": event.retry.limit,
             "retry_at": event.retry.retry_at,
         }
+        if event.retry.phase:
+            retry_payload["phase"] = event.retry.phase
+        payload["retry"] = retry_payload
     if event.task_status:
         payload["task_status"] = event.task_status
     if event.outcome:
@@ -413,7 +416,9 @@ class HeadlessProtocolServer:
         elif op == "cancel":
             self._resolve_all_permissions("deny")
             cancelled = self.service.cancel()
-            if self._turn_task is not None and not self._turn_task.done():
+            # Only cancel _turn_task directly if service.cancel() did not already cancel it;
+            # double-cancelling raises cancelling() to 2 and can interrupt history repair.
+            if not cancelled and self._turn_task is not None and not self._turn_task.done():
                 self._turn_task.cancel()
                 cancelled = True
             self._emit_response(req_id, ok=True, op="cancel", cancelled=cancelled)
@@ -446,10 +451,37 @@ async def serve_jsonl(
     on_server: Callable[[HeadlessProtocolServer], None] | None = None,
 ) -> None:
     """Run :class:`HeadlessProtocolServer` concurrently over pipe text streams."""
+    import queue
+    import threading
+
+    _STOP = object()
+    out_q: queue.Queue[object] = queue.Queue(maxsize=4096)
+    write_failed = threading.Event()
+
+    def _writer_loop() -> None:
+        while True:
+            item = out_q.get()
+            if item is _STOP:
+                return
+            try:
+                writer.write(str(item))
+                writer.flush()
+            except OSError:
+                write_failed.set()
+                return
+
+    writer_thread = threading.Thread(target=_writer_loop, name="codepulse-headless-stdout", daemon=True)
+    writer_thread.start()
 
     def _emit(payload: dict[str, Any]) -> None:
-        writer.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        writer.flush()
+        if write_failed.is_set():
+            return
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        try:
+            out_q.put_nowait(line)
+        except queue.Full:
+            # Drop only if the peer completely stopped draining stdout to prevent event-loop deadlock.
+            pass
 
     server = HeadlessProtocolServer(service, _emit)
     if on_server is not None:
@@ -463,6 +495,11 @@ async def serve_jsonl(
                 break
     finally:
         await server.wait_pending_turn(cancel=True)
+        try:
+            out_q.put_nowait(_STOP)
+        except queue.Full:
+            pass
+        await asyncio.to_thread(writer_thread.join, 2.0)
 
 
 class HeadlessSubprocessClient:
@@ -798,6 +835,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     cwd = Path(args.cwd).resolve()
+    from .. import userdirs
+    from ..runtime_logging import configure_app_logging
+
+    configure_app_logging("daemon.log", userdirs.path("logs"), handler_tag="_codepulse_daemon_log")
 
     if args.echo_only:
         class _ProbeAgent:

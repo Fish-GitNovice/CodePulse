@@ -15,6 +15,7 @@ FROZEN_WORKER_MODULES = frozenset({
     "codepulse.tool._grep_worker",
     "codepulse.pdf_worker",
     "codepulse.formula_worker",
+    "codepulse.terminal_capture",
     "codepulse.automation",
     "codepulse.server",
     "codepulse.account.server",
@@ -59,6 +60,9 @@ def _dispatch_frozen_worker(arguments: list[str]) -> int | None:
 def main():
     frozen = bool(getattr(sys, "frozen", False))
     arguments = sys.argv[1:]
+    if frozen and Path(sys.executable).name.casefold() == "codepulse-terminal.exe":
+        if len(arguments) != 3 or arguments[:2] != ["-m", "codepulse.terminal_capture"]:
+            return 2
     worker_exit = _dispatch_frozen_worker(arguments)
     if worker_exit is not None:
         return worker_exit

@@ -714,7 +714,7 @@ def test_automation_corrupt_spec_naive_end_at_and_missing_run(tmp_path: Path, mo
     store.put("good1", project, {"name": "valid", "kind": "reminder", "prompt": "hi", "trigger": "date"})
     with store.connect() as db:
         db.execute(
-            "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, project, spec, state, created, updated) VALUES (?, ?, ?, ?, ?, ?)",
             ("corrupt1", str(project), "{bad-json", "active", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
         )
     assert len(store.tasks(project)) == 1

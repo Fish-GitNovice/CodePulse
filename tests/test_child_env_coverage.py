@@ -325,3 +325,21 @@ def test_runtime_environment_lets_a_real_launcher_start():
                             capture_output=True, text=True, timeout=60,
                             env=runtime_environment())
     assert result.returncode == 0 and result.stdout.strip() == "ok"
+
+
+def test_winpty_cleanup_uses_only_system_environment(monkeypatch, tmp_path):
+    from codepulse.server import _winpty_host as host
+
+    root = str(tmp_path / "Win")
+    monkeypatch.setenv("SystemRoot", root)
+    monkeypatch.setenv("AUDIT_SENTINEL_TOKEN", "synthetic")
+    seen = []
+    monkeypatch.setattr(host.subprocess, "run", lambda argv, **kw: seen.append((argv, kw)))
+    host._kill_tree(0)
+    assert not seen
+    host._kill_tree(123)
+    assert len(seen) == 1
+    argv, kwargs = seen[0]
+    assert kwargs["env"] == {"SystemRoot": root}
+    assert argv == [os.path.join(root, "System32", "taskkill.exe"), "/PID", "123", "/T", "/F"]
+    assert kwargs["timeout"] == 3.0

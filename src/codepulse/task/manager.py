@@ -29,6 +29,7 @@ from ..agent_events import ToolPhase
 from ..background import current_scope
 from ..conversation import Conversation
 from ..mutations import atomic_write
+from ..secret_guard import redact, redact_json_value
 from ..sessions import _message_from_dict, _message_to_dict
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -211,6 +212,7 @@ class BackgroundTask:
     note: str = ""
     _inline_aggregator: asyncio.Task | None = field(default=None, repr=False)
     _inline_slot_held: bool = field(default=False, repr=False)
+    _provider_closed: bool = field(default=False, repr=False)
 
     @property
     def terminated(self) -> bool:
@@ -316,6 +318,20 @@ class Manager:
 
     def list(self) -> list[BackgroundTask]:
         return sorted(self._tasks.values(), key=lambda item: item.start_time)
+
+    def metrics_snapshot(self) -> dict[str, int]:
+        """Return bounded queue/concurrency counts without touching live agent objects."""
+        bg_tasks = list(self._tasks.values())
+        inline_tasks = list(self._inline_tasks.values())
+        return {
+            "active_background": sum(task.status is Status.RUNNING for task in bg_tasks),
+            "queued_background": sum(task.status is Status.QUEUED for task in bg_tasks),
+            "active_inline": sum(not task.terminated for task in inline_tasks),
+            "done_queue_depth": self._done.qsize(),
+            "max_pending": self.max_pending,
+            "retained_tasks": len(bg_tasks),
+            "retained_inline": len(inline_tasks),
+        }
 
     def subscribe_done(self) -> asyncio.Queue[str]:
         """完成通知队列：任务进终态时推入 task id。"""
@@ -676,15 +692,22 @@ class Manager:
             elif held_inline_slot:
                 self._inline_slots.release()
 
+    def _claim_provider_close(self, task: BackgroundTask) -> Any | None:
+        if task._provider_closed or not getattr(task.sub_agent, "_owns_provider", False):
+            return None
+        task._provider_closed = True
+        return getattr(task.sub_agent, "provider", None)
+
     def _prune(self):
         old = sorted((t for t in self._tasks.values() if t.terminated and t.finalized), key=lambda t: t.end_time)
         while len(self._tasks) > self.max_retained and old:
             task = old.pop(0)
             self._tasks.pop(task.id, None)
-            if getattr(task.sub_agent, "_owns_provider", False):
+            provider = self._claim_provider_close(task)
+            if provider is not None:
                 from ..runtime_services import close_provider
                 try:
-                    cleanup = asyncio.get_running_loop().create_task(close_provider(task.sub_agent.provider))
+                    cleanup = asyncio.get_running_loop().create_task(close_provider(provider))
                     if not hasattr(self, "_cleanup_tasks"):
                         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
                     self._cleanup_tasks.add(cleanup)
@@ -698,16 +721,27 @@ class Manager:
     async def _persist(self, bt):
         if self.storage_dir is None:
             return
-        value = {"version": 1, "id": bt.id, "name": bt.name, "task": bt.task,
-                 "status": str(bt.status), "result": bt.result,
-                 "error": str(bt.err) if bt.err is not None else "",
-                 "duration": bt.duration(), "usage": asdict(bt.usage),
-                 "tool_count": bt.tool_count, "last_activity": bt.last_activity,
-                 "subagent_type": bt.subagent_type, "description": bt.description,
-                 "model_name": bt.model_name, "context_window": bt.context_window,
-                 "context_used": bt.context_used, "session_id": bt.session_id,
-                 "note": bt.note,
-                 "messages": [_message_to_dict(m) for m in bt.conv.messages()]}
+        value = {
+            "version": 1,
+            "id": bt.id,
+            "name": bt.name,
+            "task": redact(str(bt.task or ""))[0],
+            "status": str(bt.status),
+            "result": redact(str(bt.result or ""))[0],
+            "error": redact(str(bt.err) if bt.err is not None else "")[0],
+            "duration": bt.duration(),
+            "usage": asdict(bt.usage),
+            "tool_count": bt.tool_count,
+            "last_activity": redact(str(bt.last_activity or ""))[0],
+            "subagent_type": bt.subagent_type,
+            "description": redact(str(bt.description or ""))[0],
+            "model_name": bt.model_name,
+            "context_window": bt.context_window,
+            "context_used": bt.context_used,
+            "session_id": bt.session_id,
+            "note": redact(str(bt.note or ""))[0],
+            "messages": [redact_json_value(_message_to_dict(m)) for m in bt.conv.messages()],
+        }
         await asyncio.to_thread(atomic_write, self.storage_dir / (bt.id + ".json"),
                                 json.dumps(value, ensure_ascii=False))
 
@@ -793,9 +827,11 @@ class Manager:
             note_fn = getattr(bt.sub_agent, "permission_note", None)
             if callable(note_fn):
                 bt.note = str(note_fn() or "")
-        if bt.status in (Status.FAILED, Status.CANCELLED) and getattr(bt.sub_agent, "_owns_provider", False):
-            from ..runtime_services import close_provider
-            await asyncio.gather(close_provider(bt.sub_agent.provider), return_exceptions=True)
+        if bt.status in (Status.FAILED, Status.CANCELLED):
+            provider = self._claim_provider_close(bt)
+            if provider is not None:
+                from ..runtime_services import close_provider
+                await asyncio.gather(close_provider(provider), return_exceptions=True)
         async with self._lock:
             try:
                 await self._persist(bt)

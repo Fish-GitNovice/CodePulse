@@ -49,6 +49,7 @@ from . import (
     normalize_request,
     request_context,
     safe_error_text,
+    sdk_client_options,
     stream_client,
 )
 from .errors import (
@@ -57,9 +58,11 @@ from .errors import (
     NetworkError,
     PromptTooLongError,
     RateLimitError,
+    RequestTimeoutError,
     ResponseIncompleteError,
     TRANSIENT_STATUS,
     UpstreamError,
+    extract_status_and_code,
     looks_like_prompt_too_long,
     parse_retry_after,
     stream_failure_kind,
@@ -168,8 +171,17 @@ class _StreamBlock:
 
 class AnthropicProvider:
     def __init__(self, cfg: ProviderConfig) -> None:
+        if AsyncAnthropic is _anthropic.AsyncAnthropic:
+            _anth_http: Any
+            try:
+                import httpx2 as _anth_http
+            except ImportError:
+                _anth_http = httpx
+            _opts = sdk_client_options(cfg, http_module=_anth_http)
+        else:
+            _opts = client_options(cfg)
         self._client = disable_redirects(AsyncAnthropic(
-            api_key=cfg.api_key, base_url=cfg.base_url or None, **client_options(cfg)
+            api_key=cfg.api_key, base_url=cfg.base_url or None, **_opts
         ))
         self._endpoint_host = (urlsplit(cfg.base_url).netloc if cfg.base_url else "") or "api.anthropic.com"
         self._max_concurrency = configured_max_concurrency(cfg)
@@ -269,9 +281,12 @@ class AnthropicProvider:
                         "思考需要 max_output_tokens 大于 1024（本次 "
                         f"{output_budget}）：请在模型设置里调大输出预算，或关闭思考。"
                     )
+                budget_tokens = _fixed_thinking_budget(output_budget)
+                if req.max_thinking_tokens is not None and req.max_thinking_tokens >= 1024:
+                    budget_tokens = min(budget_tokens, req.max_thinking_tokens)
                 kwargs["thinking"] = {
                     "type": "enabled",
-                    "budget_tokens": _fixed_thinking_budget(output_budget),
+                    "budget_tokens": budget_tokens,
                 }
         # 5. 工具 schema：浅拷贝打缓存断点（工具轮次才会用到）
         if req.tools:
@@ -356,6 +371,7 @@ class AnthropicProvider:
                             yield TextComplete()
                     elif etype == "message_stop":
                         stopped = True
+                        break
             if not stopped:
                 raise UpstreamError("Anthropic 响应异常断流，未收到 message_stop")
             if stop_reason == "model_context_window_exceeded":
@@ -395,31 +411,58 @@ class AnthropicProvider:
             # 连接由上面的 async with 自动释放。
             raise
         except _anthropic.AuthenticationError as e:
-            raise AuthenticationError(f"Anthropic 认证失败：{safe_error_text(e)}") from e
+            status, code = extract_status_and_code(e)
+            raise AuthenticationError(f"Anthropic 认证失败：{safe_error_text(e)}", status_code=status or 401, error_code=code) from e
         except _anthropic.RateLimitError as e:
             # retry-after 头告诉上层等多久（秒）；缺失时给 None
-            raise RateLimitError(f"Anthropic 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
+            status, code = extract_status_and_code(e)
+            raise RateLimitError(
+                f"Anthropic 限流：{safe_error_text(e)}",
+                retry_after=parse_retry_after(e),
+                status_code=status or 429,
+                error_code=code,
+            ) from e
+        except _anthropic.APITimeoutError as e:
+            raise RequestTimeoutError(f"Anthropic 请求超时：{safe_error_text(e)}") from e
         except _anthropic.APIConnectionError as e:
             # 代理挂掉、DNS 失败等都归到这里（真实踩过：127.0.0.1:7897 代理死亡）
             raise NetworkError(f"Anthropic 连接失败：{safe_error_text(e)}") from e
         except _anthropic.APIStatusError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{safe_error_text(e)}") from e
-            status = getattr(e, "status_code", None)
+            status, code = extract_status_and_code(e)
             if status in TRANSIENT_STATUS:
                 # 529 overloading / 5xx 是瞬时故障：归 UpstreamError 让 Agent 自动重试。
                 # 「会自动重试」由 Agent 在决定重试时补，provider 只说清故障本身。
-                raise UpstreamError(f"Anthropic 上游返回 {status}：服务暂时不可用。") from e
-            raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}") from e
+                raise UpstreamError(
+                    f"Anthropic 上游返回 {status}：服务暂时不可用。",
+                    status_code=status,
+                    error_code=code,
+                    is_timeout=(status in {408, 504}),
+                ) from e
+            raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}", status_code=status, error_code=code) from e
         except _anthropic.APIError as e:
             if looks_like_prompt_too_long(e):
                 raise PromptTooLongError(f"Anthropic 请求超过上下文窗口：{safe_error_text(e)}") from e
+            status, code = extract_status_and_code(e)
             kind = stream_failure_kind(e)
             if kind == "rate_limit":
-                raise RateLimitError(f"Anthropic 限流：{safe_error_text(e)}", retry_after=parse_retry_after(e)) from e
+                raise RateLimitError(
+                    f"Anthropic 限流：{safe_error_text(e)}",
+                    retry_after=parse_retry_after(e),
+                    status_code=status or 429,
+                    error_code=code,
+                ) from e
             if kind == "upstream":
-                raise UpstreamError(f"Anthropic 流式上游错误：{safe_error_text(e)}") from e
-            raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}") from e
+                raise UpstreamError(
+                    f"Anthropic 流式上游错误：{safe_error_text(e)}",
+                    status_code=status,
+                    error_code=code,
+                    is_timeout=(status in {408, 504} or "timeout" in code.lower()),
+                ) from e
+            raise LLMError(f"Anthropic API 错误：{safe_error_text(e)}", status_code=status, error_code=code) from e
+        except httpx.TimeoutException as e:
+            raise RequestTimeoutError(f"Anthropic 流式传输超时：{safe_error_text(e)}") from e
         except httpx.HTTPError as e:
             raise NetworkError(f"Anthropic 流式传输中断：{safe_error_text(e)}") from e
         except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError) as e:

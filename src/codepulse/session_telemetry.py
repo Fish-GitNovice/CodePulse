@@ -160,6 +160,8 @@ class SessionTelemetry:
         self.total_cost_usd: float = 0.0
         self.priced_requests: int = 0
         self.request_count: int = 0
+        self.error_count: int = 0
+        self.cancel_count: int = 0
         # Auxiliary LLM accounting (reply_review / compact / ui_review / memory) kept out of
         # foreground speed/TTFT curves while preserved in billable totals.
         self.auxiliary_fresh_input: int = 0
@@ -197,6 +199,8 @@ class SessionTelemetry:
         copy.total_cost_usd = self.total_cost_usd
         copy.priced_requests = self.priced_requests
         copy.request_count = self.request_count
+        copy.error_count = self.error_count
+        copy.cancel_count = self.cancel_count
         copy.auxiliary_fresh_input = self.auxiliary_fresh_input
         copy.auxiliary_output = self.auxiliary_output
         copy.auxiliary_cached = self.auxiliary_cached
@@ -708,6 +712,7 @@ def load_session_telemetry(
                     elif ev_type == "request_error":
                         first_output_by_req.pop(str(rec.get("request_id") or ""), None)
                         purpose = normalize_purpose(rec.get("purpose"))
+                        is_cancel = str(rec.get("error_type") or "") in {"CancelledError", "KeyboardInterrupt", "GeneratorExit"}
                         if purpose in AUXILIARY_PURPOSES:
                             telemetry.note_auxiliary_usage(
                                 purpose=purpose,
@@ -717,6 +722,10 @@ def load_session_telemetry(
                         else:
                             telemetry.request_count += 1
                             telemetry.model_ms += _safe_float(rec.get("elapsed_ms"))
+                            if is_cancel:
+                                telemetry.cancel_count += 1
+                            else:
+                                telemetry.error_count += 1
                     elif ev_type == "response":
                         req_id = str(rec.get("request_id") or "")
                         ttft = first_output_by_req.pop(req_id, 0.0) if req_id else 0.0

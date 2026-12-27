@@ -481,7 +481,7 @@ class _PopupHoverForwarder(QObject):
     def _in_popup_window(self, widget: QWidget | None) -> bool:
         if widget is None or not isValid(widget):
             return False
-        win = widget.window()
+        win = QWidget.window(widget) if isinstance(widget, QWidget) else None
         if win is None or not isValid(win):
             return False
         if id(win) in self._popups:
@@ -492,12 +492,12 @@ class _PopupHoverForwarder(QObject):
     def _host_window(popup: QWidget) -> QWidget | None:
         trigger = getattr(popup, "trigger", None)
         if isinstance(trigger, QWidget) and isValid(trigger):
-            win = trigger.window()
+            win = QWidget.window(trigger)
             if win is not None and isValid(win) and win is not popup:
                 return win
         parent = popup.parentWidget()
         if parent is not None and isValid(parent):
-            win = parent.window()
+            win = QWidget.window(parent)
             if win is not None and isValid(win) and win is not popup:
                 return win
         return None

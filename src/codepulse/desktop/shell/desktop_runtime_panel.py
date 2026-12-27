@@ -10,6 +10,7 @@ import time
 
 from PySide6.QtCore import QEvent, QRectF, QThread, QUrl, Qt, QTimer, Signal
 from PySide6.QtGui import QDesktopServices, QPainter
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -53,6 +54,9 @@ from codepulse.desktop.theme.desktop_scaling import (
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_typography import ui_px, workspace_mono_font
 from codepulse.tool.static_preview import previews
+
+
+_DETACHED_DOCTOR_WORKERS: set[QThread] = set()
 
 
 @dataclass(frozen=True)
@@ -607,6 +611,35 @@ class RuntimePage(QWidget):
         self._timer.stop()
         super().hideEvent(event)
 
+    def shutdown(self, timeout_ms: int = 1500) -> None:
+        """Stop polling and safely wait/detach any running _DoctorWorker so Qt never aborts."""
+        self._closed = True
+        if isValid(self._timer):
+            self._timer.stop()
+        worker = getattr(self, "_doctor_worker", None)
+        self._doctor_worker = None
+        if worker is None or not isValid(worker):
+            return
+        for sig in (worker.completed, worker.failed):
+            try:
+                sig.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        if worker.isRunning():
+            worker.requestInterruption()
+            if not worker.wait(timeout_ms) and worker.isRunning():
+                worker.setParent(None)
+                _DETACHED_DOCTOR_WORKERS.add(worker)
+                worker.finished.connect(
+                    lambda w=worker: (_DETACHED_DOCTOR_WORKERS.discard(w), w.deleteLater())
+                )
+                return
+        worker.deleteLater()
+
+    def closeEvent(self, event) -> None:
+        self.shutdown()
+        super().closeEvent(event)
+
     def _open_log_dir(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(desktop_log_path(None).parent)))
 
@@ -637,6 +670,8 @@ class RuntimePage(QWidget):
         worker.start()
 
     def _on_doctor_done(self, summary: str, rows: object) -> None:
+        if getattr(self, "_closed", False) or not isValid(self):
+            return
         self._doctor_running = False
         self._doctor_btn.setEnabled(True)
         self._doctor_btn.setText("重新体检")
@@ -648,6 +683,8 @@ class RuntimePage(QWidget):
         self.refresh()
 
     def _on_doctor_failed(self, error: str) -> None:
+        if getattr(self, "_closed", False) or not isValid(self):
+            return
         self._doctor_running = False
         self._doctor_btn.setEnabled(True)
         self._doctor_btn.setText("重新体检")

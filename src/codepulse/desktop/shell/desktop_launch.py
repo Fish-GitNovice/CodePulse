@@ -182,6 +182,23 @@ def apply_windows_window_icon(window) -> None:
     except Exception:  # noqa: BLE001
         pass
 
+    # InSendMessage() != 0 means we are currently inside an input-synchronous
+    # Win32 message; making an out-of-process COM call (SHGetPropertyStoreForWindow)
+    # here triggers RPC_E_CANTCALLOUT_ININPUTSYNCCALL (0x8001010d). Defer to next tick.
+    try:
+        import ctypes as _ct
+
+        if _ct.windll.user32.InSendMessage():
+            from PySide6.QtCore import QTimer
+            from shiboken6 import isValid
+
+            if isValid(window) and not getattr(window, "_codepulse_native_icon_deferred", False):
+                window._codepulse_native_icon_deferred = True
+                QTimer.singleShot(0, window, lambda: apply_windows_window_icon(window))
+            return
+    except Exception:  # noqa: BLE001
+        pass
+
     try:
         import pythoncom
         from win32com.propsys import propsys, pscon
@@ -332,6 +349,31 @@ def _has_sandbox_read_acl(path: Path) -> bool:
                 kernel32.LocalFree(p_sd.value)
     except Exception:  # noqa: BLE001 - diagnostic check must never block startup
         return True
+
+
+def configure_windows_webengine_stability() -> str | None:
+    """Disable ANGLE D3D11 2D canvas acceleration on Windows to prevent in-process GPU crashes.
+
+    PySide6-WebEngine 6.12 on Windows runs Chromium's GPU/ANGLE D3D11 thread inside
+    the host pythonw.exe process. Sustained 60 FPS Canvas 2D workloads (e.g. HTML5 games
+    with shadows/particles/gradients) trigger a null-pointer Access Violation (0xC0000005)
+    at Qt6WebEngineCore.dll + 0xd23c83 (rx::StateManager11::syncPrimitiveTopology), killing
+    the entire desktop app. Disabling 2D canvas acceleration keeps WebGL and compositor
+    acceleration intact while preventing the crash. Set CODEPULSE_WEBENGINE_ACCEL_2D_CANVAS=1
+    to opt out.
+    """
+    if os.name != "nt":
+        return None
+    opt_out = os.environ.get("CODEPULSE_WEBENGINE_ACCEL_2D_CANVAS", "").strip().lower()
+    if opt_out in {"1", "true", "yes", "on"}:
+        return None
+    existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
+    tokens = existing.split()
+    if "--disable-accelerated-2d-canvas" in tokens or "--enable-accelerated-2d-canvas" in tokens:
+        return None
+    flag = "--disable-accelerated-2d-canvas"
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"{existing} {flag}".strip()
+    return flag
 
 
 def configure_windows_webengine_sandbox() -> str | None:
@@ -532,8 +574,14 @@ def main() -> None:
     # 仍留在本 job 里），自动化后台服务因此可能随窗口关闭而停止——定时任务在
     # 应用关着的时候不会跑。这条 warning 让降级可见，而不是悄悄发生。
     _report_job_status()
-    # WebEngine 沙箱 ACL 校验放在启动卡上屏之后、首次导入 QtWebEngine（desktop_main）
-    # 之前执行，确保 Chromium 能读到最终的环境变量。
+    # WebEngine 沙箱 ACL 校验与 Windows ANGLE D3D11 稳定性防护放在启动卡上屏之后、
+    # 首次导入 QtWebEngine（desktop_main）之前执行，确保 Chromium 能读到最终的环境变量。
+    webengine_stability_flag = configure_windows_webengine_stability()
+    if webengine_stability_flag is not None:
+        logging.getLogger(__name__).info(
+            "已启用 Windows WebEngine 稳定性防护参数：%s（避免进程内 ANGLE D3D11 2D 画布闪退）。",
+            webengine_stability_flag,
+        )
     webengine_sandbox_fallback = configure_windows_webengine_sandbox()
     if webengine_sandbox_fallback is not None:
         logging.getLogger(__name__).warning(

@@ -198,6 +198,18 @@ class AccountController(QObject):
         cancel_ev = self._cancel_event
         self.changed.emit()
 
+        def _safe_emit(signal, *args) -> None:
+            if self._closed:
+                return
+            try:
+                from shiboken6 import isValid
+
+                if not isValid(self):
+                    return
+                signal.emit(*args)
+            except RuntimeError:
+                pass
+
         def _run() -> None:
             client = BrowserAuthClient(self.store.config)
             try:
@@ -205,15 +217,15 @@ class AccountController(QObject):
                     switch=switch,
                     cancel_event=cancel_ev,
                     ensure_service=self.store.ensure_service,
-                    on_step=lambda step, detail: self._worker_step.emit(step, detail),
+                    on_step=lambda step, detail: _safe_emit(self._worker_step, step, detail),
                 )
             except SignCanceled:
-                self._worker_error.emit("", True)
+                _safe_emit(self._worker_error, "", True)
                 return
             except Exception as exc:
-                self._worker_error.emit(describe_error(exc), False)
+                _safe_emit(self._worker_error, describe_error(exc), False)
                 return
-            self._worker_done.emit(session)
+            _safe_emit(self._worker_done, session)
 
         self._worker = threading.Thread(target=_run, name="codepulse-browser-login", daemon=True)
         self._worker.start()

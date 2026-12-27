@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from .config import load_mcp_servers, project_mcp_server_names
 from .mcp import MCPManager
@@ -76,6 +77,26 @@ async def connect_background_mcp(project, policy, registry, *, trust_path=None):
         raise
 
 
+def _break_sdk_client_cycles(client: Any) -> None:
+    """Drop SDK ``@cached_property`` sub-clients that pin closed transports in cycles."""
+    targets = [client]
+    client_dict = getattr(client, '__dict__', None)
+    if isinstance(client_dict, dict):
+        cached = client_dict.pop('_codepulse_no_retry_client', None)
+        if cached is not None:
+            targets.append(cached)
+    for target in targets:
+        target_dict = getattr(target, '__dict__', None)
+        if not isinstance(target_dict, dict):
+            continue
+        for attr in ('chat', 'responses', 'messages', 'beta'):
+            sub = target_dict.pop(attr, None)
+            sub_dict = getattr(sub, '__dict__', None)
+            if isinstance(sub_dict, dict):
+                sub_dict.pop('completions', None)
+                sub_dict.pop('_client', None)
+
+
 async def close_provider(provider):
     if provider is None:
         return
@@ -88,3 +109,5 @@ async def close_provider(provider):
         await client.close()
     if inner is not None and getattr(inner, '_codepulse_owned', False) and not getattr(inner, 'is_closed', True):
         await inner.aclose()
+    if client is not None:
+        _break_sdk_client_cycles(client)

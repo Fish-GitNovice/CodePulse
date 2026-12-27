@@ -147,6 +147,9 @@ class UsageEvent:
     is_error: bool = False
     error_type: str = ""
     cost_usd: float | None = None
+    http_status: int | None = None
+    error_code: str = ""
+    is_timeout: bool = False
 
     @property
     def total_tokens(self) -> int:
@@ -172,6 +175,8 @@ class ModelUsageRow:
     cache_hit_rate: float = 0.0
     error_requests: int = 0
     sessions: int = 0
+    timeout_requests: int = 0
+    error_by_status: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -279,6 +284,8 @@ class UsageSummary:
     heatmap_dates: tuple[str, ...] = ()
     heatmap_grid: tuple[tuple[tuple[int, int, float], ...], ...] = ()
     model_health: tuple[ModelHealthRow, ...] = ()
+    timeout_requests: int = 0
+    error_by_status: tuple[tuple[str, int], ...] = ()
 
 
 def format_tokens_compact(count: int) -> str:
@@ -599,6 +606,12 @@ def _scan_session(
                         day_str, hour = _local_day_hour(ts)
                         model = str(rec.get("response_model") or rec.get("model") or "").strip() or "未知模型"
                         provider = str(rec.get("provider") or "").strip()
+                        raw_status = rec.get("http_status")
+                        http_status = (
+                            int(raw_status)
+                            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+                            else None
+                        )
                         events.append(
                             UsageEvent(
                                 timestamp=ts,
@@ -618,6 +631,9 @@ def _scan_session(
                                 is_error=True,
                                 error_type=str(rec.get("error_type") or "error"),
                                 cost_usd=None,
+                                http_status=http_status,
+                                error_code=str(rec.get("error_code") or ""),
+                                is_timeout=bool(rec.get("is_timeout") is True),
                             )
                         )
                         continue
@@ -992,6 +1008,10 @@ def summarize_usage(
     by_model: dict[str, list] = defaultdict(lambda: [0, 0, 0, 0, 0, 0.0, 0, 0.0, 0, 0, 0.0, 0.0, 0, set()])
     # by_model_health[model_id] = [[ok, err] for 29 days]
     by_model_health: dict[str, list[list[int]]] = {}
+    by_model_timeouts: dict[str, int] = defaultdict(int)
+    by_model_status: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    by_error_status: dict[str, int] = defaultdict(int)
+    timeout_reqs = 0
     by_day: dict[str, list] = {}
     by_day_models: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     by_hour: dict[str, list] = {}
@@ -1063,6 +1083,13 @@ def summarize_usage(
         if ev.is_error:
             error_reqs += ev.requests
             m[12] += ev.requests
+            if ev.is_timeout:
+                timeout_reqs += ev.requests
+                by_model_timeouts[ev.model] += ev.requests
+            if ev.http_status is not None:
+                status_key = str(ev.http_status)
+                by_error_status[status_key] += ev.requests
+                by_model_status[ev.model][status_key] += ev.requests
             if day_idx is not None:
                 mh[day_idx][1] += ev.requests
                 hm_cells[slot_idx][day_idx][1] += ev.requests
@@ -1170,6 +1197,8 @@ def summarize_usage(
                 cache_hit_rate=m_hit,
                 error_requests=vals[12],
                 sessions=len(vals[13]),
+                timeout_requests=by_model_timeouts.get(model_id, 0),
+                error_by_status=tuple(sorted(by_model_status.get(model_id, {}).items())),
             )
         )
     model_rows.sort(key=lambda r: (-r.total_tokens, -r.requests, r.display_name))
@@ -1395,6 +1424,8 @@ def summarize_usage(
         heatmap_dates=hm_dates,
         heatmap_grid=hm_grid_tuple,
         model_health=tuple(health_rows),
+        timeout_requests=timeout_reqs,
+        error_by_status=tuple(sorted(by_error_status.items())),
     )
 
 
@@ -1420,15 +1451,21 @@ def _event_to_row(ev: UsageEvent) -> list[object]:
         1 if ev.is_error else 0,
         ev.error_type,
         ev.cost_usd,
+        ev.http_status,
+        ev.error_code,
+        1 if ev.is_timeout else 0,
     ]
 
 
 def _event_from_row(row: object) -> UsageEvent | None:
-    if not isinstance(row, list) or len(row) != 17:
+    if not isinstance(row, list) or len(row) not in (17, 20):
         return None
     try:
         raw_cost = row[16]
         cost = None if raw_cost is None else float(raw_cost)
+        http_status = int(row[17]) if len(row) == 20 and row[17] is not None else None
+        error_code = str(row[18]) if len(row) == 20 and row[18] is not None else ""
+        is_timeout = bool(row[19]) if len(row) == 20 else False
         return UsageEvent(
             timestamp=float(row[0]),
             day=str(row[1]),
@@ -1447,6 +1484,9 @@ def _event_from_row(row: object) -> UsageEvent | None:
             is_error=bool(row[14]),
             error_type=str(row[15]),
             cost_usd=cost,
+            http_status=http_status,
+            error_code=error_code,
+            is_timeout=is_timeout,
         )
     except (TypeError, ValueError):
         return None

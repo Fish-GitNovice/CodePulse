@@ -27,6 +27,7 @@ from pathlib import Path
 import threading
 import time
 from typing import Any, cast
+import weakref
 
 from ..conversation import Conversation
 from ..permission.models import PermissionMode
@@ -38,7 +39,13 @@ _LOG = logging.getLogger(__name__)
 
 
 def _project_key(project: str | Path) -> str:
-    return os.path.normcase(str(Path(project).resolve()))
+    from ..user_scope import resolve_user_key, scope_hash
+
+    base = os.path.normcase(str(Path(project).resolve()))
+    tid, uid = resolve_user_key()
+    if uid:
+        return f"{base}\0{scope_hash(tid, uid)}"
+    return base
 
 
 class ProjectRuntime:
@@ -187,6 +194,28 @@ class ProjectRuntimePool:
         with self._lock:
             return len(self._runtimes)
 
+    def task_metrics_snapshot(self) -> dict[str, int]:
+        """Aggregate task queue/concurrency metrics across all pooled project backends."""
+        totals = {
+            "active_background": 0,
+            "queued_background": 0,
+            "active_inline": 0,
+            "done_queue_depth": 0,
+            "retained_tasks": 0,
+            "retained_inline": 0,
+        }
+        with self._lock:
+            runtimes = [rt for rt in self._runtimes.values() if not rt.closed]
+        for rt in runtimes:
+            tasks_mgr = getattr(getattr(rt, "backend", None), "tasks", None)
+            snap_fn = getattr(tasks_mgr, "metrics_snapshot", None)
+            if not callable(snap_fn):
+                continue
+            snap = snap_fn()
+            for key in totals:
+                totals[key] += int(snap.get(key, 0) or 0)
+        return totals
+
     def acquire(self, project: str | Path, *, enable_worktree: bool = True) -> tuple[ProjectRuntime, list[ProjectRuntime]]:
         """Return (runtime, evicted_idle_runtimes) with at most 1 instance per normalized project."""
         key = _project_key(project)
@@ -260,7 +289,7 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
     from ..agent.types import AgentOptions, AgentRuntime, MAX_ITERATIONS
     from ..config import load_effective
     from ..hook import load_with_pending as load_hooks_with_pending
-    from ..llm import new_provider, summary_provider_for
+    from ..llm import lazy_reply_review_provider_for, lazy_summary_provider_for, new_provider
     from ..memory.context_trust import prompt_instructions
     from ..memory.manager import MemoryManager
     from ..permission import PermissionEngine
@@ -297,10 +326,14 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
 
     provider = None
     summary_provider = None
+    reply_review_provider = None
     controller: SessionController | None = None
+    hook_engine: Any = None
+    shared_hook_engine = pooled_runtime.hook_engine if pooled_runtime is not None else None
     try:
         provider = new_provider(selected)
-        summary_provider = summary_provider_for(selected)
+        summary_provider = lazy_summary_provider_for(selected)
+        reply_review_provider = lazy_reply_review_provider_for(selected)
         registry = new_default_registry(cwd)
         active_skills = ActiveSkills()
         if pooled_runtime is not None:
@@ -311,7 +344,14 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
                 if base_hooks is not None and hasattr(base_hooks, "for_session")
                 else base_hooks
             )
-            memory_manager = pooled_runtime.memory_manager
+            from ..user_scope import resolve_user_key
+
+            tid, uid = resolve_user_key()
+            rt_mem = pooled_runtime.memory_manager
+            if (getattr(rt_mem, "tenant_id", ""), getattr(rt_mem, "user_id", "")) == (tid, uid):
+                memory_manager = rt_mem
+            else:
+                memory_manager = MemoryManager(cwd)
         else:
             skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
             hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
@@ -370,8 +410,10 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
                 summary_provider=summary_provider,
                 active_skills=active_skills,
             )
-            def _get_session_host(_h: SubAgentHost = session_host) -> SubAgentHost:
-                return _h
+            session_host_ref = weakref.ref(session_host)
+
+            def _get_session_host() -> SubAgentHost | None:
+                return session_host_ref()
 
             session_agent_tool = pooled_runtime.backend.agent_tool_for(_get_session_host)
             if not registry.has_registered(session_agent_tool.name):
@@ -394,6 +436,7 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
             active_skills=active_skills,
             hook_engine=hook_engine,
             summary_provider=summary_provider,
+            reply_review_provider=reply_review_provider,
         )
         agent = controller.create_agent(
             provider,
@@ -405,13 +448,16 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
         if session_host is not None and pooled_runtime is not None:
             agent._subagent_host = session_host
             agent._project_backend = pooled_runtime.backend
+            del session_host
         service = CoreSessionService(agent, conv, controller=controller)
     except BaseException:
         if pooled_runtime is not None:
             pooled_runtime.release_turn()
+        if hook_engine is not None and hook_engine is not shared_hook_engine and hasattr(hook_engine, "set_subagent_runner"):
+            hook_engine.set_subagent_runner(None)
         if controller is not None:
             controller.close(close_journals=True)
-        for res in (summary_provider, provider):
+        for res in (reply_review_provider, summary_provider, provider):
             if res is not None:
                 try:
                     asyncio.get_running_loop().create_task(close_provider(res))
@@ -445,10 +491,15 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
                     await hook_engine.drain_on_exit()
                 except Exception:
                     _LOG.debug("session hook_engine drain failed", exc_info=True)
+            if hook_engine is not None and hook_engine is not shared_hook_engine and hasattr(hook_engine, "set_subagent_runner"):
+                hook_engine.set_subagent_runner(None)
+            agent._subagent_host = None
+            agent._project_backend = None
             if pooled_runtime is not None:
                 # Always go through release_resources so once background_active() drops to False,
                 # both current providers AND any earlier deferred providers are closed immediately.
                 await pooled_runtime.backend.release_resources(
+                    _ProviderCloser(reply_review_provider) if reply_review_provider is not None else None,
                     _ProviderCloser(summary_provider) if summary_provider is not None else None,
                     _ProviderCloser(provider) if provider is not None else None,
                 )
@@ -456,6 +507,7 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
                     await asyncio.gather(*(rt.close() for rt in evicted_runtimes), return_exceptions=True)
             else:
                 await asyncio.gather(
+                    close_provider(reply_review_provider),
                     close_provider(summary_provider),
                     close_provider(provider),
                     *(rt.close() for rt in evicted_runtimes),

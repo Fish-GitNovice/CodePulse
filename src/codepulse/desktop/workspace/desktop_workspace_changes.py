@@ -806,7 +806,7 @@ class WorkspaceChangesController:
             self._ws._change_file_stats.setText(' '.join(parts))
             self._ws._change_file_stats.updateGeometry()
             self._elide_change_header()
-            QTimer.singleShot(0, self._elide_change_header)
+            QTimer.singleShot(0, self._ws, self._elide_change_header)
             if self._ws.diff.toPlainText() != patch:
                 self._ws.diff.set_patch(patch)
             expanded = bool(getattr(self._ws, '_active_diff_expanded', True))

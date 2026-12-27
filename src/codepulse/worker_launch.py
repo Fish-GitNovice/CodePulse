@@ -5,7 +5,10 @@ from pathlib import Path
 import runpy
 import sys
 
-_WORKERS = frozenset({"codepulse.pdf_worker", "codepulse.formula_worker", "codepulse.tool._grep_worker"})
+_WORKERS = frozenset({
+    "codepulse.pdf_worker", "codepulse.formula_worker", "codepulse.tool._grep_worker",
+    "codepulse.terminal_capture",
+})
 
 
 def worker_argv(module: str, *args: str) -> list[str]:
@@ -14,6 +17,8 @@ def worker_argv(module: str, *args: str) -> list[str]:
     executable = Path(sys.executable)
     if getattr(sys, "frozen", False):
         # scripts/launch_desktop.py dispatches the bundled binary's own allowlist.
+        if module == "codepulse.terminal_capture" and sys.platform == "win32":
+            executable = executable.with_name("CodePulse-Terminal.exe")
         return [str(executable), "-m", module, *args]
     if executable.name.lower() == "pythonw.exe" and executable.with_name("python.exe").is_file():
         executable = executable.with_name("python.exe")

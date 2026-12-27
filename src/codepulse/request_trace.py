@@ -13,14 +13,64 @@ import threading
 import time
 from uuid import uuid4
 
-from .llm.errors import LLMError
+from .llm.errors import LLMError, ResponseIncompleteError, extract_status_and_code
 from .llm.serialization import image_payload_counts
 from .metrics import TurnMetrics, categories
 from .mutations import win_long_path
-from .secret_guard import redact, redact_json_value
+from .secret_guard import MASK, is_secret_field, redact, redact_json_value
 
 _MAX_PAYLOAD_TRACE_BYTES = 10 * 1024 * 1024
 _REDACTED_HEADER_KEYS = frozenset({'api_key', 'authorization', 'proxy-authorization', 'x-api-key', 'cookie', 'set-cookie'})
+_PAYLOAD_OVERSIZE_LOCK = threading.Lock()
+_PAYLOAD_OVERSIZE_WARNED: set[str] = set()
+_MAX_ERROR_MESSAGE_CHARS = 512
+
+
+def error_metadata(exc: BaseException) -> dict[str, object]:
+    """Extract redacted, bounded diagnostic metadata from an exception chain."""
+    meta: dict[str, object] = {'error_type': type(exc).__name__}
+    if isinstance(exc, ResponseIncompleteError) and exc.usage is not None:
+        usage = exc.usage
+        meta.update(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                    cache_read=usage.cache_read, cache_write=usage.cache_write or usage.cache_creation,
+                    input_includes_cache=usage.input_includes_cache,
+                    cache_read_available=usage.cache_read_available or bool(usage.cache_read),
+                    reasoning_tokens=usage.reasoning_tokens,
+                    reasoning_tokens_available=usage.reasoning_tokens_available,
+                    usage_available=bool(usage.usage_available or usage.input_tokens or usage.output_tokens
+                                         or usage.cache_read or usage.cache_write or usage.cache_creation))
+    cause = exc.__cause__
+    is_timeout = bool(
+        getattr(exc, 'is_timeout', False)
+        or isinstance(exc, TimeoutError)
+        or 'timeout' in type(exc).__name__.lower()
+        or (cause is not None and (isinstance(cause, TimeoutError) or 'timeout' in type(cause).__name__.lower()))
+    )
+    status_code, code = extract_status_and_code(exc)
+    explicit_code = str(getattr(exc, 'error_code', '') or '').strip()
+    if explicit_code:
+        code = explicit_code
+    if (status_code is None or not code) and cause is not None:
+        cause_status, cause_code = extract_status_and_code(cause)
+        if status_code is None:
+            status_code = cause_status
+        if not code:
+            code = str(getattr(cause, 'error_code', '') or '').strip() or cause_code
+    if is_timeout:
+        meta['is_timeout'] = True
+        if not code or code == 'network_error':
+            code = 'timeout'
+    if code:
+        meta['error_code'] = code
+    if status_code is not None:
+        meta['http_status'] = status_code
+    if cause is not None and type(cause) is not type(exc):
+        meta['cause_type'] = type(cause).__name__
+    raw_message = str(exc).strip()
+    if raw_message:
+        single_line = ' '.join(raw_message.split())
+        meta['error_message_redacted'] = redact(single_line[:_MAX_ERROR_MESSAGE_CHARS])[0]
+    return meta
 
 
 def _sanitize_payload_value(value: object, depth: int = 0) -> object:
@@ -52,6 +102,8 @@ def _sanitize_payload_value(value: object, depth: int = 0) -> object:
             key = str(k)
             if key.casefold() in _REDACTED_HEADER_KEYS:
                 out[key] = '<redacted>'
+            elif is_secret_field(key):
+                out[key] = MASK
             else:
                 out[key] = _sanitize_payload_value(v, depth + 1)
         return out
@@ -61,13 +113,30 @@ def _sanitize_payload_value(value: object, depth: int = 0) -> object:
 def _write_payload_trace(trace: TurnTrace, protocol: str, request: object, effective: dict) -> None:
     if os.getenv('CODEPULSE_TRACE_PAYLOAD', '').strip() != '1':
         return
+    path = win_long_path(trace.path.parent / 'payload-trace.jsonl')
     try:
-        path = win_long_path(trace.path.parent / 'payload-trace.jsonl')
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size >= _MAX_PAYLOAD_TRACE_BYTES:
-            return
+            backup = path.with_name('payload-trace.jsonl.prev')
+            try:
+                backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+            path.replace(backup)
+            key = str(path)
+            should_warn = False
+            with _PAYLOAD_OVERSIZE_LOCK:
+                if key not in _PAYLOAD_OVERSIZE_WARNED:
+                    _PAYLOAD_OVERSIZE_WARNED.add(key)
+                    should_warn = True
+            if should_warn:
+                logging.getLogger(__name__).warning(
+                    '调试 Payload 日志已达到 %d 字节上限，已轮转至 %s 并继续记录',
+                    _MAX_PAYLOAD_TRACE_BYTES,
+                    backup,
+                )
         safe_kwargs = {
-            k: _sanitize_payload_value(v)
+            k: (MASK if is_secret_field(str(k)) else _sanitize_payload_value(v))
             for k, v in effective.items()
             if str(k).casefold() not in _REDACTED_HEADER_KEYS
         }
@@ -75,6 +144,7 @@ def _write_payload_trace(trace: TurnTrace, protocol: str, request: object, effec
             'version': 1,
             'time': time.time(),
             'turn_id': trace.turn_id,
+            'trace_id': trace.trace_id,
             'provider': trace.provider,
             'model': trace.model,
             'origin': trace.origin,
@@ -82,6 +152,8 @@ def _write_payload_trace(trace: TurnTrace, protocol: str, request: object, effec
             'routine_continuation': bool(getattr(request, 'routine_continuation', False)),
             'payload': safe_kwargs,
         }
+        if trace.session_id:
+            record['session_id'] = trace.session_id
         encoded = json.dumps(record, ensure_ascii=False) + '\n'
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
@@ -89,7 +161,7 @@ def _write_payload_trace(trace: TurnTrace, protocol: str, request: object, effec
         finally:
             os.close(fd)
     except (OSError, TypeError, ValueError):
-        logging.getLogger(__name__).warning('调试 Payload 记录无法写入；任务继续执行')
+        logging.getLogger(__name__).warning('调试 Payload 记录无法写入（%s）；任务继续执行', path, exc_info=True)
 
 
 def digest(value):
@@ -228,15 +300,205 @@ def record_stream_end(record, end, *, purpose: str | None = None, model: str = '
 
 
 MAX_TRACE_FILE_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_TRACE_BYTES = 100 * 1024 * 1024
+MAX_TRACE_AGE_DAYS = 30.0
+_TRACE_DIAG_FILENAMES = frozenset({'requests.jsonl', 'requests.jsonl.prev', 'payload-trace.jsonl'})
+_TRACE_PRUNE_LOCK = threading.Lock()
+_TRACE_PRUNE_COUNTERS: dict[str, int] = {}
+_TRACE_PRUNE_INTERVAL = 64
+_MAX_TRACKED_TRACE_DIRS = 128
+
+
+def _configured_trace_max_total_bytes() -> int:
+    raw = os.environ.get('CODEPULSE_TRACE_MAX_TOTAL_BYTES', '').strip()
+    if not raw:
+        return MAX_TOTAL_TRACE_BYTES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return MAX_TOTAL_TRACE_BYTES
+
+
+def _configured_trace_max_age_days() -> float:
+    raw = os.environ.get('CODEPULSE_TRACE_MAX_AGE_DAYS', '').strip()
+    if not raw:
+        return MAX_TRACE_AGE_DAYS
+    try:
+        val = float(raw)
+    except ValueError:
+        return MAX_TRACE_AGE_DAYS
+    return max(0.0, val)
+
+
+def _sessions_root_for_trace(trace_path: Path) -> Path | None:
+    """Resolve ``<project>/.codepulse/sessions`` only for canonical layouts."""
+    session_dir = trace_path.parent
+    parent = session_dir.parent
+    if parent.name == 'sessions' and parent.parent.name == '.codepulse':
+        return parent
+    grandparent = parent.parent
+    if grandparent.name == 'sessions' and grandparent.parent.name == '.codepulse':
+        return grandparent
+    return None
+
+
+def prune_session_traces(
+    sessions_root: Path,
+    *,
+    active_paths: tuple[Path, ...] = (),
+    max_total_bytes: int | None = None,
+    max_age_days: float | None = None,
+    now: float | None = None,
+) -> int:
+    """Bound diagnostic trace files under ``.codepulse/sessions`` without touching chat history.
+
+    Only prunes ``requests.jsonl``, ``requests.jsonl.prev`` and ``payload-trace.jsonl``
+    at depth <= 2 (``<id>/`` or ``<client>/<id>/``), skipping any file in ``active_paths``.
+    """
+    byte_cap = _configured_trace_max_total_bytes() if max_total_bytes is None else max(0, int(max_total_bytes))
+    age_days = _configured_trace_max_age_days() if max_age_days is None else max(0.0, float(max_age_days))
+    if byte_cap == 0 and age_days == 0.0:
+        return 0
+    current = time.time() if now is None else float(now)
+    cutoff = current - age_days * 86400.0 if age_days > 0.0 else None
+    protected = {os.path.normcase(str(win_long_path(p).resolve())) for p in active_paths}
+    io_root = win_long_path(sessions_root)
+    if not io_root.is_dir():
+        return 0
+
+    candidates: list[tuple[float, int, Path]] = []
+
+    def _scan_session_dir(directory: Path) -> None:
+        try:
+            with os.scandir(directory) as sub_it:
+                for sub in sub_it:
+                    if sub.name not in _TRACE_DIAG_FILENAMES or not sub.is_file(follow_symlinks=False):
+                        continue
+                    fp = Path(sub.path)
+                    try:
+                        st = sub.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    candidates.append((st.st_mtime, st.st_size, fp))
+        except OSError:
+            return
+
+    try:
+        with os.scandir(io_root) as top_it:
+            for entry in top_it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                entry_path = Path(entry.path)
+                _scan_session_dir(entry_path)
+                # Client-scoped layout: .codepulse/sessions/<client>/<session_id>/
+                try:
+                    with os.scandir(entry_path) as nested_it:
+                        for nested in nested_it:
+                            if nested.is_dir(follow_symlinks=False):
+                                _scan_session_dir(Path(nested.path))
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+
+    if not candidates:
+        return 0
+
+    removed = 0
+    kept: list[tuple[float, int, Path]] = []
+    for mtime, size, fp in candidates:
+        is_protected = False
+        try:
+            is_protected = os.path.normcase(str(fp.resolve())) in protected
+        except OSError:
+            pass
+        if cutoff is not None and not is_protected and mtime < cutoff:
+            try:
+                fp.unlink(missing_ok=True)
+                removed += 1
+                continue
+            except OSError:
+                pass
+        kept.append((mtime, size, fp))
+
+    if byte_cap > 0:
+        total = sum(size for _, size, _ in kept)
+        if total > byte_cap:
+            kept.sort(key=lambda item: item[0])
+            for _, size, fp in kept:
+                if total <= byte_cap:
+                    break
+                try:
+                    if os.path.normcase(str(fp.resolve())) in protected:
+                        continue
+                    fp.unlink(missing_ok=True)
+                    total -= size
+                    removed += 1
+                except OSError:
+                    continue
+    return removed
+
+
+def _maybe_prune_session_traces(trace_path: Path) -> None:
+    sessions_root = _sessions_root_for_trace(trace_path)
+    if sessions_root is None:
+        return
+    byte_cap = _configured_trace_max_total_bytes()
+    age_days = _configured_trace_max_age_days()
+    if byte_cap == 0 and age_days == 0.0:
+        return
+    root_key = os.path.normcase(str(sessions_root.resolve()))
+    should_prune = False
+    with _TRACE_PRUNE_LOCK:
+        count = _TRACE_PRUNE_COUNTERS.pop(root_key, 0) + 1
+        if (0 < byte_cap < 1024 * 1024) or count >= _TRACE_PRUNE_INTERVAL:
+            _TRACE_PRUNE_COUNTERS[root_key] = 0
+            should_prune = True
+        else:
+            _TRACE_PRUNE_COUNTERS[root_key] = count
+        while len(_TRACE_PRUNE_COUNTERS) > _MAX_TRACKED_TRACE_DIRS:
+            _TRACE_PRUNE_COUNTERS.pop(next(iter(_TRACE_PRUNE_COUNTERS)), None)
+    if should_prune:
+        try:
+            prune_session_traces(
+                sessions_root,
+                active_paths=(trace_path,),
+                max_total_bytes=byte_cap,
+                max_age_days=age_days,
+            )
+        except OSError:
+            pass
 
 
 class TurnTrace:
-    def __init__(self, directory: Path, *, turn_id='', provider='', model='', origin='main', context=None,
-                 metrics_directory: Path | None = None):
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        turn_id='',
+        provider='',
+        model='',
+        origin='main',
+        context=None,
+        metrics_directory: Path | None = None,
+        session_id: str = '',
+        trace_id: str = '',
+        execution_id: str = '',
+        parent_turn_id: str = '',
+        parent_session_id: str = '',
+        parent_execution_id: str = '',
+    ):
         self.path = win_long_path(directory / 'requests.jsonl')
         self.turn_id = turn_id or uuid4().hex
         self.provider, self.model, self.origin = provider, model, origin
         self.context = context or {}
+        self.session_id = str(session_id or self.context.get('session_id') or '')
+        self.parent_turn_id = str(parent_turn_id or self.context.get('parent_turn_id') or '')
+        self.parent_session_id = str(parent_session_id or self.context.get('parent_session_id') or '')
+        self.parent_execution_id = str(parent_execution_id or self.context.get('parent_execution_id') or '')
+        self.trace_id = str(trace_id or self.context.get('trace_id') or self.parent_turn_id or self.turn_id)
+        self.span_id = str(self.context.get('span_id') or self.turn_id)
+        self.execution_id = str(execution_id or self.context.get('execution_id') or '')
         self._lock = threading.RLock()
         self._closed = False
         self._previous_transport = None
@@ -247,8 +509,22 @@ class TurnTrace:
         self._prefix_digest_cache = None
         self._last_input_items = None
         self._last_input_digests = None
-        self.metrics = (TurnMetrics(metrics_directory, self.turn_id, provider=provider, model=model, origin=origin)
-                        if metrics_directory is not None else None)
+        self.metrics = (
+            TurnMetrics(
+                metrics_directory,
+                self.turn_id,
+                provider=provider,
+                model=model,
+                origin=origin,
+                session_id=self.session_id,
+                trace_id=self.trace_id,
+                execution_id=self.execution_id,
+                parent_turn_id=self.parent_turn_id,
+                parent_execution_id=self.parent_execution_id,
+            )
+            if metrics_directory is not None
+            else None
+        )
 
     def _rotate_if_oversize(self) -> None:
         """Rotate ``requests.jsonl`` once it exceeds ``MAX_TRACE_FILE_BYTES`` (BUG-13)."""
@@ -346,14 +622,40 @@ class TurnTrace:
 
     def write(self, event, **values):
         record = {'version': 1, 'time': time.time(), 'turn_id': self.turn_id,
+                  'trace_id': self.trace_id, 'span_id': self.span_id,
                   'provider': self.provider, 'model': self.model, 'origin': self.origin,
                   'event': event, **values}
+        if self.session_id:
+            record.setdefault('session_id', self.session_id)
+        if self.execution_id:
+            record.setdefault('execution_id', self.execution_id)
+        if self.parent_turn_id:
+            record.setdefault('parent_turn_id', self.parent_turn_id)
+        if self.parent_session_id:
+            record.setdefault('parent_session_id', self.parent_session_id)
+        if self.parent_execution_id:
+            record.setdefault('parent_execution_id', self.parent_execution_id)
+        if event in ('response', 'request_error'):
+            try:
+                from .observability import record_request_outcome
+
+                raw_status = values.get('http_status')
+                http_status = int(raw_status) if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
+                record_request_outcome(
+                    ok=(event == 'response'),
+                    elapsed_ms=float(values.get('elapsed_ms') or 0.0),
+                    is_timeout=bool(values.get('is_timeout') is True),
+                    http_status=http_status,
+                )
+            except Exception:
+                pass
         with self._lock:
             try:
                 if not self._dir_ready:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
                     self._dir_ready = True
                     self._rotate_if_oversize()
+                    _maybe_prune_session_traces(self.path)
                 else:
                     self._write_count += 1
                     if self._write_count >= 128:
@@ -380,12 +682,15 @@ class TurnTrace:
                     except OSError:
                         pass
                 # Observability must not abort a user's task or leak prompt data in errors.
-                logging.getLogger(__name__).warning('请求诊断记录无法写入；任务继续执行')
+                logging.getLogger(__name__).warning('请求诊断记录无法写入（%s）；任务继续执行', self.path, exc_info=True)
             if self.metrics is not None:
                 try:
+                    if self.execution_id and not self.metrics.data.get('execution_id'):
+                        self.metrics.data['execution_id'] = self.execution_id
                     self.metrics.observe(event, values)
                 except (OSError, TypeError, ValueError):
-                    logging.getLogger(__name__).warning('轮次统计无法写入；任务继续执行')
+                    metrics_path = self.metrics.directory / self.metrics.filename
+                    logging.getLogger(__name__).warning('轮次统计无法写入（%s）；任务继续执行', metrics_path, exc_info=True)
 
     def begin(self, request, iteration, *, purpose: str | None = None, model: str = '', provider: str = ''):
         request_id = uuid4().hex

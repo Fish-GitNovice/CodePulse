@@ -785,14 +785,51 @@ def take_prewarmed_view():
     return view
 
 
+def _dispose_web_view(view, *, profile=None, download_slot=None):
+    """Synchronously destroy a QWebEngineView (and its child QWebEnginePage) before QWebEngineProfile teardown."""
+    from shiboken6 import delete, isValid
+
+    if profile is not None and download_slot is not None and isValid(profile):
+        try:
+            profile.downloadRequested.disconnect(download_slot)
+        except (RuntimeError, TypeError):
+            pass
+    if view is None or not isValid(view):
+        return
+    try:
+        view.stop()
+    except RuntimeError:
+        pass
+    try:
+        view.hide()
+    except RuntimeError:
+        pass
+    try:
+        page = view.page()
+    except RuntimeError:
+        page = None
+    if page is not None and isValid(page):
+        try:
+            page.setWebChannel(None)
+        except (RuntimeError, AttributeError):
+            pass
+    try:
+        delete(view)
+    except RuntimeError:
+        try:
+            view.deleteLater()
+        except RuntimeError:
+            pass
+
+
 def discard_prewarmed_view():
-    """浏览器从未用过就关窗时，把预热视图删掉，让 Chromium 进程随之退出。"""
+    """浏览器从未用过就关窗时，把预热视图同步删掉，让页面先于 QWebEngineProfile 释放。"""
     global _prewarmed
     if _prewarmed is not None:
         view, _prewarmed = _prewarmed, None
         if hasattr(view, '_owned_profile'):
             del view._owned_profile
-        view.deleteLater()
+        _dispose_web_view(view)
 
 
 import time
@@ -2557,6 +2594,15 @@ class HtmlPreview(QWidget):
         self._sync_backdrop()
         _notify_live_media_changed(self)
 
+    def shutdown(self):
+        """Destroy the preview QWebEngineView/Page before QApplication releases QWebEngineProfile."""
+        self.unload()
+        view = getattr(self, 'view', None)
+        self.view = None
+        if hasattr(self, 'profile'):
+            self.profile = None
+        _dispose_web_view(view)
+
     def theme_live_surface(self):
         """Chromium 里的动画（Three.js / canvas / requestAnimationFrame）不受主题影响，
         也不该被主题切换的旧帧遮罩盖住——只要视图可见就算活跃画面。"""
@@ -3262,8 +3308,12 @@ class WorkspaceBrowser(QWidget):
             spinner.start(lambda: not self._loading)
 
     def _download(self, download):
+        from shiboken6 import isValid
+
+        if not isValid(self) or self.view is None or not isValid(self.view):
+            return
         page = download.page() if hasattr(download, 'page') else None
-        if page is not None and (self.view is None or page is not self.view.page()):
+        if page is not None and page is not self.view.page():
             return
         target, _ = QFileDialog.getSaveFileName(self, '保存下载文件', download.suggestedFileName())
         if target:
@@ -3316,9 +3366,12 @@ class WorkspaceBrowser(QWidget):
     def shutdown(self):
         self._web_resize.cancel()
         self._cancel_preview('preview_closed', '应用已关闭，预览请求已结束。')
-        if self.view is not None:
-            self.view.stop()
-            self.view.setUrl(QUrl('about:blank'))
-            self.view.hide()
-            _set_page_lifecycle(self.view, active=False)
+        view = getattr(self, 'view', None)
+        self.view = None
+        profile = getattr(self, 'profile', None)
+        if hasattr(self, 'profile'):
+            self.profile = None
+        if view is not None:
+            _set_page_lifecycle(view, active=False)
+        _dispose_web_view(view, profile=profile, download_slot=self._download)
         discard_prewarmed_view()

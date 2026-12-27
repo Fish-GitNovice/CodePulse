@@ -342,6 +342,8 @@ def test_desktop_event_filter_skips_hover_ancestry_walk_when_idle(app, window, m
 
 
 def test_workspace_browser_loopback_only_script_and_shutdown_cleanup(app, tmp_path):
+    from shiboken6 import isValid
+
     owner = SimpleNamespace(
         host=SimpleNamespace(project=tmp_path),
         TAB_BROWSER="browser",
@@ -353,9 +355,13 @@ def test_workspace_browser_loopback_only_script_and_shutdown_cleanup(app, tmp_pa
         assert "location.hostname" in build_preview_perf_guard_source(loopback_only=True)
         assert browser._ensure_view()
         assert browser.profile.scripts().find(PREVIEW_PERF_GUARD_NAME)
+        view = browser.view
+        page = view.page()
         browser.shutdown()
-        assert browser.view.url() == QUrl("about:blank")
-        assert browser.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Frozen
+        # Unlike a temporary unload, final shutdown releases the whole view.
+        assert browser.view is None and browser.profile is None
+        assert not isValid(view) and not isValid(page)
+        browser.shutdown()
     finally:
         browser.close()
         browser.deleteLater()

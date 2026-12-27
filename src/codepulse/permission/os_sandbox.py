@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from typing import Any
 
 from ..child_env import runtime_environment
@@ -494,6 +495,7 @@ class _RestrictedWindowsTransport:
         self._returncode: int | None = None
         self._closed = False
         self._wait_finished = False
+        self._lock = threading.Lock()
 
     def get_pid(self) -> int:
         return self._pid
@@ -507,24 +509,42 @@ class _RestrictedWindowsTransport:
     def kill(self) -> None:
         if self._run_job is not None and self._run_job.assigned:
             self._run_job.terminate(1)
-        elif not self._wait_finished and self._proc_handle:
-            self._kernel32.TerminateProcess(ctypes.c_void_p(self._proc_handle), 1)
+            return
+        with self._lock:
+            if self._wait_finished or not self._proc_handle:
+                return
+            handle = self._proc_handle
+            self._kernel32.TerminateProcess(ctypes.c_void_p(handle), 1)
 
     def _finish_wait(self, returncode: int) -> None:
-        self._returncode = returncode
-        self._wait_finished = True
-        if self._closed:
-            self._close_handle()
+        handle_to_close = 0
+        with self._lock:
+            self._returncode = returncode
+            self._wait_finished = True
+            if self._closed and self._proc_handle:
+                handle_to_close = self._proc_handle
+                self._proc_handle = 0
+        if handle_to_close:
+            self._kernel32.CloseHandle(ctypes.c_void_p(handle_to_close))
 
     def _close_handle(self) -> None:
-        if self._proc_handle:
-            self._kernel32.CloseHandle(ctypes.c_void_p(self._proc_handle))
-            self._proc_handle = 0
+        handle_to_close = 0
+        with self._lock:
+            if self._proc_handle:
+                handle_to_close = self._proc_handle
+                self._proc_handle = 0
+        if handle_to_close:
+            self._kernel32.CloseHandle(ctypes.c_void_p(handle_to_close))
 
     def close(self) -> None:
-        self._closed = True
-        if self._wait_finished:
-            self._close_handle()
+        handle_to_close = 0
+        with self._lock:
+            self._closed = True
+            if self._wait_finished and self._proc_handle:
+                handle_to_close = self._proc_handle
+                self._proc_handle = 0
+        if handle_to_close:
+            self._kernel32.CloseHandle(ctypes.c_void_p(handle_to_close))
 
 
 def _format_win_env_block(env: dict[str, str] | None) -> Any:
@@ -701,6 +721,10 @@ def spawn_restricted_windows(
             if hasattr(handle, "value"):
                 handle.value = None
 
+    stdin_handed_off = False
+    stdout_handed_off = False
+    stderr_handed_off = False
+    wait_handed_off = False
     try:
         if not kernel32.CreatePipe(ctypes.byref(r_out), ctypes.byref(w_out), ctypes.byref(sa), 0):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -770,7 +794,6 @@ def spawn_restricted_windows(
                 raise PermissionError("无法将挂起的命令加入 Windows 作业对象")
             if kernel32.ResumeThread(ctypes.c_void_p(thread_handle)) == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
-            spawn_ok = True
         except BaseException:
             kernel32.TerminateProcess(ctypes.c_void_p(proc_handle), 1)
             _safe_close_handle(proc_handle)
@@ -778,87 +801,125 @@ def spawn_restricted_windows(
         finally:
             _safe_close_handle(thread_handle)
 
-        protocol = protocol_factory()
-        transport = _RestrictedWindowsTransport(int(pi.dwProcessId), proc_handle, kernel32, run_job)
-        protocol.connection_made(transport)
+        try:
+            protocol = protocol_factory()
+            transport = _RestrictedWindowsTransport(int(pi.dwProcessId), proc_handle, kernel32, run_job)
+            protocol.connection_made(transport)
 
-        if stdin is not None and w_in.value:
-            in_fd = msvcrt.open_osfhandle(int(w_in.value), os.O_WRONLY)
-            stdin_bytes = bytes(stdin)
+            if stdin is not None and w_in.value:
+                in_fd = msvcrt.open_osfhandle(int(w_in.value), os.O_WRONLY)
+                stdin_handed_off = True
+                stdin_bytes = bytes(stdin)
 
-            def _write_stdin() -> None:
+                def _write_stdin() -> None:
+                    try:
+                        view = memoryview(stdin_bytes)
+                        offset = 0
+                        while offset < len(view):
+                            offset += os.write(in_fd, view[offset:])
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            os.close(in_fd)
+                        except OSError:
+                            pass
+
                 try:
-                    view = memoryview(stdin_bytes)
-                    offset = 0
-                    while offset < len(view):
-                        offset += os.write(in_fd, view[offset:])
-                except OSError:
-                    pass
-                finally:
+                    threading.Thread(target=_write_stdin, daemon=True, name="codepulse-sandbox-stdin").start()
+                except BaseException:
                     try:
                         os.close(in_fd)
                     except OSError:
                         pass
+                    raise
+            elif w_in.value:
+                _safe_close_handle(w_in)
+                stdin_handed_off = True
 
-            threading.Thread(target=_write_stdin, daemon=True, name="codepulse-sandbox-stdin").start()
-        elif w_in.value:
-            _safe_close_handle(w_in)
-
-        def _call_loop(fn: Any, *args: Any) -> None:
-            try:
-                if loop is None:
-                    fn(*args)
-                elif not loop.is_closed():
-                    loop.call_soon_threadsafe(fn, *args)
-            except RuntimeError:
-                pass
-
-        def _pump_pipe(fd_num: int, raw_handle: Any) -> None:
-            os_fd = msvcrt.open_osfhandle(int(raw_handle.value), os.O_RDONLY)
-            err_seen: BaseException | None = None
-            should_drop = getattr(protocol, "should_drop", None)
-            dropping = False
-            try:
-                while True:
-                    chunk = os.read(os_fd, 65536)
-                    if not chunk:
-                        break
-                    if dropping:
-                        continue
-                    if callable(should_drop) and should_drop(fd_num):
-                        dropping = True
-                        continue
-                    _call_loop(protocol.pipe_data_received, fd_num, chunk)
-            except OSError as exc:
-                err_seen = exc
-            finally:
+            def _call_loop(fn: Any, *args: Any) -> bool:
                 try:
-                    os.close(os_fd)
-                except OSError:
+                    if loop is None:
+                        fn(*args)
+                        return True
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(fn, *args)
+                        return True
+                except RuntimeError:
                     pass
-                _call_loop(protocol.pipe_connection_lost, fd_num, err_seen)
+                return False
 
-        def _wait_process() -> None:
-            try:
-                kernel32.WaitForSingleObject(ctypes.c_void_p(proc_handle), _INFINITE)
-                rc = wintypes.DWORD(1)
-                kernel32.GetExitCodeProcess(ctypes.c_void_p(proc_handle), ctypes.byref(rc))
-                exit_code = int(rc.value)
-            except OSError:
-                exit_code = 1
+            def _pump_pipe(fd_num: int, raw_handle: Any) -> None:
+                os_fd: int | None = None
+                err_seen: BaseException | None = None
+                should_drop = getattr(protocol, "should_drop", None)
+                dropping = False
+                try:
+                    os_fd = msvcrt.open_osfhandle(int(raw_handle.value), os.O_RDONLY)
+                    while True:
+                        chunk = os.read(os_fd, 65536)
+                        if not chunk:
+                            break
+                        if dropping:
+                            continue
+                        if callable(should_drop) and should_drop(fd_num):
+                            dropping = True
+                            continue
+                        _call_loop(protocol.pipe_data_received, fd_num, chunk)
+                except OSError as exc:
+                    err_seen = exc
+                finally:
+                    if os_fd is not None:
+                        try:
+                            os.close(os_fd)
+                        except OSError:
+                            pass
+                    else:
+                        _safe_close_handle(raw_handle)
+                    _call_loop(protocol.pipe_connection_lost, fd_num, err_seen)
 
-            def _notify_exit() -> None:
-                transport._finish_wait(exit_code)
-                protocol.process_exited()
+            def _wait_process() -> None:
+                try:
+                    kernel32.WaitForSingleObject(ctypes.c_void_p(proc_handle), _INFINITE)
+                    rc = wintypes.DWORD(1)
+                    kernel32.GetExitCodeProcess(ctypes.c_void_p(proc_handle), ctypes.byref(rc))
+                    exit_code = int(rc.value)
+                except OSError:
+                    exit_code = 1
 
-            _call_loop(_notify_exit)
+                def _notify_exit() -> None:
+                    transport._finish_wait(exit_code)
+                    protocol.process_exited()
 
-        threading.Thread(target=_pump_pipe, args=(1, r_out), daemon=True, name="codepulse-sandbox-stdout").start()
-        threading.Thread(target=_pump_pipe, args=(2, r_err), daemon=True, name="codepulse-sandbox-stderr").start()
-        threading.Thread(target=_wait_process, daemon=True, name="codepulse-sandbox-wait").start()
-        return transport, protocol
+                if not _call_loop(_notify_exit):
+                    # Event loop already closed: still finalize handle ownership so proc_handle never leaks.
+                    transport._finish_wait(exit_code)
+                    transport.close()
+
+            threading.Thread(target=_pump_pipe, args=(1, r_out), daemon=True, name="codepulse-sandbox-stdout").start()
+            stdout_handed_off = True
+            threading.Thread(target=_pump_pipe, args=(2, r_err), daemon=True, name="codepulse-sandbox-stderr").start()
+            stderr_handed_off = True
+            threading.Thread(target=_wait_process, daemon=True, name="codepulse-sandbox-wait").start()
+            wait_handed_off = True
+            spawn_ok = True
+            return transport, protocol
+        except BaseException:
+            if not wait_handed_off:
+                kernel32.TerminateProcess(ctypes.c_void_p(proc_handle), 1)
+                _safe_close_handle(proc_handle)
+            raise
     finally:
         kernel32.CloseHandle(ctypes.c_void_p(token_handle))
         if not spawn_ok:
-            for handle in (r_out, w_out, r_err, w_err, r_in, w_in, nul_handle):
-                _safe_close_handle(handle)
+            for handle, owned in (
+                (r_out, stdout_handed_off),
+                (w_out, False),
+                (r_err, stderr_handed_off),
+                (w_err, False),
+                (r_in, False),
+                (w_in, stdin_handed_off),
+                (nul_handle, False),
+            ):
+                if not owned:
+                    _safe_close_handle(handle)

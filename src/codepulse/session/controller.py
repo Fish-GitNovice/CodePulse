@@ -513,11 +513,25 @@ class SessionController:
             self._pending_checkpoints.clear()
             self._file_history = None
 
+    def detach_conversation(self) -> None:
+        """Clear callbacks pointing back to this controller without discarding history."""
+        conv = getattr(self, "_conversation", None)
+        if conv is None:
+            return
+        if conv.on_append == self.append:
+            conv.on_append = None
+        if conv.on_replace == self.replace:
+            conv.on_replace = None
+        if conv.on_patch == self.patch:
+            conv.on_patch = None
+
     def close(self, *, close_journals: bool = False) -> None:
         with self._writer_lock:
             if self.writer is not None:
                 self.writer.close()
                 self.writer = None
+        if close_journals:
+            self.detach_conversation()
         if close_journals and self._journals:
             for journal in list(self._journals.values()):
                 try:

@@ -827,6 +827,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             self.empty.setText("从左侧目录选择图片或文件\n\n在这里预览，聊天可继续进行")
             self.metadata.clear()
             self.pages.setCurrentWidget(self.home)
+            self.home.header.update()
             for control in (self.attach_button, self.viewer_refresh_button, self.view_modes, self.find_button, self.copy_artifact):
                 control.hide()
             # 三个工具页跟着换项目：概览/入口重算，终端回到新项目根目录。
@@ -1901,7 +1902,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             dialog.close()
         self._commit_dialog = None
         if self._html_preview_page is not None:
-            self._html_preview_page.unload()
+            self._html_preview_page.shutdown()
         if hasattr(self, 'paginated_preview'):
             self.paginated_preview.shutdown()
         if hasattr(self, "video_preview"):

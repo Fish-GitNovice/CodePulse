@@ -73,27 +73,48 @@ class _RestrictedProcess:
         self._lock = threading.Lock()
         self._streams = 2
         self._done = threading.Event()
+        self._transport = None
+        self._returncode: int | None = None
 
     def connection_made(self, transport):
-        self._transport = transport
-        self.pid = transport.get_pid()
+        with self._lock:
+            self._transport = transport
+            self.pid = transport.get_pid()
 
     def pipe_data_received(self, fd, data):
         with self._lock:
-            self._output.write(data)
+            if not self._output.closed:
+                try:
+                    self._output.write(data)
+                except (OSError, ValueError):
+                    pass
 
     def pipe_connection_lost(self, fd, exc):
         with self._lock:
             self._streams -= 1
-            if not self._streams:
-                self._output.close()
+            if self._streams <= 0 and not self._output.closed:
+                try:
+                    self._output.close()
+                except (OSError, ValueError):
+                    pass
 
     def process_exited(self):
-        self._transport.close()
+        with self._lock:
+            transport = self._transport
+            if transport is not None:
+                self._returncode = transport.get_returncode()
+                self._transport = None
+        if transport is not None:
+            transport.close()
         self._done.set()
 
     def poll(self):
-        return self._transport.get_returncode()
+        with self._lock:
+            transport = self._transport
+            returncode = self._returncode
+        if transport is not None:
+            return transport.get_returncode()
+        return returncode
 
     def wait(self, timeout=None):
         if not self._done.wait(timeout):
@@ -101,7 +122,10 @@ class _RestrictedProcess:
         return self.poll()
 
     def kill(self):
-        self._transport.kill()
+        with self._lock:
+            transport = self._transport
+        if transport is not None:
+            transport.kill()
 
 
 def scope_key(project, session_id) -> tuple[str, str]:
@@ -514,9 +538,9 @@ class BackgroundTasks:
             self._tasks[task.terminal_id] = task
             self._order.append(task.terminal_id)
             self._prune(scope)
-        threading.Thread(target=self._pump, args=(task,), daemon=True,
+        threading.Thread(target=self._pump, args=(task, process), daemon=True,
                          name=f"bg-read-{task.terminal_id}").start()
-        threading.Thread(target=self._await, args=(task,), daemon=True,
+        threading.Thread(target=self._await, args=(task, process), daemon=True,
                          name=f"bg-wait-{task.terminal_id}").start()
         # 启动本身就要通知一次：安静的长驻命令可能几十分钟不吐一个字节，
         # 只靠输出事件的话胶囊要等下一次轮询才出现。
@@ -554,8 +578,9 @@ class BackgroundTasks:
             self._order.remove(tid)
             self._tasks.pop(tid, None)
 
-    def _pump(self, task: _Task) -> None:
-        process = task.process
+    def _pump(self, task: _Task, process: subprocess.Popen | _RestrictedProcess | None = None) -> None:
+        if process is None:
+            process = task.process
         stream = getattr(process, "stdout", None)
         if stream is None:
             task.drained.set()
@@ -583,10 +608,23 @@ class BackgroundTasks:
                 stream.close()
             except (OSError, ValueError):
                 pass
+            if isinstance(process, _RestrictedProcess):
+                with process._lock:
+                    if not process._output.closed:
+                        try:
+                            process._output.close()
+                        except (OSError, ValueError):
+                            pass
+            with task.lock:
+                if task.ended_at is not None and task.job is None:
+                    task.process = None
             self._notify(task, force=True)
 
-    def _await(self, task: _Task) -> None:
-        process = task.process
+    def _await(self, task: _Task, process: subprocess.Popen | _RestrictedProcess | None = None) -> None:
+        if process is None:
+            process = task.process
+        if process is None:
+            return
         try:
             code = process.wait()
         except (OSError, ValueError):
@@ -606,6 +644,7 @@ class BackgroundTasks:
         with task.lock:
             job = task.job
             task.job = None
+            task.process = None
         if job is not None:
             job.close()
         self._notify(task, force=True)
@@ -634,11 +673,18 @@ class BackgroundTasks:
         with self._lock:
             return any(task.ended_at is None for task in self._tasks.values())
 
-    def output_text(self, terminal_id: str, offset: int = 0) -> tuple[str, int]:
+    def output_text(
+        self,
+        terminal_id: str,
+        offset: int = 0,
+        *,
+        scope: tuple[str, str] | None = None,
+    ) -> tuple[str, int]:
         """取 offset 之后的新输出；返回 (文本, 新 offset)，offset 为单调绝对字节偏移且落在字符边界。"""
+        effective_scope = scope if scope is not None else _SCOPE.get()
         with self._lock:
             task = self._tasks.get(terminal_id)
-        if task is None:
+        if task is None or (effective_scope is not None and task.scope != effective_scope):
             return "", 0
         with task.lock:
             offset = max(0, offset)
@@ -711,10 +757,11 @@ class BackgroundTasks:
             "secrets_redacted": hits,
         }
 
-    def full_output(self, terminal_id: str) -> str:
+    def full_output(self, terminal_id: str, *, scope: tuple[str, str] | None = None) -> str:
+        effective_scope = scope if scope is not None else _SCOPE.get()
         with self._lock:
             task = self._tasks.get(terminal_id)
-        if task is None:
+        if task is None or (effective_scope is not None and task.scope != effective_scope):
             return ""
         with task.lock:
             data = bytes(task.head) + bytes(task.tail)
@@ -729,12 +776,14 @@ class BackgroundTasks:
             task = self._tasks.get(terminal_id)
         if task is None or (scope is not None and task.scope != scope):
             return "not_found"
-        return self.cancel(terminal_id)
-    def cancel(self, terminal_id: str) -> str:
+        return self.cancel(terminal_id, scope=scope)
+
+    def cancel(self, terminal_id: str, *, scope: tuple[str, str] | None = None) -> str:
         """返回 cancelled / already_exited / not_found / cancel_failed。"""
+        effective_scope = scope if scope is not None else _SCOPE.get()
         with self._lock:
             task = self._tasks.get(terminal_id)
-        if task is None:
+        if task is None or (effective_scope is not None and task.scope != effective_scope):
             return "not_found"
         with task.lock:
             # 进程自己刚好退出的情况必须先判：否则会把它记成"被用户取消"。
@@ -744,7 +793,13 @@ class BackgroundTasks:
             task.signal_name = "SIGTERM"
         return self._terminate_and_wait(task)
 
-    def cancel_async(self, terminal_id: str, on_done: Callable[[str], None] | None = None) -> str:
+    def cancel_async(
+        self,
+        terminal_id: str,
+        on_done: Callable[[str], None] | None = None,
+        *,
+        scope: tuple[str, str] | None = None,
+    ) -> str:
         """非阻塞版 :meth:`cancel`：终止与等待交给后台线程，立刻返回。
 
         ``cancel`` 要等进程真的退出（最长 2 s；Windows 上 ``taskkill`` 自己还要再花
@@ -753,9 +808,10 @@ class BackgroundTasks:
         线程；已有一次取消在进行时返回 ``cancelling``，不重复起线程。结束后在工作
         线程里回调 ``on_done(outcome)``，切回调用方自己的线程由调用方负责。
         """
+        effective_scope = scope if scope is not None else _SCOPE.get()
         with self._lock:
             task = self._tasks.get(terminal_id)
-        if task is None:
+        if task is None or (effective_scope is not None and task.scope != effective_scope):
             return "not_found"
         with task.lock:
             if task.ended_at is not None or (task.process is not None and task.process.poll() is not None):
@@ -810,6 +866,8 @@ class BackgroundTasks:
                     task.exit_code = code
                     if code < 0:
                         task.signal_name = _signal_name(-code)
+                if task.drained.is_set() and task.job is None:
+                    task.process = None
                 task.cond.notify_all()
         else:
             # 2s 内进程未退出：不提前落账以免成为孤儿，改为异步按进程树强杀。
@@ -905,6 +963,8 @@ class BackgroundTasks:
                     task.exit_code = code
                     if code < 0:
                         task.signal_name = _signal_name(-code)
+                if task.drained.is_set():
+                    task.process = None
             if job is not None:
                 job.close()
             self._notify(task, force=True)

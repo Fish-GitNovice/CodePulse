@@ -156,7 +156,11 @@ def _pdf(path, text, cancelled):
                     break
                 continue
             ocr_pages += 1
-            recognized = recognize_image(render_pdf_page(path, index, cancelled), cancelled)
+            page_image = render_pdf_page(path, index, cancelled)
+            try:
+                recognized = recognize_image(page_image, cancelled)
+            finally:
+                page_image.close()
             if recognized:
                 content = content + '\n[本页由本地 OCR 补充识别，公式、手写和图表需核对原页]\n' + recognized
             elif not content.strip():

@@ -13,6 +13,30 @@ import httpx
 from .session import AuthConfig, LocalServiceUnavailableError
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_MAX_LOG_BYTES = 2 * 1024 * 1024
+_LOG_BACKUP_COUNT = 2
+
+
+def _rotate_log_if_needed(
+    log_path: Path,
+    *,
+    max_bytes: int = _MAX_LOG_BYTES,
+    backup_count: int = _LOG_BACKUP_COUNT,
+) -> None:
+    """Rotate ``account/server.log`` before appending when it exceeds ``max_bytes``."""
+    try:
+        if not log_path.is_file() or log_path.stat().st_size < max_bytes:
+            return
+        if backup_count <= 0:
+            log_path.unlink(missing_ok=True)
+            return
+        for idx in range(backup_count, 0, -1):
+            src = log_path if idx == 1 else log_path.with_name(f"{log_path.name}.{idx - 1}")
+            dst = log_path.with_name(f"{log_path.name}.{idx}")
+            if src.is_file():
+                src.replace(dst)
+    except OSError:
+        pass
 
 
 def _health_state(server_url: str, timeout: float = 0.8) -> str:
@@ -82,6 +106,7 @@ def ensure_local_service(config: AuthConfig, account_dir: Path, *, wait_seconds:
         kwargs["start_new_session"] = True
 
     try:
+        _rotate_log_if_needed(log_path)
         with open(log_path, "ab") as log_file:
             proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, **kwargs)  # type: ignore[arg-type]
     except OSError as exc:

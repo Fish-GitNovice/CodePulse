@@ -88,7 +88,11 @@ def test_report_windows_concurrent_sessions_and_corrupt_records(tmp_path):
         trace = TurnTrace(tmp_path / str(index), metrics_directory=tmp_path / 'metrics')
         record = trace.begin(Request(usage_by_category={'history': index + 1}), index + 1)
         record('response', input_tokens=20, cache_read=80, usage_available=True, input_includes_cache=False)
-        record('response', usage_available=False)
+        # A missing receipt belongs to a separate request. Re-observing
+        # the same response must not double its input tokens.
+        record('response', input_tokens=20, cache_read=80, usage_available=True, input_includes_cache=False)
+        second = trace.begin(Request(), index + 1)
+        second('response', usage_available=False)
         trace.write('outcome', outcome='answered', iterations=index + 1, duration_ms=100 * (index + 1))
         path = tmp_path / 'metrics' / trace.metrics.filename
         item = json.loads(path.read_text(encoding='utf-8'))
@@ -100,6 +104,7 @@ def test_report_windows_concurrent_sessions_and_corrupt_records(tmp_path):
     assert result['turns'] == 2 and result['skipped_files'] == 2
     assert result['stop_rates']['no_progress'] == 0
     assert result['totals']['input_tokens'] == 200
+    assert result['totals']['responses'] == result['totals']['requests'] == 4
     assert result['totals']['usage_unavailable'] == 2
     assert result['distribution']['iterations'] == {'samples': 2, 'p50': 1.5, 'p95': 2}
     assert result['context_estimate']['history']['p50'] == 1.5

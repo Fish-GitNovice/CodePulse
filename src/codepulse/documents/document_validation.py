@@ -260,7 +260,10 @@ def _validate_file(path, cancelled=None):
         elif suffix in {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'}:
             from .document_images import load_image
             image = load_image(path)
-            report['decoded_size'] = list(image.size)
+            try:
+                report['decoded_size'] = list(image.size)
+            finally:
+                image.close()
             report['checks'].append('图片像素实际解码')
         elif suffix in {
             '.json', '.jsonl', '.ndjson', '.csv', '.tsv',
