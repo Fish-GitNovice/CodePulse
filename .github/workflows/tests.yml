@@ -133,3 +133,6 @@ jobs:
           Set-Location (Get-Item "$stage/codepulse-*").FullName
           $env:CODEPULSE_HOME = Join-Path $stage "home"
           & $python -I evals/selftest.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:QT_QPA_PLATFORM = "offscreen"
+          & $python -I -m pytest --collect-only -q tests

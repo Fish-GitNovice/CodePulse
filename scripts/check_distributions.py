@@ -15,7 +15,11 @@ def check(directory: Path) -> None:
     with tarfile.open(sources[0]) as archive:
         names = {PurePosixPath(*PurePosixPath(item.name).parts[1:]).as_posix()
                  for item in archive.getmembers() if item.isfile()}
-    quota_modules = {
+    runtime_modules = {
+        'codepulse/agent/decision_evidence.py', 'codepulse/config_secrets.py',
+        'codepulse/desktop/chat/desktop_batches.py', 'codepulse/observability.py',
+        'codepulse/runtime_logging.py', 'codepulse/server/_winpty_host.py',
+        'codepulse/turn_presentation.py', 'codepulse/user_scope.py',
         'codepulse/quota_feature.py',
         'codepulse/provider_quota.py',
         'codepulse/provider_quota_cookie.py',
@@ -25,9 +29,11 @@ def check(directory: Path) -> None:
     }
     required = {'pyproject.toml', 'uv.lock', 'src/codepulse/cli.py', 'tests/conftest.py',
                 'evals/selftest.py', 'evals/harness/runner.py', 'evals/harness/tasks.py',
+                'evals/blind_eval/__init__.py', 'evals/ux_quality/__init__.py',
+                'evals/user_simulation/__init__.py',
                 'evals/harness/verdict.py', 'packaging/codepulse.spec', 'scripts/check_distributions.py',
                 'packaging/hooks/hook-PySide6.QtQml.py', 'packaging/hooks/hook-sqlalchemy.py'}
-    required.update(f'src/{module}' for module in quota_modules)
+    required.update(f'src/{module}' for module in runtime_modules)
     if missing := required - names:
         raise ValueError(f'Source archive is missing: {sorted(missing)}')
     forbidden = {'output', '.codepulse', '__pycache__', '.venv', '.selftest', '.compare', '.recheck-config'}
@@ -50,7 +56,7 @@ def check(directory: Path) -> None:
               'codepulse/desktop/settings/settings_panel.html',
               'codepulse/desktop_web/index.html',
               'codepulse/desktop_web/app.js'}
-    if missing := (assets | quota_modules) - packaged:
+    if missing := (assets | runtime_modules) - packaged:
         raise ValueError(f'Wheel is missing assets: {sorted(missing)}')
     print(f'Distributions verified: {len(names)} source files, {len(packaged)} wheel entries; '
           f'sdist {sources[0].stat().st_size / 1024**2:.1f} MiB')

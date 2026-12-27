@@ -159,8 +159,23 @@ exe = EXE(
     version=_win_version,
 )
 
+console_workers = []
+if sys.platform == "win32":
+    # The desktop bootloader has no console. The screenshot worker must attach
+    # to the conhost created by capture_terminal and own its standard streams.
+    console_workers.append(EXE(
+        pyz, a.scripts, [],
+        exclude_binaries=True,
+        name="CodePulse-Terminal",
+        console=True,
+        strip=False,
+        upx=False,
+        icon=_icon_path,
+    ))
+
 coll = COLLECT(
     exe,
+    *console_workers,
     a.binaries,
     a.datas,
     strip=False,

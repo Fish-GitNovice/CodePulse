@@ -97,13 +97,14 @@ include = [
     "/src", "/tests", "/scripts",
     "/mcp_servers", "/plugins", "/docs", "/.github", "/README.md", "/LICENSE", "/CHANGELOG.md",
     "/pyproject.toml", "/uv.lock", "/start_codepulse.bat", "/start_codepulse_desktop.bat",
-    "/evals/harness/*.py", "/evals/compare/*.py", "/packaging",
+    "/evals/[a-z]*/*.py", "/packaging",
     "/evals/*.py", "/evals/*.md", "/evals/*.json", "/evals/*.yaml",
 ]
 exclude = ["**/__pycache__", "**/*.pyc", "**/.codepulse", "**/.pytest_cache", "**/*.sqlite3", "**/.env"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "desktop: Qt / PySide6 桌面端界面用例（可用 -m 'not desktop' 跳过）",

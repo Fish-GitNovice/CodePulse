@@ -86,6 +86,7 @@ jobs:
       - name: Verify bundled runtime data trees (Windows)
         shell: pwsh
         run: |
+          if (-not (Test-Path "dist/CodePulse/CodePulse-Terminal.exe")) { throw "Missing terminal worker" }
           $root = "dist/CodePulse/_internal/codepulse"
           foreach ($rel in @(
             "assets/codepulse.ico",
