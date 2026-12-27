@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import re
+import threading
 import time
 
 from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
@@ -46,6 +47,10 @@ SENTENCE_END = re.compile(r'[。！？!?\n]+|\.(?=\s|$)')
 # 删掉尾话后可能留下连接用的标点：`…128K，有什么可以帮你的吗？` 只删邀约就剩一个
 # 悬挂的逗号，它连接的对象已经不在了。句末标点（。！？）是合法结尾，一律不碰。
 CONNECTIVE_PUNCTUATION = "，、；：,;:"
+_CLAUSE_BREAK = re.compile(r'[，、；：,;:。！？.!?\n<]')
+_OPTIONAL_START = re.compile(
+    r'\s+(?:有|如|若|还|你|想|需|我|可|随|直|欢|包|交|能|会|来|let|feel|happy|if|i|would|anything)', re.I,
+)
 _FIRST_SEPARATOR = re.compile(r'[，、；：,;:。！？.!?\s]')
 # 用户只问身份时，紧接名字的那句身份说明就是回答主体，不是尾巴。审校模型偶尔把
 # “一个跑在你本机的 AI 助手”整句当邀约删掉，用户只剩一个名字，等于没回答。
@@ -96,37 +101,55 @@ _LEAKED_REMINDER_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 _STRAY_REMINDER_CLOSE_RE = re.compile(r'</system-reminder\s*>', re.IGNORECASE)
+_LEAKED_CONTEXT_BLOCK_RE = re.compile(
+    r'(?:^|\n)[ \t]*<(context-summary|task-notification)(?:\s[^>\n]*)?>[\s\S]*?(?:</\1>[ \t]*(?:\n|$)|\Z)'
+    r'|<(context-summary|task-notification)(?:\s[^>\n]*)?>[\s\S]*?(?:</\2>|\Z)',
+    re.IGNORECASE,
+)
+_STRAY_CONTEXT_CLOSE_RE = re.compile(r'</(?:context-summary|task-notification)\s*>', re.IGNORECASE)
 _CODE_SPAN_RE = re.compile(r'```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|`[^`\n]*`')
 
 
 def strip_leaked_system_reminders(text: str, *, user_texts: Sequence[str] = ()) -> str:
-    """Strip accidentally echoed `<system-reminder>...</system-reminder>` tags from assistant output.
+    """Strip accidentally echoed `<system-reminder>`, `<context-summary>`, or `<task-notification>` tags.
 
-    When the user explicitly asked about `system-reminder`, preserves examples inside
+    When the user explicitly asked about one of those tag names, preserves examples inside
     Markdown fenced code blocks and inline code spans while still stripping bare leaked blocks.
     """
-    if not text or 'system-reminder' not in text.lower():
+    if not text:
         return text
-    user_mentions = any('system-reminder' in (u or '').lower() for u in user_texts)
-    if not user_mentions:
-        cleaned = _LEAKED_REMINDER_BLOCK_RE.sub('\n', text)
-        cleaned = _STRAY_REMINDER_CLOSE_RE.sub('', cleaned)
+    low = text.lower()
+    has_rem = 'system-reminder' in low
+    has_ctx = 'context-summary' in low or 'task-notification' in low
+    if not has_rem and not has_ctx:
+        return text
+    user_mentions_rem = any('system-reminder' in (u or '').lower() for u in user_texts)
+    user_mentions_ctx = any(
+        ('context-summary' in (u or '').lower()) or ('task-notification' in (u or '').lower())
+        for u in user_texts
+    )
+
+    def _clean_prose(seg: str) -> str:
+        out = seg
+        sl = out.lower()
+        if 'system-reminder' in sl:
+            out = _LEAKED_REMINDER_BLOCK_RE.sub('\n', out)
+            out = _STRAY_REMINDER_CLOSE_RE.sub('', out)
+        if 'context-summary' in sl or 'task-notification' in sl:
+            out = _LEAKED_CONTEXT_BLOCK_RE.sub('\n', out)
+            out = _STRAY_CONTEXT_CLOSE_RE.sub('', out)
+        return out
+
+    if (not has_rem or not user_mentions_rem) and (not has_ctx or not user_mentions_ctx):
+        cleaned = _clean_prose(text)
     else:
         parts: list[str] = []
         last_end = 0
         for match in _CODE_SPAN_RE.finditer(text):
-            prose = text[last_end:match.start()]
-            if 'system-reminder' in prose.lower():
-                prose = _LEAKED_REMINDER_BLOCK_RE.sub('\n', prose)
-                prose = _STRAY_REMINDER_CLOSE_RE.sub('', prose)
-            parts.append(prose)
+            parts.append(_clean_prose(text[last_end:match.start()]))
             parts.append(match.group(0))
             last_end = match.end()
-        tail = text[last_end:]
-        if 'system-reminder' in tail.lower():
-            tail = _LEAKED_REMINDER_BLOCK_RE.sub('\n', tail)
-            tail = _STRAY_REMINDER_CLOSE_RE.sub('', tail)
-        parts.append(tail)
+        parts.append(_clean_prose(text[last_end:]))
         cleaned = ''.join(parts)
     if cleaned == text:
         return text
@@ -186,6 +209,7 @@ def needs_review(draft: str) -> bool:
 
 
 _SCAN_CACHE: tuple[str, int, str, int, str] | None = None
+_SCAN_CACHE_LOCK = threading.Lock()
 
 
 def _is_closed_match(text: str) -> tuple[bool, str]:
@@ -246,29 +270,30 @@ def _unprotected_tail(draft: str, visible: int) -> str:
     if not any(ch in draft for ch in '`~"“「>'):
         return draft[visible:]
     n = len(draft)
-    cache = _SCAN_CACHE
-    if cache is not None:
-        prev_draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer = cache
-        if n >= len(prev_draft) and prev_win_start <= visible and draft.startswith(prev_draft):
-            if unclosed_closer and prev_resume <= visible:
-                search_from = max(prev_resume + (3 if len(unclosed_closer) == 3 else 1), len(prev_draft) - 2)
-                delta = draft[search_from:]
-                closed_now = unclosed_closer in delta or (unclosed_closer in {'`', '"'} and '\n' in delta)
-                if not closed_now:
-                    _SCAN_CACHE = (draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer)
-                    return ' ' * (n - visible)
-            if prev_resume >= visible:
-                prefix = prev_win_masked[visible - prev_win_start : prev_resume - prev_win_start]
-                suffix_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, prev_resume)
-                tail_masked = prefix + suffix_masked
+    with _SCAN_CACHE_LOCK:
+        cache = _SCAN_CACHE
+        if cache is not None:
+            prev_draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer = cache
+            if n >= len(prev_draft) and prev_win_start <= visible and draft.startswith(prev_draft):
+                if unclosed_closer and prev_resume <= visible:
+                    search_from = max(prev_resume + (3 if len(unclosed_closer) == 3 else 1), len(prev_draft) - 2)
+                    delta = draft[search_from:]
+                    closed_now = unclosed_closer in delta or (unclosed_closer in {'`', '"'} and '\n' in delta)
+                    if not closed_now:
+                        _SCAN_CACHE = (draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer)
+                        return ' ' * (n - visible)
+                if prev_resume >= visible:
+                    prefix = prev_win_masked[visible - prev_win_start : prev_resume - prev_win_start]
+                    suffix_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, prev_resume)
+                    tail_masked = prefix + suffix_masked
+                    _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
+                    return tail_masked
+                tail_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, visible)
                 _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
                 return tail_masked
-            tail_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, visible)
-            _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
-            return tail_masked
-    tail_masked, new_resume, new_closer = _mask_slice(draft, 0, visible)
-    _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
-    return tail_masked
+        tail_masked, new_resume, new_closer = _mask_slice(draft, 0, visible)
+        _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
+        return tail_masked
 
 
 def review_visible_chars(draft: str) -> int:
@@ -324,13 +349,21 @@ def streaming_boundary(draft: str, shown: int) -> int:
     Reveal it even before sentence punctuation arrives. Leave separators
     buffered so a later invitation can still be removed with its comma.
     """
+    # A long opening clause may arrive as a single delta. Spaces between
+    # words need not hold the entire clause back until StreamEnd.
+    if (len(draft) <= MAX_DRAFT_CHARS and not _CLAUSE_BREAK.search(draft)
+            and not _OPTIONAL_START.search(draft) and not TAIL_RISK.search(draft)):
+        return max(shown, len(draft.rstrip()))
     if len(draft) <= TAIL_CHARS:
         if 'system-reminder' in draft.lower() or draft.lstrip().lower().startswith('<system'):
             return max(shown, review_visible_chars(draft))
-        separator = _FIRST_SEPARATOR.search(draft)
+        lead = len(draft) - len(draft.lstrip())
+        if lead == len(draft):
+            return max(shown, review_visible_chars(draft))
+        separator = _FIRST_SEPARATOR.search(draft, lead)
         if not separator:
             return len(draft)
-        if not shown:
+        if not shown or shown <= lead:
             return max(separator.start(), review_visible_chars(draft))
     return max(shown, review_visible_chars(draft))
 
@@ -583,7 +616,8 @@ async def review_reply(provider: Provider, messages: list[Message], draft: str, 
                                 break
                     break
                 except (NetworkError, RateLimitError) as exc:
-                    record('request_error', error_type=type(exc).__name__, purpose='reply_review')
+                    from ..request_trace import error_metadata
+                    record('request_error', **error_metadata(exc), purpose='reply_review')
                     remaining = REVIEW_TIMEOUT-(time.perf_counter()-start)
                     delay = max(0.1, getattr(exc, 'retry_after', None) or 0.1)
                     if attempt or remaining < delay+0.5:

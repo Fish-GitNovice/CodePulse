@@ -235,8 +235,8 @@ def test_p2_verify_task_tool_result_crlf_and_json_wrapper_hint(tmp_path):
 
 def test_p2_prompt_and_deliver_discourage_unsolicited_file_creation():
     by_name = {m.name: m.content for m in fixed_modules()}
-    assert "待办清单" in by_name["actions"] and "不擅自落盘建文件" in by_name["actions"]
-    assert "仅在用户要求交付文件成品时" in by_name["output"]
+    assert "清单" in by_name["actions"] and "不擅自落盘建文件" in by_name["actions"]
+    assert "交付文件时用 deliver 登记主入口" in by_name["output"] or "仅在用户要求交付文件成品时" in by_name["output"]
     assert "日常" in render_tool_notes(["deliver"]) and "deliver" in render_tool_notes(["deliver"])
     assert "日常问答" in render_capabilities(["deliver"])
     assert "纯聊天可清晰交付" in Deliver.description

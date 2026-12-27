@@ -244,7 +244,9 @@ def test_json_contract_skips_prose_review(tmp_path):
     assert not any(event.err for event in events)
 
 
-def test_tool_rounds_keep_stable_policy_and_refresh_reminder_periodically(tmp_path):
+@pytest.mark.parametrize('profile', ['legacy', 'slim'])
+def test_tool_rounds_keep_stable_policy_and_refresh_reminder_periodically(tmp_path, monkeypatch, profile):
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', profile)
     from codepulse.prompt import build_system_prompt
     (tmp_path/'a.txt').write_text('synthetic', encoding='utf-8')
     main = Provider([
@@ -254,7 +256,7 @@ def test_tool_rounds_keep_stable_policy_and_refresh_reminder_periodically(tmp_pa
     review = reviewer('直接说你还想做什么。')
     _, conv, events = collect(tmp_path, main, review, '读取 a.txt', system=build_system_prompt())
     assert len(main.requests) == 2 and len(review.requests) == 1
-    assert '【当前回复要求】' in main.requests[0].reminder
+    assert ('【当前回复要求】' in main.requests[0].reminder) == (profile == 'legacy')
     # The full rule stays in the stable prompt; the runtime refresh is periodic.
     assert '【当前回复要求】' not in main.requests[1].reminder
     assert all('【沟通方式】' in request.system.stable for request in main.requests)
@@ -744,3 +746,59 @@ def test_explicit_translation_is_visible_immediately_even_after_tool_result(tmp_
     asyncio.run(run())
     assert not review.requests
     assert ''.join(seen) == conv.history[-1].content == 'Let me know if you need anything.'
+
+
+@pytest.mark.parametrize('opening', [
+    '我来帮你先检查这几个测试空间，确认范围后再删除。',
+    '\n我来帮你检查这几个测试空间目录。',
+    '我先看下这几个测试空间目录，确认影响后再清理',
+])
+def test_opening_text_flushes_strictly_before_first_tool_call_when_review_active(tmp_path, opening):
+    """Buffered pre-tool prose (including TAIL_RISK phrases or leading newline) must emit before ToolCallStart."""
+    from codepulse.llm import ToolCallStart
+
+    (tmp_path / 'sample.txt').write_text('ok', encoding='utf-8')
+    main = Provider([
+        [
+            TextDelta(opening),
+            ToolCallStart('r1', 'read'),
+            ToolCallComplete('r1', 'read', {'path': 'sample.txt'}),
+            StreamEnd(stop_reason='tool_calls'),
+        ],
+        [
+            TextDelta('检查完毕。'),
+            StreamEnd(),
+        ],
+    ])
+    review = Provider([])
+    _, conv, events = collect(tmp_path, main, review, '帮我检查一下 sample.txt')
+
+    first_tool_idx = next(i for i, ev in enumerate(events) if ev.tool is not None)
+    before_tool_text = ''.join(ev.text for ev in events[:first_tool_idx] if ev.text)
+    assert before_tool_text == opening
+    assert any(ev.text_done for ev in events[:first_tool_idx])
+    assert not review.requests
+    assert conv.history[-1].content == '检查完毕。'
+
+
+def test_silent_tool_round_does_not_emit_spurious_text_done_after_tool_start(tmp_path):
+    """When a tool round emits no prose at all, review_tail must not emit text_done after ToolCallStart."""
+    from codepulse.llm import ToolCallStart
+
+    (tmp_path / 'sample.txt').write_text('ok', encoding='utf-8')
+    main = Provider([
+        [
+            ToolCallStart('r1', 'read'),
+            ToolCallComplete('r1', 'read', {'path': 'sample.txt'}),
+            StreamEnd(stop_reason='tool_calls'),
+        ],
+        [
+            TextDelta('完成。'),
+            StreamEnd(),
+        ],
+    ])
+    _, _, events = collect(tmp_path, main, Provider([]), '读 sample.txt')
+    first_tool_idx = next(i for i, ev in enumerate(events) if ev.tool is not None)
+    second_iter_idx = next(i for i, ev in enumerate(events) if ev.iteration == 2)
+    assert not any(ev.text_done for ev in events[first_tool_idx:second_iter_idx])
+

@@ -98,12 +98,33 @@ _PERM_PREF_RE = re.compile(
     r"(?!\s*(?:再(?:说|看|聊|定|决定)|(?:才|会|就|想|要|可能|需要|再\s*[A-Za-z_])))|"
     r"后续(?:对话|回答|回复|输出|均|都|一律|请|默认|不要|别|保持|只|每轮|所有|统一)|"
     r"我的(?:阅读)?习惯|我的环境|长期约定|长期偏好|长期背景|长期规范|"
+    r"改一下偏好|更新(?:一下)?(?:长期)?偏好|记住(?:我的)?(?:长期)?偏好|"
     r"\b(?:permanent\s+preference|for\s+this\s+entire\s+(?:chat|conversation|session)|"
     r"for\s+all\s+(?:future|subsequent)\s+(?:turns|replies|messages)|always\s+reply|from\s+now\s+on)\b)",
     re.I,
 )
+_PREF_OVERRIDE_RE = re.compile(
+    r"(?:算了[，,\s]*(?:改一下|换|不|别)|改一下(?:长期)?偏好|更新(?:一下)?(?:长期)?偏好|"
+    r"不再(?:限制|要求|使用|只用)|不受.{0,12}限制|覆盖(?:之前|此前|旧)(?:的)?偏好|"
+    r"换成(?:长期)?|改为(?:以后|长期)|取消(?:之前|此前|旧)(?:的)?(?:限制|偏好|约定))",
+    re.I,
+)
+_NO_PROCESS_REPORT_RE = re.compile(
+    r"(?:不要|禁止|严禁|别|无需|不用)(?:再)?(?:汇报|说明|描述|讲|写|提|展示|列)(?:任何)?(?:执行)?(?:过程|步骤|工具|操作记录|排查过程|修改步骤)|"
+    r"只(?:说|给|告诉我)(?:最终)?结果",
+    re.I,
+)
+_LINK_ONLY_RE = re.compile(
+    r"(?:只|仅)(?:需(?:要)?|要|给(?:我)?|输出|返回)(?:一个)?(?:文件(?:的)?(?:路径|链接)|路径或链接|链接(?:和路径)?|文件路径)"
+    r"(?:[，,。！？!\s]*(?:不要|无需|不用)(?:其他|任何|解释|文字|说明))?",
+    re.I,
+)
+_SIMPLE_COMPARE_HOWTO_RE = re.compile(
+    r"(?:的核心区别是什么|有什么区别|区别是什么|怎么把.{1,24}取消暂存|如何把.{1,24}取消暂存|怎么取消.{1,16}暂存)",
+    re.I,
+)
 _TEMP_SCOPE_RE = re.compile(
-    r"(?:临时|就这(?:一)?次|就这(?:一)?题|刚才那|这一条先|这次只|先只|单次|仅本次|"
+    r"(?:临时|就这(?:一)?次|就这(?:一)?题|刚才那|这一条先|这次只|先只|单次|仅本次|这一轮|本轮只|仅本轮|"
     r"换(?:一个|个)(?:完全不同的|完全无关的)?(?:新)?(?:任务|话题|问题|事)|"
     r"插入问(?:个|一个)?无关|顺便问(?:个|一个)?无关|插一句无关|"
     r"取消.{0,12}(?:限制|偏好|约定)|不用\s*JSON\s*了|正常(?:聊天|问答))",
@@ -141,6 +162,10 @@ _EXACT_SHORT_CHARS_RE = re.compile(
 _MAX_SENTENCES_NUM_RE = re.compile(
     r"(?:不超过|最多|至多|限|控制在)\s*(\d{1,2})\s*句话?|"
     r"(?:只用|用|限)\s*([一两二三四五])\s*句话",
+    re.I,
+)
+_PREF_ITEM_COUNT_RE = re.compile(
+    r"(?:看到|保留|列出|给出|输出|拆成|分成|用)\s*(\d{1,2})\s*(?:条|个|项|步)(?:具体)?(?:要点|步骤|项|点|原则)",
     re.I,
 )
 _EXACT_ITEMS_RE = re.compile(
@@ -312,20 +337,79 @@ class TurnUxSpec:
     brief_requested: bool = False
     exact_char_count: int | None = None
     colloquial_quick_q: bool = False
+    no_process_report: bool = False
+    link_only: bool = False
+    simple_compare_or_howto: bool = False
 
 
 def _strip_code_fences(text: str) -> str:
     return _FENCE_STRIP_RE.sub(" ", text)
 
 
+def _is_compacted_summary(msg: Any) -> bool:
+    content = str(getattr(msg, "content", "") or "")
+    return getattr(msg, "role", "") == "user" and content.lstrip().startswith("<context-summary>")
+
+
+def _extract_compacted_long_term_prefs(messages: Sequence[Any]) -> list[str]:
+    """Safely extract ONLY explicit long-term preferences from Section 6 of <context-summary>."""
+    prefs: list[str] = []
+    for msg in messages:
+        if not _is_compacted_summary(msg):
+            continue
+        raw = str(getattr(msg, "content", "") or "")
+        end_tag = raw.find("</context-summary>")
+        body = raw[:end_tag] if end_tag != -1 else raw
+        sec = re.search(
+            r"(?:^|\n)\s*(?:#{1,3}\s*)?6\s*[.、:：]\s*[^\n]*\n([\s\S]*?)(?=\n\s*(?:#{1,3}\s*)?[789]\s*[.、:：]|\Z)",
+            body,
+        )
+        if not sec:
+            continue
+        for line in sec.group(1).splitlines():
+            clean = line.strip().lstrip("-*• ").strip()
+            if not clean:
+                continue
+            if re.search(r"临时|一次性|已完成|仅(?:此|本次|该次)|不要将|勿误记|不得将|单次", clean) and not re.search(r"长期有效偏好|长期偏好|永久", clean):
+                continue
+            if re.search(r"长期(?:有效)?偏好|永久|始终|一律|永远不要|绝对不要|以后每次", clean):
+                clean = re.sub(r"^\*{0,2}长期(?:有效)?偏好\*{0,2}\s*[:：]\s*", "", clean)
+                if clean and clean not in prefs:
+                    prefs.append(clean[:160])
+    return prefs[-3:]
+
+
 def _extract_user_texts(messages: Sequence[Any]) -> list[str]:
     out: list[str] = []
     for msg in messages:
-        if getattr(msg, "role", "") == "user" and not getattr(msg, "tool_results", None):
+        if (
+            getattr(msg, "role", "") == "user"
+            and not getattr(msg, "tool_results", None)
+            and not _is_compacted_summary(msg)
+        ):
             content = str(getattr(msg, "content", "") or "").strip()
             if content:
                 out.append(content)
     return out
+
+
+def _effective_persistent_prefs(prior: Sequence[str], compacted_prefs: Sequence[str] = ()) -> list[str]:
+    """Return active permanent preferences, discarding older ones superseded by an explicit override."""
+    active: list[str] = [p for p in compacted_prefs if p]
+    for t in prior:
+        if _TEMP_SCOPE_RE.search(t) and not _PERM_PREF_RE.search(t):
+            continue
+        if _PREF_OVERRIDE_RE.search(t):
+            if re.search(r"取消.{0,12}(?:限制|偏好|约定)|\bcancel\b.{0,20}\bpreference\b", t, re.I):
+                active.clear()
+                continue
+            active.clear()
+            if not re.search(r"这一轮|仅此一次|本次只|这次只", t):
+                active.append(t)
+            continue
+        if _PERM_PREF_RE.search(t) and not _TEMP_SCOPE_RE.search(t):
+            active.append(t)
+    return active
 
 
 def _active_task_prior(prior: Sequence[str]) -> list[str]:
@@ -519,31 +603,62 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         return None
     latest = _strip_code_fences(user_msgs[-1]).strip()
     prior = [_strip_code_fences(t).strip() for t in user_msgs[:-1]]
+    compacted_prefs = _extract_compacted_long_term_prefs(messages)
     is_task_switch = bool(prior and _TASK_SWITCH_RE.search(latest))
     active_prior = [] if is_task_switch else _active_task_prior(prior)
-    cancelled_perm = any(re.search(r"取消.{0,12}(?:限制|偏好|约定)|\bcancel\b.{0,20}\bpreference\b", t, re.I) for t in user_msgs[1:])
+    cancelled_perm = any(
+        re.search(r"取消.{0,12}(?:限制|偏好|约定)|\bcancel\b.{0,20}\bpreference\b", t, re.I)
+        for t in user_msgs[1:]
+    )
     persistent_prior = (
         []
-        if (is_task_switch or cancelled_perm)
-        else [t for t in prior if _PERM_PREF_RE.search(t) and not _TEMP_SCOPE_RE.search(t)]
+        if cancelled_perm
+        else _effective_persistent_prefs(prior, compacted_prefs=compacted_prefs)
     )
+    if _PREF_OVERRIDE_RE.search(latest):
+        persistent_prior = []
     pref_and_task_turns = [*persistent_prior, *[t for t in active_prior if t not in persistent_prior], latest]
     task_turns = [*active_prior, latest]
 
     is_detailed = bool(_DETAILED_REQ_RE.search(latest))
     is_verbatim = bool(_VERBATIM_TASK_RE.search(latest))
     explicit_max_chars = None if is_detailed else _parse_max_chars([latest] if is_verbatim else pref_and_task_turns)
+    if explicit_max_chars is not None and any(
+        re.search(rf"不受\s*{explicit_max_chars}\s*字?限制|取消\s*{explicit_max_chars}\s*字?限制", t)
+        for t in [*persistent_prior, latest]
+    ):
+        explicit_max_chars = None
     exact_char_count = None if (is_detailed or is_verbatim) else _parse_exact_short_chars(latest)
-    explicit_max_sentences = None if is_detailed else _parse_max_sentences([*persistent_prior, latest])
+    sent_sources = [t for t in persistent_prior if not _parse_item_counts([t])[0]] + [latest]
+    explicit_max_sentences = None if is_detailed else _parse_max_sentences(sent_sources)
+    latest_pref_has_items = any(_parse_item_counts([t])[0] for t in persistent_prior)
+    if latest_pref_has_items and explicit_max_sentences == 1 and not _ONE_SENTENCE_RE.search(latest):
+        explicit_max_sentences = None
     exact_items, max_items = _parse_item_counts(task_turns)
+    if exact_items is None and max_items is None and persistent_prior and not is_detailed:
+        p_ex, p_mx = _parse_item_counts(persistent_prior)
+        if p_ex is None and p_mx is None:
+            for pt in reversed(persistent_prior):
+                pm = _PREF_ITEM_COUNT_RE.search(pt)
+                if pm:
+                    n = int(pm.group(1))
+                    if 2 <= n <= 20:
+                        p_ex = n
+                        break
+        if p_ex is not None and re.search(r"概念|是什么|为什么|怎么|原理|靠什么|区别", latest):
+            exact_items, max_items = p_ex, p_mx
     one_sent_per_item = any(_ONE_SENT_PER_ITEM_RE.search(t) for t in task_turns)
     verb_start_per_item = any(_VERB_START_RE.search(t) for t in task_turns)
     command_only = bool(_COMMAND_ONLY_RE.search(latest))
     code_only = bool(_CODE_ONLY_RE.search(latest))
     value_only = bool(_VALUE_ONLY_RE.search(latest)) and not is_detailed and not command_only and not code_only
+    link_only = bool(_LINK_ONLY_RE.search(latest)) and not is_detailed
+    no_process_report = bool(_NO_PROCESS_REPORT_RE.search(latest)) and not is_detailed
     plain_text = any(_PLAIN_TEXT_RE.search(t) for t in task_turns) and not bool(
         re.search(r"恢复\s*Markdown|用\s*Markdown", latest, re.I)
     )
+    if any(_TEMP_SCOPE_RE.search(t) and _PLAIN_TEXT_RE.search(t) for t in active_prior) and not _PLAIN_TEXT_RE.search(latest):
+        plain_text = False
     no_wrapper = bool(_NO_WRAPPER_RE.search(latest))
     local_explain = bool(_LOCAL_EXPLAIN_RE.search(latest)) and not is_detailed
     key_config_only = bool(_KEY_CONFIG_ONLY_RE.search(latest)) and not is_detailed
@@ -598,6 +713,17 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         and not is_detailed
         and any(_PRIOR_COMPRESS_RE.search(t) for t in active_prior)
     )
+    simple_compare_or_howto = (
+        not is_detailed
+        and not command_only
+        and not code_only
+        and not value_only
+        and not link_only
+        and explicit_max_chars is None
+        and explicit_max_sentences is None
+        and len(latest) <= 70
+        and bool(_SIMPLE_COMPARE_HOWTO_RE.search(latest))
+    )
     forbidden_terms = _parse_forbidden_terms(task_turns)
     required_keep_terms = _parse_required_keep_terms(task_turns)
     active_constraints = _collect_active_constraints(active_prior, latest)
@@ -631,6 +757,9 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         brief_requested=brief_requested,
         exact_char_count=exact_char_count,
         colloquial_quick_q=colloquial_quick_q,
+        no_process_report=no_process_report,
+        link_only=link_only,
+        simple_compare_or_howto=simple_compare_or_howto,
     )
 
 
@@ -655,16 +784,15 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
     prior = [_strip_code_fences(t).strip() for t in user_msgs[:-1]]
     cues: list[str] = []
 
-    # 1. Persistent session preferences (retained across long multi-turn context unless cancelled)
+    # 1. Persistent session preferences (only active, non-superseded; safely parses <context-summary> sec 6)
+    compacted_prefs = _extract_compacted_long_term_prefs(messages)
     cancelled = any(re.search(r"取消.{0,12}(?:限制|偏好|约定)", t) for t in user_msgs[1:])
     persistent_notes: list[str] = []
-    if not cancelled:
-        for t in prior:
-            if _PERM_PREF_RE.search(t) and not _TEMP_SCOPE_RE.search(t):
-                persistent_notes.append(t[:120])
+    if not cancelled and not _PREF_OVERRIDE_RE.search(latest):
+        persistent_notes = [t[:140] for t in _effective_persistent_prefs(prior, compacted_prefs=compacted_prefs)]
     if persistent_notes:
         cues.append(
-            "【长期偏好】保持本会话已约定的长期偏好（除非本轮明确声明例外）："
+            "【长期偏好】保持本会话当前生效的长期偏好（新偏好覆盖冲突旧偏好，除非本轮明确声明例外）："
             + " | ".join(persistent_notes[-2:])
         )
 
@@ -681,7 +809,9 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
 
     # 4. Length, structure & scope calibration (never blindly short; strictly match user request)
     if not has_json_contract:
-        if spec.exact_char_count is not None:
+        if spec.link_only:
+            cues.append("【仅输出文件链接/路径】仅输出最终生成文件的路径或 Markdown 链接本身，严禁附加任何解释、前缀、状态说明或多余文字。")
+        elif spec.exact_char_count is not None:
             cues.append(
                 f"【精确字数】仅回复恰好 {spec.exact_char_count} 个字（不含多余标点、前缀、换行或补充说明）。"
             )
@@ -705,6 +835,8 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
             cues.append("【简短是非问答】直接先给明确结论，再用至多 1 句说明规范/事实依据（≤110 字）；未要求时绝不额外罗列替代格式、变通做法或扩展建议。")
         elif spec.short_single_fact_q:
             cues.append("【单问直答】用户只问了一个明确事实问题：用 1 句直给核心答案（≤55 字），严禁自行扩展举例、代码块、典型场景清单、关联命令、补充说明或额外建议。")
+        elif spec.simple_compare_or_howto:
+            cues.append("【简明直答】用 1–3 句（≤170 字）直接回答核心区别或最常用命令，不附带额外补充列表、响应头冷知识、重复小结或延伸场景。")
         elif spec.brief_requested:
             cues.append("【简明直答】用户明确要求简短/简要回答：直奔核心机制与要点，篇幅紧凑精炼，不铺陈背景、完整示例代码、冗长排查清单或总结段。")
         elif spec.colloquial_quick_q:
@@ -754,6 +886,9 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
 
         if spec.plain_text:
             cues.append("【纯文本】禁止输出 `#`、`- `、`*`、`**`、`` ` ``、代码围栏等任何 Markdown 标记（可用 1. 2. 或 一、二、）。")
+
+    if spec.no_process_report:
+        cues.append("【禁止汇报过程】仅输出最终结果、文件路径与实质限制/未验证项，严禁出现执行步骤、读回确认、工具名称、“已登记到产物面板”或中间试错。")
 
     if _NEG_CONSTRAINT_RE.search(latest):
         cues.append("【负面约束】输出前逐条自检本轮及前轮所有“不要/禁止/不能出现/原样保留”条款，做到零违背。")

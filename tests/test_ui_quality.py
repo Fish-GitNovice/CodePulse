@@ -269,7 +269,10 @@ def test_agent_keeps_effort_and_requests_one_bounded_acceptance_repair(tmp_path)
     assert not any(event.err for event in events), [event.err for event in events if event.err]
     assert len(provider.requests) == 3  # One repair opportunity, no endless judge loop.
     assert all(not request.routine_continuation for request in provider.requests)
-    assert all('正常玩法' in request.reminder for request in provider.requests)
+    assert '正常玩法' in provider.requests[0].reminder
+    # Continuations carry compact, state-specific criteria instead of replaying the brief.
+    assert '验收闸门' in provider.requests[-1].reminder
+    assert '桌面与窄屏' in provider.requests[-1].reminder
     assert '尚未完成验收' not in conv.history[-1].content
     assert '正在补充交互成品验收' not in conv.history[-1].content
     assert any(event.notice_kind == 'repair_retry' for event in events)

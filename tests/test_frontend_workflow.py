@@ -59,9 +59,10 @@ def test_first_website_request_gets_design_guide_only_for_that_turn(tmp_path):
     agent, writer, catalog, active = setup_agent(tmp_path)
     conv = Conversation()
     run(agent, conv, '设计一个二十八宿网站')
-    guide = references(writer.requests[0])[0]
-    assert len(guide) == 1 and guide[0]['name'] == 'frontend' and guide[0]['source'] == 'builtin'
-    assert '字体层级' in guide[0]['body'] and 'reference_path' in guide[0]['body']
+    env = writer.requests[0].system.environment
+    assert env.count('<skill name="frontend" source="builtin">') == 1
+    guide = env.split('<skill name="frontend" source="builtin">', 1)[1].split('</skill>', 1)[0]
+    assert '字体层级' in guide and 'reference_path' in guide
     assert active.names() == []
     assert not any('## Active Skills' in message.content for message in conv.history)
     run(agent, conv, '计算 23 加 19')

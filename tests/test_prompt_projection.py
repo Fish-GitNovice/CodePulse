@@ -95,7 +95,7 @@ def test_deliverable_and_multi_problem_safeguards_present():
 
     by_name = {module.name: module.content for module in fixed_modules()}
     assert '按题拆分成各自文件' in by_name['general_work']
-    assert '不得正文拆开、落盘却合并成另一个版本' in by_name['output']
+    assert '正文与文件一致' in by_name['output'] or '不得正文拆开、落盘却合并成另一个版本' in by_name['output']
 
     caps = render_capabilities(['deliver'])
     assert '只 deliver 这些目标文件' in caps

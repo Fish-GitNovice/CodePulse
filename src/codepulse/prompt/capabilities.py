@@ -14,7 +14,7 @@ def render_capabilities(
     any_tools = bool(names) if has_tools is None else bool(has_tools)
     lines = [
         "【本轮能力与工具边界】",
-        "只使用本轮提供的工具；直接附带的图片按消息中实际可见内容作答，看不清则说明限制。",
+        "仅用本轮工具清单。用户直接附带的图片不依赖读图工具，按可见内容答，看不清说明限制，不猜测画面，不用运行环境信息替代图中内容。不要假装读取了本地图片。工具名、未启用的内部校验工具、产物登记动作及读回核对均属内部执行细节，面向用户的最终回复不要提及（只陈述结果、路径与实质未验证限制）。",
     ]
     groups = (
         ({'git_status', 'git_diff', 'git_commit', 'git_push'}, 'Git 操作优先用 git_* 工具（先 status/diff，提交前看 staged diff，推送前核对远端与授权；git_pull 仅快进）。'),
@@ -32,29 +32,29 @@ def render_capabilities(
     )
     lines.extend(text for required, text in groups if names & required)
     if names & {'web_search', 'web_fetch'}:
-        lines.append('检索结论附实际返回的 Markdown 来源链接，证据不足时先做有限只读补查。')
+        lines.append('检索回答逐项核对证据，读到正文节选不代表已核实全部结论，附工具实际返回的 Markdown 来源链接。证据不足时先做有限只读补查。')
         if 'browser' in names:
-            lines.append('脚本渲染页可用 browser(headless=true) 读取公开链接，未获要求禁止弹出桌面浏览器窗口。')
+            lines.append('脚本渲染页可用 browser(headless=true) 打开已找到的公开链接，不绕过登录、验证码、付费或权限限制，未经要求不弹窗。')
         elif 'browser_snapshot' in names:
-            lines.append('仅有 browser_snapshot 时只能读取现有浏览器页面，不能导航新网页。')
+            lines.append('仅有 browser_snapshot 时只能读取现有浏览器页面，不能据此声称可导航新网页。')
     if 'browser_snapshot' in names and 'browser' not in names:
         lines.append('browser_snapshot 可读取现有独立浏览器页面状态。')
     if 'schedule_list' in names and 'schedule' not in names:
         lines.append('schedule_list 可查看定时任务与执行结果。')
     if "read_image" in names:
         if model_capabilities is None:
-            lines.append("read_image 可读本地图片，模型视觉能力以实际返回为准。")
+            lines.append("read_image 可读本地图片，模型尚未声明视觉能力，以实际返回为准。")
         elif "vision" in model_capabilities:
-            lines.append("read_image 已提供，当前模型支持图像输入。")
+            lines.append("read_image 已提供，当前模型声明支持图像输入。")
         else:
-            lines.append("read_image 已提供，但当前模型未声明视觉能力，请勿猜测画面。")
+            lines.append("read_image 已提供，但当前模型未声明图像输入能力，请勿猜测画面。")
     external = sum(name.startswith("mcp__") for name in names)
     if external:
-        lines.append(f"本轮提供 {external} 个 MCP 工具，能力以 schema 与实际结果为准。")
+        lines.append(f"本轮提供 {external} 个 MCP 工具，具体能力以对应 schema 和执行结果为准。")
     if 'discover_tools' in names:
         lines.append('需要目录中延迟加载的工具时先用 discover_tools 加载；未在当前工具列表或延迟目录中的工具均未启用，禁止惯性调用，加载替代工具后请直接按其 schema 调用。')
     else:
-        lines.append("未列出的工具不可调用；无定时工具时不承诺后台提醒。")
+        lines.append("未列出的工具不可调用；没有定时工具时不承诺后台提醒。")
     if not any_tools:
         lines.append("本次请求没有可调用工具，仅依据已有信息回答，不声称执行新操作。")
     return "\n".join(lines)

@@ -77,6 +77,18 @@ _BRIEF_MULTIPART_RE = re.compile(
     re.I,
 )
 _PUNCT_WS_RE = re.compile(r"[\s，。！？、；：,.!?;:\"'`~～\-—()（）【】\[\]]+")
+_PATH_OR_LINK_RE = re.compile(
+    r"(?:\[[^\]]+\]\([^)]+\)|file://\S+|[A-Za-z0-9_.\u4e00-\u9fff/\\-]+\.(?:html?|svg|md|txt|py|json|csv|png|js|css))",
+    re.I,
+)
+_PROCESS_CHATTER_RE = re.compile(
+    r"(?:读回(?:该?文件|落盘内容|内容|后)?(?:并|已)?(?:确认|核对|核实|校验|一致)|已读回(?:核对|核实|确认|校验)|"
+    r"已登记到产物面板|校验工具未启用|validate_file|"
+    r"只核对了写入后的文件内容|我(?:先|首先|然后|接着|随后|刚才)(?:调用|读取|搜索|查找|修改|写入)|"
+    r"读取返回\s*file_not_found|首次(?:按关键词)?搜索.{0,20}(?:失败|锁冲突|未命中))",
+    re.I,
+)
+_SIMPLE_COMPARE_BLOAT_RE = re.compile(r"(?:核心区别是什么|有什么区别|区别是什么|怎么把.{1,24}取消暂存|如何把.{1,24}取消暂存|怎么取消.{1,16}暂存)")
 
 CALIBRATION_POLICY = """你是精准回答校准器。输入 JSON 包含用户当前任务请求（user_requests）、待修订草稿（draft）与本地实测违规项（violations）。
 你的职责：严格基于草稿做最小、精准修订，消除全部违规项，直接输出修订后的最终回答正文。
@@ -214,7 +226,7 @@ def audit_reply_ux(
                 target_chars=max(120, chars),
             ))
 
-    # 4. Command-only purity (amb_14, etc.)
+    # 4. Command-only purity
     if spec.command_only:
         cmd_count, comment_lines, outside_chars = _command_lines_stats(text)
         if cmd_count >= 2 or comment_lines >= 1 or outside_chars >= 8:
@@ -237,7 +249,31 @@ def audit_reply_ux(
                 target_chars=36,
             ))
 
-    # 5. Forbidden preamble/wrapper/closing (mt_02, copy-ready)
+    # 4c. Link/path-only purity (e.g. "只需要文件链接，不要其他任何文字")
+    if spec.link_only:
+        extra = _PATH_OR_LINK_RE.sub("", text)
+        extra = re.sub(r"[\s•\-*1-9.、,:：()\[\]`]+", "", extra)
+        if len(extra) > 8:
+            violations.append(UxViolation(
+                "link_only_bloat",
+                f"用户只需要文件路径或链接，但回复包含多余文字（{extra[:32]}）；请仅输出文件路径或 Markdown 链接本身，删去其余所有说明。",
+                target_chars=80,
+            ))
+
+    # 4d. Internal process/tool chatter leak (especially when user forbade process reporting)
+    prose_no_fence = _strip_fences(text)
+    if (spec.no_process_report or not spec.is_detailed) and _PROCESS_CHATTER_RE.search(prose_no_fence):
+        user_mentions_tool = bool(re.search(r"validate_file|file_not_found|产物面板|读回", spec.latest_text, re.I))
+        if not user_mentions_tool:
+            chatter_hit = _PROCESS_CHATTER_RE.search(prose_no_fence)
+            snippet = chatter_hit.group(0) if chatter_hit else "内部执行过程"
+            violations.append(UxViolation(
+                "process_report_leak",
+                f"回复泄露了内部执行过程/工具状态（如“{snippet}”）；请删去工具名、读回核对、“已登记到产物面板”、中间搜索重试或错误码细节，仅保留最终结果、路径与实质未验证限制。",
+                target_chars=max(120, chars),
+            ))
+
+    # 5. Forbidden preamble/wrapper/closing (copy-ready replies)
     if spec.no_wrapper and not spec.code_only:
         first_line = text.splitlines()[0].strip() if text.splitlines() else ""
         has_bad_start = bool(_WRAPPER_START_RE.match(first_line)) or (
@@ -251,7 +287,7 @@ def audit_reply_ux(
                 target_chars=chars,
             ))
 
-    # 6. Multi-turn per-item verb-start drift (mc_29)
+    # 6. Multi-turn per-item verb-start drift
     if spec.verb_start_per_item and total_list_lines >= 2:
         bad_lines = [
             line.strip()[:24]
@@ -266,7 +302,7 @@ def audit_reply_ux(
                 target_chars=max(160, chars),
             ))
 
-    # 7. Exact item/step count (BOTH collapsed structure like sdes_02 AND sub-bullet over-expansion like sdes_30)
+    # 7. Exact item/step count (BOTH collapsed structure AND sub-bullet over-expansion)
     if spec.exact_item_count is not None and not skip_max_items:
         n = spec.exact_item_count
         if top_items < n:
@@ -314,7 +350,7 @@ def audit_reply_ux(
                 target_chars=spec.exact_char_count,
             ))
 
-    # 9b. Explicit character limit (e.g. 控制在 300 字以内 -> sdes_29)
+    # 9b. Explicit character limit (e.g. 控制在 N 字以内)
     if spec.explicit_max_chars is not None and chars > spec.explicit_max_chars:
         limit = spec.explicit_max_chars
         aim = limit if limit <= 30 else max(30, limit - 15)
@@ -341,7 +377,7 @@ def audit_reply_ux(
                 target_chars=95,
             ))
 
-    # 10b. Compact one-sentence-per-item steps with brief cue (e.g. sdes_02 r2)
+    # 10b. Compact one-sentence-per-item steps with brief cue
     if (
         spec.exact_item_count is not None
         and spec.one_sentence_per_item
@@ -410,6 +446,13 @@ def audit_reply_ux(
                 target_chars=brief_target,
             ))
 
+    if spec.simple_compare_or_howto and chars > 210:
+        violations.append(UxViolation(
+            "simple_compare_bloat",
+            f"简单区别/命令问答篇幅过长（{chars} 字）；请压缩至 1–3 句（≤170 字）直给核心区别或最常用命令，删去补充列表、响应头冷知识与重复总结。",
+            target_chars=170,
+        ))
+
     if spec.colloquial_quick_q and chars > 360:
         violations.append(UxViolation(
             "colloquial_quick_q_bloat",
@@ -458,7 +501,7 @@ def _accept_calibrated(
         return False
     if (
         len(rev) < 6
-        and not (spec.command_only or spec.value_only or spec.short_single_fact_q or spec.exact_char_count is not None)
+        and not (spec.command_only or spec.value_only or spec.link_only or spec.short_single_fact_q or spec.exact_char_count is not None)
         and not re.fullmatch(r"[\d.\-+]+|是|否|不支持|支持", rev)
     ):
         return False
@@ -479,6 +522,7 @@ def _accept_calibrated(
         "exact_char_count", "explicit_max_chars", "explicit_max_sentences", "brief_steps_overlong",
         "local_explain_bloat", "key_config_bloat", "closed_fact_q_bloat",
         "single_fact_q_bloat", "brief_request_bloat", "colloquial_quick_q_bloat",
+        "simple_compare_bloat", "link_only_bloat",
         "prior_compression_drift", "single_issue_bloat", "structure_over_expanded",
         "command_only_bloat", "value_only_bloat",
     }
@@ -577,7 +621,8 @@ async def calibrate_reply(
                                 break
                     break
                 except (NetworkError, RateLimitError) as exc:
-                    record("request_error", error_type=type(exc).__name__, purpose="reply_review")
+                    from ..request_trace import error_metadata
+                    record("request_error", **error_metadata(exc), purpose="reply_review")
                     remaining = CALIBRATION_TIMEOUT - (time.perf_counter() - start)
                     delay = max(0.1, getattr(exc, "retry_after", None) or 0.1)
                     if attempt or remaining < delay + 0.8:

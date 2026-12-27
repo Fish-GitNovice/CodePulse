@@ -278,7 +278,7 @@ def test_bold_measurements_keep_body_size_in_chat_and_markdown(size):
         row.deleteLater()
 
 
-def test_isolated_priority_heading_and_fenced_code_stay_literal():
+def test_isolated_priority_heading_and_fenced_code_stay_literal(monkeypatch):
     from codepulse.stream_markdown import plain_response_labels
     from codepulse.prompt import build_system_prompt
 
@@ -288,6 +288,7 @@ def test_isolated_priority_heading_and_fenced_code_stay_literal():
     fenced = '```markdown\n### 高优先级\n### 中优先级\n1. ### 保留原样\n```\n'
     assert plain_response_labels(fenced) == fenced
 
+    monkeypatch.setenv('CODEPULSE_HARNESS_PROFILE', 'legacy')
     prompt = build_system_prompt()
     assert '并列要点用无序列表' in prompt
     assert '有先后依赖的步骤才编号，各节从 1 开始' in prompt

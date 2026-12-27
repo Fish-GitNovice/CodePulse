@@ -8,7 +8,7 @@ QUIET_FAILURE_CODES = frozenset({
     'nonzero_exit',
     'match_count', 'file_not_found', 'not_a_file', 'file_exists',
     'size_limit', 'binary_file', 'unsupported_image', 'invalid_image',
-    'read_error', 'document_read_error', 'search_error', 'search_irrelevant',
+    'read_error', 'document_read_error', 'search_error', 'search_temp_error', 'search_irrelevant',
     'search_empty', 'invalid_regex',
     'web_fetch_error', 'network_error', 'network_timeout', 'weather_data_unavailable',
     'location_not_found', 'search_configuration',
@@ -55,7 +55,7 @@ def failure_presentation(tool_name: str, code: str, execution_status: str = '') 
 
 _READ_ONLY_TOOL_QUIET_CODES = {
     'find': frozenset({'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded', 'invalid_arguments'}),
-    'search': frozenset({'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded', 'invalid_arguments'}),
+    'search': frozenset({'timeout', 'search_error', 'search_temp_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded', 'invalid_arguments'}),
     'discover_tools': frozenset({'timeout', 'search_error', 'file_not_found', 'tool_filtered', 'tool_budget_exceeded', 'invalid_arguments'}),
     'web_search': frozenset({'timeout', 'search_irrelevant', 'search_empty', 'invalid_arguments'}),
     'web_fetch': frozenset({'timeout', 'invalid_arguments'}),

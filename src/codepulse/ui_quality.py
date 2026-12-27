@@ -179,7 +179,7 @@ def figure_reminder():
     """2D 角色/插画的验收口径：整体轮廓流畅、无内部拼贴接缝、动画灵动、快速收敛。"""
     return ('【2D 角色/插画造型要点】\n'
             '① 无接缝一体轮廓：主体用平滑贝塞尔曲线（`C`/`Q`）与半圆封口胶囊塑造，相邻部位避免各自闭合描边硬盖拼贴。\n'
-            '② 协调姿态与动态：通过共享锚点对齐联动部件，加入自然次级随动。\n'
+            '② 协调姿态与动态：通过共享锚点（ANCHOR）对齐联动部件，加入自然次级随动。\n'
             '③ 直接跑 `ui_test` 看图核对，无明显穿帮即收敛交付。\n')
 
 
@@ -350,6 +350,7 @@ class UIQuality:
         self.visual_tools = names & {'read_image', 'review_ui'}
         self.has_start_preview = 'start_preview' in names
         self.has_open_preview = 'open_preview' in names
+        self.has_test_runner = bool(names & {'run', 'browser', 'verify_task'})
         if has_generate_image is not None:
             self.has_generate_image = bool(has_generate_image) and 'generate_image' in names
 
@@ -396,10 +397,15 @@ class UIQuality:
         self._last_recovery_position = self.position
 
     def can_recover(self):
-        """Do not spend another model request on an unavailable visual channel."""
+        """Do not spend another model request on an unavailable visual channel or missing test runner."""
         missing = self.assessment()['missing']
-        return bool(missing) and not (self.visual_tools == set() and len(missing) == 1
-                                      and missing[0].startswith('查看本次测试'))
+        if not missing:
+            return False
+        if self.visual_tools == set() and len(missing) == 1 and missing[0].startswith('查看本次测试'):
+            return False
+        if getattr(self, 'has_test_runner', None) is False and len(missing) == 1 and missing[0] == '桌面与窄屏的真实交互和布局测试':
+            return False
+        return True
 
     def request(self, text):
         text = text or ''

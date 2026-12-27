@@ -530,8 +530,10 @@ def checklist_reminder(constraints: list[Constraint]) -> str:
     rows = []
     for constraint in constraints:
         if constraint.kind == 'limit':
-            rows.append({'rule': constraint.text, 'check': f'不超过 {constraint.limit}{constraint.unit}',
-                         'scope': constraint.scope})
+            check = f'不超过 {constraint.limit}{constraint.unit}'
+            if constraint.scope == 'chars':
+                check += '。英文字母、文件名、标点、空格和换行均逐字符计数。合并同类说明，保留必要引用，省去重复前缀。'
+            rows.append({'rule': constraint.text, 'check': check, 'scope': constraint.scope})
         elif constraint.kind == 'require':
             rows.append({'rule': constraint.text, 'check': f'必须出现 {constraint.literal!r}'})
         elif constraint.kind == 'forbid_ext':
