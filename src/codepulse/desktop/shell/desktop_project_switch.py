@@ -139,6 +139,9 @@ class ProjectSwitchController:
             stage.setUpdatesEnabled(False)
         try:
             self._app._plugin_return = False
+            dismiss = getattr(self._app, "_dismiss_top_level_overlays", None)
+            if callable(dismiss):
+                dismiss(exclude="settings")
             self._app._close_auxiliary_pages()
             settings = getattr(self._app, "_settings_dialog", None)
             if settings is not None:
@@ -162,7 +165,9 @@ class ProjectSwitchController:
             if callable(getattr(self._app, "_has_auxiliary_page", None))
             else (getattr(self._app, '_automation_active', False)
                   or getattr(self._app, '_plugins_active', False)
-                  or getattr(self._app, '_usage_active', False))
+                  or getattr(self._app, '_usage_active', False)
+                  or getattr(self._app, '_inbox_active', False)
+                  or getattr(self._app, '_runtime_active', False))
         )
         if has_aux:
             return
@@ -192,6 +197,9 @@ class ProjectSwitchController:
             existing.raise_()
             existing.activateWindow()
             return existing
+        dismiss = getattr(self._app, "_dismiss_top_level_overlays", None)
+        if callable(dismiss):
+            dismiss(exclude="create_project", close_settings=True)
         dialog = CreateProjectDialog(self._app, initial_dir=self._app.selected_project or Path.home())
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._app._create_project_dialog = dialog

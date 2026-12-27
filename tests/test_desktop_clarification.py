@@ -865,3 +865,134 @@ def test_ask_user_prose_stays_visible_in_deferred_cold_history(window):
     assert first_assistant.activity.has_sealed_text()
 
 
+def test_ask_user_keeps_opening_prompt_and_reply_quote_visible_live_and_restored(window, monkeypatch):
+    """Multi-segment ask_user turns keep opening prose, muted question prompt + clock, and quoted user reply bubble."""
+    from codepulse.agent import Event, ToolEvent, ToolPhase
+    from codepulse.sessions import save_session
+    from codepulse.tool import Result
+
+    batch = {
+        'questions': [
+            {
+                'question': '要清理哪些测试空间？',
+                'missing_information': '清理范围',
+                'reason': '区分全部测试空间与仅当前附带目录。',
+                'options': [
+                    {'label': '全部测试空间（推荐：Temp 24 个 + cpws_ 15 个）', 'value': 'all_test_spaces'},
+                    {'label': '仅清理附带的 5 个目录', 'value': 'attached_only'},
+                ],
+            },
+            {
+                'question': '怎么处理这些测试空间？',
+                'missing_information': '移除方式',
+                'reason': '区分仅移出列表与删除磁盘文件。',
+                'options': [
+                    {'label': '只从空间列表移除（推荐，保留文件夹和聊天记录）', 'value': 'unlink_only'},
+                    {'label': '连同磁盘目录一起移入回收站', 'value': 'trash_all'},
+                ],
+            },
+        ],
+    }
+    opening = '我会先检查空间列表与这些测试目录的归属，确认清理范围后再向你核对处理方式。'
+    monkeypatch.setattr(window, '_run_turn', lambda: None)
+    window._begin_turn('帮我把这些测试空间去掉')
+    (window.project / 'dummy.txt').write_text('x', encoding='utf-8')
+    provider = Provider([[
+        TextDelta(opening),
+        ToolCallComplete('scan-1', 'find', {'pattern': '*.txt', 'path': str(window.project)}),
+        ToolCallComplete('ask-batch', 'ask_user', batch),
+        StreamEnd(stop_reason='tool_calls'),
+    ]])
+    agent = Agent(provider, new_default_registry(window.project), cwd=str(window.project),
+                  permission_engine=PermissionEngine(window.project, user_dir=window.project / 'user'))
+
+    async def collect():
+        return [event async for event in agent.run(window.conversation)]
+
+    events = asyncio.run(collect())
+    assert events[-1].outcome == 'needs_input'
+    for event in events:
+        window.messages.put(ModelEvent(event))
+    window.messages.put(Finished())
+    window._drain()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window.busy
+    QApplication.processEvents()
+
+    first_assistant = window.transcript.messages[-1]
+    assert first_assistant.activity is not None
+    assert first_assistant.activity.sealed_text() == opening
+    assert not first_assistant.body.toPlainText().strip()
+    assert first_assistant.clarification_prompt is not None and first_assistant.clarification_prompt.isVisible()
+    assert '1. 要清理哪些测试空间？' in first_assistant._clarification_prompt_text
+    assert '2. 怎么处理这些测试空间？' in first_assistant._clarification_prompt_text
+    assert first_assistant._clarification_prompt_clock
+
+    card = window._clarification_card
+    settle(card)
+    card.option_buttons[0].click()
+    card.submit_button.click()
+    QApplication.processEvents()
+    card.option_buttons[0].click()
+    card.submit_button.click()
+    QApplication.processEvents()
+
+    reply_user = [m for m in window.transcript.messages if m.role == 'user'][-1]
+    assert reply_user.clarification_quote is not None and reply_user.clarification_quote.isVisible()
+    assert '1. 要清理哪些测试空间？' in reply_user.clarification_quote.text()
+    assert '2. 怎么处理这些测试空间？' in reply_user.clarification_quote.text()
+    assert '全部测试空间' in reply_user.body.toPlainText()
+    assert first_assistant.clarification_prompt.isVisible()
+
+    # Second segment runs after user answer and finishes the turn.
+    resumed_opening = '已按你的选择只从空间列表移除全部测试空间，保留磁盘文件与聊天记录。'
+    window.messages.put(ModelEvent(Event(text=resumed_opening)))
+    window.messages.put(ModelEvent(Event(tool=ToolEvent('run-1', 'read', {'path': 'dummy.txt'}, ToolPhase.START))))
+    window.messages.put(ModelEvent(Event(tool=ToolEvent('run-1', 'read', {'path': 'dummy.txt'}, ToolPhase.END, Result('x')))))
+    window.messages.put(ModelEvent(Event(text='已从空间列表移除全部测试空间。', done=True, outcome='answered', stop_reason='end_turn')))
+    window.conversation.add_assistant(resumed_opening, tool_uses=[])
+    window.conversation.add_assistant('已从空间列表移除全部测试空间。', turn_status='answered')
+    window.messages.put(Finished())
+    window._drain()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    QApplication.processEvents()
+
+    # Collapsed finished multi-segment turn still displays header, opening sentence, muted question, and quoted reply.
+    assert first_assistant.activity.header.isVisible()
+    assert first_assistant.activity.process_content.isHidden()
+    assert first_assistant.activity._collapsed_opening is not None and first_assistant.activity._collapsed_opening.isVisible()
+    assert first_assistant.activity._collapsed_opening.text() == opening
+    assert first_assistant.clarification_prompt.isVisible()
+    assert reply_user.clarification_quote.isVisible()
+
+    # Expanding header shows full opening + tool batches while keeping question & quote visible.
+    first_assistant.activity.summary_toggle.click()
+    QApplication.processEvents()
+    assert first_assistant.activity.process_content.isVisible()
+    assert first_assistant.clarification_prompt.isVisible()
+    assert reply_user.clarification_quote.isVisible()
+
+    # Save & reopen restores opening, muted question prompt, and quoted user reply bubble.
+    sid = 'clarification-full-flow-restore'
+    save_session(str(window.project), sid, window.conversation)
+    window.new_chat()
+    window._open_session_by_id(sid)
+    QApplication.processEvents()
+
+    restored_head = next(m for m in window.transcript.messages if m.role == 'assistant')
+    restored_reply = [m for m in window.transcript.messages if m.role == 'user'][-1]
+    assert restored_head.activity is not None
+    assert restored_head.activity._collapsed_opening is not None and restored_head.activity._collapsed_opening.isVisible()
+    assert restored_head.activity._collapsed_opening.text() == opening
+    assert restored_head.clarification_prompt is not None and restored_head.clarification_prompt.isVisible()
+    assert '1. 要清理哪些测试空间？' in restored_head._clarification_prompt_text
+    assert restored_reply.clarification_quote is not None and restored_reply.clarification_quote.isVisible()
+    assert '1. 要清理哪些测试空间？' in restored_reply.clarification_quote.text()
+    assert '2. 怎么处理这些测试空间？' in restored_reply.clarification_quote.text()
+
+
+

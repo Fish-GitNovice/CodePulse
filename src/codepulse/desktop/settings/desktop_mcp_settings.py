@@ -347,7 +347,7 @@ class McpServerRow(SettingRow):
             return
         button._armed = True
         button.setText("确认移除")
-        QTimer.singleShot(REMOVE_CONFIRM_MS, lambda: self._disarm(button))
+        QTimer.singleShot(REMOVE_CONFIRM_MS, button, lambda: self._disarm(button))
 
     @staticmethod
     def _disarm(button):

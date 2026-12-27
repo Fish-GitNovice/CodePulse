@@ -6,6 +6,7 @@ import logging
 
 from PySide6.QtCore import QSignalBlocker, QThread, QTimer, Signal
 from PySide6.QtGui import QPainter
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -52,6 +53,7 @@ from codepulse.plugins.marketplace import (
 from codepulse.plugins.store import PluginStore
 
 log = logging.getLogger(__name__)
+_DETACHED_PLUGIN_TASKS: set[QThread] = set()
 
 
 @dataclass(frozen=True)
@@ -228,6 +230,7 @@ class PluginsPage(QWidget):
                 import_zip=self.import_local_zip,
                 install_url=self.install_remote_url,
                 add_registry=self.manage_marketplace_registry,
+                on_refresh=self.refresh_all,
             )
             self.catalog.market_tab.toggled.connect(self._on_market_tab_toggled)
             outer.addWidget(self.catalog)
@@ -325,13 +328,39 @@ class PluginsPage(QWidget):
         self._skip_next_show_refresh = False
         super().hideEvent(event)
 
-    def closeEvent(self, event):
+    def shutdown(self, timeout_ms: int = 2000):
+        """Stop timer and safely wait/detach running plugin worker QThreads before widget teardown."""
         self._closed = True
-        self.timer.stop()
+        if isValid(self.timer):
+            self.timer.stop()
         for task in list(self._tasks):
+            if not isValid(task):
+                continue
+            for sig in (task.succeeded, task.failed):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
             if task.isRunning():
-                task.wait(2000)
+                task.requestInterruption()
+                if not task.wait(timeout_ms) and task.isRunning():
+                    task.setParent(None)
+                    _DETACHED_PLUGIN_TASKS.add(task)
+                    task.finished.connect(
+                        lambda t=task: (_DETACHED_PLUGIN_TASKS.discard(t), t.deleteLater())
+                    )
+                    if task in self._tasks:
+                        self._tasks.remove(task)
+
+    def closeEvent(self, event):
+        self.shutdown()
         super().closeEvent(event)
+
+    def refresh_all(self):
+        reload_manifest_plugins()
+        self.refresh()
+        if configured_registry_urls(self.store):
+            self.refresh_remote_registries(async_mode=True)
 
     def refresh(self):
         current = installed_plugins()
@@ -340,13 +369,12 @@ class PluginsPage(QWidget):
             self.catalog.set_plugins(self._plugins)
             self.controls = self.catalog.controls
         states = {}
-        for key, (switch, status, _action) in self.controls.items():
+        for key, (switch, _status, _action) in self.controls.items():
             plugin = get_plugin(key)
             enabled = bool(plugin.is_enabled(self.host)) if plugin is not None else False
             with QSignalBlocker(switch):
                 switch.setChecked(enabled)
             states[key] = enabled
-            status.setText("已启用" if enabled else "已关闭")
         self.catalog.sync(states)
 
     def toggle(self, key, enabled):
@@ -670,6 +698,8 @@ def open_plugins(window):
     page = getattr(window, "_plugins_page", None)
     current_keys = tuple(p.key for p in installed_plugins())
     if page is not None and tuple(p.key for p in getattr(page, "_plugins", ())) != current_keys:
+        if hasattr(page, "shutdown"):
+            page.shutdown()
         window.main_stack.removeWidget(page)
         page.deleteLater()
         page = None

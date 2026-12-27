@@ -764,7 +764,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         edit.returnPressed.connect(_save_proxy)
         save_btn = dlg.add_footer("保存", _save_proxy, "primary")
         save_btn.setObjectName("settingsProxySave")
-        QTimer.singleShot(0, edit.setFocus)
+        QTimer.singleShot(0, edit, edit.setFocus)
         dlg.exec()
 
     _refresh_proxy_row()
@@ -865,9 +865,9 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     chat_display = section(appearance, "对话展示")
     for field, name, title, description, extra_kw in (
         ("show_usage", "settingsUsage", "Token 用量", "每轮展示 Token 用量", "token 消耗 用量"),
-        ("show_thinking", "settingsThinking", "推理过程", "展示模型思考内容", "thinking"),
+        ("show_thinking", "settingsThinking", "思考状态提示", "等待模型响应时显示简洁的思考状态", "thinking 思考"),
         ("expand_activity_details", "settingsExpandActivity", "默认展开过程",
-         "默认展开思考与工具记录", "过程 折叠 展开"),
+         "默认展开操作详情", "过程 折叠 展开"),
     ):
         control = SettingsSwitch()
         control.setObjectName(name)
@@ -1294,7 +1294,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         add_btn.setObjectName("settingsPermRuleAdd")
         style_combo_popups(dlg)
         bind_crisp_surfaces(dlg)
-        QTimer.singleShot(0, perm_rule_pattern.setFocus)
+        QTimer.singleShot(0, perm_rule_pattern, perm_rule_pattern.setFocus)
         return dlg.exec()
 
     _refresh_perm_rules()

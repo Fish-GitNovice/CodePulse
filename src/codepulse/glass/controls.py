@@ -31,24 +31,25 @@ from codepulse.desktop.theme.desktop_ui import (
 )
 from .surface import centered_label, label, paint_lens, paint_panel_surface, permission_icon
 
-# 发送按钮色阶：黑白两档采用高对比单色圆形主钮（浅色抛光曜石黑 / 深色通透瓷白），
-# 空输入态走与冷黑曜石 / 纸白输入卡同色系的精工圆底，运行中补充/排队发送用液态宝石蓝，
-# 停止态平时为冷黑曜石 / 瓷白圆底配珊瑚红圆角方块与细边，悬停整枚转为宝石绯红主钮。
-SEND_FILL = QColor("#21232c")
-SEND_FILL_HOVER = QColor("#303442")
-SEND_FILL_PRESSED = QColor("#0d0f14")
-SEND_FILL_DARK = QColor("#eef0f6")
-SEND_FILL_DARK_HOVER = QColor("#fbfcff")
-SEND_FILL_DARK_PRESSED = QColor("#cdd2df")
-SEND_QUEUE_LIGHT = QColor("#366ef2")
-SEND_QUEUE_LIGHT_HOVER = QColor("#497ff9")
-SEND_QUEUE_LIGHT_PRESSED = QColor("#1a43b2")
-SEND_QUEUE_DARK = QColor("#5472f7")
-SEND_QUEUE_DARK_HOVER = QColor("#6985fd")
-SEND_QUEUE_DARK_PRESSED = QColor("#354ec9")
-# 空输入时发送钮与冷黑曜石 / 纸白输入卡同色系收口，保留清晰的圆底层次与轻盈箭头。
-SEND_IDLE_DARK = QColor("#21242e")
-SEND_IDLE_LIGHT = QColor("#edeff3")
+# 发送按钮色阶：纯圆形精工表冠主钮，摒弃旧版顶部发白塑料高光弧，改用工作室丝缎径向光影
+# 与 1 物理像素精密内倒角切边：浅色就绪为缎面钢琴曜石黑 / 深色就绪为温润铂金瓷白，
+# 空输入态走与输入卡同源的沉静微凹曜石 / 柔雾白圆盘，运行中补充/排队发送用液态宝石钴蓝，
+# 停止态为纯圆基座内嵌迷你超椭圆珊瑚红内核，悬停绽放宝石绯红。
+SEND_FILL = QColor("#212633")
+SEND_FILL_HOVER = QColor("#333a4c")
+SEND_FILL_PRESSED = QColor("#0d0f16")
+SEND_FILL_DARK = QColor("#edf0f8")
+SEND_FILL_DARK_HOVER = QColor("#fafcff")
+SEND_FILL_DARK_PRESSED = QColor("#c1c9db")
+SEND_QUEUE_LIGHT = QColor("#356df0")
+SEND_QUEUE_LIGHT_HOVER = QColor("#4e83fb")
+SEND_QUEUE_LIGHT_PRESSED = QColor("#183fad")
+SEND_QUEUE_DARK = QColor("#5271f6")
+SEND_QUEUE_DARK_HOVER = QColor("#6d8bfd")
+SEND_QUEUE_DARK_PRESSED = QColor("#324bc4")
+# 空输入时发送钮与冷黑曜石 / 纸白输入卡同色系收口，保留精工微凹层次与微雕箭矢。
+SEND_IDLE_DARK = QColor("#1b1e27")
+SEND_IDLE_LIGHT = QColor("#edeff4")
 
 # composerFlat 胶囊的设计高，GlassSelector._sync_selector_height 与发送圆钮共用
 # 这一个数：圆钮要跟胶囊同高，两处必须同源。
@@ -137,6 +138,41 @@ def _blend_color(a: QColor, b: QColor, t: float) -> QColor:
     )
 
 
+def _unit_superellipse_points(exponent: float, samples: int = 64) -> tuple[tuple[float, float], ...]:
+    """Precompute unit Lamé superellipse vertices (|x|^n + |y|^n = 1) once at import time."""
+    inv_n = 2.0 / exponent
+    pts: list[tuple[float, float]] = []
+    for i in range(samples):
+        theta = (2.0 * math.pi * i) / samples
+        ct = math.cos(theta)
+        st = math.sin(theta)
+        ux = (abs(ct) ** inv_n) * (1.0 if ct >= 0.0 else -1.0)
+        uy = (abs(st) ** inv_n) * (1.0 if st >= 0.0 else -1.0)
+        pts.append((ux, uy))
+    return tuple(pts)
+
+
+# 停止态中心核使用微圆润的迷你超椭圆（指数 4.2），嵌入纯圆基座中更显精致温润。
+_SQUIRCLE_UNIT_STOP_CORE = _unit_superellipse_points(4.2, 64)
+
+
+def _superellipse_path(rect: QRectF, unit_pts: tuple[tuple[float, float], ...] = _SQUIRCLE_UNIT_STOP_CORE) -> QPainterPath:
+    """Build a G2-continuous superellipse path fitting `rect` with zero per-paint trigonometry."""
+    rx = rect.width() * 0.5
+    ry = rect.height() * 0.5
+    path = QPainterPath()
+    if rx <= 0.0 or ry <= 0.0:
+        return path
+    cx = rect.center().x()
+    cy = rect.center().y()
+    ux0, uy0 = unit_pts[0]
+    path.moveTo(cx + rx * ux0, cy + ry * uy0)
+    for ux, uy in unit_pts[1:]:
+        path.lineTo(cx + rx * ux, cy + ry * uy)
+    path.closeSubpath()
+    return path
+
+
 def _concentric_circle_ring(outer: QRectF, thickness: float) -> QPainterPath:
     """Build an OddEvenFill concentric ring locked strictly inside `outer`."""
     inner = outer.adjusted(thickness, thickness, -thickness, -thickness)
@@ -151,7 +187,7 @@ def _concentric_circle_ring(outer: QRectF, thickness: float) -> QPainterPath:
 def _paint_circle_rim(painter: QPainter, outer: QRectF, dpr: float,
                       top_color: QColor, bottom_color: QColor | None = None,
                       *, mid_color: QColor | None = None, px_width: float = 1.0) -> None:
-    """Paint a crisp physical-pixel inner hairline ring with zero edge bleed."""
+    """Paint a crisp physical-pixel inner hairline bevel strictly inside a circular edge."""
     thickness = px_width / max(1.0, dpr)
     ring = _concentric_circle_ring(outer, thickness)
     if mid_color is None and (bottom_color is None or bottom_color == top_color):
@@ -160,41 +196,27 @@ def _paint_circle_rim(painter: QPainter, outer: QRectF, dpr: float,
         grad = QLinearGradient(outer.center().x(), outer.top(), outer.center().x(), outer.bottom())
         grad.setColorAt(0.0, top_color)
         if mid_color is not None:
-            grad.setColorAt(0.45, mid_color)
+            grad.setColorAt(0.48, mid_color)
         grad.setColorAt(1.0, bottom_color if bottom_color is not None else top_color)
         brush = grad
     painter.fillPath(ring, brush)
 
 
-def _paint_disc_ambient(painter: QPainter, disc: QRectF, color: QColor, *,
-                        dy: float = 0.0, spread: float = 1.2) -> None:
-    """Paint a subtle contact shadow or ambient halo strictly inside the button's outer margin."""
-    if color.alpha() <= 0:
+def _paint_circle_ambient(painter: QPainter, disc: QRectF, color: QColor, *,
+                          dy: float = 0.0, spread: float = 1.5) -> None:
+    """Paint a layered soft circular contact shadow or studio halo strictly inside the button margin."""
+    if color.alpha() <= 0 or spread <= 0.0:
         return
-    halo = disc.adjusted(-spread, -spread + dy, spread, spread + dy)
-    grad = QRadialGradient(halo.center(), halo.width() / 2.0)
-    grad.setColorAt(0.76, color)
-    grad.setColorAt(0.90, QColor(color.red(), color.green(), color.blue(), round(color.alpha() * 0.45)))
-    grad.setColorAt(1.0, QColor(color.red(), color.green(), color.blue(), 0))
+    steps = 5
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(grad)
-    painter.drawEllipse(halo)
-
-
-def _paint_top_sheen(painter: QPainter, disc: QRectF, alpha: int) -> None:
-    """Subtle overhead dome specular catchlight for tactile keycap depth."""
-    if alpha <= 0:
-        return
-    sheen = QRadialGradient(
-        QPointF(disc.center().x(), disc.top() + disc.height() * 0.14),
-        disc.width() * 0.62,
-    )
-    sheen.setColorAt(0.0, QColor(255, 255, 255, alpha))
-    sheen.setColorAt(0.55, QColor(255, 255, 255, round(alpha * 0.22)))
-    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(sheen)
-    painter.drawEllipse(disc)
+    for i in range(steps, 0, -1):
+        frac = i / steps
+        pad = spread * frac
+        halo = disc.adjusted(-pad, -pad + dy * frac, pad, pad + dy * frac)
+        alpha = round(color.alpha() * ((1.0 - frac) ** 1.35) * 0.55)
+        if alpha > 0:
+            painter.setBrush(QColor(color.red(), color.green(), color.blue(), alpha))
+            painter.drawEllipse(halo)
 
 
 def _snap_stroke_center(coord: float, stroke: float, dpr: float) -> float:
@@ -208,34 +230,36 @@ def _snap_stroke_center(coord: float, stroke: float, dpr: float) -> float:
 def _paint_send_arrow(painter: QPainter, cx: float, cy: float, unit: float, dpr: float,
                       color: QColor, *, stroke_w: float, scale: float = 1.0,
                       y_offset: float = 0.0) -> None:
-    """Draw a compact, punchy, pixel-snapped upward arrow without apex double-stroke bloat."""
+    """Draw a single-path precision-sculpted upward arrow (zero stroke-cap bloat, crisp optical balance)."""
     s = unit * scale
-    w = stroke_w * s
-    ax = _snap_stroke_center(cx, w, dpr)
-    ay = cy + y_offset * unit
+    # Stem half-width tracks requested stroke weight so idle feels refined & ready feels authoritative.
+    sw = max(0.72, stroke_w * 0.45) * s
+    ax = _snap_stroke_center(cx, sw * 2.0, dpr)
+    ay = cy + y_offset * unit - 0.12 * s
 
-    tip_y = ay - 4.7 * s
-    wing_dx = 4.25 * s
-    wing_y = ay - 0.45 * s
-    tail_y = ay + 4.85 * s
-    # Tuck shaft's RoundCap inside the chevron apex so the tip silhouette stays razor-clean.
-    shaft_top = tip_y + w * 0.62
+    p = QPainterPath()
+    # Micro-rounded precision apex
+    p.moveTo(ax, ay - 5.3 * s)
+    # Slightly concave aerospace upper blade sweeping smoothly to right wingtip
+    p.cubicTo(ax + 0.48 * s, ay - 5.3 * s, ax + 2.75 * s, ay - 2.5 * s, ax + 4.55 * s, ay - 0.72 * s)
+    # Crisp rounded wingtip
+    p.cubicTo(ax + 4.92 * s, ay - 0.34 * s, ax + 4.48 * s, ay + 0.38 * s, ax + 3.85 * s, ay + 0.24 * s)
+    # Clean upward-swept under-wing meeting tapered stem
+    p.cubicTo(ax + 2.95 * s, ay + 0.04 * s, ax + 1.8 * s, ay - 0.95 * s, ax + sw, ay - 1.82 * s)
+    # Slender stem tapering subtly to rounded foot
+    p.lineTo(ax + sw * 0.92, ay + 4.45 * s)
+    p.cubicTo(ax + sw * 0.92, ay + 5.0 * s, ax + sw * 0.45, ay + 5.28 * s, ax, ay + 5.28 * s)
+    p.cubicTo(ax - sw * 0.45, ay + 5.28 * s, ax - sw * 0.92, ay + 5.0 * s, ax - sw * 0.92, ay + 4.45 * s)
+    # Mirror left stem & wing back to apex
+    p.lineTo(ax - sw, ay - 1.82 * s)
+    p.cubicTo(ax - 1.8 * s, ay - 0.95 * s, ax - 2.95 * s, ay + 0.04 * s, ax - 3.85 * s, ay + 0.24 * s)
+    p.cubicTo(ax - 4.48 * s, ay + 0.38 * s, ax - 4.92 * s, ay - 0.34 * s, ax - 4.55 * s, ay - 0.72 * s)
+    p.cubicTo(ax - 2.75 * s, ay - 2.5 * s, ax - 0.48 * s, ay - 5.3 * s, ax, ay - 5.3 * s)
+    p.closeSubpath()
 
-    pen = QPen(color, w, Qt.PenStyle.SolidLine,
-               Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-    painter.setPen(pen)
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-
-    shaft = QPainterPath()
-    shaft.moveTo(ax, tail_y)
-    shaft.lineTo(ax, shaft_top)
-    painter.drawPath(shaft)
-
-    head = QPainterPath()
-    head.moveTo(ax - wing_dx, wing_y)
-    head.lineTo(ax, tip_y)
-    head.lineTo(ax + wing_dx, wing_y)
-    painter.drawPath(head)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(color)
+    painter.drawPath(p)
 
 # composer 工具条上的裸选择器统一用同一套内边距。文字/图标作为一组在胶囊里
 # 居中，避免「均匀」「完全访问」这类短标签贴着左边、看上去歪歪扭扭。
@@ -414,11 +438,13 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
         # 「＋」↔「×」的当前角度（度）。0 = 加号，45 = 叉号，中间是过渡帧。
         self._glyph_angle = 0.0
         self._glyph_anim = None
-        # 发送/停止圆钮的平滑悬停与按压进度（0~1），以及解析/运行态旋转光弧计时器。
+        # 发送/停止主钮的平滑悬停、按压与唤醒微抬进度（0~1），以及解析态旋转光弧计时器。
         self._send_hover_t = 0.0
         self._send_press_t = 0.0
+        self._send_wake_t = 1.0
         self._send_hover_anim = None
         self._send_press_anim = None
+        self._send_wake_anim = None
         self._spin_timer = None
         self._spin_started = None
         self.pressed.connect(self._hold_clicked_hover)
@@ -432,14 +458,23 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
     # 触发点是 `menuOpen` 属性变化（`_sync_add_button_open` 唯一写入口），
     # Qt 的 setProperty 会同步派发 PropertyChange，在这里起动画就行。
     ADD_GLYPH_ANIM_MS = 240
-    SEND_HOVER_ANIM_MS = 135
+    SEND_HOVER_ANIM_MS = 145
     SEND_PRESS_ANIM_MS = 85
+    SEND_WAKE_ANIM_MS = 180
     SEND_SPIN_INTERVAL_MS = 33
 
     def _is_action_circle(self) -> bool:
         return self.objectName() in {"send", "stop"}
 
-    def _animate_action_scalar(self, value_attr: str, anim_attr: str, target: float, duration_ms: int) -> None:
+    def _animate_action_scalar(
+        self,
+        value_attr: str,
+        anim_attr: str,
+        target: float,
+        duration_ms: int,
+        *,
+        easing: QEasingCurve.Type = QEasingCurve.Type.OutCubic,
+    ) -> None:
         anim = getattr(self, anim_attr)
         setattr(self, anim_attr, None)
         if anim is not None:
@@ -453,7 +488,7 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
         anim.setStartValue(start)
         anim.setEndValue(target)
         anim.setDuration(duration_ms)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setEasingCurve(easing)
 
         def _step(value):
             setattr(self, value_attr, float(value))
@@ -471,13 +506,14 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
         anim.start()
 
     def _reset_action_feedback(self) -> None:
-        for anim_attr in ("_send_hover_anim", "_send_press_anim"):
+        for anim_attr in ("_send_hover_anim", "_send_press_anim", "_send_wake_anim"):
             anim = getattr(self, anim_attr)
             setattr(self, anim_attr, None)
             if anim is not None:
                 anim.stop()
         self._send_hover_t = 0.0
         self._send_press_t = 0.0
+        self._send_wake_t = 1.0
 
     def _sync_action_cursor(self) -> None:
         if not self._is_action_circle():
@@ -549,6 +585,13 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
             self._sync_action_cursor()
             if not self.isEnabled():
                 self._reset_action_feedback()
+            elif self.objectName() == "send" and self.isVisible():
+                # 输入从空变为可发时触发箭矢微抬弹性动效（底色立即切换保证零延迟反馈）
+                self._send_wake_t = 0.0
+                self._animate_action_scalar(
+                    "_send_wake_t", "_send_wake_anim", 1.0, self.SEND_WAKE_ANIM_MS,
+                    easing=QEasingCurve.Type.OutBack,
+                )
             self._sync_action_spinner()
             self.update()
         super().changeEvent(event)
@@ -910,10 +953,12 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
         return (0.14 + (time.monotonic() - self._spin_started) / period) % 1.0
 
     def _paint_action_circle(self, painter: QPainter, name: str) -> None:
-        """绘制输入栏圆形发送 / 停止按钮，覆盖空态、解析态、就绪态、补充态、停止态与键盘焦点态。"""
-        # 内缩 1.5×档位留出抗锯齿余量：盒子按「胶囊设计高 + 3」登记，
-        # 圆面直径 = 盒边 - 3×档位，正好与模型胶囊同高；所有内描边均用 OddEvenFill
-        # 物理像素同心环绘制，避免 125%/150% 缩放下描边外溢或边缘发虚。
+        """绘制输入栏纯圆形精工发送 / 停止主钮。
+
+        覆盖空输入微凹态、附件解析态、就绪丝缎态、运行中补充发送态、停止态与键盘焦点态：
+        采用工作室丝缎径向光影 + 物理像素 OddEvenFill 精密内倒角切边 + 一体雕塑纤锐箭矢，
+        彻底去除旧版顶部发白塑料圆弧与 125%/150% 缩放下的边缘发虚。
+        """
         dark = theme.is_dark()
         enabled = self.isEnabled()
         hovered = enabled and self.underMouse()
@@ -924,9 +969,11 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
 
         raw_hover = self._send_hover_t if self._send_hover_anim is not None else (1.0 if hovered else 0.0)
         press_t = self._send_press_t if self._send_press_anim is not None else (1.0 if pressed else 0.0)
+        wake_t = self._send_wake_t if self._send_wake_anim is not None else 1.0
         if not enabled:
             raw_hover = 0.0
             press_t = 0.0
+            wake_t = 1.0
         hover_t = raw_hover * (1.0 - 0.55 * press_t)
 
         box = min(self.width(), self.height())
@@ -943,48 +990,48 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
         send_state = str(self.property("sendState") or "")
 
         if name == "stop":
-            # 平时为与输入卡同源的冷黑曜石 / 瓷白圆底 + 珊瑚红圆角方块与静谧细边；
-            # 悬停整枚平滑绽放为宝石绯红主钮 + 纯白方块，按下沉降加深，无外圈旋转干扰。
+            # 平时为与输入卡同源的精工纯圆基座 + 珊瑚红迷你超椭圆内核与静谧红边；
+            # 悬停平滑绽放为宝石绯红圆盘 + 纯白内核，按下沉降收敛。
             active_t = max(hover_t, press_t)
             if dark:
-                n_top, n_bot = QColor("#272a36"), QColor("#1c1f29")
-                h_top, h_bot = QColor("#f24965"), QColor("#cf2645")
-                p_top, p_bot = QColor("#bd1d3b"), QColor("#96142c")
-                rim_nt = QColor(251, 95, 118, 96)
-                rim_nm = QColor(251, 95, 118, 56)
-                rim_nb = QColor(251, 95, 118, 38)
-                rim_ht = QColor(255, 255, 255, 124)
-                rim_hm = QColor(255, 255, 255, 32)
-                rim_hb = QColor(80, 8, 22, 62)
+                n_top, n_bot = QColor("#1e212b"), QColor("#14161f")
+                h_top, h_bot = QColor("#f34766"), QColor("#c81d3e")
+                p_top, p_bot = QColor("#ba1b39"), QColor("#8f1128")
+                rim_nt = QColor(251, 95, 118, 88)
+                rim_nm = QColor(251, 95, 118, 48)
+                rim_nb = QColor(251, 95, 118, 30)
+                rim_ht = QColor(255, 255, 255, 108)
+                rim_hm = QColor(255, 255, 255, 24)
+                rim_hb = QColor(88, 8, 22, 62)
                 sq_n, sq_h, sq_p = QColor("#fb5f76"), QColor("#ffffff"), QColor("#ffffff")
-                glow_c = _blend_color(QColor(251, 95, 118, 20), QColor(244, 63, 94, 74), hover_t)
+                glow_c = _blend_color(QColor(251, 95, 118, 18), QColor(244, 63, 94, 92), hover_t)
                 shadow_dy = 0.0
             else:
-                n_top, n_bot = QColor("#ffffff"), QColor("#f3f4f8")
-                h_top, h_bot = QColor("#f03e5c"), QColor("#cc1f3e")
-                p_top, p_bot = QColor("#b81936"), QColor("#941229")
-                rim_nt = QColor(225, 29, 72, 62)
-                rim_nm = QColor(225, 29, 72, 68)
-                rim_nb = QColor(225, 29, 72, 78)
-                rim_ht = QColor(255, 255, 255, 118)
-                rim_hm = QColor(255, 255, 255, 28)
-                rim_hb = QColor(80, 8, 22, 52)
+                n_top, n_bot = QColor("#ffffff"), QColor("#f2f4f8")
+                h_top, h_bot = QColor("#f03c5b"), QColor("#c61a3a")
+                p_top, p_bot = QColor("#b41734"), QColor("#8d0f26")
+                rim_nt = QColor(225, 29, 72, 54)
+                rim_nm = QColor(225, 29, 72, 64)
+                rim_nb = QColor(225, 29, 72, 74)
+                rim_ht = QColor(255, 255, 255, 108)
+                rim_hm = QColor(255, 255, 255, 24)
+                rim_hb = QColor(88, 8, 22, 52)
                 sq_n, sq_h, sq_p = QColor("#e11d48"), QColor("#ffffff"), QColor("#ffffff")
-                glow_c = _blend_color(QColor(15, 20, 35, 28), QColor(225, 29, 72, 64), hover_t)
+                glow_c = _blend_color(QColor(15, 20, 35, 26), QColor(225, 29, 72, 68), hover_t)
                 shadow_dy = (0.8 - 0.4 * press_t) * unit
 
             if not focused and press_t < 0.65:
-                _paint_disc_ambient(painter, disc, glow_c, dy=shadow_dy, spread=1.25 * unit)
+                _paint_circle_ambient(painter, disc, glow_c, dy=shadow_dy, spread=1.55 * unit)
 
             top = _blend_color(_blend_color(n_top, h_top, hover_t), p_top, press_t)
             bot = _blend_color(_blend_color(n_bot, h_bot, hover_t), p_bot, press_t)
-            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
-            grad.setColorAt(0.0, top)
-            grad.setColorAt(1.0, bot)
+            rad = QRadialGradient(QPointF(cx, disc.top() + side * 0.28), side * 0.78)
+            rad.setColorAt(0.0, top)
+            rad.setColorAt(0.62, _blend_color(top, bot, 0.45))
+            rad.setColorAt(1.0, bot)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(grad)
+            painter.setBrush(rad)
             painter.drawEllipse(disc)
-            _paint_top_sheen(painter, disc, round(14 + 24 * hover_t))
             _paint_circle_rim(
                 painter, disc, dpr,
                 _blend_color(rim_nt, rim_ht, active_t),
@@ -992,39 +1039,36 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
                 mid_color=_blend_color(rim_nm, rim_hm, active_t),
             )
 
-            sq = 8.6 * unit * glyph_scale
-            rad = sq * 0.24
+            sq = 8.4 * unit * glyph_scale * (1.0 + 0.03 * hover_t)
             sq_c = _blend_color(_blend_color(sq_n, sq_h, hover_t), sq_p, press_t)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(sq_c)
-            painter.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), rad, rad)
+            painter.fillPath(
+                _superellipse_path(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), _SQUIRCLE_UNIT_STOP_CORE),
+                sq_c,
+            )
         elif not enabled and send_state == "preparing":
             if dark:
-                top, bot = QColor("#252938"), QColor("#1b1f2b")
+                top, bot = QColor("#1d2130"), QColor("#151824")
                 rim_top, rim_mid, rim_bot = (
-                    QColor(148, 174, 255, 58), QColor(255, 255, 255, 18), QColor(255, 255, 255, 8)
+                    QColor(125, 155, 255, 56), QColor(125, 155, 255, 24), QColor(255, 255, 255, 10)
                 )
-                track, arc = QColor(148, 174, 255, 36), QColor("#8eaaff")
-                sheen_a = 14
+                track, arc = QColor(148, 174, 255, 34), QColor("#8eaaff")
             else:
-                top, bot = QColor("#eff2fa"), QColor("#e5eaf5")
+                top, bot = QColor("#eef2fb"), QColor("#e4eaf7")
                 rim_top, rim_mid, rim_bot = (
-                    QColor(56, 98, 224, 22), QColor(56, 98, 224, 26), QColor(36, 72, 184, 36)
+                    QColor(56, 98, 224, 24), QColor(56, 98, 224, 30), QColor(36, 72, 184, 38)
                 )
-                track, arc = QColor(56, 98, 224, 28), QColor("#3a6cf4")
-                sheen_a = 0
-            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
-            grad.setColorAt(0.0, top)
-            grad.setColorAt(1.0, bot)
+                track, arc = QColor(56, 98, 224, 28), QColor("#3668f0")
+            rad = QRadialGradient(QPointF(cx, cy + side * 0.06), side * 0.58)
+            rad.setColorAt(0.0, top)
+            rad.setColorAt(1.0, bot)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(grad)
+            painter.setBrush(rad)
             painter.drawEllipse(disc)
-            _paint_top_sheen(painter, disc, sheen_a)
             _paint_circle_rim(painter, disc, dpr, rim_top, rim_bot, mid_color=rim_mid)
 
-            spin_d = 14.0 * unit
+            spin_d = 13.8 * unit
             spin_rect = QRectF(cx - spin_d / 2.0, cy - spin_d / 2.0, spin_d, spin_d)
-            spin_thick = 1.9 * unit
+            spin_thick = 1.85 * unit
             painter.fillPath(_concentric_circle_ring(spin_rect, spin_thick), track)
             paint_spinner(
                 painter,
@@ -1036,103 +1080,106 @@ class LiquidButton(KeyboardFocusMixin, QPushButton):
             )
         elif not enabled:
             if dark:
-                top, bot = QColor("#252834"), QColor("#1b1e27")
+                # 阳极氧化哑光曜石微凹圆盘：圆心略温润微透、边缘收沉 + 均匀 CNC 细切边，彻底去除廉价顶弧亮斑。
+                rad = QRadialGradient(QPointF(cx, cy + side * 0.08), side * 0.58)
+                rad.setColorAt(0.0, QColor("#1f222d"))
+                rad.setColorAt(0.75, QColor("#1a1d26"))
+                rad.setColorAt(1.0, QColor("#151720"))
                 rim_top, rim_mid, rim_bot = (
-                    QColor(255, 255, 255, 42), QColor(255, 255, 255, 16), QColor(255, 255, 255, 7)
+                    QColor(255, 255, 255, 26), QColor(255, 255, 255, 16), QColor(255, 255, 255, 10)
                 )
-                sheen_a = 10
-                glyph_color = QColor("#737a8e")
+                glyph_color = QColor("#717991")
             else:
-                top, bot = QColor("#f2f3f7"), QColor("#e8eaef")
+                rad = QRadialGradient(QPointF(cx, cy + side * 0.08), side * 0.58)
+                rad.setColorAt(0.0, QColor("#f4f5f8"))
+                rad.setColorAt(0.78, QColor("#eceef3"))
+                rad.setColorAt(1.0, QColor("#e5e8ef"))
                 rim_top, rim_mid, rim_bot = (
-                    QColor(0, 0, 0, 16), QColor(0, 0, 0, 18), QColor(0, 0, 0, 24)
+                    QColor(15, 23, 42, 14), QColor(15, 23, 42, 20), QColor(15, 23, 42, 28)
                 )
-                sheen_a = 0
-                glyph_color = QColor("#989da8")
-            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
-            grad.setColorAt(0.0, top)
-            grad.setColorAt(1.0, bot)
+                glyph_color = QColor("#929aaa")
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(grad)
+            painter.setBrush(rad)
             painter.drawEllipse(disc)
-            _paint_top_sheen(painter, disc, sheen_a)
             _paint_circle_rim(painter, disc, dpr, rim_top, rim_bot, mid_color=rim_mid)
-            _paint_send_arrow(painter, cx, cy, unit, dpr, glyph_color, stroke_w=1.8, scale=glyph_scale)
+            _paint_send_arrow(painter, cx, cy, unit, dpr, glyph_color, stroke_w=1.80, scale=glyph_scale)
         else:
             is_queue = send_state == "queue"
             if is_queue:
                 if dark:
-                    n_top, n_bot = QColor("#6482ff"), QColor("#3f5beb")
-                    h_top, h_bot = QColor("#7b96ff"), QColor("#516dfa")
-                    p_top, p_bot = QColor("#3d57d8"), QColor("#2c43ba")
-                    rim_top = QColor(255, 255, 255, round(105 + 40 * hover_t))
+                    n_top, n_bot = QColor("#6483ff"), QColor("#3856e6")
+                    h_top, h_bot = QColor("#819dff"), QColor("#4f6efa")
+                    p_top, p_bot = QColor("#3a54d2"), QColor("#263cb0")
+                    rim_top = QColor(255, 255, 255, round(92 + 44 * hover_t))
                     rim_mid = QColor(255, 255, 255, 24)
-                    rim_bot = QColor(10, 20, 74, 65)
-                    sheen_a = round(24 + 18 * hover_t)
+                    rim_bot = QColor(10, 20, 78, 62)
                     if not focused and press_t < 0.55:
-                        _paint_disc_ambient(
-                            painter, disc, QColor(92, 124, 255, round(46 + 44 * hover_t)),
-                            dy=0.0, spread=1.35 * unit,
+                        _paint_circle_ambient(
+                            painter, disc, QColor(92, 124, 255, round(66 + 48 * hover_t)),
+                            dy=0.0, spread=1.55 * unit,
                         )
                 else:
-                    n_top, n_bot = QColor("#457eff"), QColor("#2256dc")
-                    h_top, h_bot = QColor("#588cff"), QColor("#2d63eb")
-                    p_top, p_bot = QColor("#1e4bc4"), QColor("#15389c")
-                    rim_top = QColor(255, 255, 255, round(105 + 40 * hover_t))
-                    rim_mid = QColor(255, 255, 255, 22)
-                    rim_bot = QColor(12, 28, 92, 55)
-                    sheen_a = round(26 + 18 * hover_t)
+                    n_top, n_bot = QColor("#4780ff"), QColor("#1d4fd8")
+                    h_top, h_bot = QColor("#6294ff"), QColor("#2f65ef")
+                    p_top, p_bot = QColor("#1c47be"), QColor("#123292")
+                    rim_top = QColor(255, 255, 255, round(92 + 40 * hover_t))
+                    rim_mid = QColor(255, 255, 255, 20)
+                    rim_bot = QColor(10, 24, 90, 54)
                     if not focused:
-                        _paint_disc_ambient(
+                        _paint_circle_ambient(
                             painter, disc,
-                            QColor(34, 86, 220, max(0, round(50 + 24 * hover_t - 26 * press_t))),
-                            dy=(0.85 - 0.45 * press_t) * unit, spread=1.25 * unit,
+                            QColor(34, 86, 220, max(0, round(54 + 24 * hover_t - 26 * press_t))),
+                            dy=(0.85 - 0.45 * press_t) * unit, spread=1.35 * unit,
                         )
                 glyph_color = QColor("#ffffff")
             elif dark:
-                n_top, n_bot = QColor("#f4f6fa"), QColor("#e2e6f0")
-                h_top, h_bot = QColor("#ffffff"), QColor("#f5f7fc")
-                p_top, p_bot = QColor("#d2d7e4"), QColor("#c2c8d8")
-                rim_top = QColor(255, 255, 255, round(190 + 60 * hover_t))
-                rim_mid = QColor(255, 255, 255, 55)
-                rim_bot = QColor(12, 16, 28, 30)
-                sheen_a = 0
-                glyph_color = QColor("#11131a")
+                # 温润丝缎铂金瓷白圆盘：上中微亮过渡至冷银底缘，边缘锐利如切。
+                n_top, n_bot = QColor("#f2f5fc"), QColor("#d8deed")
+                h_top, h_bot = QColor("#ffffff"), QColor("#f0f4fd")
+                p_top, p_bot = QColor("#c8d0e2"), QColor("#b3bcd1")
+                rim_top = QColor(255, 255, 255, round(210 + 45 * hover_t))
+                rim_mid = QColor(255, 255, 255, 62)
+                rim_bot = QColor(14, 18, 34, 38)
+                glyph_color = QColor("#0d0f17")
                 if not focused and press_t < 0.55:
-                    _paint_disc_ambient(
-                        painter, disc, QColor(230, 236, 255, round(26 + 36 * hover_t)),
-                        dy=0.0, spread=1.35 * unit,
+                    _paint_circle_ambient(
+                        painter, disc, QColor(220, 232, 255, round(38 + 54 * hover_t)),
+                        dy=0.0, spread=1.6 * unit,
                     )
             else:
-                n_top, n_bot = QColor("#20222b"), QColor("#13151c")
-                h_top, h_bot = QColor("#353947"), QColor("#1e212c")
-                p_top, p_bot = QColor("#111319"), QColor("#08090d")
-                rim_top = QColor(255, 255, 255, round(46 + 26 * hover_t))
-                rim_mid = QColor(255, 255, 255, 12)
-                rim_bot = QColor(0, 0, 0, 42)
-                sheen_a = round(10 + 14 * hover_t)
+                # 缎面钢琴曜石黑圆盘：天鹅绒般玄黑过渡配细银顶切边。
+                n_top, n_bot = QColor("#262b38"), QColor("#11131b")
+                h_top, h_bot = QColor("#3b4256"), QColor("#212635")
+                p_top, p_bot = QColor("#0f1118"), QColor("#06070b")
+                rim_top = QColor(255, 255, 255, round(46 + 24 * hover_t))
+                rim_mid = QColor(255, 255, 255, 14)
+                rim_bot = QColor(0, 0, 0, 52)
                 glyph_color = QColor("#ffffff")
                 if not focused:
-                    _paint_disc_ambient(
+                    _paint_circle_ambient(
                         painter, disc,
-                        QColor(15, 18, 30, max(0, round(42 + 18 * hover_t - 22 * press_t))),
-                        dy=(0.85 - 0.45 * press_t) * unit, spread=1.15 * unit,
+                        QColor(15, 20, 36, max(0, round(48 + 20 * hover_t - 24 * press_t))),
+                        dy=(0.85 - 0.45 * press_t) * unit, spread=1.35 * unit,
                     )
 
             top = _blend_color(_blend_color(n_top, h_top, hover_t), p_top, press_t)
             bot = _blend_color(_blend_color(n_bot, h_bot, hover_t), p_bot, press_t)
-            grad = QLinearGradient(cx, disc.top(), cx, disc.bottom())
-            grad.setColorAt(0.0, top)
-            grad.setColorAt(1.0, bot)
+            rad = QRadialGradient(QPointF(cx, disc.top() + side * 0.28), side * 0.78)
+            rad.setColorAt(0.0, top)
+            rad.setColorAt(0.62, _blend_color(top, bot, 0.45))
+            rad.setColorAt(1.0, bot)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(grad)
+            painter.setBrush(rad)
             painter.drawEllipse(disc)
-            _paint_top_sheen(painter, disc, sheen_a)
             _paint_circle_rim(painter, disc, dpr, rim_top, rim_bot, mid_color=rim_mid)
-            y_off = -0.9 * hover_t + 0.35 * press_t
+
+            wake_lift = (1.0 - wake_t) * 1.4
+            wake_scale = 0.90 + 0.10 * wake_t
+            y_off = -1.0 * hover_t + 0.4 * press_t + wake_lift
             _paint_send_arrow(
                 painter, cx, cy, unit, dpr, glyph_color,
-                stroke_w=2.05, scale=glyph_scale, y_offset=y_off,
+                stroke_w=2.04, scale=glyph_scale * wake_scale * (1.0 + 0.03 * hover_t),
+                y_offset=y_off,
             )
 
         if focused:

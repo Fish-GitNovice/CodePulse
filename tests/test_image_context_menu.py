@@ -84,6 +84,14 @@ def test_workspace_image_right_click_offers_copy_and_save_as(window, monkeypatch
                and workspace.pages.currentWidget() is workspace.image_scroll)
 
     center = workspace.canvas.target.center().toPoint()
+    # On a small virtual screen the right pane can be outside the work area.
+    # Place the click on screen so the menu can open at its actual anchor.
+    screen = window.screen().availableGeometry()
+    anchor = workspace.canvas.mapToGlobal(center)
+    if not screen.contains(anchor):
+        window.move(window.pos() + (screen.center() - anchor))
+        QApplication.processEvents()
+    assert screen.contains(workspace.canvas.mapToGlobal(center))
     context_click(workspace.canvas, center)
     menu = QApplication.activePopupWidget()
     assert menu is workspace.image_menu_popup

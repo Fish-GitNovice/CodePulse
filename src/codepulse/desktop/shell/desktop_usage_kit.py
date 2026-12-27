@@ -279,10 +279,13 @@ class UsageKpiCard(UsageCard):
         on_click=None,
         tooltip: str = "",
         parent=None,
+        *,
+        badge_tone: str | None = None,
     ) -> None:
         super().__init__(parent, radius=12, hoverable=callable(on_click))
         self._on_click = on_click
-        if callable(on_click):
+        self._interactive = callable(on_click)
+        if self._interactive:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         if tooltip:
             self.setToolTip(tooltip)
@@ -300,7 +303,7 @@ class UsageKpiCard(UsageCard):
         top.addWidget(self._key_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
         self._badge = UsageAccentBadge(
             symbol,
-            tone=tone if tone not in {"ink", "ink_soft", "muted"} else "blue",
+            tone=self._resolve_badge_tone(tone, badge_tone),
             size=22,
             icon_size=12,
             radius=6.0,
@@ -342,12 +345,44 @@ class UsageKpiCard(UsageCard):
             extra_css=extra,
         )
 
-    def set_data(self, value: str, sub: str, *, tone: str | None = None, symbol: str | None = None) -> None:
+    @staticmethod
+    def _resolve_badge_tone(tone: str, badge_tone: str | None = None) -> str:
+        if badge_tone is not None:
+            return badge_tone
+        if tone == "muted":
+            return "muted"
+        return tone if tone not in {"ink", "ink_soft"} else "blue"
+
+    def set_interactive(self, interactive: bool) -> None:
+        flag = bool(interactive) and callable(self._on_click)
+        if self._interactive == flag:
+            return
+        self._interactive = flag
+        self._hoverable = flag
+        if not flag:
+            self._hovered = False
+            self.unsetCursor()
+        else:
+            self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update()
+
+    def set_data(
+        self,
+        value: str,
+        sub: str,
+        *,
+        tone: str | None = None,
+        symbol: str | None = None,
+        badge_tone: str | None = None,
+    ) -> None:
         self._val_lbl.setText(value)
         self._sub_lbl.setText(sub)
         if tone is not None:
             self._val_tone = tone
-            self._badge.set_tone(tone if tone not in {"ink", "ink_soft", "muted"} else "blue")
+            self._badge.set_tone(self._resolve_badge_tone(tone, badge_tone))
+        elif badge_tone is not None:
+            self._badge.set_tone(badge_tone)
         self._sync_val_style()
         if symbol is not None:
             self._badge.set_symbol(symbol)
@@ -367,7 +402,7 @@ class UsageKpiCard(UsageCard):
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:
-        if callable(self._on_click) and event.button() == Qt.MouseButton.LeftButton:
+        if self._interactive and callable(self._on_click) and event.button() == Qt.MouseButton.LeftButton:
             if self.rect().contains(event.position().toPoint()):
                 self._on_click()
         super().mouseReleaseEvent(event)
@@ -417,7 +452,10 @@ class UsageAccentBadge(QWidget):
         ensure_kit_icons()
         accent = usage_tone_color(self._tone)
         bg = QColor(accent)
-        bg.setAlpha(34 if theme.is_dark() else 26)
+        if self._tone == "muted":
+            bg.setAlpha(28 if theme.is_dark() else 22)
+        else:
+            bg.setAlpha(34 if theme.is_dark() else 26)
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.setPen(Qt.PenStyle.NoPen)
@@ -540,6 +578,15 @@ class UsageStatusDot(QWidget):
         self._tone = tone
         self.setFixedSize(ui_px(10), ui_px(10))
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_tone(self, tone: str) -> None:
+        if self._tone != tone:
+            self._tone = tone
+            self.update()
+
+    def refresh_typography(self) -> None:
+        self.setFixedSize(ui_px(10), ui_px(10))
+        self.update()
 
     def paintEvent(self, event) -> None:
         with QPainter(self) as p:

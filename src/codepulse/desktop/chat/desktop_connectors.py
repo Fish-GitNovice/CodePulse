@@ -292,6 +292,6 @@ class ConnectorEditorDialog:
             remove_button._armed = False
         dialog.add_footer("取消", dialog.reject, "ghost")
         dialog.add_footer("保存", submit, "primary")
-        QTimer.singleShot(0, endpoint.set_focus if editing else name_field.set_focus)
+        QTimer.singleShot(0, dialog, endpoint.set_focus if editing else name_field.set_focus)
         dialog.exec()
         return dialog

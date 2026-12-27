@@ -554,96 +554,98 @@ class SplashScreen(QWidget):
         pm.fill(Qt.GlobalColor.transparent)
 
         p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if p.isActive():
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
-        path = QPainterPath()
-        path.addRoundedRect(rect, self.RADIUS, self.RADIUS)
+                rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+                path = QPainterPath()
+                path.addRoundedRect(rect, self.RADIUS, self.RADIUS)
 
-        # 1) 三段温润材质底色
-        grad = QLinearGradient(w * 0.14, 0.0, w * 0.86, float(h))
-        if dark:
-            grad.setColorAt(0.0, DARK_BG_TOP)
-            grad.setColorAt(0.48, DARK_BG_MID)
-            grad.setColorAt(1.0, DARK_BG_BOT)
-        else:
-            grad.setColorAt(0.0, LIGHT_BG_TOP)
-            grad.setColorAt(0.52, LIGHT_BG_MID)
-            grad.setColorAt(1.0, LIGHT_BG_BOT)
-        p.fillPath(path, grad)
+                # 1) 三段温润材质底色
+                grad = QLinearGradient(w * 0.14, 0.0, w * 0.86, float(h))
+                if dark:
+                    grad.setColorAt(0.0, DARK_BG_TOP)
+                    grad.setColorAt(0.48, DARK_BG_MID)
+                    grad.setColorAt(1.0, DARK_BG_BOT)
+                else:
+                    grad.setColorAt(0.0, LIGHT_BG_TOP)
+                    grad.setColorAt(0.52, LIGHT_BG_MID)
+                    grad.setColorAt(1.0, LIGHT_BG_BOT)
+                p.fillPath(path, grad)
 
-        # 2) 左上工作室柔光 + 徽标后方雾化聚光托盘 + 精密等轴刻度环 + 隐约颗粒
-        p.save()
-        p.setClipPath(path)
+                # 2) 左上工作室柔光 + 徽标后方雾化聚光托盘 + 精密等轴刻度环 + 隐约颗粒
+                p.save()
+                p.setClipPath(path)
 
-        keylight = QRadialGradient(QPointF(w * 0.26, h * 0.10), max(w, h) * 0.84)
-        if dark:
-            keylight.setColorAt(0.0, QColor(255, 255, 255, 26))
-            keylight.setColorAt(0.42, QColor(225, 228, 244, 8))
-            keylight.setColorAt(1.0, QColor(255, 255, 255, 0))
-        else:
-            keylight.setColorAt(0.0, QColor(255, 255, 255, 238))
-            keylight.setColorAt(0.55, QColor(255, 255, 255, 82))
-            keylight.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.fillRect(rect, keylight)
+                keylight = QRadialGradient(QPointF(w * 0.26, h * 0.10), max(w, h) * 0.84)
+                if dark:
+                    keylight.setColorAt(0.0, QColor(255, 255, 255, 26))
+                    keylight.setColorAt(0.42, QColor(225, 228, 244, 8))
+                    keylight.setColorAt(1.0, QColor(255, 255, 255, 0))
+                else:
+                    keylight.setColorAt(0.0, QColor(255, 255, 255, 238))
+                    keylight.setColorAt(0.55, QColor(255, 255, 255, 82))
+                    keylight.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.fillRect(rect, keylight)
 
-        stage_cx = w * 0.5
-        stage_cy = h * 0.445
-        mark_size = min(138.0, h * 0.43)
-        plinth = QRadialGradient(QPointF(stage_cx, stage_cy), min(w, h) * 0.36)
-        if dark:
-            plinth.setColorAt(0.0, QColor(255, 255, 255, 20))
-            plinth.setColorAt(0.56, QColor(255, 255, 255, 5))
-            plinth.setColorAt(1.0, QColor(255, 255, 255, 0))
-        else:
-            plinth.setColorAt(0.0, QColor(255, 255, 255, 195))
-            plinth.setColorAt(0.62, QColor(255, 255, 255, 48))
-            plinth.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.fillRect(rect, plinth)
+                stage_cx = w * 0.5
+                stage_cy = h * 0.445
+                mark_size = min(138.0, h * 0.43)
+                plinth = QRadialGradient(QPointF(stage_cx, stage_cy), min(w, h) * 0.36)
+                if dark:
+                    plinth.setColorAt(0.0, QColor(255, 255, 255, 20))
+                    plinth.setColorAt(0.56, QColor(255, 255, 255, 5))
+                    plinth.setColorAt(1.0, QColor(255, 255, 255, 0))
+                else:
+                    plinth.setColorAt(0.0, QColor(255, 255, 255, 195))
+                    plinth.setColorAt(0.62, QColor(255, 255, 255, 48))
+                    plinth.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.fillRect(rect, plinth)
 
-        # 极克制的精密天文台微刻度（4% 不透明度，环圈本身由动画时钟对称扫合）
-        dial_r = mark_size * 0.55
-        tick_col = QColor(255, 255, 255, 18) if dark else QColor(20, 20, 28, 16)
-        p.setPen(QPen(tick_col, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        for dx, dy in _HEX_UNIT_DIRS:
-            p.drawLine(
-                QPointF(stage_cx + (dial_r - 2.0) * dx, stage_cy + (dial_r - 2.0) * dy),
-                QPointF(stage_cx + (dial_r + 3.0) * dx, stage_cy + (dial_r + 3.0) * dy),
-            )
+                # 极克制的精密天文台微刻度（4% 不透明度，环圈本身由动画时钟对称扫合）
+                dial_r = mark_size * 0.55
+                tick_col = QColor(255, 255, 255, 18) if dark else QColor(20, 20, 28, 16)
+                p.setPen(QPen(tick_col, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                for dx, dy in _HEX_UNIT_DIRS:
+                    p.drawLine(
+                        QPointF(stage_cx + (dial_r - 2.0) * dx, stage_cy + (dial_r - 2.0) * dy),
+                        QPointF(stage_cx + (dial_r + 3.0) * dx, stage_cy + (dial_r + 3.0) * dy),
+                    )
 
-        # 微米级表面颗粒（消除 8bit 渐变带并带来哑光质感）
-        p.drawTiledPixmap(rect, self._grain)
-        p.restore()
+                # 微米级表面颗粒（消除 8bit 渐变带并带来哑光质感）
+                p.drawTiledPixmap(rect, self._grain)
+                p.restore()
 
-        # 3) 精密双倒角玻璃细边
-        inner_rect = rect.adjusted(1.0, 1.0, -1.0, -1.0)
-        inner_path = QPainterPath()
-        inner_path.addRoundedRect(inner_rect, self.RADIUS - 1.0, self.RADIUS - 1.0)
-        inner_rim = QLinearGradient(0.0, 0.0, w * 0.45, float(h))
-        if dark:
-            inner_rim.setColorAt(0.0, QColor(255, 255, 255, 48))
-            inner_rim.setColorAt(0.36, QColor(255, 255, 255, 15))
-            inner_rim.setColorAt(1.0, QColor(255, 255, 255, 6))
-        else:
-            inner_rim.setColorAt(0.0, QColor(255, 255, 255, 244))
-            inner_rim.setColorAt(0.45, QColor(255, 255, 255, 104))
-            inner_rim.setColorAt(1.0, QColor(255, 255, 255, 38))
-        p.setPen(QPen(inner_rim, 1.0))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(inner_path)
+                # 3) 精密双倒角玻璃细边
+                inner_rect = rect.adjusted(1.0, 1.0, -1.0, -1.0)
+                inner_path = QPainterPath()
+                inner_path.addRoundedRect(inner_rect, self.RADIUS - 1.0, self.RADIUS - 1.0)
+                inner_rim = QLinearGradient(0.0, 0.0, w * 0.45, float(h))
+                if dark:
+                    inner_rim.setColorAt(0.0, QColor(255, 255, 255, 48))
+                    inner_rim.setColorAt(0.36, QColor(255, 255, 255, 15))
+                    inner_rim.setColorAt(1.0, QColor(255, 255, 255, 6))
+                else:
+                    inner_rim.setColorAt(0.0, QColor(255, 255, 255, 244))
+                    inner_rim.setColorAt(0.45, QColor(255, 255, 255, 104))
+                    inner_rim.setColorAt(1.0, QColor(255, 255, 255, 38))
+                p.setPen(QPen(inner_rim, 1.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(inner_path)
 
-        outer_rim = QLinearGradient(0.0, 0.0, 0.0, float(h))
-        if dark:
-            outer_rim.setColorAt(0.0, QColor(255, 255, 255, 30))
-            outer_rim.setColorAt(1.0, QColor(255, 255, 255, 12))
-        else:
-            outer_rim.setColorAt(0.0, QColor(0, 0, 0, 14))
-            outer_rim.setColorAt(1.0, QColor(0, 0, 0, 26))
-        p.setPen(QPen(outer_rim, 1.0))
-        p.drawPath(path)
-
-        p.end()
+                outer_rim = QLinearGradient(0.0, 0.0, 0.0, float(h))
+                if dark:
+                    outer_rim.setColorAt(0.0, QColor(255, 255, 255, 30))
+                    outer_rim.setColorAt(1.0, QColor(255, 255, 255, 12))
+                else:
+                    outer_rim.setColorAt(0.0, QColor(0, 0, 0, 14))
+                    outer_rim.setColorAt(1.0, QColor(0, 0, 0, 26))
+                p.setPen(QPen(outer_rim, 1.0))
+                p.drawPath(path)
+            finally:
+                p.end()
         if len(self._card_cache) > 6:
             self._card_cache.clear()
         self._card_cache[key] = pm
@@ -653,24 +655,28 @@ class SplashScreen(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if not p.isActive():
+            return
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        w, h = self.width(), self.height()
-        dark = self._is_dark()
-        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+            w, h = self.width(), self.height()
+            dark = self._is_dark()
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
 
-        # 1) 极速贴上离屏缓存底板
-        p.drawPixmap(0, 0, self._card_pixmap(dark, w, h, dpr))
+            # 1) 极速贴上离屏缓存底板
+            p.drawPixmap(0, 0, self._card_pixmap(dark, w, h, dpr))
 
-        # 2) 两条独立时间轴：动画用 anim（匀速播完一遍后进入呼吸），进度条用 prog（真实阶段）
-        prog = _clamp01(self._progress)
-        anim = _clamp01(self._anim_ms / ANIM_DURATION_MS)
-        self._paint_dial_arc(p, w, h, dark, anim)
-        self._paint_echoes(p, w, h, dark, anim)
-        self._paint_logo(p, w, h, dark, anim)
-        self._paint_progress(p, w, h, dark, prog)
-        p.end()
+            # 2) 两条独立时间轴：动画用 anim（匀速播完一遍后进入呼吸），进度条用 prog（真实阶段）
+            prog = _clamp01(self._progress)
+            anim = _clamp01(self._anim_ms / ANIM_DURATION_MS)
+            self._paint_dial_arc(p, w, h, dark, anim)
+            self._paint_echoes(p, w, h, dark, anim)
+            self._paint_logo(p, w, h, dark, anim)
+            self._paint_progress(p, w, h, dark, prog)
+        finally:
+            p.end()
 
     def _is_dark(self) -> bool:
         if self._forced_dark is not None:
@@ -1347,7 +1353,13 @@ def _run_child_splash(argv: list[str]) -> int:
     if os.name == "nt":
         try:
             import ctypes
+            from ctypes import wintypes
+
             kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.argtypes = ()
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            kernel32.SetPriorityClass.restype = wintypes.BOOL
             # 略微提升启动卡独立渲染进程优先级，避免主进程拉起 Chromium 时被抢占掉帧
             kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00008000)
         except Exception:  # noqa: BLE001

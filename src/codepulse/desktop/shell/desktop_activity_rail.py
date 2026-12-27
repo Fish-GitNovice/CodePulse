@@ -455,10 +455,11 @@ class LeftActivityRail(QFrame):
                 f"收件箱 · {len(inbox_items)} 项" if inbox_items else "收件箱",
             )
 
-            self.schedules_button.set_badge_tone(automation_badge_tone(self.w))
+            current_project = getattr(self.w, "project", None)
+            self.schedules_button.set_badge_tone(automation_badge_tone(self.w, project=current_project))
             dismissed: set[str] = getattr(self.w, "_inbox_dismissed_keys", set())
             unseen = [
-                r for r in unseen_automation_runs(None, limit=10)
+                r for r in unseen_automation_runs(current_project, limit=10)
                 if f"auto:{r.get('id')}" not in dismissed
             ]
             self._set_tooltip_if_changed(
@@ -512,13 +513,13 @@ class LeftActivityRail(QFrame):
         )
 
         states = (
-            (self.chat_button, dest == "chat"),
+            (self.chat_button, not palette_open and dest == "chat"),
             (self.search_button, palette_open),
-            (self.inbox_button, dest == "inbox"),
-            (self.runtime_button, dest == "runtime"),
-            (self.schedules_button, dest == "schedules"),
-            (self.plugins_button, dest == "plugins" or plugin_config),
-            (self.usage_button, dest == "usage"),
+            (self.inbox_button, not palette_open and dest == "inbox"),
+            (self.runtime_button, not palette_open and dest == "runtime"),
+            (self.schedules_button, not palette_open and dest == "schedules"),
+            (self.plugins_button, not palette_open and (dest == "plugins" or plugin_config)),
+            (self.usage_button, not palette_open and dest == "usage"),
         )
         for btn, checked in states:
             if btn.isChecked() != bool(checked):

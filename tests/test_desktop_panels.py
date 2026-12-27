@@ -211,8 +211,8 @@ def test_context_popup_uses_crisp_regular_fonts(window):
     from PySide6.QtGui import QFont
     assert popup.usage.font().weight() < QFont.Weight.Bold
     assert popup.usage.font().families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
-    assert popup.usage.font().pixelSize() == 16
-    assert popup._fraction.font().pixelSize() == 13
+    assert popup.usage.font().pixelSize() == popup.USAGE_PX == 13
+    assert popup._fraction.font().pixelSize() == popup.FRACTION_PX == 12
 
 
 def _body_pixel(popup):

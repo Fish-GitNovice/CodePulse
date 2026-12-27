@@ -48,7 +48,7 @@ class ModelPickerDialog(GlassDialog):
         header = QHBoxLayout()
         caption = QLabel(title)
         caption.setFont(ui_font(15, 600))
-        theme.style_widget(caption, "color:@ink; font-size:15px; font-weight:600;")
+        theme.style_widget(caption, "color:@ink; font-size:15px; font-weight:700;")
         header.addWidget(caption)
         header.addStretch()
         close = QPushButton("×")

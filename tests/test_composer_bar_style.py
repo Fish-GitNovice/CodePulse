@@ -316,3 +316,67 @@ def test_action_circle_cursor_spinner_lifecycle_and_shortcut_tooltip(client):
     client.busy = False
     client.input.clear()
     client._input_changed()
+
+
+@pytest.mark.parametrize('mode', [theme.DARK, theme.LIGHT])
+def test_send_button_keeps_precision_circular_silhouette(app, mode):
+    """重设计后的发送主钮保持严谨纯圆轮廓：四角严格落在圆外，圆内肩部与四象限对称饱满。"""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QColor, QImage
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.glass.controls import LiquidButton, SEND_ROUND_BUTTON
+
+    theme.set_theme(mode)
+    bg = QColor('#000000' if mode == theme.DARK else '#ffffff')
+    size = typography.ui_px(SEND_ROUND_BUTTON)
+    dpr = 2.0
+
+    btn = LiquidButton('↑')
+    btn.setObjectName('send')
+    btn.setEnabled(True)
+    btn.setProperty('sendState', 'ready')
+    btn.setFixedSize(size, size)
+    btn.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+    btn.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+    img = QImage(int(size * dpr), int(size * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(bg)
+    btn.render(img, QPoint(0, 0))
+
+    cx = size / 2.0
+    radius = (size - 3.0) / 2.0
+    # 1. 45° 外侧点（r = 1.18 * radius）落在圆外，接近背景色（排除方角/超椭圆外扩）
+    out_d = radius * 0.84
+    outer = img.pixelColor(int(round((cx - out_d) * dpr)), int(round((cx - out_d) * dpr)))
+    assert max(abs(outer.red() - bg.red()), abs(outer.green() - bg.green()), abs(outer.blue() - bg.blue())) <= 28
+
+    # 2. 圆内左右水平对称点饱满着色且左右严格对称
+    in_d = radius * 0.60
+    left_px = img.pixelColor(int(round((cx - in_d) * dpr)), int(round(cx * dpr)))
+    right_px = img.pixelColor(int(round((cx + in_d) * dpr)), int(round(cx * dpr)))
+    assert max(abs(left_px.red() - bg.red()), abs(left_px.blue() - bg.blue())) >= 40
+    assert abs(left_px.red() - right_px.red()) <= 3
+    assert abs(left_px.green() - right_px.green()) <= 3
+    assert abs(left_px.blue() - right_px.blue()) <= 3
+
+
+def test_send_button_wake_animation_resets_cleanly_on_disable(client):
+    """空输入变为可发时触发箭矢唤醒微抬动效；清空禁用后立即停止并复位，不留挂起动画。"""
+    send = client.send_button
+    client.busy = False
+    client.input.clear()
+    client._input_changed()
+    settle(client)
+    assert not send.isEnabled()
+    assert send._send_wake_anim is None
+    assert send._send_wake_t == 1.0
+
+    client.input.setPlainText('触发发送唤醒')
+    client._input_changed()
+    assert send.isEnabled()
+    # 立即禁用时动画必须被干净清理并复位
+    client.input.clear()
+    client._input_changed()
+    assert not send.isEnabled()
+    assert send._send_wake_anim is None
+    assert send._send_wake_t == 1.0

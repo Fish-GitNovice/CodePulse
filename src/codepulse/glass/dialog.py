@@ -404,7 +404,12 @@ class GlassDialog(QDialog):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             fill = theme.token_color("sheet")
             fill.setAlpha(255)
-            theme.paint_surface(painter, self.rect(), self.corner_radius,
+            # Qt rounds the top-level backing store to the nearest physical
+            # pixel. Align its outer edge before the inner stroke is snapped.
+            dpr = self.devicePixelRatioF()
+            bounds = QRectF(0, 0, int(self.width() * dpr + 0.5) / dpr,
+                            int(self.height() * dpr + 0.5) / dpr)
+            theme.paint_surface(painter, bounds, self.corner_radius,
                                 fill=fill, border="border")
 
 

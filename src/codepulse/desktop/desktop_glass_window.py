@@ -101,10 +101,16 @@ class _GlassWindowMixin:
                 self._app_filter_installed = True
 
     def eventFilter(self, watched, event):
-        kind = event.type()
+        if getattr(self, "_closing", False) or not isValid(self) or watched is None or not isValid(watched) or event is None:
+            return False
+        try:
+            kind = event.type()
+        except RuntimeError:
+            return False
         if kind not in _WINDOW_FILTER_EVENTS:
             return False
-        if kind == QEvent.Type.Resize and watched is self.stage:
+        stage = getattr(self, "stage", None)
+        if kind == QEvent.Type.Resize and stage is not None and isValid(stage) and watched is stage:
             relayout = self._compose_relayout
             if relayout is not None:
                 relayout.start()
@@ -112,8 +118,8 @@ class _GlassWindowMixin:
             if event.button() == Qt.MouseButton.LeftButton:
                 self._clear_editor_selection(watched)
             focused = QApplication.focusWidget()
-            if (isinstance(focused, PromptEdit) and watched is not focused
-                    and not focused.isAncestorOf(watched)):
+            if (focused is not None and isValid(focused) and isinstance(focused, PromptEdit)
+                    and watched is not focused and not focused.isAncestorOf(watched)):
                 focused.clearFocus()
         motion = self._wallpaper_motion
         motion_active = bool(motion is not None and getattr(motion, "_active", True))
@@ -813,8 +819,14 @@ class _GlassWindowMixin:
             ring.hide_popup()
         self._plugin_return = False
         plugins = getattr(self, "_plugins_page", None)
-        if plugins is not None:
-            plugins.timer.stop()
+        if plugins is not None and isValid(plugins):
+            if hasattr(plugins, "shutdown"):
+                plugins.shutdown()
+            else:
+                plugins.timer.stop()
+        runtime_page = getattr(self, "_runtime_page", None)
+        if runtime_page is not None and isValid(runtime_page) and hasattr(runtime_page, "shutdown"):
+            runtime_page.shutdown()
         dispose_settings_cache = getattr(self, "_dispose_settings_cache", None)
         if callable(dispose_settings_cache):
             dispose_settings_cache()
@@ -831,6 +843,12 @@ class _GlassWindowMixin:
         ):
             dialog = getattr(self, dialog_attr, None)
             if dialog is not None and isValid(dialog):
+                dispose = getattr(dialog, "_web_dispose", None)
+                if callable(dispose):
+                    try:
+                        dispose()
+                    except RuntimeError:
+                        pass
                 dialog.close()
         for viewer in list(getattr(self, "_viewers", ())):
             viewer.close()

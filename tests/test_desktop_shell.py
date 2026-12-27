@@ -282,6 +282,60 @@ def test_menu_item_padding_only_shifts_text_inside_the_item(window):
     assert max(widths) - min(widths) <= 4
 
 
+def test_menu_bar_plain_chinese_labels_and_symmetric_hover_pill(window):
+    """顶部菜单仅保留中文标题，悬停底框与文字墨迹在栏内和框内都上下对称。"""
+    from PySide6.QtGui import QImage, QPainter, QRegion
+    from codepulse.desktop.theme import desktop_theme as theme
+
+    bar = window.window_bar
+    menus = bar.menus
+    assert [a.text() for a in menus.actions()] == ['文件', '编辑', '视图', '帮助']
+    assert menus.height() == bar.height()
+
+    view_action = bar.view_menu.menuAction()
+    menus.setActiveAction(view_action)
+    settle(window)
+
+    dpr = menus.devicePixelRatioF() or 1.0
+    vg = menus.actionGeometry(view_action)
+    pill = menus._pill_rect(vg, dpr)
+    # Entire hover pill stays inside the menu bar's clickable hit box.
+    assert menus.actionAt(QPoint(int(pill.center().x()), int(pill.top()) + 1)) is view_action
+    assert menus.actionAt(QPoint(int(pill.center().x()), int(pill.bottom()) - 1)) is view_action
+
+    # Rendered hover pill and glyph ink are vertically symmetric within ±1 physical pixel.
+    shot = QImage(round(bar.width() * dpr), round(bar.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+    shot.setDevicePixelRatio(dpr)
+    shot.fill(theme.token_color('window_bar'))
+    with QPainter(shot) as p:
+        bar.render(p, QPoint(0, 0), QRegion(0, 0, bar.width(), bar.height()))
+    bg = theme.token_color('window_bar')
+    hover = theme.token_color('window_menu_hover')
+    gx = vg.translated(menus.pos())
+    pill_pts = [
+        (x, y)
+        for y in range(shot.height())
+        for x in range(max(0, round(gx.left() * dpr) - 2), min(shot.width(), round(gx.right() * dpr) + 3))
+        if (c := shot.pixelColor(x, y))
+        and (abs(c.red() - bg.red()) + abs(c.green() - bg.green()) + abs(c.blue() - bg.blue()) > 6)
+    ]
+    assert pill_pts
+    bx0, bx1 = min(p[0] for p in pill_pts), max(p[0] for p in pill_pts)
+    by0, by1 = min(p[1] for p in pill_pts), max(p[1] for p in pill_pts)
+    assert abs(by0 - (shot.height() - 1 - by1)) <= 1
+    ink_pts = [
+        (x, y)
+        for y in range(by0, by1 + 1)
+        for x in range(bx0, bx1 + 1)
+        if (c := shot.pixelColor(x, y))
+        and (abs(c.red() - hover.red()) + abs(c.green() - hover.green()) + abs(c.blue() - hover.blue()) > 100)
+    ]
+    assert ink_pts
+    iy0, iy1 = min(p[1] for p in ink_pts), max(p[1] for p in ink_pts)
+    assert abs((iy0 - by0) - (by1 - iy1)) <= 1
+    menus.setActiveAction(None)
+
+
 def test_caption_glyphs_sit_centred_in_their_hit_boxes(window):
     """窗口控制按钮 − □ ×：字形墨迹上下留白相等，三枚共一条中线。
 

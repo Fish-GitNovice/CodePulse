@@ -2664,12 +2664,16 @@ def save_window_preferences(project: Path, preferences: Preferences, *, settings
             settings.sync()
             index = _normalise_stored(settings.value("preferences/provider_index", 0), 0)
             provider_count = max(provider_count, index + 1)
-        # No provider catalogue is available to this save helper; a standalone
-        # YAML merge must preserve its existing index rather than infer a
-        # catalogue size from the stale incoming snapshot.
-        committed = (load_preferences(target, max(provider_count, 2**31),
-                                      allow_permission_mode=False)
-                     if changed_fields is not None and target.exists() else preferences)
+        # 已有应用级主题时，_apply_stored_preferences 只使用应用档案和默认值。
+        # 切色时跳过这次 YAML 解析，仍在下方保留原始字节以便失败时回滚。
+        theme_in_profile = (
+            fields == ("theme",) and settings is not None and committed_theme(settings) is not None
+        )
+        committed = preferences
+        if changed_fields is not None and not theme_in_profile and target.exists():
+            # No provider catalogue is available here. Keep the saved index even
+            # when the incoming snapshot has an older, smaller provider list.
+            committed = load_preferences(target, max(provider_count, 2**31), allow_permission_mode=False)
         if settings is not None:
             committed = _apply_stored_preferences(
                 committed, settings, provider_count, persist=False, seed=False)

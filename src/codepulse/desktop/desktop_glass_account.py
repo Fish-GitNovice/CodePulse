@@ -112,7 +112,55 @@ class _GlassAccountMixin:
         from codepulse.desktop.automation.desktop_automation import resume_service_if_configured
         resume_service_if_configured(self)
 
+    def _dismiss_top_level_overlays(
+        self,
+        *,
+        exclude: str | None = None,
+        close_settings: bool = False,
+    ) -> None:
+        """收起同级顶层浮层与悬浮提示卡，避免多个顶层界面或卡片互相叠加。"""
+        if exclude != "command_palette":
+            palette = getattr(self, "_command_palette", None)
+            if palette is not None and isValid(palette) and palette.isVisible():
+                palette.reject()
+        if exclude != "shortcuts":
+            bar = getattr(self, "window_bar", None)
+            shortcuts_dlg = getattr(bar, "_shortcuts_dialog", None) if bar is not None else None
+            if shortcuts_dlg is not None and isValid(shortcuts_dlg) and shortcuts_dlg.isVisible():
+                shortcuts_dlg.reject()
+        if exclude != "lightbox":
+            lightbox = getattr(self, "_image_lightbox", None)
+            if lightbox is not None and isValid(lightbox) and lightbox.isVisible():
+                lightbox.dismiss()
+        if exclude != "create_project":
+            create_dlg = getattr(self, "_create_project_dialog", None)
+            if create_dlg is not None and isValid(create_dlg) and create_dlg.isVisible():
+                create_dlg.reject()
+        if exclude != "teams":
+            teams_dlg = getattr(self, "teams_dialog", None)
+            if teams_dlg is not None and isValid(teams_dlg) and teams_dlg.isVisible():
+                teams_dlg.reject()
+        if exclude != "account_popup":
+            acct_popup = getattr(self, "_account_popup", None)
+            if acct_popup is not None and isValid(acct_popup) and acct_popup.isVisible():
+                acct_popup.close()
+        nav = getattr(self, "sidebar_navigation", None)
+        if nav is not None and callable(getattr(nav, "_hide_session_card", None)):
+            nav._hide_session_card()
+        ring = getattr(self, "context_ring", None)
+        if ring is not None and callable(getattr(ring, "hide_popup", None)):
+            ring.hide_popup()
+        meter = getattr(self, "speed_meter", None)
+        if meter is not None and callable(getattr(meter, "hide_popup", None)):
+            meter.hide_popup()
+        overview = getattr(self, "overview_controller", None)
+        if overview is not None and callable(getattr(overview, "hide_floating", None)):
+            overview.hide_floating()
+        if close_settings and exclude != "settings":
+            self._close_settings_page()
+
     def _close_auxiliary_pages(self, *, exclude: str | None = None) -> None:
+        self._dismiss_top_level_overlays(exclude="settings")
         if exclude != "plugins":
             if self._plugins_active or self._plugins_page is not None:
                 from codepulse.desktop.settings.desktop_plugins import close_plugins
@@ -282,6 +330,7 @@ class _GlassAccountMixin:
     def _open_settings_now(self):
         if self._closing or self._settings_dialog is not None:
             return
+        self._dismiss_top_level_overlays(exclude="settings")
         plugin_id = getattr(self, "_pending_plugin_config", None)
         self._pending_plugin_config = None
         if plugin_id:
@@ -343,6 +392,8 @@ class _GlassAccountMixin:
         self.sidebar_navigation.settings_destination.setChecked(not bool(plugin_id))
         embedded = not dialog.isWindow()
         if embedded:
+            if not plugin_id:
+                self._close_auxiliary_pages()
             self.main_stack.addWidget(dialog)
             self.main_stack.setCurrentWidget(dialog)
 
@@ -489,10 +540,18 @@ class _GlassAccountMixin:
         except OSError as exc:
             self._set_status(f"保存设置失败：{exc}")
             return False
-        self.preferences = desktop_panels.load_window_preferences(
-            self.project, len(self.providers), settings=self._settings, persist=False)
-        self._appearance_controller.refresh()
-        self._restore_preferences(changed_fields=changed_fields, refresh_appearance=False)
+        if changed_fields == {"theme"}:
+            # 外观协调器从已提交的应用设置读取主题并同步各窗口。切色无需
+            # 再读一遍项目 YAML，也无需重设模型、权限、编辑器字号和终端。
+            from codepulse.desktop.shell import desktop_visual_shell
+
+            self._appearance_controller.refresh()
+            desktop_visual_shell.sync_visual_effects(self)
+        else:
+            self.preferences = desktop_panels.load_window_preferences(
+                self.project, len(self.providers), settings=self._settings, persist=False)
+            self._appearance_controller.refresh()
+            self._restore_preferences(changed_fields=changed_fields, refresh_appearance=False)
         self._set_status("设置已保存" if announce else "", timeout_ms=3000 if announce else 0)
         return True
 

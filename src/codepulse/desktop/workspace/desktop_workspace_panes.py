@@ -213,6 +213,13 @@ ICONS = {
     "clock": '<circle cx="12" cy="12" r="8.4"/><path d="M12 7.8v4.6l3.2 1.9"/>',
     "activity": '<path d="M20.2 3.8a5.1 5.1 0 0 1 0 7.2L9 22l-7 1 1-7L13 3.8a5.1 5.1 0 0 1 7.2 0Z"/>'
                 '<path d="m2 23 11-11"/>',
+    "compact_context": '<path d="M3 4v13q0 3 3 3h3M21 20V7q0-3-3-3h-3M8 8h8m-8 4h6m-6 4h3"/>'
+                       '<path d="m1 6 2-2 2 2m14 12 2 2 2-2"/>',
+    "command_line": '<path d="m4 6 6 6-6 6m8 0h8"/>',
+    "edit_file": '<path d="M11 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v2M12 3v5h5"/>'
+                 '<path d="m13 17 6-6 3 3-6 6-4 1z"/>',
+    "brain": '<path d="M12 5a3.5 3.5 0 0 0-7 0v1a4 4 0 0 0-2 6 4 4 0 0 0 2 6 3.5 3.5 0 0 0 7 0V5Z'
+             'M12 5a3.5 3.5 0 0 1 7 0v1a4 4 0 0 1 2 6 4 4 0 0 1-2 6 3.5 3.5 0 0 1-7 0M5 6l2 2m12-2-2 2M8 14q4 0 4-4 0 4 4 4"/>',
     "terminal": '<rect x="3" y="4.2" width="18" height="15.6" rx="3"/>'
                 '<path d="m7.2 9.6 2.6 2.6-2.6 2.6M12.8 15h4"/>',
     "tab": '<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="4.4"/><path d="M8.6 12h6.8M12 8.6v6.8"/>',
@@ -598,12 +605,9 @@ class WorkspaceEdge(QWidget):
 
     @staticmethod
     def _idle_color() -> QColor:
-        """静息那条线的颜色：取 `border_strong` 一档，比接缝用的 `sidebar_border` 深。
-
-        `sidebar_border`（浅色 #e3e3e3）压在纯白页面上只差 28 个灰阶，读起来像
-        接缝里漏出的一道灰；这一档差 41 个灰阶，仍是 1 物理像素的细线。
-        """
-        return QColor(theme.token_color("border_strong"))
+        """静息那条线的颜色：常规主题对齐主画布边框 `canvas_border`，动画主题沿用 `border_strong` 衔接圆角弧线。"""
+        role = "border_strong" if theme.animation_enabled() else "canvas_border"
+        return QColor(theme.token_color(role))
 
 
 class ImageCanvas(QWidget):
@@ -1377,8 +1381,8 @@ class _HairlineSplitterGrip(QWidget):
                 rect = QRectF(0.0, y, float(self.width()), line_w)
             # 整条同色同宽、两端不渐隐：之前走 `_hairline_fade`，改了底盘色之后
             # 渐隐到的两头直接融进 #08090c，用户截图里就是"这条线两端变浅"。
-            # 静息色与主分隔（`WorkspaceEdge`）共用 `border_strong`：原先把
-            # `sidebar_border` 压到 alpha 155 只剩 RGB(22,25,31)，深色底上看不清。
+            # 静息色与主分隔（`WorkspaceEdge`）共用 `canvas_border`：不压低 alpha，
+            # 与主画布外框保持同档克制的 1 物理像素细线。
             painter.fillRect(rect, WorkspaceEdge._idle_color())
 
 

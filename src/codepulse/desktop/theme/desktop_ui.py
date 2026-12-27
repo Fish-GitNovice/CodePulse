@@ -812,7 +812,7 @@ def settle_disclosure_layout(widget: QWidget | None, *, stop_at: QWidget | None 
     if widget is None:
         return
     chain: list[QWidget] = []
-    window = widget.window()
+    window = QWidget.window(widget) if isinstance(widget, QWidget) else None
     node: QWidget | None = widget
     while node is not None:
         chain.append(node)
@@ -904,7 +904,7 @@ def disclosure_batch(
                 cur = cur.parentWidget()
         return
 
-    window = widget.window()
+    window = QWidget.window(widget) if isinstance(widget, QWidget) else None
     host = scroll_area if scroll_area is not None else (window if window is not None else widget.parentWidget() or widget)
     freeze = host is not None and host.isVisible() and host.updatesEnabled()
     if freeze:

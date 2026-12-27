@@ -92,24 +92,30 @@ class ModelConfigWatch(QObject):
         return primary, version
 
     def _sync_paths(self):
-        user_cfg = _resolved(user_config_path(self.host.user_config_path))
-        candidates = {_resolved(self.host._model_config_path()),
-                      _resolved(project_config_path(self.host.project)),
-                      user_cfg, self._trust_path()}
+        try:
+            user_cfg = _resolved(user_config_path(self.host.user_config_path))
+            candidates = {_resolved(self.host._model_config_path()),
+                          _resolved(project_config_path(self.host.project)),
+                          user_cfg, self._trust_path()}
+        except OSError:
+            return
         paths = set()
         for path in candidates:
-            if path.is_file():
-                paths.add(str(path))
-            # Never pin a project workspace root directory in QFileSystemWatcher:
-            # on Windows, watching a directory holds an open OS handle (WinError 32)
-            # that blocks deleting/recreating the space. Only watch the user-level
-            # config directory; project config creation is already covered by self.poll.
-            if path == user_cfg:
-                parent = path.parent
-                while not parent.is_dir() and parent != parent.parent:
-                    parent = parent.parent
-                if parent.is_dir():
-                    paths.add(str(parent))
+            try:
+                if path.is_file():
+                    paths.add(str(path))
+                # Never pin a project workspace root directory in QFileSystemWatcher:
+                # on Windows, watching a directory holds an open OS handle (WinError 32)
+                # that blocks deleting/recreating the space. Only watch the user-level
+                # config directory; project config creation is already covered by self.poll.
+                if path == user_cfg:
+                    parent = path.parent
+                    while not parent.is_dir() and parent != parent.parent:
+                        parent = parent.parent
+                    if parent.is_dir():
+                        paths.add(str(parent))
+            except OSError:
+                continue
         watched = set(self.watcher.files()) | set(self.watcher.directories())
         if removed := watched - paths:
             self.watcher.removePaths(sorted(removed))

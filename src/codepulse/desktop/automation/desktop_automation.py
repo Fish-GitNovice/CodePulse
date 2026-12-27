@@ -233,12 +233,28 @@ class AutomationPage(QWidget):
     def selected_id(self):
         return self.current_task_id if self._find_task(self.current_task_id) else None
 
+    def _mark_task_runs_seen(self, task_id):
+        if not task_id:
+            return
+        from codepulse.desktop.shell.desktop_inbox import mark_automation_task_runs_seen
+        if mark_automation_task_runs_seen(self.project, task_id) > 0:
+            self._refresh_rail_badges()
+
+    def _refresh_rail_badges(self):
+        rail = getattr(self.host, 'left_rail', None)
+        if rail is not None and hasattr(rail, '_refresh_badges'):
+            rail._refresh_badges(force=True)
+
     def render_list(self, *_):
+        selected_from_pending = False
         if self.pending_selection:
             self.current_task_id = self.pending_selection
             self.pending_selection = None
+            selected_from_pending = True
         if self.current_task_id and not self._find_task(self.current_task_id):
             self.current_task_id = None
+        if selected_from_pending and self.current_task_id:
+            self._mark_task_runs_seen(self.current_task_id)
         self.hub.set_data(self.data.get('tasks', []), self.data.get('runs', []))
         self.show_result()
 
@@ -248,6 +264,7 @@ class AutomationPage(QWidget):
         self.creating = False
         self.editing_id = None
         self.current_task_id = task_id
+        self._mark_task_runs_seen(task_id)
         self.show_result()
 
     def back_to_hub(self):
@@ -507,6 +524,7 @@ class AutomationPage(QWidget):
                 if self.current_task_id == deleted_id:
                     self.current_task_id = None
                 self.render_list()
+                self._refresh_rail_badges()
             if kind in {'create', 'edit'}:
                 self.creating = False
                 self.editing_id = None
@@ -588,10 +606,10 @@ def open_automation(window):
                 window._automation_page = page
                 window.main_stack.addWidget(page)
         window._automation_active = True
+        window.main_stack.setCurrentWidget(page)
         window.schedules_button.setChecked(True)
         window.file_workspace.sync_visibility()
         window.reference_chrome.sync()
-        window.main_stack.setCurrentWidget(page)
 
 
 def close_automation(window):
@@ -600,9 +618,10 @@ def close_automation(window):
     with suspend_updates(getattr(window, 'main_card', None)):
         window._automation_active = False
         window.schedules_button.setChecked(False)
+        if window.main_stack.currentWidget() is getattr(window, '_automation_page', None):
+            window.main_stack.setCurrentWidget(window.chat_panel)
         window.file_workspace.sync_visibility()
         window.reference_chrome.sync()
-        window.main_stack.setCurrentWidget(window.chat_panel)
 
 
 def _has_active_automation_tasks() -> bool:

@@ -512,6 +512,9 @@ def preview_image(image, parent) -> ImageLightbox | None:
     existing = getattr(host, "_image_lightbox", None)
     if existing is not None:
         existing.dismiss()
+    dismiss = getattr(host, "_dismiss_top_level_overlays", None)
+    if callable(dismiss):
+        dismiss(exclude="lightbox", close_settings=True)
     lightbox = ImageLightbox(host, pixmap, name=str(getattr(image, "name", "") or ""))
     host._image_lightbox = lightbox
     lightbox.setGeometry(host.rect())

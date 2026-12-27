@@ -128,6 +128,8 @@ class SettingsBackdrop(QWidget):
         if watched is self.parentWidget() and event.type() in (
                 QEvent.Type.Resize, QEvent.Type.WindowStateChange, QEvent.Type.Show):
             self.setGeometry(watched.rect())
+            if self.isVisible() and not self._closing:
+                self.raise_()
         return super().eventFilter(watched, event)
 
     def paintEvent(self, event):
@@ -159,5 +161,7 @@ def present_backdrop(dialog, host, *, reveal: bool = True):
         host._settings_backdrop = backdrop
     backdrop.present(dialog, reveal=reveal)
     owner_id = id(dialog)
-    dialog.destroyed.connect(lambda: backdrop.dismiss(owner_id) if isValid(backdrop) else None)
+    if getattr(dialog, '_backdrop_destroyed_target', None) is not backdrop:
+        dialog._backdrop_destroyed_target = backdrop
+        dialog.destroyed.connect(lambda: backdrop.dismiss(owner_id) if isValid(backdrop) else None)
     return backdrop

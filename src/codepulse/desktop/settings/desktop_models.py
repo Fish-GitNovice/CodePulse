@@ -210,7 +210,9 @@ class ModelsPage:
                         continue
                     rows.append(row)
                 if rows:
-                    images = _config_from_mapping({"providers": rows}).providers
+                    from codepulse.config_secrets import open_provider
+                    images = _config_from_mapping({"providers": rows}, config_path=path).providers
+                    rows = [open_provider(path, row) for row in rows]
                     images = [replace(cfg, api_key=row.get("api_key") or cfg.api_key,
                                       headers=row.get("headers", cfg.headers)) for cfg, row in zip(images, rows)]
                     break

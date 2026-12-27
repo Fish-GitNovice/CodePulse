@@ -168,10 +168,13 @@ class CaretLayer(QWidget):
         painter = QPainter(self)
         if not painter.isActive():
             return
-        # 反缩放之后按物理像素整数坐标画：四个边都压在像素边界上，不产生半格。
-        painter.scale(1.0 / ratio, 1.0 / ratio)
-        painter.fillRect(QRectF(left, top, width, height),
-                         editor.palette().color(QPalette.ColorRole.Text))
+        try:
+            # 反缩放之后按物理像素整数坐标画：四个边都压在像素边界上，不产生半格。
+            painter.scale(1.0 / ratio, 1.0 / ratio)
+            painter.fillRect(QRectF(left, top, width, height),
+                             editor.palette().color(QPalette.ColorRole.Text))
+        finally:
+            painter.end()
 
 
 class PromptEdit(ChatPlainTextEdit):

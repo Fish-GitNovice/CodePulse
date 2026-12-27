@@ -106,10 +106,14 @@ def test_catalog_search_enabled_filter_and_responsive_reflow(window):
     page.refresh()
     settle(window)
     assert card.isVisible() and catalog.enabled_tab.text() == '已启用 1'
+    from PySide6.QtCore import QPoint, QRect
+
     window.resize(940, 640)
     settle(window)
     assert catalog._layout_key[1] == 1
-    assert not catalog.search.geometry().intersects(catalog.header.itemAtPosition(1, 0).widget().geometry())
+    search_rect = QRect(catalog.search.mapTo(catalog.content, QPoint()), catalog.search.size())
+    tabs_rect = QRect(catalog.seg_track.mapTo(catalog.content, QPoint()), catalog.seg_track.size())
+    assert not search_rect.intersects(tabs_rect)
     assert catalog.scroll.horizontalScrollBar().maximum() == 0
     assert card.width() <= catalog.scroll.viewport().width()
 

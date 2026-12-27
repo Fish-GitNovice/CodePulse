@@ -55,6 +55,80 @@ def _clarification_items(question) -> tuple:
     return (question,)
 
 
+def format_clarification_prompt_text(question) -> str:
+    """Format the assistant's structured clarification question(s) for inline transcript display."""
+    if question is None:
+        return ''
+    items = _clarification_items(question)
+    lines = []
+    for item in items:
+        text = ' '.join(str(getattr(item, 'question', '') or '').split())
+        if text:
+            lines.append(text)
+    if not lines:
+        return ''
+    if len(lines) == 1:
+        return lines[0]
+    return '\n'.join(f'{idx}. {line}' for idx, line in enumerate(lines, 1))
+
+
+def clarification_prompt_from_tool_args(arguments) -> str:
+    """Extract readable question text from an ``ask_user`` tool call's arguments."""
+    if not isinstance(arguments, dict) or not arguments:
+        return ''
+    try:
+        return format_clarification_prompt_text(Clarification.parse(arguments))
+    except (ValueError, TypeError):
+        pass
+    raw_items = arguments.get('questions')
+    if isinstance(raw_items, list) and raw_items:
+        lines = []
+        for entry in raw_items:
+            if isinstance(entry, dict):
+                q = ' '.join(str(entry.get('question') or '').split())
+                if q:
+                    lines.append(q)
+        if len(lines) == 1:
+            return lines[0]
+        if lines:
+            return '\n'.join(f'{idx}. {line}' for idx, line in enumerate(lines, 1))
+    q = ' '.join(str(arguments.get('question') or '').split())
+    return q
+
+
+def extract_clarification_questions(attachment_context: str) -> str:
+    """Recover quoted clarification question(s) from a reply's ``[追问回复]`` metadata."""
+    text = str(attachment_context or '')
+    if '[追问回复]' not in text:
+        return ''
+    questions: list[str] = []
+    in_block = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line == '[追问回复]':
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if not line:
+            continue
+        if line.startswith('问题：'):
+            q = ' '.join(line[len('问题：'):].split())
+            if q:
+                questions.append(q)
+        elif line.startswith('问题 ') and '：' in line:
+            head, _, rest = line.partition('：')
+            if head[len('问题 '):].strip().isdigit():
+                q = ' '.join(rest.split())
+                if q:
+                    questions.append(q)
+    if not questions:
+        return ''
+    if len(questions) == 1:
+        return questions[0]
+    return '\n'.join(f'{idx}. {q}' for idx, q in enumerate(questions, 1))
+
+
 def _format_single_reply(question, *, choice_index: int | None = None,
                          details: str = '') -> tuple[str, list[str]]:
     question_text = ' '.join(str(question.question).split())
@@ -243,6 +317,9 @@ def close_question(window):
 def show_question(window):
     question = pending_question(window.conversation)
     if window.busy or question is None:
+        return
+    approvals = getattr(window, '_approvals', None)
+    if approvals is not None and approvals.current is not None and not approvals.current._disposed:
         return
     current = getattr(window, '_clarification_card', None)
     if current is not None:

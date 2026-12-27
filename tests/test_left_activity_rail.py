@@ -374,6 +374,95 @@ def test_inbox_reads_unseen_automation_runs_finished_column(tmp_path, monkeypatc
     assert items[0].title == "晨间巡检"
     assert items[0].subtitle == "一切正常"
     assert items[0].kind == "schedule"
+    assert items[0].task_id == "t-1"
+
+
+def test_automation_badge_scoped_to_project_and_seen_persists(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from codepulse.automation.store import Store
+    from codepulse.desktop.shell import desktop_inbox
+
+    auto_dir = tmp_path / "automation"
+    store = Store(auto_dir)
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    resolved_a = str(proj_a.resolve())
+    store.put("t-a", resolved_a, {"name": "失败巡检", "kind": "agent", "prompt": "check"}, state="active")
+    run_id = store.begin({"id": "t-a", "project": resolved_a, "spec": {"name": "失败巡检"}})
+    store.finish(run_id, "failed", "目录不存在")
+
+    monkeypatch.setattr(desktop_inbox, "automation_home", lambda: auto_dir)
+
+    # Current project B has no unseen runs; project A has 1 failed run.
+    win_b = SimpleNamespace(project=proj_b, session_runs=SimpleNamespace(runs={}), _inbox_dismissed_keys=set())
+    assert desktop_inbox.automation_badge_tone(win_b) is None
+    assert desktop_inbox.inbox_badge_tone(win_b) == "danger"
+
+    win_a = SimpleNamespace(project=proj_a, session_runs=SimpleNamespace(runs={}), _inbox_dismissed_keys=set())
+    assert desktop_inbox.automation_badge_tone(win_a) == "danger"
+
+    # Explicit project=None still inspects all workspaces.
+    assert desktop_inbox.automation_badge_tone(win_b, project=None) == "danger"
+
+    # Persisting seen clears both inbox and project badges even with a fresh empty dismissed set.
+    assert desktop_inbox.mark_automation_runs_seen([run_id]) == 1
+    assert desktop_inbox.automation_badge_tone(win_a) is None
+    assert desktop_inbox.inbox_badge_tone(win_b) is None
+    assert desktop_inbox.unseen_automation_runs(None, limit=10) == []
+
+
+def test_inbox_dismiss_and_missing_project_open_persist_seen(window, tmp_path, monkeypatch):
+    from codepulse.automation.store import Store
+    from codepulse.desktop.shell import desktop_inbox
+
+    auto_dir = tmp_path / "automation"
+    store = Store(auto_dir)
+    missing_proj = tmp_path / "gone_work"
+    resolved_missing = str(missing_proj.resolve())
+    store.put("t-gone", resolved_missing, {"name": "残留任务", "kind": "agent", "prompt": "run"}, state="completed")
+    run_gone = store.begin({"id": "t-gone", "project": resolved_missing, "spec": {"name": "残留任务"}})
+    store.finish(run_gone, "failed", "NotADirectoryError: 目录名称无效")
+
+    existing_proj = tmp_path / "real_work"
+    existing_proj.mkdir()
+    resolved_real = str(existing_proj.resolve())
+    store.put("t-real", resolved_real, {"name": "正常任务", "kind": "agent", "prompt": "run"}, state="active")
+    run_real = store.begin({"id": "t-real", "project": resolved_real, "spec": {"name": "正常任务"}})
+    store.finish(run_real, "completed", "done")
+
+    monkeypatch.setattr(desktop_inbox, "automation_home", lambda: auto_dir)
+    window._inbox_dismissed_keys = set()
+    window._open_inbox()
+    settle(window)
+
+    # Bell badge reflects cross-workspace failure; clock badge stays clear for current workspace.
+    window.left_rail._refresh_badges(force=True)
+    assert window.left_rail.inbox_button.badge_tone() == "danger"
+    assert window.left_rail.schedules_button.badge_tone() is None
+
+    # Opening missing-project item asks via _confirm instead of opening an empty AutomationPage.
+    prompts = []
+    monkeypatch.setattr(window, "_confirm", lambda title, detail, accept="确认": (prompts.append((title, detail, accept)), False)[1])
+    items = {it.task_id: it for it in desktop_inbox.collect_inbox_items(window)}
+    window._inbox_page._open_item(items["t-gone"])
+    assert len(prompts) == 1
+    assert "不存在" in prompts[0][0]
+    assert "NotADirectoryError" in prompts[0][1]
+    assert len(desktop_inbox.unseen_automation_runs(None, limit=10)) == 2
+
+    # Confirming marks the missing-project run seen in SQLite.
+    monkeypatch.setattr(window, "_confirm", lambda *_a: True)
+    window._inbox_page._open_item(items["t-gone"])
+    assert [r["id"] for r in desktop_inbox.unseen_automation_runs(None, limit=10)] == [run_real]
+
+    # Dismissing all persists remaining run as seen so restarting (clearing memory set) stays clean.
+    window._inbox_page._dismiss_all()
+    window._inbox_dismissed_keys = set()
+    assert desktop_inbox.unseen_automation_runs(None, limit=10) == []
+    window.left_rail._refresh_badges(force=True)
+    assert window.left_rail.inbox_button.badge_tone() is None
 
 
 def test_usage_kit_tnum_kpi_typography_and_inbox_dynamic_rows(window, monkeypatch):
@@ -417,15 +506,24 @@ def test_usage_kit_tnum_kpi_typography_and_inbox_dynamic_rows(window, monkeypatc
     assert row_labels["88 t/s"].font().pixelSize() < row_labels["demo-model"].font().pixelSize()
     assert usage_tone_color("green").name().lower() in row_labels["88 t/s"].styleSheet().lower()
 
-    # 4. Inbox KPI strip (1-to-1 with filter tabs) + dynamic row refresh stays immediately visible.
+    # 4. Inbox KPI strip (1-to-1 with filter tabs) + honest empty state + dynamic row refresh.
     window._open_inbox()
     settle(window)
     inbox_page = window._inbox_page
     assert len(inbox_page._kpi_cards) == 4
+    # Empty state must never claim "全部已处理" / "全部已清空" or show redundant toolbar controls.
+    assert "全部已处理" not in inbox_page._summary_lbl.text()
+    assert inbox_page._summary_lbl.text() == "暂无新通知"
+    assert not inbox_page._clear_btn.isVisible()
+    assert not inbox_page._seg.isVisible()
+    assert inbox_page._sheet_meta.text() == "0 项"
+
     item = desktop_inbox.InboxItem("k-vis", "waiting", "授权确认", "等待你的授权", "CodePulse", 1700000000.0, "去授权")
     monkeypatch.setattr(desktop_inbox, "collect_inbox_items", lambda _w: [item])
     inbox_page.refresh()
     settle(window)
+    assert inbox_page._clear_btn.isVisible()
+    assert inbox_page._seg.isVisible()
     rows = inbox_page.findChildren(desktop_inbox._InboxRow)
     assert len(rows) == 1 and rows[0].isVisible()
     assert inbox_page._kpi_all._val_lbl.text() == "1"

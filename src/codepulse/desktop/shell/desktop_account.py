@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from dataclasses import replace
 from datetime import date
 from math import ceil
 from typing import Callable
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QByteArray, QEvent, QPoint, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -33,6 +35,7 @@ from codepulse.desktop.theme.desktop_popup import (
     register_hover_popup,
 )
 from codepulse.desktop.theme.desktop_typography import (
+    _ink_row_bounds,
     control_font,
     draw_text_centred,
     set_ui_height,
@@ -45,7 +48,7 @@ from codepulse.desktop.theme.desktop_ui import (
     elide,
     navigation_font,
 )
-from codepulse.desktop.theme.svg_icon import svg_pixmap
+from codepulse.desktop.theme.svg_icon import svg_pixmap, wrap_body
 
 FOOTER_ACCOUNT_HEIGHT = 36
 FOOTER_AVATAR_MAX = 30.0
@@ -603,11 +606,93 @@ def _switch_theme(window, target: str) -> None:
     theme.set_theme(target, app=QApplication.instance())
 
 
-def _paint_icon(painter: QPainter, name: str, color: str, rect: QRectF, dpr: float, size: int = 14) -> None:
+_POPUP_SVG_CACHE_LIMIT = 64
+_POPUP_SVG_RENDERERS: OrderedDict[tuple[str, str], QSvgRenderer] = OrderedDict()
+_TEXT_INK_MID_CACHE: OrderedDict[tuple[str, float, int, str], float] = OrderedDict()
+
+
+def _svg_renderer(name: str, color: str) -> QSvgRenderer | None:
+    body = _POPUP_ICONS.get(name)
+    if not body:
+        return None
+    key = (name, color)
+    renderer = _POPUP_SVG_RENDERERS.get(key)
+    if renderer is not None:
+        _POPUP_SVG_RENDERERS.move_to_end(key)
+        return renderer
+    renderer = QSvgRenderer(QByteArray(wrap_body(body, color).encode("utf-8")))
+    _POPUP_SVG_RENDERERS[key] = renderer
+    while len(_POPUP_SVG_RENDERERS) > _POPUP_SVG_CACHE_LIMIT:
+        _POPUP_SVG_RENDERERS.popitem(last=False)
+    return renderer
+
+
+def _snap_painter_y(painter: QPainter) -> None:
+    """Align axis-aligned widget painting to an integer device pixel row."""
+    dt = painter.deviceTransform()
+    if abs(dt.m12()) > 1e-6 or abs(dt.m21()) > 1e-6 or dt.m22() <= 0.0:
+        return
+    frac_y = dt.dy() - round(dt.dy())
+    if abs(frac_y) > 1e-3:
+        painter.translate(0.0, -frac_y / dt.m22())
+
+
+def _text_ink_mid_y(font: QFont, rect_h: float, dpr: float, text: str) -> float:
+    """Return the rendered ink vertical centre of draw_text_centred within rect_h."""
+    ratio = max(1.0, float(dpr) or 1.0)
+    hp = max(1, round(rect_h * ratio))
+    if QApplication.instance() is None or rect_h <= 0.0:
+        return rect_h / 2.0
+    key = (font.key(), round(ratio, 3), hp, text)
+    cached = _TEXT_INK_MID_CACHE.get(key)
+    if cached is not None:
+        _TEXT_INK_MID_CACHE.move_to_end(key)
+        return cached
+    box_w = max(24.0, QFontMetricsF(font).horizontalAdvance(text) + 4.0)
+    image = QImage(
+        max(1, round(box_w * ratio)),
+        hp,
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    image.setDevicePixelRatio(ratio)
+    image.fill(Qt.GlobalColor.transparent)
+    with QPainter(image) as probe:
+        probe.setFont(font)
+        probe.setPen(QColor(255, 255, 255))
+        draw_text_centred(probe, QRectF(0.0, 0.0, box_w, rect_h), text)
+    bounds = _ink_row_bounds(image, 25)
+    mid = ((bounds[0] + bounds[1]) / 2.0 + 0.5) / ratio if bounds is not None else rect_h / 2.0
+    _TEXT_INK_MID_CACHE[key] = mid
+    while len(_TEXT_INK_MID_CACHE) > _POPUP_SVG_CACHE_LIMIT:
+        _TEXT_INK_MID_CACHE.popitem(last=False)
+    return mid
+
+
+def _paint_icon(
+    painter: QPainter,
+    name: str,
+    color: str,
+    rect: QRectF,
+    dpr: float,
+    size: int = 14,
+    *,
+    center_y: float | None = None,
+) -> None:
+    ratio = max(1.0, float(dpr) or 1.0)
+    if center_y is not None:
+        renderer = _svg_renderer(name, color)
+        if renderer is None:
+            return
+        x = round((rect.left() + (rect.width() - size) / 2.0) * ratio) / ratio
+        y = center_y - size / 2.0
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        renderer.render(painter, QRectF(x, y, float(size), float(size)))
+        painter.restore()
+        return
     body = _POPUP_ICONS.get(name)
     if not body:
         return
-    ratio = max(1.0, float(dpr) or 1.0)
     pm = svg_pixmap(body, color, dpr=ratio, width=size, height=size)
     w = pm.width() / ratio
     h = pm.height() / ratio
@@ -755,6 +840,11 @@ class _QuickStatTile(KeyboardFocusMixin, QPushButton):
             # Use one script-independent shift so adjacent tiles share a baseline across Latin/CJK values.
             val_rect = QRectF(pad_x, area.top() + pad_y + top_h, avail, bot_h)
             val_text = elide(self._value, val_font, avail)
+            if self._align & Qt.AlignmentFlag.AlignHCenter:
+                # Centre the visible glyphs, accounting for unequal side bearings.
+                metrics = QFontMetricsF(val_font)
+                offset = metrics.horizontalAdvance(val_text) / 2 - metrics.tightBoundingRect(val_text).center().x()
+                val_rect.translate(offset, 0.0)
             painter.save()
             painter.translate(0.0, -visual_centre_shift(val_font))
             painter.drawText(val_rect, flags, val_text)
@@ -928,10 +1018,23 @@ class _PopupMenuRow(KeyboardFocusMixin, QPushButton):
                 ink_hex = theme.token("ink")
                 icon_hex = theme.token("ink" if hovered else "muted")
 
+            # Snap row contents (icon, label, trailing hint) to one integer device row
+            # so fractional-DPR layout offsets never push icon and text out of phase.
+            painter.save()
+            _snap_painter_y(painter)
+            dpr = self.devicePixelRatioF()
+            label_font = navigation_font(12, 500)
+            label_text = self.text()
+            icon_center_y = area.top() + _text_ink_mid_y(
+                label_font, area.height(), dpr, label_text,
+            )
+
             left = 8.0
             if self._icon_name:
                 icon_box = QRectF(left, area.top(), 16.0, area.height())
-                _paint_icon(painter, self._icon_name, icon_hex, icon_box, self.devicePixelRatioF(), size=14)
+                _paint_icon(
+                    painter, self._icon_name, icon_hex, icon_box, dpr, size=14, center_y=icon_center_y,
+                )
                 left += 22.0
 
             right_reserve = 8.0
@@ -949,14 +1052,14 @@ class _PopupMenuRow(KeyboardFocusMixin, QPushButton):
                 right_reserve += hint_w + 4.0
 
             avail = max(1, int(area.width() - left - right_reserve))
-            label_font = navigation_font(12, 500)
             painter.setFont(label_font)
             painter.setPen(QColor(ink_hex))
             draw_text_centred(
                 painter,
                 QRectF(left, area.top(), avail, area.height()),
-                elide(self.text(), label_font, avail),
+                elide(label_text, label_font, avail),
             )
+            painter.restore()
 
 
 class _ThemeSegmentTrack(QWidget):
@@ -1066,14 +1169,19 @@ class _ThemeSwitchRow(QWidget):
     def paintEvent(self, _event) -> None:
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            _snap_painter_y(painter)
             area = QRectF(self.rect())
+            dpr = self.devicePixelRatioF()
+            label_font = navigation_font(12, 500)
+            icon_center_y = area.top() + _text_ink_mid_y(label_font, area.height(), dpr, "外观主题")
             icon_box = QRectF(8.0, area.top(), 16.0, area.height())
             icon_name = "theme_dark" if self._is_dark else "theme_light"
-            _paint_icon(painter, icon_name, theme.token("muted"), icon_box, self.devicePixelRatioF(), size=14)
+            _paint_icon(
+                painter, icon_name, theme.token("muted"), icon_box, dpr, size=14, center_y=icon_center_y,
+            )
             text_left = 30.0
             track_left = float(self._track.x()) if self._track.x() > 0 else area.right() - self._track.width() - 6.0
             avail = max(1, int(track_left - text_left - 6.0))
-            label_font = navigation_font(12, 500)
             painter.setFont(label_font)
             painter.setPen(theme.token_color("ink"))
             draw_text_centred(
@@ -1139,7 +1247,7 @@ class AccountPopup(WhitePopup):
         name_label = QLabel(self)
         name_label.setFont(navigation_font(14, 600))
         name_label.setStyleSheet(
-            f"color:{theme.token('ink')}; font-size:14px; font-weight:600; background:transparent;"
+            f"color:{theme.token('ink')}; font-size:14px; font-weight:700; background:transparent;"
         )
         name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         name_label.setText(elide(display_name, name_label.font(), content_w))

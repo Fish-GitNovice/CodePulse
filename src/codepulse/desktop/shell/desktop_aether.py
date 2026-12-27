@@ -10,11 +10,11 @@ from codepulse.desktop import ASSETS
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFontMetricsF, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPalette,
-    QPen, QPixmap, QShortcut,
+    QPen, QPixmap, QShortcut, QTextCursor,
 )
 from PySide6.QtWidgets import (
-    QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea,
-    QSizePolicy, QTabBar, QVBoxLayout, QWidget,
+    QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPlainTextEdit,
+    QPushButton, QScrollArea, QSizePolicy, QTabBar, QToolButton, QVBoxLayout, QWidget,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -25,6 +25,7 @@ from codepulse.desktop.theme.desktop_ui import (
 )
 from codepulse.desktop.theme.desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
 from codepulse.desktop.theme.desktop_scrollbars import PillScrollBar, RevealScrollBar, install_reveal_scrollbars
+from codepulse.glass.chrome import PromptEdit
 from codepulse.glass.surface import window_corner_radius, window_surface_path, paint_panel_surface
 from codepulse.desktop.shell.desktop_window_shape import paint_bevel_card
 
@@ -1193,57 +1194,191 @@ class WorkspacePopup(WhitePopup):
         super().keyPressEvent(event)
 
 
-class SessionSearchInput(QLineEdit):
-    """Compact rounded session filter input directly under the New Task button."""
+class _SearchGlyph(QWidget):
+    """Non-interactive magnifying glass overlay painted left of SessionSearchInput's viewport."""
+
+    ICON_SIZE = 17
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAutoFillBackground(False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedSize(self.ICON_SIZE, self.ICON_SIZE)
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            glyph("search", theme.token("muted"), self.devicePixelRatioF(), size=self.ICON_SIZE).paint(
+                painter, 0, 0, self.ICON_SIZE, self.ICON_SIZE,
+            )
+
+
+class SessionSearchInput(PromptEdit):
+    """Compact rounded single-line session filter reusing PromptEdit's CaretLayer."""
 
     activateFirst = Signal()
+    queryChanged = Signal(str)
+
+    # Align text left edge with the "新建任务" label above (margin 1 + border 1 + 24 + documentMargin 4 = 30;
+    # placeholder shifts +2px past the caret to match PromptEdit's clean gap without colliding with "搜").
+    LEFT_VIEWPORT_MARGIN = 24
+    RIGHT_VIEWPORT_MARGIN = 4
+    RIGHT_CLEAR_MARGIN = 22
+    PLACEHOLDER_GAP = 2
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("sessionSearch")
         self.setPlaceholderText("搜索会话")
         self.setAccessibleName("搜索会话")
-        # 与上方「新建任务」同一档字号/字重，图标同尺寸同左缘，两行文字基线一致。
-        self.setFont(navigation_font(13, 500))
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setAcceptDrops(False)
+        self.viewport().setAcceptDrops(False)
+        self.setTabChangesFocus(True)
+        # Keep PromptEdit's single-line fixed height controlled by set_ui_height instead of BASE_HEIGHT.
+        self.setFont(navigation_font(13, 400))
         set_ui_height(self, theme.SIDEBAR_ROW_HEIGHT)
-        self._clear_action = self.addAction(
-            QIcon(), QLineEdit.ActionPosition.TrailingPosition,
-        )
-        self._clear_action.setToolTip("清除")
-        self._clear_action.triggered.connect(self.clear)
-        self._clear_action.setVisible(False)
-        self.textChanged.connect(self._sync_clear_action)
-        self.returnPressed.connect(self.activateFirst.emit)
+        self._search_icon = _SearchGlyph(self)
+        self._clear_button = QToolButton(self)
+        self._clear_button.setObjectName("sessionSearchClear")
+        self._clear_button.setToolTip("清除")
+        self._clear_button.setAccessibleName("清除搜索")
+        self._clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._clear_button.setFixedSize(20, 20)
+        self._clear_button.clicked.connect(self._clear_and_focus)
+        self._clear_button.hide()
+        self.textChanged.connect(self._on_text_changed)
         self.apply_style()
+
+    def _set_app_filter(self, active: bool):
+        return
+
+    def _caret_glyph(self) -> str:
+        # Keep the single-line search caret on a steady CJK midline for both
+        # Chinese and lowercase ASCII queries inside the compact 32px pill.
+        return self.CARET_PROBE_GLYPH
+
+    def target_height(self):
+        return self.height()
+
+    def _update_height(self):
+        self._sync_content_inset()
+
+    def _clear_and_focus(self) -> None:
+        self.clear()
+        self.setFocus()
+
+    def _right_viewport_margin(self) -> int:
+        return self.RIGHT_CLEAR_MARGIN if self.toPlainText() else self.RIGHT_VIEWPORT_MARGIN
+
+    def placeholderText(self) -> str:
+        return self._idle_placeholder
+
+    def _sync_placeholder(self) -> None:
+        # Suppress Qt's built-in unshifted placeholder so paintEvent can leave a clean
+        # gap after the caret while keeping placeholderText() unchanged.
+        super(PromptEdit, self).setPlaceholderText("")
+        self.viewport().update()
+
+    def _sync_content_inset(self) -> None:
+        available = self.viewport().height() + self._content_inset
+        if available <= 0:
+            return
+        content = self._content_height(available + 1)
+        # CJK glyphs sit lower inside the font line box; pull up by 2px so the
+        # placeholder/text ink midline aligns with the pill center and search icon.
+        inset = max(0, (available - content) // 2 - ui_px(2))
+        left = self.LEFT_VIEWPORT_MARGIN
+        right = self._right_viewport_margin()
+        self._content_inset = inset
+        self.setViewportMargins(left, inset, right, 0)
+        self._sync_caret_layer()
+        if self.hasFocus():
+            self.ensureCursorVisible()
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        # 放大镜字形在 24 视口里只占 16/24，取 17px 后墨迹尺寸才与上方 16px 的
-        # 新建任务图标一致。
-        icon_size = 17
-        left = 9
-        top = round((self.height() - icon_size) / 2)
-        with QPainter(self) as painter:
-            glyph("search", theme.token("muted"), self.devicePixelRatioF(), size=icon_size).paint(
-                painter, left, top, icon_size, icon_size,
-            )
+        if not self.document().isEmpty() or self._is_composing or not self._idle_placeholder:
+            return
+        box = self.cursorRect()
+        x = self.document().documentMargin() + self.PLACEHOLDER_GAP
+        baseline = float(box.top()) + self._placeholder_ascent()
+        with QPainter(self.viewport()) as painter:
+            painter.setFont(self.font())
+            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+            painter.drawText(QPointF(x, baseline), self._idle_placeholder)
 
-    def _sync_clear_action(self, text: str) -> None:
-        self._clear_action.setVisible(bool(text))
+    def _layout_overlays(self) -> None:
+        icon_top = round((self.height() - self._search_icon.height()) / 2)
+        self._search_icon.move(9, icon_top)
+        self._search_icon.raise_()
+        clear_top = round((self.height() - self._clear_button.height()) / 2)
+        self._clear_button.move(max(0, self.width() - self._clear_button.width() - 5), clear_top)
+        self._clear_button.raise_()
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, value: str) -> None:
+        clean = " ".join(str(value or "").splitlines())
+        if clean != self.toPlainText():
+            self.setPlainText(clean)
+            cursor = self.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            self.setTextCursor(cursor)
+
+    def insertFromMimeData(self, source):
+        if source.hasText():
+            clean = " ".join(source.text().splitlines())
+            if clean:
+                self.insertPlainText(clean)
+            return
+        super().insertFromMimeData(source)
+
+    def _on_text_changed(self) -> None:
+        text = self.toPlainText()
+        self._clear_button.setVisible(bool(text))
+        self.setViewportMargins(self.LEFT_VIEWPORT_MARGIN, self._content_inset, self._right_viewport_margin(), 0)
+        self._sync_caret_layer()
+        self._layout_overlays()
+        self.queryChanged.emit(text)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
-            if self.text():
+            if self.toPlainText():
                 self.clear()
             else:
                 self.clearFocus()
             event.accept()
             return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            self.activateFirst.emit()
+            self._restart_caret()
+            return
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            QPlainTextEdit.keyPressEvent(self, event)
+            self._restart_caret()
+            return
         super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_overlays()
 
     def apply_style(self) -> None:
         dpr = self.devicePixelRatioF()
-        self._clear_action.setIcon(glyph("close", theme.token("muted"), dpr, size=13))
+        self._clear_button.setIcon(glyph("close", theme.token("muted"), dpr, size=13))
+        self._clear_button.setIconSize(QSize(13, 13))
+        theme.style_widget(
+            self._clear_button,
+            "QToolButton#sessionSearchClear { background: transparent; border: 0; border-radius: 6px; padding: 0; }"
+            "QToolButton#sessionSearchClear:hover { background: @sidebar_action_hover; }",
+        )
         wallpaper_fx = bool(getattr(self.window(), "_wallpaper_effects_active", False))
         if wallpaper_fx:
             bg = "rgba(255,255,255,26)" if theme.is_dark() else "rgba(255,255,255,150)"
@@ -1261,28 +1396,34 @@ class SessionSearchInput(QLineEdit):
             border = "transparent"
             border_focus = "#d6d6da"
         self.setFont(navigation_font(13, 400))
-        self.setTextMargins(0, 0, 0, 0)
         theme.style_widget(
             self,
-            f"QLineEdit#sessionSearch {{"
+            f"QPlainTextEdit#sessionSearch {{"
             f" background: {bg}; color: @ink; border: 1px solid {border};"
-            f" border-radius: 8px; padding: 0 6px 0 27px; margin: 1px 1px;"
+            f" border-radius: 8px; padding: 0; margin: 1px 1px;"
             f" font-size: 13px; font-weight: 400; }}"
-            f"QLineEdit#sessionSearch:hover {{ background: {bg_hover}; }}"
-            f"QLineEdit#sessionSearch:focus {{ background: {bg_hover}; border-color: {border_focus}; }}",
+            f"QPlainTextEdit#sessionSearch:hover {{ background: {bg_hover}; }}"
+            f"QPlainTextEdit#sessionSearch:focus {{ background: {bg_hover}; border-color: {border_focus}; }}",
         )
         # 占位符与左侧放大镜图标同用 muted 色阶，区分于上方主操作按钮「新建任务」与已输入内容。
         self._apply_placeholder_palette()
+        self._ink_key = None
+        self._sync_content_inset()
+        self._layout_overlays()
+        self._search_icon.update()
 
     def _apply_placeholder_palette(self) -> None:
         palette = self.palette()
         palette.setColor(QPalette.ColorRole.PlaceholderText, theme.token_color("muted"))
+        palette.setColor(QPalette.ColorRole.Text, theme.token_color("ink"))
         self.setPalette(palette)
 
     def showEvent(self, event):
         super().showEvent(event)
         # 首次 show 时的 QSS polish 会重写调色板，显示后再落一次占位符颜色。
         self._apply_placeholder_palette()
+        self._sync_content_inset()
+        self._layout_overlays()
 
 
 class SideToolButton(QPushButton):
@@ -1356,6 +1497,12 @@ def side_tool(symbol, tooltip, callback, *, checkable=False):
     button = SideToolButton(symbol)
     button.setFixedSize(ProjectRow.ACTION_SIZE, ProjectRow.ACTION_SIZE)
     button.setObjectName("sideTool")
+    theme.style_widget(button,
+        "QPushButton#sideTool { border:0; border-radius:11px; padding:0; background:transparent; }"
+        "QPushButton#sideTool:hover { background:@sidebar_action_hover; }"
+        "QPushButton#sideTool:pressed { background:@sidebar_action_pressed; }"
+        "QPushButton#sideTool:focus { background:@sidebar_action_hover; }"
+        "QPushButton#sideTool:checked { background:@sidebar_action_hover; color:@ink; }")
     button.setToolTip(tooltip)
     button.setAccessibleName(tooltip)
     button.setCheckable(checkable)
@@ -1691,6 +1838,79 @@ class HeadingRow(QWidget):
         return super().event(event)
 
 
+class _SidebarHeader(QWidget):
+    """Aligns the CodePulse header with peer topbars while tucking controls closer."""
+
+    LEFT_MARGIN = 4
+    RIGHT_MARGIN = 8
+    # Pull the button stack slightly into the empty lower strip of sidebar_header
+    # so the whole block sits closer to "CodePulse" without crowding it, while
+    # keeping sidebar_header's height aligned with the conversation/file headers.
+    CONTROLS_OVERLAP = 4
+    CONTROL_GAP = 4
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._brand_header = None
+        self._new_button = None
+        self._session_search = None
+        self._last_height = -1
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_items(self, brand_header, new_button, session_search):
+        self._brand_header = brand_header
+        self._new_button = new_button
+        self._session_search = session_search
+        self._arrange()
+
+    @staticmethod
+    def _item_height(widget) -> int:
+        if widget is None:
+            return 0
+        min_h = widget.minimumHeight()
+        if min_h > 0 and min_h == widget.maximumHeight():
+            return min_h
+        return max(0, widget.sizeHint().height())
+
+    def _metrics(self) -> tuple[int, int, int, int, int]:
+        brand_h = self._item_height(self._brand_header)
+        new_h = self._item_height(self._new_button)
+        search_h = self._item_height(self._session_search)
+        overlap = min(ui_px(self.CONTROLS_OVERLAP), max(0, brand_h // 4))
+        new_y = brand_h - overlap
+        search_y = new_y + new_h + self.CONTROL_GAP
+        return brand_h, new_h, search_h, new_y, search_y + search_h
+
+    def _arrange(self):
+        if self._brand_header is None or self._new_button is None or self._session_search is None:
+            return
+        brand_h, new_h, search_h, new_y, total_h = self._metrics()
+        width = max(0, self.width() - self.LEFT_MARGIN - self.RIGHT_MARGIN)
+        self._brand_header.setGeometry(self.LEFT_MARGIN, 0, width, brand_h)
+        self._new_button.setGeometry(self.LEFT_MARGIN, new_y, width, new_h)
+        self._session_search.setGeometry(self.LEFT_MARGIN, new_y + new_h + self.CONTROL_GAP, width, search_h)
+        self._new_button.raise_()
+        self._session_search.raise_()
+        if total_h != self._last_height:
+            self._last_height = total_h
+            self.updateGeometry()
+
+    def sizeHint(self) -> QSize:
+        return QSize(0, self._metrics()[4])
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, self._metrics()[4])
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._arrange()
+
+    def event(self, event):
+        if event.type() == QEvent.Type.LayoutRequest:
+            self._arrange()
+        return super().event(event)
+
+
 def build_navigation(n):
     w = n.w
     from codepulse.desktop.shell.desktop_activity_rail import LeftActivityRail
@@ -1715,36 +1935,34 @@ def build_navigation(n):
     side.addWidget(content_column, 1)
     w.navigation_sidebar.content_column = content_column
 
-    header = QWidget()
-    header_layout = QVBoxLayout(header)
-    # 左侧留 7 + 胶囊 `sidebar_row_area` 水平内缩 1 = 8px（150% 缩放下 12 物理像素），
-    # 与下方 `sections` 保持完全一致。
-    header_layout.setContentsMargins(7, 0, 8, 0)
-    # 紧凑档 `NavigationButton` 内部已由 `sidebar_row_area` 上下各内缩 `SIDEBAR_ROW_GAP`(1px)，
-    # 布局再给 2px，相邻胶囊实际视觉缝隙 = 1 + 2 + 1 = 4px（150% 缩放下 6 物理像素，对齐参考图）。
-    header_layout.setSpacing(2)
+    # `left_rail` 内部右侧已留出 `CARD_RIGHT=4`，这里左边距取 4（4 + 4 + 胶囊内缩 1 = 9px），
+    # 右边距取 8（8 + 胶囊内缩 1 = 9px），与下方 `sections` 一并保持左右视觉留白严格对称。
+    # 「新建任务」与「搜索会话」间保留 4px 布局缝隙（含各 1px 内缩后胶囊间视觉缝隙 = 6px）。
+    header = _SidebarHeader()
     from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
-    n.sidebar_header = QWidget()
+    n.sidebar_header = QWidget(header)
     n.sidebar_header.setObjectName('sidebarHeader')
     set_ui_height(n.sidebar_header, WORKSPACE_HEADER_HEIGHT)
     brand = QHBoxLayout(n.sidebar_header)
     brand.setContentsMargins(2, 0, 0, 0)
     brand.setSpacing(8)
-    brand.addWidget(QLabel("CodePulse", objectName="brand"))
+    brand_label = QLabel("CodePulse", objectName="brand")
+    theme.style_widget(brand_label, "QLabel#brand { font-size:15px; font-weight:700; color:@ink; }")
+    brand.addWidget(brand_label)
     brand.addStretch()
-    header_layout.addWidget(n.sidebar_header)
-    header_layout.addSpacing(2)
     w.new_button.deleteLater()
     w.new_button = NavigationButton("新建任务", "new_task", elevated=True, compact=True)
+    w.new_button.setParent(header)
     w.new_button.clicked.connect(n.new_chat)
     w.new_button.setObjectName("aetherNewChat")
+    theme.style_widget(w.new_button,
+        "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"
+        "QPushButton#aetherNewChat:hover { border-color:@border_strong; }")
     w.new_button.setProperty("navigationGlyph", "new_task")
-    header_layout.addWidget(w.new_button)
-    header_layout.addSpacing(2)
     w.session_search = SessionSearchInput(header)
-    w.session_search.textChanged.connect(n.set_search_query)
+    w.session_search.queryChanged.connect(n.set_search_query)
     w.session_search.activateFirst.connect(n.open_first_search_match)
-    header_layout.addWidget(w.session_search)
+    header.set_items(n.sidebar_header, w.new_button, w.session_search)
     w.chat_button = w.left_rail.chat_button
     w.search_button = w.left_rail.search_button
     w.inbox_button = w.left_rail.inbox_button
@@ -1771,9 +1989,9 @@ def build_navigation(n):
     navigation_content = NavigationViewport()
     navigation_content.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
     sections = QVBoxLayout(navigation_content)
-    # 与 `header_layout` 共用同一左右边距（7 + 胶囊内缩 1 = 8px），保证空间/最近
-    # 列表胶囊与顶部「新任务」左缘完全对齐。
-    sections.setContentsMargins(7, 0, 8, 0)
+    # 与 `header_layout` 共用同一左右边距（4, 0, 8, 0），保证空间/最近
+    # 列表胶囊与顶部「新建任务」「搜索会话」左缘和右缘严格对齐。
+    sections.setContentsMargins(4, 0, 8, 0)
     # 分区内部（标题→它下面那一列）贴得很紧，参考图里「空间 (2)」的下一行
     # 空间行只隔一条行距；区块之间才留呼吸位，靠下面补的 addSpacing 撑开。
     sections.setSpacing(2)
@@ -1879,6 +2097,8 @@ def build_navigation(n):
     sections.addWidget(w.recent_box)
     w.recent_reveal = HeightDisclosure(w.recent_box, fit_height=True)
     w.recent_empty = QLabel("还没有最近会话", objectName="navigationEmpty")
+    for label in (n.empty, w.recent_empty):
+        theme.style_widget(label, "QLabel#navigationEmpty { color:@muted; font-size:13px; padding:24px 6px; }")
     w.recent_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
     w.recent_empty.setWordWrap(True)
     w.recent_empty.setVisible(w.recent_heading.isChecked())
@@ -1951,31 +2171,19 @@ def build_navigation(n):
     w._restore_sidebar_state()
     w.side_toggle.setText("")
     w.side_toggle.setProperty("navigationGlyph", "tree")
+    # 侧栏容器只保留固定规则。变色规则放在对应控件上，避免每次切换都重算整个会话列表。
+    w.navigation_sidebar.setProperty("_codepulseStandaloneStyle", True)
+    theme.style_widget(w.navigation_sidebar,
+        "QFrame#aetherSidebar { background:transparent; border:0; }"
+        "QScrollArea#projectTree { background:transparent; border:0; }"
+        "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }"
+        "QScrollArea#navigationScroll { background:transparent; border:0; }"
+        "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }")
     refresh_navigation(n)
 
 
 def refresh_navigation(n):
     w = n.w
-    # 注：`aetherNewChat` 是自绘控件（`NavigationButton.paintEvent`），下面
-    # QSS 里的 background/border 不参与绘制，改它的边缘/颜色要去 paintEvent。
-    w.navigation_sidebar.setProperty("_codepulseStandaloneStyle", True)
-    theme.style_widget(w.navigation_sidebar,
-        "QFrame#aetherSidebar { background:transparent; border:0; }"
-        "QPushButton#aetherNav { text-align:left; padding:8px 12px; border-radius:10px; color:@ink_soft; }"
-        "QPushButton#aetherNav:checked { background:@sidebar_selected; color:@ink_soft; }"
-        "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"
-        "QPushButton#aetherNewChat:hover { border-color:@border_strong; }"
-        "QLabel#brand { font-size:15px; font-weight:700; color:@ink; }"
-        "QLabel#navigationEmpty { color:@muted; font-size:13px; padding:24px 6px; }"
-        "QPushButton#sideTool { border:0; border-radius:11px; padding:0; background:transparent; }"
-        "QPushButton#sideTool:hover { background:@sidebar_action_hover; }"
-        "QPushButton#sideTool:pressed { background:@sidebar_action_pressed; }"
-        "QPushButton#sideTool:focus { background:@sidebar_action_hover; }"
-        "QPushButton#sideTool:checked { background:@sidebar_action_hover; color:@ink; }"
-        "QScrollArea#projectTree { background:transparent; border:0; }"
-        "QScrollArea#projectTree > QWidget > QWidget { background:transparent; }"
-        "QScrollArea#navigationScroll { background:transparent; border:0; }"
-        "QScrollArea#navigationScroll > QWidget > QWidget { background:transparent; }")
     dpr = w.devicePixelRatioF()
     for button in w.navigation_sidebar.findChildren(QPushButton):
         name = button.property("navigationGlyph")

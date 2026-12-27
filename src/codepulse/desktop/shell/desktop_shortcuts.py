@@ -10,12 +10,13 @@ import re
 from typing import Any
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QKeySequence, QPainter, QPalette
+from PySide6.QtGui import QKeySequence, QPainter, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
+from codepulse.desktop.settings.desktop_settings_backdrop import present_backdrop
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, paint_popup_shadow, popup_card_border
 from codepulse.desktop.theme.desktop_scaling import hold_typography
@@ -169,6 +170,9 @@ def apply_window_shortcuts(window) -> dict[str, str]:
 
     bar = getattr(window, "window_bar", None)
     if bar is not None and isValid(bar):
+        shortcuts_dlg = getattr(bar, "_shortcuts_dialog", None)
+        if shortcuts_dlg is not None and isValid(shortcuts_dlg):
+            _rebind(getattr(shortcuts_dlg, "_toggle_shortcut", None), mapping["openShortcuts"])
         if getattr(bar, "new_chat_action", None) is not None:
             bar.new_chat_action.setText(f"新任务\t{mapping['newChat']}")
         if getattr(bar, "settings_action", None) is not None:
@@ -305,8 +309,13 @@ class ShortcutsDialog(GlassDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("键盘快捷键")
-        self.setModal(True)
+        # 宿主存在时使用非模态 + 压暗背板（SettingsBackdrop），点击外部直接关闭。
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._backdrop = None
+        parent_settings = getattr(parent, "_settings", None) if parent is not None else None
+        open_seq = shortcut_map(parent_settings).get("openShortcuts", "Ctrl+/")
+        self._toggle_shortcut = QShortcut(QKeySequence(open_seq), self, activated=self.reject)
         # 阴影边距与卡片圆角都跟着界面字号缩放；窗口裁剪圆角取两者之和，
         # 渐变带和卡片角的圆心因此重合，四角既不会露直角也不会切掉阴影。
         self.shadow = ui_px(SHADOW_MARGIN)
@@ -337,7 +346,7 @@ class ShortcutsDialog(GlassDialog):
         title.setTextFormat(Qt.TextFormat.PlainText)
         theme.style_widget(title,
             "QLabel { background:transparent; border:none; color:@ink;"
-            " font-size:15px; font-weight:600; }")
+            " font-size:15px; font-weight:700; }")
         header.addWidget(title)
         header.addStretch(1)
         self.close_button = QPushButton("×")
@@ -463,9 +472,40 @@ class ShortcutsDialog(GlassDialog):
             return
         super().wheelEvent(event)
 
+    def _dismiss_backdrop(self) -> None:
+        backdrop = self._backdrop
+        self._backdrop = None
+        if backdrop is not None and isValid(backdrop):
+            backdrop.dismiss(id(self))
+
     def showEvent(self, event):
         super().showEvent(event)
+        parent = self.parentWidget()
+        host = parent.window() if parent is not None else None
+        if host is not None and host is not self and isValid(host) and host.isVisible():
+            self._backdrop = present_backdrop(self, host, reveal=True)
         self.search.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def hideEvent(self, event):
+        self._dismiss_backdrop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._dismiss_backdrop()
+        super().closeEvent(event)
+
+    def done(self, result):
+        self._dismiss_backdrop()
+        super().done(result)
+
+    def mousePressEvent(self, event):
+        inset = self.shadow
+        card = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
+        if not card.contains(event.position()):
+            self.reject()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def keyPressEvent(self, event):
         # 窗口里的 Ctrl+F 回到搜索框，和外面"查找"的直觉一致。

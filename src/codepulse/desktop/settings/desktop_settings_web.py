@@ -2080,6 +2080,12 @@ def build_web_settings(builder):
         if cleaned[0]:
             return
         cleaned[0] = True
+        app_ref = QApplication.instance()
+        if app_ref is not None:
+            try:
+                app_ref.aboutToQuit.disconnect(_cleanup)
+            except (RuntimeError, TypeError):
+                pass
         bridge.shutdown()
         if isValid(page):
             try:
@@ -2088,11 +2094,29 @@ def build_web_settings(builder):
                 pass
         if isValid(view):
             try:
-                view.setPage(None)
+                view.stop()
             except RuntimeError:
                 pass
-        if isValid(page):
-            page.deleteLater()
+            try:
+                from shiboken6 import delete as _qt_delete
+
+                _qt_delete(view)
+            except RuntimeError:
+                try:
+                    view.deleteLater()
+                except RuntimeError:
+                    pass
+        elif isValid(page):
+            try:
+                from shiboken6 import delete as _qt_delete
+
+                _qt_delete(page)
+            except RuntimeError:
+                page.deleteLater()
+
+    app = QApplication.instance()
+    if app is not None:
+        app.aboutToQuit.connect(_cleanup)
 
     # 窗口关闭后不立刻拆页面：宿主把窗口藏起来缓存复用（见 desktop_glass_account），
     # 真正销毁时再调 `_web_dispose()`，避免每次点「设置」都重建 Chromium 页面与重载 250KB HTML。

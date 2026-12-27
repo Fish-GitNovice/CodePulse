@@ -40,7 +40,7 @@ def live_media_rects(window):
     """屏幕上正在自己刷新的画面，返回它们在窗口里的矩形。
 
     主题切换的圆形揭示靠"旧帧位图"实现：整窗抓一张图盖在上面，只在圆内露出
-    新界面。可这张位图是**静止**的——它会连视频一起冻住，直到 560ms 的动画放完。
+    新界面。可这张位图是**静止**的——它会连视频一起冻住，直到动画放完。
     所以先把这些画面找出来，在遮罩上挖洞：洞里的内容永远由它自己实时绘制，
     既不被旧帧盖住，也不用为它的每一帧重画整个遮罩。
 
@@ -105,13 +105,14 @@ def _rounded_rect_region(rect: QRect, radius: int) -> QRegion:
 
 
 def _overlay_frame_chrome_region(window) -> QRegion:
-    """返回浮在内容区之上的圆角/描边装饰层（MainPanelFrame / WindowBorder）区域。
+    """返回浮在内容区之上的圆角/描边装饰层（MainPanelFrame / WindowBorder / WorkspaceEdge）区域。
 
-    HTML 预览或内嵌浏览器紧贴主卡片的右边与底边（展开态还贴左边），直接按视图
-    外接矩形在遮罩上挖洞会把 `MainPanelFrame` 的 1px 描边和右下 12px 圆角一起
-    露出来——点击切主题瞬间、扩散圆还没扫到前，右下角与右/底边就会抢先翻成新主题
-    色，呈现右侧面板边缘镂空/白边缺口。把这些外框区从媒体洞里扣掉，它们就继续由
-    旧帧盖着，直到揭示圆真正扫过时再同步翻色。
+    HTML 预览或内嵌浏览器紧贴主卡片的右边与底边（展开态还贴左边），分屏态下其左缘
+    也正贴着右侧工作台的 1px 分隔竖线（`FileWorkspace.divider`）。直接按视图外接
+    矩形在遮罩上挖洞会把 `MainPanelFrame` 的 1px 描边、右下 12px 圆角以及这条分隔
+    竖线一起露出来——点击切主题瞬间、扩散圆还没扫到前，右下角、右/底边与分隔竖线
+    就会抢先翻成新主题色。把这些装饰边区从媒体洞里扣掉，它们就继续由旧帧盖着，
+    直到揭示圆真正扫过时再同步翻色。
     """
     chrome = QRegion()
     if window is None or not isValid(window):
@@ -138,6 +139,16 @@ def _overlay_frame_chrome_region(window) -> QRegion:
             win_radius = math.ceil(corner_fn()) if callable(corner_fn) else 0
             inner = bounds.adjusted(inset, inset, -inset, -inset)
             chrome += QRegion(bounds) - _rounded_rect_region(inner, max(0, win_radius - inset))
+    workspace = getattr(window, 'file_workspace', None)
+    divider = getattr(workspace, 'divider', None) if workspace is not None and isValid(workspace) else None
+    if divider is not None and isValid(divider) and divider.isVisible():
+        try:
+            bounds = QRect(divider.mapTo(window, QPoint(0, 0)), divider.size()).intersected(window.rect())
+        except RuntimeError:
+            bounds = QRect()
+        if bounds.isValid() and not bounds.isEmpty():
+            strip_w = min(inset, bounds.width())
+            chrome += QRegion(bounds.x(), bounds.y(), strip_w, bounds.height())
     return chrome
 
 
@@ -388,7 +399,7 @@ def _create_dialog_theme_reveal(window, origin_in_host: QPointF):
 
 class ThemeReveal(QWidget):
     """Reveal a cached idle frame or the live UI through an expanding circle."""
-    DURATION_MS = 560
+    DURATION_MS = 180
     _PAINT_EVENTS = (QEvent.Type.UpdateRequest, QEvent.Type.Paint)
 
     def __init__(self, window, snapshot, origin, *, live=False, media_rects=()):
@@ -416,6 +427,7 @@ class ThemeReveal(QWidget):
         self._deferred_widgets = WeakSet()
         self._cached_labels = ()
         self._cached_delegates = ()
+        # 只有实时绘制才需要查找运行指示器，空闲切换无需扫描整段聊天记录。
         self._indicator_targets_ready = False
         self._outside_key = None
         self._outside_path = None
@@ -430,7 +442,8 @@ class ThemeReveal(QWidget):
         self.animation.setDuration(self.DURATION_MS)
         self.animation.setStartValue(0.)
         self.animation.setEndValue(self.max_radius)
-        self.animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        # 第一帧就让右上角明显变色，接近窗口边缘时再减速。
+        self.animation.setEasingCurve(QEasingCurve.Type.OutQuad)
         self.animation.valueChanged.connect(self.set_radius)
         self.animation.finished.connect(self.finish)
         self._defer_timer = QTimer(self)
@@ -447,12 +460,11 @@ class ThemeReveal(QWidget):
         self._indicator_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._indicator_timer.setInterval(16)
         self._indicator_timer.timeout.connect(self._tick_indicators)
-        # 应用级过滤器：重贴期间旧帧底下的重绘全是白画（实测一次切换里
-        # 被遮住的控件要陪跑十几帧整窗重刷，这正是"切主题卡一下"的大头）。
-        # 洞里的画面、揭示圆扫到的地方照常画。
-        QApplication.instance().installEventFilter(self)
+        # 空闲时同步换色，只需监听主窗的关闭和尺寸变化。此时安装全局过滤器
+        # 会让每个控件的样式事件都绕进 Python。实时画面有分片重绘，需从一开始拦截。
+        self._filter_target = QApplication.instance() if live else window
+        self._filter_target.installEventFilter(self)
         self._refresh_media_hole()
-        self._refresh_indicator_targets()
         self._apply_mask()
 
     def _refresh_media_hole(self):
@@ -550,6 +562,10 @@ class ThemeReveal(QWidget):
             self._refresh_indicator_targets()
         if not self.live:
             self.target_snapshot = self.parentWidget().grab()
+        if self._filter_target is self._host:
+            self._host.removeEventFilter(self)
+            self._filter_target = QApplication.instance()
+            self._filter_target.installEventFilter(self)
         self.show()
         self.raise_()
         # Theme stylesheet polishing may reset this attribute; restore it only
@@ -576,6 +592,8 @@ class ThemeReveal(QWidget):
             self._surface_poll_timer.stop()
         if self.animation.state() == QVariantAnimation.State.Stopped:
             self.animation.start()
+            # 首次合成就显示一小圈新色，避免先画一帧完全相同的旧画面。
+            self.animation.setCurrentTime(12)
 
     def _force_begin_animation(self):
         if self._finished:
@@ -981,7 +999,7 @@ class ThemeReveal(QWidget):
             if parent is None:
                 break
             top = parent
-        if top.isWindow() and top is not self._host:
+        if top is not self._host:
             return False
         if kind == QEvent.Type.Paint:
             # 揭示环的窗口级补画走的就是这条：绘制区域只是环的一小片，按
@@ -1021,9 +1039,8 @@ class ThemeReveal(QWidget):
         self._cached_delegates = ()
         self._outside_path = None
         self._outside_key = None
-        application = QApplication.instance()
-        if application is not None:
-            application.removeEventFilter(self)
+        if isValid(self._filter_target):
+            self._filter_target.removeEventFilter(self)
         window = self.parentWidget()
         if window is not None:
             if getattr(window, '_theme_reveal', None) is self:
@@ -1055,7 +1072,7 @@ def begin_theme_reveal(window, *, origin=None):
     # 画面：它们和播放中的视频一样算"活着"，重贴也必须切片（见下）。
     running = turn_animating(window)
     # 正在播放的视频 / 正在跑的网页同样算"活着"：它们的画面不能被旧帧位图盖住，
-    # 否则切换的 560ms 里用户看到的是定格的一张图——这就是"切主题把视频卡住"。
+    # 否则过渡期间用户看到的是定格的一张图。
     media = live_media_rects(window)
     live = bool(running) or bool(media)
     if origin is None:

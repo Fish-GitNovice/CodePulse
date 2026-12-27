@@ -573,44 +573,48 @@ class BootSequence(QWidget):
     def paintEvent(self, event):
         palette = self._palette()
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        if not painter.isActive():
+            return
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        handoff = self._ease("handoff")
-        if handoff > 0:
-            # 机位后撤：整幅画面以中心为原点放大一点，同时往下让 1px，像镜头拉远。
-            scale = 1.0 + HANDOFF_SCALE * handoff
-            painter.translate(self.width() / 2, self.height() / 2)
-            painter.scale(scale, scale)
-            painter.translate(-self.width() / 2, -self.height() / 2)
-            painter.setOpacity(1.0 - handoff)
+            handoff = self._ease("handoff")
+            if handoff > 0:
+                # 机位后撤：整幅画面以中心为原点放大一点，同时往下让 1px，像镜头拉远。
+                scale = 1.0 + HANDOFF_SCALE * handoff
+                painter.translate(self.width() / 2, self.height() / 2)
+                painter.scale(scale, scale)
+                painter.translate(-self.width() / 2, -self.height() / 2)
+                painter.setOpacity(1.0 - handoff)
 
-        if self._plate > 0.001:
-            self._paint_plate(painter, palette)
-        else:
-            painter.fillRect(self.rect(), QColor("#000000"))
+            if self._plate > 0.001:
+                self._paint_plate(painter, palette)
+            else:
+                painter.fillRect(self.rect(), QColor("#000000"))
 
-        if self._plate < 0.999 and self._brand > 0.001:
-            self._paint_black_act(painter, palette)
-        if self._chrome > 0.001:
-            self._paint_chrome(painter, palette)
-        if self._plate > 0.5:
-            self._paint_center(painter, palette)
-        if self._welcome > 0.001:
-            self._paint_welcome(painter, palette)
-        if self._bloom > 0.001:
-            self._paint_bloom(painter)
-        if self._wash > 0.001:
-            color = QColor(palette["flash"])
-            color.setAlphaF(min(1.0, self._wash))
-            painter.fillRect(self.rect(), color)
-        if self._flash > 0.001:
-            color = QColor("#ffffff")
-            color.setAlphaF(min(1.0, self._flash * 0.72))
-            painter.fillRect(self.rect(), color)
-        if self.allow_skip and self._act != "finale" and not self._finished:
-            self._paint_skip(painter, palette)
-        painter.end()
+            if self._plate < 0.999 and self._brand > 0.001:
+                self._paint_black_act(painter, palette)
+            if self._chrome > 0.001:
+                self._paint_chrome(painter, palette)
+            if self._plate > 0.5:
+                self._paint_center(painter, palette)
+            if self._welcome > 0.001:
+                self._paint_welcome(painter, palette)
+            if self._bloom > 0.001:
+                self._paint_bloom(painter)
+            if self._wash > 0.001:
+                color = QColor(palette["flash"])
+                color.setAlphaF(min(1.0, self._wash))
+                painter.fillRect(self.rect(), color)
+            if self._flash > 0.001:
+                color = QColor("#ffffff")
+                color.setAlphaF(min(1.0, self._flash * 0.72))
+                painter.fillRect(self.rect(), color)
+            if self.allow_skip and self._act != "finale" and not self._finished:
+                self._paint_skip(painter, palette)
+        finally:
+            painter.end()
 
     # ---- 第一幕：黑幕 --------------------------------------------------
 

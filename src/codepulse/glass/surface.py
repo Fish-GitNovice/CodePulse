@@ -123,7 +123,7 @@ QPushButton#topBarCircle:hover { background: @hover; }
 QPushButton#windowButton:hover { background: @window_hover; color: @ink; }
 QPushButton#sparkBadge { background: @accent_soft; border: none; border-radius: 14px; padding: 0 13px 2px 13px; color: @accent; font-size:13px; font-weight: 700; }
 QLabel#crumbProject { color: @ink; font-size:15px; font-weight: 700; }
-QLabel#crumbTitle { color: @ink; font-size:15px; font-weight: 500; }
+QLabel#crumbTitle { color: @ink; font-size:13px; font-weight: 500; }
 QLabel#crumbSep { color: @faint; font-size:12px; }
 QLabel#crumbDot { color: @muted; font-size: 8px; }
 /* 正文/只读流是"读的文字"：选区走蓝底白字；列表是"面上的一行"：走中性灰。 */
@@ -625,7 +625,7 @@ def window_corner_radius(widget) -> int:
     面板按它决定要不要开抗锯齿：最大化/全屏时窗口是直角，这时沿边缘抗锯齿
     会把面板和屏幕外的像素混在一起，反而画出一圈半透明接缝。
     """
-    window = widget.window()
+    window = QWidget.window(widget) if isinstance(widget, QWidget) else widget.window()
     radius = getattr(window, "_window_corner_radius", None)
     return int(radius() or 0) if callable(radius) else 0
 
@@ -642,7 +642,7 @@ def window_surface_path(widget, *, navigation_curve=True) -> QPainterPath:
     面板都要取两三次这条路径（含整窗轮廓布尔运算），几何不变时重建纯属浪费。
     返回值只被 translated/intersected/subtracted（都产生新路径），可共享。
     """
-    window = widget.window()
+    window = QWidget.window(widget) if isinstance(widget, QWidget) else widget.window()
     sidebar = getattr(window, 'navigation_sidebar', None)
     curved = bool(navigation_curve and theme.animation_enabled() and sidebar is not None
                   and (widget is sidebar or sidebar.isAncestorOf(widget)))
@@ -696,7 +696,7 @@ def paint_effects_header(widget, painter, *, height=None, divider=False,
     调用方用（如 `FileWorkspace`）：头带下面的像素已经在，这里只补那层
     veil，省掉一次重复的壁纸采样。
     """
-    window = widget.window()
+    window = QWidget.window(widget) if isinstance(widget, QWidget) else widget.window()
     if not getattr(window, "_wallpaper_effects_active", False):
         return False
     surface = window_surface_path(widget)
@@ -732,7 +732,7 @@ def paint_panel_surface(widget, painter, name, *, divider=True):
     """
     if name not in {"sidebar", "mainGlass"}:
         return False
-    window = widget.window()
+    window = QWidget.window(widget) if isinstance(widget, QWidget) else widget.window()
     origin = widget.mapTo(window, QPoint(0, 0))
     surface = window_surface_path(widget)
     # Match the window's solid screen edges; antialiasing a straight horizontal

@@ -88,17 +88,21 @@ def test_divider_line_reaches_the_top_in_static_themes(monkeypatch):
 
 
 def test_idle_divider_is_a_solid_line(monkeypatch):
-    """鼠标不在上面：一根到底的实线，两端**不**淡出。
+    """鼠标不在上面：一根到底的实线，两端**不**淡出，颜色对齐主画布边框 `canvas_border`。
 
-    用户原话是"鼠标没放上去的时候要的是实线条"——上到下每个像素一样亮。
+    用户原话是"鼠标没放上去的时候要的是实线条"——上到下每个像素一样亮；
+    深浅两档均与左侧主画布外框保持同色（深色 #20222a、浅色 #e5e5e5），避免分隔线过亮。
     """
     monkeypatch.setattr(theme, "animation_enabled", lambda: False)
     for dark, bg in ((False, '#000000'), (True, '#000000')):
         monkeypatch.setattr(theme, "_dark", dark)
+        expected = theme.token_color("canvas_border")
         image = render_edge(height=1200, hovered=False, dragging=False, background=bg)
         middle = lightness(image, 0, 600)
-        assert middle > 45
+        assert image.pixelColor(0, 600) == expected
+        assert middle == expected.lightness()
         for y in (1, 60, 600, 1198):
+            assert image.pixelColor(0, y) == expected
             assert lightness(image, 0, y) == middle
 
 
@@ -261,6 +265,9 @@ def test_divider_hover_clears_after_drag_release_on_handle_edge_overlap():
     host.resize(1200, 400)
     splitter.setGeometry(0, 0, 1200, 400)
     host.show()
+    # Other offscreen windows may cover the synthetic cursor in a batched run.
+    host.raise_()
+    host.activateWindow()
     splitter.reflow()
     app.processEvents()
     try:

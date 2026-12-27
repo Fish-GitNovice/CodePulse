@@ -383,6 +383,8 @@ class ApprovalQueue(QObject):
             if identity != self._identity():
                 _resolve(future, loop, 'deny')
                 continue
+            from codepulse.desktop.chat.desktop_clarification import close_question
+            close_question(self.owner)
             self.identity = identity
             self.current = ApprovalCard(self.owner, request, future, loop, self._finished)
             self.owner._permission_dialogs.add(self.current)

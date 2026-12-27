@@ -72,23 +72,23 @@
 
 /* ── Cool Obsidian（对齐 CodePulse 用量统计与主界面冷黑曜石深色主题） ───── */
 :root[data-theme="dark"] {
-  --desk-bg: #08090c;
+  --desk-bg: #070708;
   --desk-dot: rgba(255, 255, 255, 0.03);
   --backdrop: rgba(0, 0, 0, 0.56);
   --drawer-mask: rgba(0, 0, 0, 0.42);
 
-  --win-bg: #08090c;
+  --win-bg: #070708;
   --win-border: #2f3340;
   --sidebar-bg: #111216;
   --sidebar-border: #20222a;
-  --content-bg: #08090c;
+  --content-bg: #070708;
 
   --card-bg: #131418;
   --card-border: #23252d;
   --card-border-strong: #323642;
   --card-shadow: none;
   --hover-bg: #1c1e26;
-  --well-bg: #08090c;
+  --well-bg: #070708;
   --hairline: #1f222b;
 
   --ink: #f2f2f3;
@@ -677,7 +677,7 @@ input:focus-visible, textarea:focus-visible {
   height: 46px; border-radius: 6px; border: 1px solid var(--card-border);
   position: relative; overflow: hidden; display: flex;
 }
-.tcard[data-theme-v="dark"] .theme-schem { background: #08090c; border-color: #23252d; }
+.tcard[data-theme-v="dark"] .theme-schem { background: #070708; border-color: #23252d; }
 .tcard[data-theme-v="dark"] .theme-schem .ts-side { width: 28%; background: #111216; border-right: 1px solid #20222a; }
 .tcard[data-theme-v="dark"] .theme-schem .ts-bar { position: absolute; left: 36%; top: 10px; width: 42%; height: 4px; border-radius: 2px; background: rgba(242,242,243,0.22); }
 .tcard[data-theme-v="dark"] .theme-schem .ts-bar2 { position: absolute; left: 36%; top: 19px; width: 28%; height: 4px; border-radius: 2px; background: rgba(242,242,243,0.10); }
@@ -687,7 +687,7 @@ input:focus-visible, textarea:focus-visible {
 .tcard[data-theme-v="light"] .theme-schem .ts-bar { position: absolute; left: 36%; top: 10px; width: 42%; height: 4px; border-radius: 2px; background: rgba(26,26,26,0.22); }
 .tcard[data-theme-v="light"] .theme-schem .ts-bar2 { position: absolute; left: 36%; top: 19px; width: 28%; height: 4px; border-radius: 2px; background: rgba(26,26,26,0.10); }
 
-.tcard[data-theme-v="system"] .theme-schem { background: linear-gradient(108deg, #ffffff 0 49.5%, #08090c 50.5% 100%); }
+.tcard[data-theme-v="system"] .theme-schem { background: linear-gradient(108deg, #ffffff 0 49.5%, #070708 50.5% 100%); }
 .tcard[data-theme-v="system"] .theme-schem .ts-bar { position: absolute; left: 10px; top: 11px; width: 26%; height: 4px; border-radius: 2px; background: rgba(17,19,24,0.22); }
 .tcard[data-theme-v="system"] .theme-schem .ts-bar2 { position: absolute; right: 10px; top: 20px; width: 26%; height: 4px; border-radius: 2px; background: rgba(244,245,247,0.24); }
 
@@ -1521,7 +1521,7 @@ mark.hl {
   overflow: hidden;
 }
 
-/* ── 主题切换圆形扩散过渡（与桌面主窗口 560ms InOutCubic 同步） ─────────── */
+/* ── 主题切换圆形扩散过渡（与桌面主窗口 OutQuad 同步） ─────────── */
 :root.cp-theme-transitioning *,
 :root.cp-theme-transitioning *::before,
 :root.cp-theme-transitioning *::after,
@@ -3049,8 +3049,8 @@ function buildAppearanceInner() {
 
   h += `<div class="sec"><div class="sec-h">对话展示</div><div class="card">
     ${row("Token 用量", "显示每轮对话的 Token 消耗", sw("swUsage", S.usage), "token 用量")}
-    ${row("推理过程", "显示模型的推理思考过程", sw("swThinking", S.thinking), "thinking 思考")}
-    ${row("默认展开过程", "自动展开思考与工具调用详情", sw("swExpand", S.expand), "展开 折叠 工具记录")}
+    ${row("思考状态提示", "等待模型响应时显示简洁的思考状态", sw("swThinking", S.thinking), "thinking 思考")}
+    ${row("默认展开过程", "自动展开操作详情", sw("swExpand", S.expand), "展开 折叠 工具记录")}
   </div></div>`;
   return pageInnerShell(CATEGORIES.find(c => c.id === "appearance"), h);
 }
@@ -8467,7 +8467,7 @@ function applyThemeWithReveal(nextTheme, origin, afterApply, opts = {}) {
     : fallbackRadius;
   const duration = (Number.isFinite(origin?.duration) && origin.duration > 0)
     ? origin.duration
-    : 560;
+    : 180;
   const revealMeta = { x, y, endRadius, duration, nextTheme, syncHost, oldCutout: IS_EMBEDDED };
   /* 嵌入式设置窗：由宿主 Qt 的 _DialogThemeReveal 透明浮层与主窗 ThemeReveal 共享同一
      QVariantAnimation 和实时半径同步从主窗右上角向外圆形扩散（避免 WebEngine 里 Chromium
@@ -8501,11 +8501,7 @@ function applyThemeWithReveal(nextTheme, origin, afterApply, opts = {}) {
     return;
   }
   const pseudo = "::view-transition-new(root)";
-  const inOutCubicLinear =
-    "linear(0, 0.0005, 0.004, 0.0135, 0.032, 0.0625, 0.108, 0.1715, 0.256, 0.3645, 0.5, 0.6355, 0.744, 0.8285, 0.892, 0.9375, 0.968, 0.9865, 0.996, 0.9995, 1)";
-  const easing = (typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("animation-timing-function", inOutCubicLinear))
-    ? inOutCubicLinear
-    : "cubic-bezier(0.65, 0, 0.35, 1)";
+  const easing = "cubic-bezier(0.333333, 0.666667, 0.666667, 1)";
   const docEl = document.documentElement;
   docEl.classList.add("cp-theme-transitioning");
   const clearTransitioning = () => {

@@ -530,7 +530,7 @@ class CreateProjectDialog(GlassDialog):
         submit_fg = '#0b0d12' if dark else '#ffffff'
         muted = theme.token('muted')
         theme.apply_stylesheet(self, f'QDialog#createProjectDialog {{ background:{sheet}; border:1px solid {border}; border-radius:18px; }}')
-        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:15px; font-weight:600; }}')
+        theme.apply_stylesheet(self.title_label, f'QLabel {{ background:transparent; color:{ink}; font-size:15px; font-weight:700; }}')
         theme.apply_stylesheet(self.subtitle_label, f'QLabel {{ background:transparent; color:{muted}; font-size:12px; font-weight:400; }}')
         field_label_css = f'QLabel {{ background:transparent; color:{ink_soft}; font-size:12.5px; font-weight:500; }}'
         theme.apply_stylesheet(self.name_label, field_label_css)

@@ -564,8 +564,9 @@ class _TooltipStyle(QObject):
             return False
         if kind == QEvent.Type.ToolTip:
             try:
-                self._tip_window = weakref.ref(watched.window())
-            except RuntimeError:
+                win = QWidget.window(watched)
+                self._tip_window = weakref.ref(win) if win is not None else None
+            except (RuntimeError, TypeError):
                 self._tip_window = None
             view = _item_view_of(watched)
             if view is None and isinstance(watched, QAbstractItemView):

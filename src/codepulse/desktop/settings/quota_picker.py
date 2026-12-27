@@ -26,7 +26,7 @@ def quota_button(text: str, *, role: str = "normal") -> QPushButton:
     }[role]
     button.setStyleSheet(
         f"QPushButton {{background:{bg};color:{fg};border:1px solid {border};"
-        "border-radius:8px;padding:0 11px;font-size:12px;font-weight:600;}"
+        "border-radius:8px;padding:0 11px;font-size:12px;font-weight:700;}"
         f"QPushButton:hover {{background:{hover};}}"
         "QPushButton:checked {color:#c0d7ff;background:#22334f;border-color:#345583;}"
         "QPushButton:focus {border-color:#729fea;}"
@@ -273,7 +273,7 @@ class QuotaPicker(QWidget):
         layout.setSpacing(10)
         heading = QHBoxLayout()
         title = _label("选择额度")
-        title.setStyleSheet("font-size:16px;font-weight:600;color:#f1f4fa;")
+        title.setStyleSheet("font-size:16px;font-weight:700;color:#f1f4fa;")
         heading.addWidget(title, 1)
         self.cancel = quota_button("", role="tab")
         self.cancel.setFixedWidth(34)

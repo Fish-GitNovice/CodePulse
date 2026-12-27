@@ -185,9 +185,16 @@ def schedule_post_startup_warmup(
 
 def launch_desktop_app(app_cls, *, startup_splash=None, source_file: str | None = None):
     """跑起桌面窗口。单实例守卫在 ``desktop_launch.main()`` 里。"""
-    from codepulse.desktop.shell.desktop_launch import apply_app_icon, configure_windows_app_id
+    from codepulse.desktop.shell.desktop_launch import (
+        apply_app_icon,
+        configure_windows_app_id,
+        configure_windows_webengine_sandbox,
+        configure_windows_webengine_stability,
+    )
 
     configure_windows_app_id()
+    configure_windows_webengine_stability()
+    configure_windows_webengine_sandbox()
     configure_desktop_gc()
     typography.configure_high_dpi()
     app = QApplication.instance() or QApplication(sys.argv)

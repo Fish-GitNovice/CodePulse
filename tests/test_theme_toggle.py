@@ -101,6 +101,58 @@ def test_click_persists_opposite_theme_and_reveals_from_top_right_corner(window,
     assert window._theme_reveal is None
 
 
+@pytest.mark.parametrize('entry', ['account', 'topbar'])
+def test_quick_theme_actions_reveal_immediately_without_restyling_sidebar(window, app, entry):
+    from PySide6.QtWidgets import QLabel
+
+    sidebar = window.navigation_sidebar
+    sidebar_style = sidebar.styleSheet()
+    brand = sidebar.findChild(QLabel, 'brand')
+    target = theme.LIGHT if theme.is_dark() else theme.DARK
+    if entry == 'account':
+        window.account_chip.click()
+        name = 'accountThemeLight' if target == theme.LIGHT else 'accountThemeDark'
+        window._account_popup.findChild(QPushButton, name).click()
+        app.processEvents()  # Run the queued switch after the popup closes.
+    else:
+        window.theme_toggle.click()
+
+    assert theme.current() == window.preferences.theme == target
+    assert sidebar.styleSheet() == sidebar_style
+    assert theme.token('ink') in brand.styleSheet()
+    reveal = window._theme_reveal
+    reveal.animation.pause()
+    assert reveal.animation.duration() <= 200
+    # The first paint must already include the new palette, before any timer tick.
+    assert reveal.radius >= reveal.max_radius * .1
+    complete(window, app)
+
+
+@pytest.mark.parametrize('with_message', [False, True])
+def test_theme_only_switch_reuses_profile_and_refreshes_chat_once(window, app, monkeypatch, with_message):
+    from unittest.mock import Mock
+
+    page = window.transcript
+    if with_message:
+        window._set_chat_mode(True)
+        page.start_message('assistant', '正文与 **重点**')
+    assert window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
+    settle(window)
+    read_yaml = Mock(wraps=desktop_panels.load_preferences)
+    sync_code = Mock(wraps=window.file_workspace.sync_code_preferences)
+    refresh_chat = Mock(wraps=page.apply_appearance)
+    monkeypatch.setattr(desktop_panels, 'load_preferences', read_yaml)
+    monkeypatch.setattr(window.file_workspace, 'sync_code_preferences', sync_code)
+    monkeypatch.setattr(page, 'apply_appearance', refresh_chat)
+
+    window.theme_toggle.click()
+    assert page.appearance.theme == window.preferences.theme == theme.DARK
+    read_yaml.assert_not_called()
+    sync_code.assert_not_called()
+    refresh_chat.assert_called_once()
+    complete(window, app)
+
+
 @pytest.mark.parametrize('promote', [False, True])
 def test_revealed_region_paints_live_changes_without_recapture(window, app, monkeypatch, promote):
     probe = QWidget(window)
@@ -183,10 +235,15 @@ def test_running_turn_reveals_theme_while_animation_keeps_advancing(window, app,
         window._turn_stage = '等待模型响应'
     settle(window)
     label = activity.phase_label
-    assert activity.running and label._shimmer and label._timer.isActive()
-    clock = label._started
-    ticks = []
-    label._timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+    if phase == 'reasoning':
+        assert activity.running and label.isHidden() and not label._shimmer
+        clock = None
+        ticks = []
+    else:
+        assert activity.running and label._shimmer and label._timer.isActive()
+        clock = label._started
+        ticks = []
+        label._timer.timeout.connect(lambda: ticks.append(time.monotonic()))
 
     window.theme_toggle.click()
     reveal = window._theme_reveal
@@ -197,10 +254,14 @@ def test_running_turn_reveals_theme_while_animation_keeps_advancing(window, app,
     monkeypatch.setattr(window, 'grab', lambda: pytest.fail('Live animation must not recapture the window.'))
     assert theme.current() == ('dark' if initial == 'light' else 'light')
     assert window.preferences.theme == window._settings.value('preferences/theme') == theme.current()
-    assert activity.running and label._shimmer and label._timer.isActive()
-    assert label._started == clock, 'Changing colors must not restart the animation clock.'
-    QTest.qWait(120)
-    assert len(ticks) >= 3
+    if phase == 'reasoning':
+        assert activity.running and label.isHidden() and not label._shimmer
+        QTest.qWait(120)
+    else:
+        assert activity.running and label._shimmer and label._timer.isActive()
+        assert label._started == clock, 'Changing colors must not restart the animation clock.'
+        QTest.qWait(120)
+        assert len(ticks) >= 3
     row.stream.thinking('A thought arriving after the theme change.')
     row.stream.flush()
     assert 'A thought arriving after the theme change.' in activity._reasoning
@@ -450,7 +511,7 @@ def _pixel_at(window, widget):
 
 
 def test_playing_video_is_punched_out_of_the_theme_reveal(window, app):
-    """切主题的旧帧遮罩必须给正在播放的画面留洞，否则视频被定格 560ms。"""
+    """切主题的旧帧遮罩必须给正在播放的画面留洞，否则视频会在过渡期间定格。"""
     window._apply_settings(replace(window.preferences, theme='light'), changed_fields={'theme'})
     surface = _LiveSurface(window).place(window)
     surface.color = QColor('#00ff00')      # 切换前的最后一帧
@@ -715,7 +776,7 @@ def test_live_reveal_repaints_opaque_viewports_and_never_blanks_window(window, a
     回归两条实拍故障：
     1. `_expose_delta` 只调 `window.update()`，Qt 会跳过带 `WA_OpaquePaintEvent`
        的 `TranscriptViewport` 和 `NavigationViewport`，整片对话区与侧栏列表
-       在整个 560ms 里停在旧主题，甚至出现新色文字压旧底色（黑字压黑底）；
+       在整个过渡期间停在旧主题，甚至出现新色文字压旧底色（黑字压黑底）；
     2. 圆扫满窗口时 `covered` 变空，`setMask(QRegion())` 反而把遮罩清掉，
        `WA_OpaquePaintEvent` 覆盖层空绘一帧把 `WA_TranslucentBackground` 窗口
        整个冲成 alpha=0（录屏里整窗消失 1–3 帧）。
@@ -991,4 +1052,113 @@ def test_workspace_live_media_hole_preserves_main_panel_frame_corners_and_border
     preview.deleteLater()
     if window.file_workspace.expanded:
         window.file_workspace.toggle_expanded()
+
+
+@pytest.mark.parametrize('initial', ['dark', 'light'])
+def test_workspace_divider_follows_circular_reveal_with_live_media(window, app, initial):
+    """分屏态打开实时网页预览切主题时，右侧栏左缘分隔线必须随扩散圆逐段翻色而非瞬间变色。
+
+    回归截图故障：`FileWorkspace.divider`（`WorkspaceEdge`）在工作台左缘 x=0 处绘制
+    1 物理像素竖线，正贴着 `HtmlPreview` / `WorkspaceBrowser` 视口的左缘。分屏态下
+    它位于主卡片中部，不在 `MainPanelFrame` 外圈内；媒体洞若未把这条分隔线扣出，
+    点击切主题瞬间、扩散圆还没扫到前，整段预览区旁的分隔线就会直接跳变成新主题色。
+    """
+    from PySide6.QtWidgets import QVBoxLayout
+
+    class _WorkspaceLivePreview(QWidget):
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self.color = QColor('#040812')
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(0, 0, 0, 0)
+            self.view = QWidget(self)
+            self.view.paintEvent = self._paint_view
+            lay.addWidget(self.view)
+
+        def _paint_view(self, event):
+            with QPainter(self.view) as painter:
+                painter.fillRect(event.rect(), self.color)
+
+        def paintEvent(self, event):
+            with QPainter(self) as painter:
+                painter.fillRect(event.rect(), theme.token_color('canvas'))
+
+        def theme_live_surface(self):
+            return self.isVisible() and self.view.isVisible()
+
+        def theme_live_rect(self):
+            return self.view
+
+    window._apply_settings(replace(window.preferences, theme=initial), changed_fields={'theme'})
+    window.file_workspace.set_open(True)
+    if window.file_workspace.expanded:
+        window.file_workspace.toggle_expanded()
+    preview = _WorkspaceLivePreview(window.file_workspace.pages)
+    window.file_workspace.pages.addWidget(preview)
+    window.file_workspace.pages.setCurrentWidget(preview)
+    settle(window)
+
+    target = 'light' if initial == 'dark' else 'dark'
+    old_divider = theme.DESIGN_TOKENS[initial]['canvas_border']
+    new_divider = theme.DESIGN_TOKENS[target]['canvas_border']
+    divider = window.file_workspace.divider
+    assert divider.isVisible()
+
+    dx = divider.mapTo(window, QPoint(0, 0)).x()
+    view_top = preview.view.mapTo(window, QPoint(0, 0)).y()
+    view_bottom = view_top + preview.view.height()
+    pt_header = QPoint(dx, divider.mapTo(window, QPoint(0, 20)).y())
+    pt_upper = QPoint(dx, view_top + 40)
+    pt_lower = QPoint(dx, view_bottom - 40)
+    pt_inside = preview.view.mapTo(window, preview.view.rect().center())
+
+    def sample(img, pt):
+        scale = img.devicePixelRatio()
+        return img.pixelColor(round(pt.x() * scale), round(pt.y() * scale)).name()
+
+    try:
+        assert toggle_theme(window)
+        reveal = window._theme_reveal
+        assert isinstance(reveal, ThemeReveal) and reveal.live and reveal.media_rects
+        reveal.animation.pause()
+        reveal.animation.setCurrentTime(0)
+        preview.color = QColor('#00cc66')
+        preview.view.update()
+        app.processEvents()
+
+        # r=0：整条分隔线（顶栏段、预览区上段、预览区下段）都必须仍在旧帧遮罩之下。
+        assert reveal.covered.contains(pt_header)
+        assert reveal.covered.contains(pt_upper)
+        assert reveal.covered.contains(pt_lower)
+        at_zero = window.grab().toImage()
+        assert sample(at_zero, pt_inside) == '#00cc66', '预览区内部实时画面在 r=0 必须照常刷新'
+        assert sample(at_zero, pt_header) == old_divider
+        assert sample(at_zero, pt_upper) == old_divider, '扩散圆未到时预览区旁分隔线不得抢先变色'
+        assert sample(at_zero, pt_lower) == old_divider, '扩散圆未到时预览区旁分隔线不得抢先变色'
+
+        # 扩散圆扫过上段、尚未扫到下段：上段翻为新主题色，下段仍保持旧主题色。
+        ox, oy = reveal.origin.x(), reveal.origin.y()
+        d_upper = math.hypot(pt_upper.x() - ox, pt_upper.y() - oy)
+        d_lower = math.hypot(pt_lower.x() - ox, pt_lower.y() - oy)
+        assert d_lower > d_upper + 24
+        reveal.set_radius((d_upper + d_lower) / 2.0)
+        app.processEvents()
+        mid_grab = window.grab().toImage()
+        mid_store = window.backingStore().paintDevice()
+        assert sample(mid_grab, pt_upper) == new_divider
+        assert sample(mid_grab, pt_lower) == old_divider
+        assert sample(mid_store, pt_upper) == new_divider
+        assert sample(mid_store, pt_lower) == old_divider
+
+        complete(window, app)
+        settled = window.grab().toImage()
+        assert sample(settled, pt_upper) == new_divider
+        assert sample(settled, pt_lower) == new_divider
+    finally:
+        if window._theme_reveal is not None:
+            window._theme_reveal.finish()
+        window.file_workspace.pages.removeWidget(preview)
+        preview.deleteLater()
+
 

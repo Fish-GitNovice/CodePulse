@@ -192,10 +192,14 @@ def test_home_actions_are_centered_rows_with_real_targets(window, qapp):
     assert workspace.pages.currentWidget() is workspace.home
     home = workspace.home
     assert [row.text() for row in home.actions] == ['打开浏览器', '查看工作空间', '查看变更', '打开终端']
-    # 一列固定宽度、水平居中，行高 46，上下留白对称。
-    assert home.block.width() == home.WIDTH
+    # 2×2 模块化 Bento 卡片网格水平居中，四张卡等高且分居两行两列。
+    expected_w = min(home.WIDTH, home.width() - 40)
+    assert home.block.width() == expected_w
     assert abs(home.block.x() + home.block.width() / 2 - home.width() / 2) <= 1
-    assert all(row.height() == 46 for row in home.actions)
+    assert all(row.height() == row.HEIGHT for row in home.actions)
+    assert home.actions[0].y() == home.actions[1].y()
+    assert home.actions[2].y() == home.actions[3].y() > home.actions[0].y()
+    assert home.actions[0].x() == home.actions[2].x() < home.actions[1].x()
     home.actions[2].click()
     assert workspace.pages.currentWidget() is workspace.changes_page
 

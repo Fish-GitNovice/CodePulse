@@ -646,7 +646,7 @@ class _ThemeMiniSwatch(QWidget):
                 painter.setClipPath(clip)
                 half = self.width() / 2.0
                 painter.fillRect(QRectF(0, 0, half, self.height()), QColor("#ffffff"))
-                painter.fillRect(QRectF(half, 0, self.width() - half, self.height()), QColor("#08090c"))
+                painter.fillRect(QRectF(half, 0, self.width() - half, self.height()), QColor("#070708"))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#f1f1f4"))
                 painter.drawRoundedRect(QRectF(2.5, 2.5, self.width() * 0.28, self.height() - 5.0), 3, 3)
@@ -663,7 +663,7 @@ class _ThemeMiniSwatch(QWidget):
             return
 
         is_dark = self._mode == "dark"
-        bg = QColor("#08090c" if is_dark else "#ffffff")
+        bg = QColor("#070708" if is_dark else "#ffffff")
         side = QColor("#111216" if is_dark else "#f4f4f6")
         border = QColor("#23252d" if is_dark else "#d6d6da")
         line = QColor("#252832" if is_dark else "#e6e6ea")

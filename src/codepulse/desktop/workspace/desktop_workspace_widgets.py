@@ -4,10 +4,10 @@ from math import ceil
 import re
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextCursor, QTextOption
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QRadialGradient, QShortcut, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem, QPlainTextDocumentLayout,
-    QPlainTextEdit, QPushButton, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout,
+    QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem, QPlainTextDocumentLayout,
+    QPlainTextEdit, QPushButton, QSizePolicy, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout,
     QWidget,
 )
 
@@ -898,23 +898,36 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+_WORKBENCH_ACTION_META: dict[str, tuple[str, str, str]] = {
+    'browser': ('本地预览与网页调试', '#6da3ff', '#2563eb'),
+    'folder': ('浏览项目目录与文件', '#7dd3fc', '#0284c7'),
+    'history': ('会话与 Git 变更差异', '#e5a93c', '#c7753d'),
+    'terminal': ('命令执行与持久终端', '#3ddc84', '#16a34a'),
+}
+
+
 class WorkbenchAction(KeyboardFocusMixin, QPushButton):
-    """空面板里的一行动作：图标微卡在左、动作名称在右，整行可点。"""
+    """CodePulse 工作台模块化能力卡片：无图标底框、常态极简中性、悬停点亮语义微光。"""
 
-    HEIGHT = 46
-    PAD = 14
-    TILE = 28
-    GAP = 12
-    GLYPH = 15
+    HEIGHT = 94
+    RADIUS = 12.0
+    PAD_X = 16
+    PAD_TOP = 15
+    GLYPH = 18
 
-    def __init__(self, label, kind, pixmap_factory, parent=None):
+    def __init__(self, label, kind, pixmap_factory, parent=None, *, subtitle: str = ''):
         super().__init__(label, parent)
         self.setObjectName('workbenchAction')
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(self.HEIGHT)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(label)
         self.kind = kind
+        meta = _WORKBENCH_ACTION_META.get(kind, ('', '#6da3ff', '#2563eb'))
+        self.subtitle = subtitle or meta[0]
+        self._accent_dark = meta[1]
+        self._accent_light = meta[2]
         self._factory = pixmap_factory
         self._glyph = None
         self._hovered = False
@@ -934,8 +947,10 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
         parent = self.parentWidget()
         if parent is not None:
             parent.update()
+            grandparent = parent.parentWidget()
+            if grandparent is not None:
+                grandparent.update()
 
-    # 自绘的行不经过原生样式，悬停/焦点要自己触发重绘并同步父卡片隐藏相邻分隔线。
     def enterEvent(self, event):
         self._hovered = True
         self._repaint_row()
@@ -984,95 +999,228 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
         super().mouseReleaseEvent(event)
         self._repaint_row()
 
+    def _accent_color(self) -> QColor:
+        return QColor(self._accent_dark if theme.is_dark() else self._accent_light)
+
+    @staticmethod
+    def _paint_corner_arrow(painter: QPainter, cx: float, cy: float, color: QColor) -> None:
+        """Draw a crisp vector north-east launch arrow aligned to the icon row."""
+        pen = QPen(color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.save()
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # 8.5px diagonal shaft + crisp arrowhead inside an ~11px box
+        x0, y0 = cx - 3.6, cy + 3.6
+        x1, y1 = cx + 3.6, cy - 3.6
+        painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+        painter.drawLine(QPointF(x1 - 4.4, y1), QPointF(x1, y1))
+        painter.drawLine(QPointF(x1, y1), QPointF(x1, y1 + 4.4))
+        painter.restore()
+
     def paintEvent(self, event):
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
 
         active = self._is_active()
+        pressed = self.isDown()
+        dark = theme.is_dark()
+        animated = theme.animation_enabled()
+        rect = QRectF(self.rect())
+        pad_x = 13.0 if rect.width() < 176.0 else float(self.PAD_X)
+        accent = self._accent_color()
+
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if active:
-                pill = QRectF(self.rect()).adjusted(6, 3, -6, -3)
-                if theme.animation_enabled():
-                    pill_fill = theme.token_color('selected' if self.isDown() else 'hover')
-                elif theme.is_dark():
-                    pill_fill = theme.token_color('sidebar_action_hover' if self.isDown() else 'hover')
-                else:
-                    # 对齐侧栏搜索胶囊(#f3f3f4)的清爽冷中性底色，避开发沉的中性灰块。
-                    pill_fill = QColor('#eaecef' if self.isDown() else '#f3f3f5')
-                theme.paint_surface(painter, pill, 8, fill=pill_fill, border=None)
-            tile = QRectF(self.PAD, (self.height() - self.TILE) / 2, self.TILE, self.TILE)
-            if theme.animation_enabled():
-                tile_fill = QColor(theme.token_color('table_header' if active else 'wash'))
-                tile_fill.setAlpha(210 if active else 155)
-                tile_border = QColor(theme.token_color('border'))
-                tile_border.setAlpha(185 if active else 135)
-                glyph_color = theme.token('ink' if active else 'ink_soft')
-            elif theme.is_dark():
-                # 深色卡面(#111216)上的冷黑曜石徽章：常态抬起一档，悬停再抬一档。
-                tile_fill = theme.token_color('sidebar_action_hover' if active else 'hover')
-                tile_border = theme.token_color('border_strong' if active else 'border')
-                glyph_color = theme.token('ink' if active else 'ink_soft')
+            if animated:
+                theme.paint_animation_surface(self, painter, self.rect(), int(self.RADIUS), hover=active)
             else:
-                # 浅色纯白卡面(#ffffff)：常态取 rail_surface(#f6f6f7) 与 rail_border(#ececee)，
-                # 悬停翻回纯白抬起于浅灰行底之上，消除「灰套灰套灰」的发闷感。
-                tile_fill = theme.token_color('sheet' if active else 'rail_surface')
-                tile_border = QColor('#d6d6dc' if active else theme.token('rail_border'))
-                glyph_color = theme.token('ink') if active else '#4c4c52'
-            theme.paint_surface(painter, tile, 7, fill=tile_fill, border=tile_border)
-            glyph_inset = (self.TILE - self.GLYPH) / 2
-            icon_rect = QRectF(
-                tile.x() + glyph_inset, tile.y() + glyph_inset, self.GLYPH, self.GLYPH
-            )
+                if dark:
+                    if pressed:
+                        fill, border = QColor('#191c26'), QColor('#3c4154')
+                    elif active:
+                        fill, border = QColor('#151822'), QColor('#323748')
+                    else:
+                        fill, border = QColor('#101116'), QColor('#20222c')
+                else:
+                    if pressed:
+                        fill, border = QColor('#f1f3f7'), QColor('#bfc6d4')
+                    elif active:
+                        fill, border = QColor('#ffffff'), QColor('#ced4df')
+                    else:
+                        fill, border = QColor('#fafafb'), QColor('#e6e8ee')
+                theme.paint_surface(painter, rect, self.RADIUS, fill=fill, border=border)
+
+                if active:
+                    inner = rect.adjusted(1.0, 1.0, -1.0, -1.0)
+                    clip = QPainterPath()
+                    clip.addRoundedRect(inner, self.RADIUS - 1.0, self.RADIUS - 1.0)
+                    painter.save()
+                    painter.setClipPath(clip)
+                    # Subtle ambient glow anchored behind the top-left icon.
+                    glow_cx = pad_x + self.GLYPH * 0.5
+                    glow_cy = float(self.PAD_TOP) + self.GLYPH * 0.5
+                    glow = QRadialGradient(glow_cx, glow_cy, 96.0)
+                    c_start = QColor(accent)
+                    c_start.setAlpha(28 if dark else 18)
+                    c_end = QColor(accent)
+                    c_end.setAlpha(0)
+                    glow.setColorAt(0.0, c_start)
+                    glow.setColorAt(1.0, c_end)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(glow)
+                    painter.drawRect(inner)
+                    # Delicate 1-physical-pixel pulse highlight along the flat top inner edge.
+                    dpr = painter.device().devicePixelRatioF() or 1.0
+                    edge_left = inner.left() + self.RADIUS
+                    edge_w = max(0.0, inner.width() * 0.64)
+                    edge_grad = QLinearGradient(edge_left, inner.top(), edge_left + edge_w, inner.top())
+                    e0, e1, e2 = QColor(accent), QColor(accent), QColor(accent)
+                    e0.setAlpha(0)
+                    e1.setAlpha(105 if dark else 80)
+                    e2.setAlpha(0)
+                    edge_grad.setColorAt(0.0, e0)
+                    edge_grad.setColorAt(0.28, e1)
+                    edge_grad.setColorAt(1.0, e2)
+                    painter.fillRect(QRectF(edge_left, inner.top(), edge_w, 1.0 / dpr), edge_grad)
+                    painter.restore()
+
+            # Borderless vector glyph: calm monochrome at rest, semantic accent on hover/focus.
+            if active:
+                glyph_color = accent.name()
+            elif dark or animated:
+                glyph_color = theme.token('ink_soft')
+            else:
+                glyph_color = '#4b4e57'
+            icon_rect = QRectF(pad_x, float(self.PAD_TOP), float(self.GLYPH), float(self.GLYPH))
             paint_icon(painter, self.kind, glyph_color, icon_rect)
-            painter.setFont(workbench_ui_font(13))
+
+            # Top-right subtle launch arrow.
+            arrow_dx = 1.2 if active else 0.0
+            arrow_dy = -1.2 if active else 0.0
+            if active:
+                arrow_color = QColor(accent)
+                arrow_color.setAlpha(215 if dark else 200)
+            else:
+                arrow_color = QColor(255, 255, 255, 44) if dark else QColor(24, 24, 27, 46)
+            self._paint_corner_arrow(
+                painter,
+                rect.right() - pad_x - 5.0 + arrow_dx,
+                float(self.PAD_TOP) + self.GLYPH * 0.5 + arrow_dy,
+                arrow_color,
+            )
+
+            # Title & subtitle stacked cleanly below the icon row.
+            text_w = max(24.0, rect.width() - pad_x * 2.0)
+            title_font = workbench_ui_font(13.5, 500)
+            title_text = QFontMetricsF(title_font).elidedText(self.text(), Qt.TextElideMode.ElideRight, text_w)
+            painter.setFont(title_font)
             painter.setPen(theme.token_color('ink'))
-            left = self.PAD + self.TILE + self.GAP
             draw_text_centred(
                 painter,
-                QRectF(left, 0, max(0, self.width() - left - self.PAD), self.height()),
-                self.text(),
+                QRectF(pad_x, 46.0, text_w, 20.0),
+                title_text,
             )
+
+            if self.subtitle:
+                sub_font = workbench_ui_font(11.5, 400)
+                sub_text = QFontMetricsF(sub_font).elidedText(self.subtitle, Qt.TextElideMode.ElideRight, text_w)
+                painter.setFont(sub_font)
+                sub_color = QColor(theme.token_color('ink_soft' if active else 'muted'))
+                if active:
+                    sub_color.setAlpha(205 if dark else 195)
+                painter.setPen(sub_color)
+                draw_text_centred(
+                    painter,
+                    QRectF(pad_x, 67.0, text_w, 16.0),
+                    sub_text,
+                )
+
+
+class _WorkbenchHomeHeader(QWidget):
+    """Minimal CodePulse workbench identity strip above the 2x2 Bento grid."""
+
+    HEIGHT = 24
+
+    def __init__(self, owner, parent=None):
+        super().__init__(parent)
+        self.owner = owner
+        self.setObjectName('workbenchHomeHeader')
+        self.setFixedHeight(self.HEIGHT)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def _project_name(self) -> str:
+        root = getattr(self.owner, '_root', None)
+        if root is not None:
+            name = getattr(root, 'name', '') or str(root)
+            if name:
+                return str(name)
+        host = getattr(self.owner, 'host', None)
+        project = getattr(host, 'project', None) if host is not None else None
+        if project is not None:
+            name = getattr(project, 'name', '') or str(project)
+            if name:
+                return str(name)
+        return ''
+
+    def paintEvent(self, event):
+        dark = theme.is_dark()
+        rect = QRectF(self.rect())
+        cy = rect.center().y()
+        x = 2.0
+
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            # Signature CodePulse heartbeat wave glyph.
+            pulse_color = QColor('#6da3ff' if dark else '#2563eb')
+            pulse_pen = QPen(pulse_color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pulse_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            wave = QPainterPath()
+            wave.moveTo(x + 0.5, cy)
+            wave.lineTo(x + 3.8, cy)
+            wave.lineTo(x + 6.0, cy - 4.8)
+            wave.lineTo(x + 8.8, cy + 4.8)
+            wave.lineTo(x + 11.2, cy)
+            wave.lineTo(x + 14.8, cy)
+            painter.drawPath(wave)
+
+            title_font = workbench_ui_font(12.5, 600)
+            title = '工作台'
+            title_w = QFontMetricsF(title_font).horizontalAdvance(title)
+            title_x = x + 21.0
+            painter.setFont(title_font)
+            painter.setPen(theme.token_color('ink'))
+            draw_text_centred(painter, QRectF(title_x, 0.0, title_w + 4.0, rect.height()), title)
+
+            project_name = self._project_name()
+            if project_name:
+                meta_font = workbench_ui_font(11.5, 400)
+                fm = QFontMetricsF(meta_font)
+                right_edge = rect.right() - 2.0
+                left_limit = title_x + title_w + 18.0
+                max_text_w = right_edge - left_limit - 12.0
+                if max_text_w > 24.0:
+                    elided = fm.elidedText(project_name, Qt.TextElideMode.ElideMiddle, max_text_w)
+                    text_w = fm.horizontalAdvance(elided)
+                    text_x = right_edge - text_w
+                    dot_x = text_x - 8.5
+                    dot_color = QColor('#3ddc84' if dark else '#22c55e')
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(dot_color)
+                    painter.drawEllipse(QPointF(dot_x, cy), 2.6, 2.6)
+                    painter.setFont(meta_font)
+                    painter.setPen(theme.token_color('muted'))
+                    draw_text_centred(painter, QRectF(text_x, 0.0, text_w + 2.0, rect.height()), elided)
 
 
 class WorkbenchBlock(QFrame):
-    """空面板动作卡片容器：圆角纸面 + 行间内缩极细分隔线（悬停时自动避让）。"""
+    """2×2 独立能力卡片网格容器：透明无外框，由每张卡片各自承载冷黑曜石/纯白纸面。"""
 
     def paintEvent(self, event):
-        from codepulse.glass.controls import composer_outline, composer_outline_brush
-
         super().paintEvent(event)
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if theme.animation_enabled():
-                card_fill = theme.token_color('table_bg')
-                card_border = 'border'
-                divider = QColor(theme.token_color('border'))
-                divider.setAlpha(110)
-            else:
-                # 与主画布输入卡 / 提问卡共用同一套纸面、轮廓线与冷黑曜石层级。
-                card_fill = theme.token_color('sidebar' if theme.is_dark() else 'sheet')
-                card_border = composer_outline_brush(QRectF(self.rect()))
-                divider = QColor(composer_outline())
-                divider.setAlpha(210 if theme.is_dark() else 125)
-            theme.paint_surface(painter, QRectF(self.rect()), 12, fill=card_fill, border=card_border)
-            actions = [child for child in self.findChildren(WorkbenchAction) if child.isVisible()]
-            if len(actions) < 2:
-                return
-            ratio = painter.device().devicePixelRatioF() or 1.0
-            line_h = 1.0 / ratio
-            left = WorkbenchAction.PAD + WorkbenchAction.TILE + WorkbenchAction.GAP
-            right = max(left, self.width() - 16)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-            for first, second in zip(actions, actions[1:]):
-                if first._is_active() or second._is_active():
-                    continue
-                mid_y = (first.geometry().bottom() + 1 + second.geometry().top()) / 2
-                y = round(mid_y * ratio) / ratio
-                painter.fillRect(QRectF(left, y, right - left, line_h), divider)
 
 
 class WorkbenchHome(QFrame):
-    """空面板：项目动作居中一列，上下留白对称，不再有标题和文件入口。"""
+    """CodePulse 工作台首页：顶部脉冲眉标 + 2×2 模块化 Bento 卡片矩阵 + 会话产物列表。"""
 
     ACTIONS = (
         ('browser', '打开浏览器', 'open_in_browser'),
@@ -1080,7 +1228,7 @@ class WorkbenchHome(QFrame):
         ('history', '查看变更', 'show_changes'),
         ('terminal', '打开终端', 'open_terminal'),
     )
-    WIDTH = 320
+    WIDTH = 428
 
     def __init__(self, owner, pixmap_factory):
         super().__init__()
@@ -1088,24 +1236,30 @@ class WorkbenchHome(QFrame):
         self.owner = owner
         outer = QVBoxLayout(self)
         self.outer = outer
-        outer.setContentsMargins(24, 28, 24, 28)
+        outer.setContentsMargins(20, 24, 20, 24)
         outer.setSpacing(0)
         outer.addStretch(1)
+        self.header = _WorkbenchHomeHeader(owner, self)
+        outer.addWidget(self.header, 0, Qt.AlignmentFlag.AlignHCenter)
+        outer.addSpacing(12)
         self.block = WorkbenchBlock()
         self.block.setObjectName('workbenchActions')
-        column = QVBoxLayout(self.block)
-        column.setContentsMargins(0, 5, 0, 5)
-        column.setSpacing(0)
+        grid = QGridLayout(self.block)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
         self.actions = []
-        for kind, label, method in self.ACTIONS:
-            row = WorkbenchAction(label, kind, pixmap_factory)
-            row.clicked.connect(getattr(owner, method))
-            column.addWidget(row)
-            self.actions.append(row)
+        for index, (kind, label, method) in enumerate(self.ACTIONS):
+            card = WorkbenchAction(label, kind, pixmap_factory)
+            card.clicked.connect(getattr(owner, method))
+            grid.addWidget(card, index // 2, index % 2)
+            self.actions.append(card)
         outer.addWidget(self.block, 0, Qt.AlignmentFlag.AlignHCenter)
         self.artifact_section = QWidget()
         artifacts = QVBoxLayout(self.artifact_section)
-        artifacts.setContentsMargins(0, 20, 0, 0)
+        artifacts.setContentsMargins(0, 18, 0, 0)
         artifacts.setSpacing(8)
         self.artifact_heading = SectionHeading()
         self.artifact_heading.setObjectName('workbenchArtifactHeading')
@@ -1141,6 +1295,7 @@ class WorkbenchHome(QFrame):
     def showEvent(self, event):
         super().showEvent(event)
         self._reset_artifact_state()
+        self.header.update()
 
     def hideEvent(self, event):
         self._reset_artifact_state()
@@ -1178,40 +1333,40 @@ class WorkbenchHome(QFrame):
         self._size_columns()
 
     def _size_columns(self):
-        width = max(120, min(520 if self.artifact_paths else self.WIDTH, self.width() - 48))
+        width = max(220, min(520 if self.artifact_paths else self.WIDTH, self.width() - 40))
+        self.header.setFixedWidth(width)
         self.block.setFixedWidth(width)
         self.artifact_section.setFixedWidth(width)
 
     def sync_theme(self):
+        self.header.update()
         for row in self.actions:
             row.sync_theme()
         self.artifact_list.viewport().update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # 固定列宽而不是靠 sizeHint：行只有文字那么宽，居中会缩成一小团。
         self._size_columns()
 
     def paintEvent(self, event):
         super().paintEvent(event)
-        if theme.animation_enabled() or not self.block.isVisible():
+        if theme.animation_enabled() or theme.is_dark() or not self.block.isVisible():
             return
         if getattr(self.window(), '_wallpaper_effects_active', False):
             return
-        dark = theme.is_dark()
-        card = QRectF(self.block.geometry()).translated(0.0, 5.0 if dark else 2.0)
-        if not event.rect().intersects(card.adjusted(-20.0, -20.0, 20.0, 20.0).toAlignedRect()):
-            return
-        # 与输入卡外圈环境投影同参，保持左右两栏浮层质感一致。
+        block_origin = self.block.pos()
         with QPainter(self) as painter:
-            theme.paint_gaussian_shadow_layers(
-                painter, card, 12.0,
-                15.0 if dark else 7.0,
-                88.0 if dark else 15.0,
-                dy=3.7 if dark else 0.8,
-                sigma=4.8 if dark else 2.4,
-                steps=24,
-            )
+            for card in self.actions:
+                if not card.isVisible():
+                    continue
+                rect = QRectF(card.geometry()).translated(block_origin.x(), block_origin.y() + 1.5)
+                if not event.rect().intersects(rect.adjusted(-12.0, -12.0, 12.0, 12.0).toAlignedRect()):
+                    continue
+                theme.paint_gaussian_shadow_layers(
+                    painter, rect, WorkbenchAction.RADIUS,
+                    6.0, 11.0 if card._is_active() else 7.0,
+                    dy=0.8, sigma=2.2, steps=16,
+                )
 
 
 class WorkbenchEmptyIllustration(QWidget):

@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
+from codepulse.desktop.settings.desktop_settings_backdrop import present_backdrop
 from codepulse.desktop.shell.desktop_shortcuts import SHADOW_MARGIN, SHEET_RADIUS, shortcut_map
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import paint_popup_shadow, popup_card_border
@@ -36,7 +37,7 @@ from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_
 from codepulse.desktop.theme.desktop_typography import control_font, draw_text_centred, set_ui_height, ui_px, visual_centre_shift
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, navigation_font
 from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
-from codepulse.glass.dialog import GlassDialog
+from codepulse.glass.dialog import GlassDialog, fit_dialog_to_screen, visible_dialog_area
 from codepulse.mutations import win_long_path
 from codepulse.sessions import CLIENT_DESKTOP, sessions_dir, time_ago
 from codepulse.sessions_codec import (
@@ -647,8 +648,12 @@ class CommandPaletteDialog(GlassDialog):
         self.host = host_window
         self.setObjectName("commandPaletteDialog")
         self.setWindowTitle("搜索与命令")
-        self.setModal(True)
+        # 采用非模态窗 + 宿主压暗背板（SettingsBackdrop），既视觉分层压暗底层页面、
+        # 阻断底层交互，又支持点击窗口任意空白处直接关闭面板。
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self._keep_centered = False
+        self._backdrop = None
 
         self._scope = "all"
         self._generation = 0
@@ -857,26 +862,46 @@ class CommandPaletteDialog(GlassDialog):
         if initial_query.strip():
             self._schedule_message_search()
         self._position_in_host()
-        self.open()
+        self.show()
         self.raise_()
         self.activateWindow()
         self.search_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.search_input.selectAll()
         self._sync_rail()
 
+    def _apply_responsive_geometry(self, *, center: bool = False):
+        super()._apply_responsive_geometry(center=False)
+        if self.isVisible():
+            self._position_in_host()
+
     def _position_in_host(self) -> None:
         host = self.host
         if host is None or not isValid(host):
             return
-        frame = host.frameGeometry()
-        x = frame.center().x() - self.width() // 2
-        y = frame.top() + max(ui_px(48), int(frame.height() * 0.14)) - self.shadow
-        screen = host.screen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            x = max(avail.left(), min(x, avail.right() - self.width()))
-            y = max(avail.top(), min(y, avail.bottom() - self.height()))
+        area = visible_dialog_area(self) or host.frameGeometry()
+        x = area.center().x() - self.width() // 2
+        y = area.top() + max(ui_px(48), int(area.height() * 0.14)) - self.shadow
+        x = max(area.left(), min(x, area.right() + 1 - self.width()))
+        y = max(area.top(), min(y, area.bottom() + 1 - self.height()))
         self.move(x, y)
+
+    def _dismiss_backdrop(self) -> None:
+        backdrop = self._backdrop
+        self._backdrop = None
+        if backdrop is not None and isValid(backdrop):
+            backdrop.dismiss(id(self))
+
+    def showEvent(self, event) -> None:
+        host = self.host
+        if self._host_watched is None and host is not None and isValid(host):
+            self._host_watched = host
+            host.installEventFilter(self)
+        super().showEvent(event)
+        self._position_in_host()
+        fit_dialog_to_screen(self, position=self.pos())
+        if host is not None and isValid(host) and host.isVisible():
+            self._backdrop = present_backdrop(self, host, reveal=True)
+        self._sync_rail()
 
     def _sync_rail(self) -> None:
         rail = getattr(self.host, "left_rail", None)
@@ -890,12 +915,20 @@ class CommandPaletteDialog(GlassDialog):
         self._jobs.clear()
         self._searching_messages = False
 
+    def done(self, result: int) -> None:
+        self._dismiss_backdrop()
+        self._stop_worker()
+        super().done(result)
+        self._sync_rail()
+
     def hideEvent(self, event) -> None:
+        self._dismiss_backdrop()
         self._stop_worker()
         super().hideEvent(event)
         self._sync_rail()
 
     def closeEvent(self, event) -> None:
+        self._dismiss_backdrop()
         self._stop_worker()
         super().closeEvent(event)
         self._sync_rail()
@@ -910,6 +943,9 @@ class CommandPaletteDialog(GlassDialog):
         super().mousePressEvent(event)
 
     def eventFilter(self, watched, event) -> bool:
+        if watched is self._host_watched and event.type() == QEvent.Type.Move and self.isVisible():
+            self._position_in_host()
+            return False
         search_input = getattr(self, "search_input", None)
         if search_input is not None and watched is search_input and event.type() == QEvent.Type.KeyPress:
             key = event.key()
@@ -1411,21 +1447,27 @@ class CommandPaletteDialog(GlassDialog):
             return
 
         aid = item.action_id
+        dest = w.active_destination() if callable(getattr(w, "active_destination", None)) else ""
         if aid == "new_chat":
             w._open_home()
             w.sidebar_navigation.new_chat()
         elif aid == "open_home":
             w._open_home()
         elif aid == "open_inbox":
-            w._open_inbox()
+            if dest != "inbox":
+                w._open_inbox()
         elif aid == "open_runtime":
-            w._open_runtime()
+            if dest != "runtime":
+                w._open_runtime()
         elif aid == "open_automation":
-            w._open_automation()
+            if dest != "schedules":
+                w._open_automation()
         elif aid == "open_plugins":
-            w._open_plugins()
+            if dest != "plugins":
+                w._open_plugins()
         elif aid == "open_usage":
-            w._open_usage()
+            if dest != "usage":
+                w._open_usage()
         elif aid == "open_settings":
             w.open_settings()
         elif aid == "toggle_theme":
@@ -1445,7 +1487,7 @@ class CommandPaletteDialog(GlassDialog):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             rect = QRectF(self.rect()).adjusted(self.shadow, self.shadow, -self.shadow, -self.shadow)
             paint_popup_shadow(painter, rect, self.sheet_radius)
-            border = popup_card_border()
+            border = theme.token_color("border_strong") if theme.is_dark() else popup_card_border()
             fill = theme.token_color("sheet")
             theme.paint_surface(painter, rect, self.sheet_radius, fill=fill, border=border)
 
@@ -1456,6 +1498,9 @@ def open_command_palette(window, *, initial_query: str = "") -> CommandPaletteDi
     if dlg is not None and isValid(dlg) and dlg.isVisible():
         dlg.reject()
         return dlg
+    dismiss = getattr(window, "_dismiss_top_level_overlays", None)
+    if callable(dismiss):
+        dismiss(exclude="command_palette", close_settings=True)
     if dlg is None or not isValid(dlg):
         dlg = CommandPaletteDialog(window)
         window._command_palette = dlg

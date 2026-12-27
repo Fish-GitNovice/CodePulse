@@ -686,7 +686,7 @@ def test_v13_layout_and_new_bridge_slots(window):
       panelBgColor: getComputedStyle(document.getElementById('panel')).backgroundColor,
       panelAfterShadow: getComputedStyle(document.getElementById('panel'), '::after').boxShadow,
     })"""))
-    assert colors["winBg"] in {"#08090c", "#ffffff"}
+    assert colors["winBg"] in {"#070708", "#ffffff"}
     assert colors["winBorder"] in {"#2f3340", "#b0b0b0"}
     assert colors["sidebarBg"] in {"#111216", "#fafafa"}
     border_px = float(colors["panelBorderTop"].removesuffix("px"))

@@ -38,7 +38,7 @@ from codepulse.desktop.theme.desktop_tooltip import TIP_GAP, anchored_position
 from codepulse.desktop.theme.desktop_typography import set_ui_height, control_font, ui_px, workspace_mono_font
 from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK_CSS
 from codepulse.glass.controls import flat_button
-from codepulse.glass.dialog import GlassDialog
+from codepulse.glass.dialog import GlassDialog, ModalScrim
 from codepulse.glass.surface import centered_label, label
 
 # 详情页最多显示的字符数：注册表本身硬截 2 MB，但把 2 MB 全塞进
@@ -401,11 +401,12 @@ class CancelTaskDialog(GlassDialog):
         self.setWindowTitle("取消后台任务？")
         self.setModal(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._scrim = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(14)
         heading = label("取消这个后台任务？", "dialogTitle")
-        theme.style_widget(heading, "color:@ink; font-size:15px; font-weight:600; background:transparent;")
+        theme.style_widget(heading, "color:@ink; font-size:15px; font-weight:700; background:transparent;")
         layout.addWidget(heading)
         detail = label(f"{title}\n取消后进程会被终止，已产生的输出仍保留在面板里。", "muted")
         detail.setWordWrap(True)
@@ -438,9 +439,29 @@ class CancelTaskDialog(GlassDialog):
         layout.addLayout(actions)
         self.set_responsive_width(360, scale_ui_px=True, min_floor=240)
 
+    def _release_scrim(self) -> None:
+        if self._scrim is not None:
+            self._scrim.release()
+            self._scrim = None
+
     def showEvent(self, event):
+        if self._scrim is None:
+            host = self.parentWidget().window() if self.parentWidget() is not None else None
+            self._scrim = ModalScrim.attach(host)
         super().showEvent(event)
         self.keep_button.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def hideEvent(self, event):
+        self._release_scrim()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._release_scrim()
+        super().closeEvent(event)
+
+    def done(self, result):
+        self._release_scrim()
+        super().done(result)
 
 
 class _TaskStatusDot(QWidget):

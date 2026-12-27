@@ -185,7 +185,7 @@ def test_desktop_styles_only_request_real_native_weights(qapp):
                       for style in QFontDatabase.styles(FONT_FAMILY))}
     # 桌面模块已按职责分组，扫描要从包根递归，不能只看 typography 自己所在的目录。
     desktop_dir = Path(typography.__file__).parents[1]
-    files = [*desktop_dir.rglob('desktop*.py'), *desktop_dir.parent.joinpath('glass').glob('*.py')]
+    files = [*desktop_dir.rglob('*.py'), *desktop_dir.parent.joinpath('glass').glob('*.py')]
     unsupported = []
     for path in files:
         tree = ast.parse(path.read_text(encoding='utf-8'))

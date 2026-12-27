@@ -24,6 +24,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, set_ui_height, set_ui_size, ui_px
+from codepulse.desktop.theme.desktop_ui import navigation_font
 from codepulse.desktop.workspace.desktop_workspace import FileWorkspace, WorkspaceSplitter
 from codepulse.glass import (
     EditNoticeBar,
@@ -124,9 +125,10 @@ class _GlassBuildMixin:
         set_ui_height(self.topbar, WORKSPACE_HEADER_HEIGHT)
         right.addWidget(self.topbar)
         top = QHBoxLayout(self.topbar)
+        # 左边距取 13px，让顶栏标题的左留白与垂直居中后的上留白相等；
         # 右边距 3px + 主面板外边距 8px + 按钮半宽 14px = 25px，与窗口控制按钮（8px 右留白 + 34px/2）对齐；
         # 按钮间距 6px + 按钮宽 28px = 34px，使三枚顶栏图标与 − / □ / × 紧凑逐列对齐。
-        top.setContentsMargins(16, 0, 3, 0)
+        top.setContentsMargins(13, 0, 3, 0)
         top.setSpacing(6)
         self.side_toggle = QPushButton()
         self.side_toggle.setObjectName('shellDestination')
@@ -226,8 +228,17 @@ class _GlassBuildMixin:
         heading = QHBoxLayout(self.conversation_header)
         heading.setContentsMargins(0, 0, 0, 0)
         heading.setSpacing(10)
+        # Match sidebar NavigationButton ("新建任务") compact font metrics.
+        title_font = navigation_font(13, 500)
+        crumb_css = (
+            "QLabel#crumbTitle { color:@ink;"
+            f" font-family:{typography.font_css(title_font.families())};"
+            " font-size:13px; font-weight:500; }"
+        )
         self.chat_title = SessionTitle("新会话")
         self.chat_title.setObjectName("crumbTitle")
+        self.chat_title.setFont(title_font)
+        theme.style_widget(self.chat_title, crumb_css)
         self.chat_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.chat_title.setMinimumWidth(0)
         self.chat_title.setMaximumWidth(380)
@@ -236,6 +247,8 @@ class _GlassBuildMixin:
         heading.addStretch(1)
         top.insertWidget(1, self.conversation_header, 1)
         self.destination_title = label("", "crumbTitle")
+        self.destination_title.setFont(title_font)
+        theme.style_widget(self.destination_title, crumb_css)
         self.destination_title.hide()
         # 拉伸给 1：定时任务/设置页藏掉会话头部后，由它把月亮和面板开关推到右侧。
         top.insertWidget(2, self.destination_title, 1)

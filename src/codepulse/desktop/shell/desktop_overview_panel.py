@@ -101,7 +101,7 @@ class OverviewPanelContent(QWidget):
         super().__init__(parent)
         self.store = store
         self.controller = controller
-        self.window = store.window
+        self._host_window = store.window
         self._pinned = False
         # 用户自定义隐藏的显示项（持久化到 QSettings）
         self._hidden_sections: set[str] = self._load_hidden_sections()
@@ -739,7 +739,7 @@ class OverviewPanelContent(QWidget):
                     self.subagent_list.insertWidget(idx, row)
 
     def _sync_bg_rows(self, tasks: tuple[Any, ...]) -> None:
-        board = getattr(self.window, "background_board", None)
+        board = getattr(self._host_window, "background_board", None)
         if board is None:
             return
         alive = {t.terminal_id for t in tasks}
@@ -952,12 +952,12 @@ class OverviewPanelContent(QWidget):
 
     def _open_artifact(self, path_str: str) -> None:
         from pathlib import Path
-        fw = getattr(self.window, "file_workspace", None)
+        fw = getattr(self._host_window, "file_workspace", None)
         path = Path(path_str)
         if fw is not None and path.is_file():
             fw.open_file(path)
-        elif hasattr(self.window, "_set_status"):
-            self.window._set_status(f"产物文件不存在或已移动：{path.name}", timeout_ms=2600)
+        elif hasattr(self._host_window, "_set_status"):
+            self._host_window._set_status(f"产物文件不存在或已移动：{path.name}", timeout_ms=2600)
         if not self._pinned:
             self.controller.hide_floating()
 
@@ -980,7 +980,7 @@ class OverviewPanelContent(QWidget):
         self._run_toggle_redraw(_do)
 
     def _open_review(self) -> None:
-        fw = getattr(self.window, "file_workspace", None)
+        fw = getattr(self._host_window, "file_workspace", None)
         if fw is not None:
             scope = self.store.snapshot.diff.scope
             fw.show_changes()
@@ -993,14 +993,14 @@ class OverviewPanelContent(QWidget):
             self.controller.hide_floating()
 
     def _open_files(self) -> None:
-        fw = getattr(self.window, "file_workspace", None)
+        fw = getattr(self._host_window, "file_workspace", None)
         if fw is not None:
             fw.reveal_workspace()
         if not self._pinned:
             self.controller.hide_floating()
 
     def _open_terminal(self) -> None:
-        fw = getattr(self.window, "file_workspace", None)
+        fw = getattr(self._host_window, "file_workspace", None)
         if fw is not None:
             fw.open_terminal()
         if not self._pinned:
@@ -1009,25 +1009,25 @@ class OverviewPanelContent(QWidget):
     def _open_plugins(self) -> None:
         if not self._pinned:
             self.controller.hide_floating()
-        opener = getattr(self.window, "_open_plugins", None)
+        opener = getattr(self._host_window, "_open_plugins", None)
         if callable(opener):
             opener()
 
     def _open_subagent_detail(self, task_id: str) -> None:
-        fw = getattr(self.window, "file_workspace", None)
+        fw = getattr(self._host_window, "file_workspace", None)
         if fw is not None and hasattr(fw, "open_subagent_detail"):
             fw.open_subagent_detail(task_id)
         if not self._pinned:
             self.controller.hide_floating()
 
     def _confirm_stop_subagent(self, task_id: str, title: str) -> None:
-        dialog = CancelTaskDialog(self.window, f"子智能体：{title}")
+        dialog = CancelTaskDialog(self._host_window, f"子智能体：{title}")
         dialog.setWindowTitle("停止子智能体？")
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.store.stop_subagent(task_id)
 
     def _load_hidden_sections(self) -> set[str]:
-        settings = getattr(self.window, "_settings", None)
+        settings = getattr(self._host_window, "_settings", None)
         if settings is None:
             return set()
         try:
@@ -1037,7 +1037,7 @@ class OverviewPanelContent(QWidget):
             return set()
 
     def _save_hidden_sections(self) -> None:
-        settings = getattr(self.window, "_settings", None)
+        settings = getattr(self._host_window, "_settings", None)
         if settings is None:
             return
         try:
@@ -1070,7 +1070,7 @@ class OverviewPanelContent(QWidget):
         popup = _CustomizeSectionsPopup(self)
         self._customize_popup = popup
         popup.destroyed.connect(lambda *_: setattr(self, "_customize_popup", None))
-        popup.show_anchored(self.more_button, self.window)
+        popup.show_anchored(self.more_button, self._host_window)
 
 
 if TYPE_CHECKING:

@@ -429,76 +429,79 @@ class _OverviewPill(QPushButton):
         rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
 
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-
-        # 1) 克制融于画布的微半透胶囊底色，不生硬抢眼
-        if dark:
-            if self._pressed:
-                fill_col = QColor(44, 44, 48, 210)
-            elif self._hovered:
-                fill_col = QColor(36, 36, 40, 195)
-            else:
-                fill_col = QColor(28, 28, 32, 150)
-            rim_col = QColor(255, 255, 255, 36 if self._hovered else 19)
-        else:
-            if self._pressed:
-                fill_col = QColor(238, 238, 240, 235)
-            elif self._hovered:
-                fill_col = QColor(245, 245, 247, 230)
-            else:
-                fill_col = QColor(255, 255, 255, 195)
-            rim_col = QColor(0, 0, 0, 28 if self._hovered else 15)
-
-        p.setPen(QPen(rim_col, 1.0))
-        p.setBrush(fill_col)
-        p.drawRoundedRect(rect, radius, radius)
-
-        # 2) 极简状态标识 + 视觉居中文本（静息态用 muted 低调呈现，悬停提亮）
-        text = self.text()
-        ink = theme.token_color("ink" if self._hovered else "muted")
-        if not self._hovered and dark:
-            ink = QColor(ink)
-            ink.setAlpha(220)
-        font = QFont(self.font())
-        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
-        p.setFont(font)
-        p.setPen(ink)
-
-        dot_tokens = {
-            "running": "running",
-            "waiting": "warning",
-            "failed": "danger_ink",
-            "done": "muted",
-            "plan": "accent_strong" if dark else "accent",
-            "idle": "muted",
-        }
-        dot_col = QColor(theme.token_color(dot_tokens.get(self._state, "muted")))
-
-        if self._compact and not text:
-            self._paint_compact_glyph(p, w, h, dot_col, ink)
-            p.end()
+        if not p.isActive():
             return
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        if self._compact:
-            pad_l = float(ui_px(7))
-            icon_d = float(ui_px(7))
-            gap = float(ui_px(4))
-            pad_r = float(ui_px(7))
-        else:
-            pad_l = float(ui_px(8))
-            icon_d = float(ui_px(8))
-            gap = float(ui_px(5))
-            pad_r = float(ui_px(9))
-        cx = pad_l + icon_d * 0.5
-        cy = h * 0.5
-        self._paint_status_dot(p, cx, cy, icon_d, dot_col)
+            # 1) 克制融于画布的微半透胶囊底色，不生硬抢眼
+            if dark:
+                if self._pressed:
+                    fill_col = QColor(44, 44, 48, 210)
+                elif self._hovered:
+                    fill_col = QColor(36, 36, 40, 195)
+                else:
+                    fill_col = QColor(28, 28, 32, 150)
+                rim_col = QColor(255, 255, 255, 36 if self._hovered else 19)
+            else:
+                if self._pressed:
+                    fill_col = QColor(238, 238, 240, 235)
+                elif self._hovered:
+                    fill_col = QColor(245, 245, 247, 230)
+                else:
+                    fill_col = QColor(255, 255, 255, 195)
+                rim_col = QColor(0, 0, 0, 28 if self._hovered else 15)
 
-        text_x = pad_l + icon_d + gap
-        text_rect = QRectF(text_x, 0.0, max(1.0, w - text_x - pad_r), h)
-        p.setPen(ink)
-        draw_text_centred(p, text_rect, text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        p.end()
+            p.setPen(QPen(rim_col, 1.0))
+            p.setBrush(fill_col)
+            p.drawRoundedRect(rect, radius, radius)
+
+            # 2) 极简状态标识 + 视觉居中文本（静息态用 muted 低调呈现，悬停提亮）
+            text = self.text()
+            ink = theme.token_color("ink" if self._hovered else "muted")
+            if not self._hovered and dark:
+                ink = QColor(ink)
+                ink.setAlpha(220)
+            font = QFont(self.font())
+            font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+            p.setFont(font)
+            p.setPen(ink)
+
+            dot_tokens = {
+                "running": "running",
+                "waiting": "warning",
+                "failed": "danger_ink",
+                "done": "muted",
+                "plan": "accent_strong" if dark else "accent",
+                "idle": "muted",
+            }
+            dot_col = QColor(theme.token_color(dot_tokens.get(self._state, "muted")))
+
+            if self._compact and not text:
+                self._paint_compact_glyph(p, w, h, dot_col, ink)
+                return
+
+            if self._compact:
+                pad_l = float(ui_px(7))
+                icon_d = float(ui_px(7))
+                gap = float(ui_px(4))
+                pad_r = float(ui_px(7))
+            else:
+                pad_l = float(ui_px(8))
+                icon_d = float(ui_px(8))
+                gap = float(ui_px(5))
+                pad_r = float(ui_px(9))
+            cx = pad_l + icon_d * 0.5
+            cy = h * 0.5
+            self._paint_status_dot(p, cx, cy, icon_d, dot_col)
+
+            text_x = pad_l + icon_d + gap
+            text_rect = QRectF(text_x, 0.0, max(1.0, w - text_x - pad_r), h)
+            p.setPen(ink)
+            draw_text_centred(p, text_rect, text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        finally:
+            p.end()
 
 
 class OverviewCapsule(QWidget):

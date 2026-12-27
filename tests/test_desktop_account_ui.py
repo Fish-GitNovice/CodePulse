@@ -560,3 +560,68 @@ def test_on_worker_done_handles_storage_error_without_sticking(qapp, tmp_path, m
     assert controller.last_error == "save failed"
     assert changes
     controller.close()
+
+
+def test_account_popup_menu_rows_center_icons_with_text(qapp, tmp_path):
+    from PySide6.QtGui import QImage
+    from codepulse.desktop.shell.desktop_account import _ThemeSwitchRow
+
+    store = AccountStore(account_dir=tmp_path / "acct", auto_refresh=False)
+    store.auth.set_session(_session("u-1", "fish", "Fish", "fish@example.com"))
+    controller = AccountController(store)
+    win = _FakeWindow(controller)
+    chip = AccountChip(controller.current_account())
+    prev_size = typography._ui_font_size
+    prev_theme = theme.current()
+    try:
+        theme.set_theme(theme.DARK, app=QApplication.instance())
+        for font_size in (14, 15, 16, 17, 18):
+            typography.set_ui_font_size(font_size)
+            popup = AccountPopup(chip, window=win)
+            popup.show()
+            QApplication.processEvents()
+            pm = popup.grab()
+            dpr = pm.devicePixelRatioF()
+            img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+            rows = [
+                w for w in popup.findChildren(QWidget)
+                if isinstance(w, (_PopupMenuRow, _ThemeSwitchRow))
+            ]
+            assert len(rows) == 5
+            for row in rows:
+                g = row.geometry()
+                x0 = int(round(g.left() * dpr))
+                x1 = int(round((g.right() + 1) * dpr))
+                y0 = int(round(g.top() * dpr))
+                y1 = int(round((g.bottom() + 1) * dpr))
+                bg = img.pixelColor(x0 + 2, y0 + 1)
+                icon_ys = []
+                text_ys = []
+                icon_x_end = x0 + int(30 * dpr)
+                text_x_start = x0 + int(28 * dpr)
+                text_x_end = min(x1, x0 + int(120 * dpr))
+                for y in range(y0, y1):
+                    for x in range(x0 + int(6 * dpr), icon_x_end):
+                        c = img.pixelColor(x, y)
+                        if max(abs(c.red() - bg.red()), abs(c.green() - bg.green()), abs(c.blue() - bg.blue())) > 25:
+                            icon_ys.append(y - y0)
+                            break
+                    for x in range(text_x_start, text_x_end):
+                        c = img.pixelColor(x, y)
+                        if max(abs(c.red() - bg.red()), abs(c.green() - bg.green()), abs(c.blue() - bg.blue())) > 25:
+                            text_ys.append(y - y0)
+                            break
+                assert icon_ys and text_ys, (font_size, row)
+                icon_mid = (icon_ys[0] + icon_ys[-1]) / 2.0
+                text_mid = (text_ys[0] + text_ys[-1]) / 2.0
+                label = row.text() if isinstance(row, _PopupMenuRow) else "外观主题"
+                assert abs(icon_mid - text_mid) <= 0.5, (font_size, dpr, label, icon_ys[0], icon_ys[-1], text_ys[0], text_ys[-1])
+            popup.close()
+            QApplication.processEvents()
+    finally:
+        theme.set_theme(prev_theme, app=QApplication.instance())
+        typography.set_ui_font_size(prev_size)
+        chip.deleteLater()
+        controller.close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()

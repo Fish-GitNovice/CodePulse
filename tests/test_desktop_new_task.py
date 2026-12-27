@@ -249,7 +249,8 @@ def test_new_task_pill_matches_recent_session_pill_size_and_alignment(window):
     item_rect = window.recent_box.visualItemRect(item)
     session_area = theme.sidebar_row_area(item_rect).translated(
         window.recent_box.viewport().mapTo(sidebar, QPoint(0, 0)))
-    assert button_area.left() == window.left_rail.width() + 8
+    # Left margin matches rail card right edge (4 + 4 + 1 = 9px), equal to right edge (8 + 1 = 9px).
+    assert button_area.left() == window.left_rail.width() + 5
     assert button_area.left() == session_area.left()
     settings_btn = window.sidebar_navigation.settings_destination
     assert settings_btn.mapTo(sidebar, QPoint(0, 0)).x() + settings_btn.width() == sidebar.width() - 8

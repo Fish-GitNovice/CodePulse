@@ -31,7 +31,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, font_css, ui_font
 from codepulse.glass.controls import LiquidButton
-from codepulse.glass.dialog import GlassDialog, responsive_dialog_width
+from codepulse.glass.dialog import GlassDialog, ModalScrim, responsive_dialog_width
 
 POLICY_NOTE = ("未信任时只有拒绝规则生效。信任后，下列允许规则和额外目录才会生效；"
                "规则允许的命令使用当前系统账号执行，不是系统级隔离。配置改动后需重新确认。")
@@ -123,6 +123,7 @@ class PermissionConfigDialog(GlassDialog):
         super().__init__(parent)
         self.setWindowTitle("项目权限配置")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._scrim = None
         # 不用 setModal：调用方走 `open()`，Qt 自己会把模态设成 WindowModal。
         self.rules, self.policy = rules, policy
 
@@ -330,10 +331,30 @@ class PermissionConfigDialog(GlassDialog):
         self.layout().activate()
         self.resize(width, self._content_height(width))
 
+    def _release_scrim(self):
+        if self._scrim is not None:
+            self._scrim.release()
+            self._scrim = None
+
     def showEvent(self, event):
+        if self._scrim is None:
+            host = self.parentWidget().window() if self.parentWidget() is not None else None
+            self._scrim = ModalScrim.attach(host)
         super().showEvent(event)
         # 焦点落在「取消」：这是一个会改权限的确认框，误触回车不该等于信任。
         self.cancel_button.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def hideEvent(self, event):
+        self._release_scrim()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._release_scrim()
+        super().closeEvent(event)
+
+    def done(self, result):
+        self._release_scrim()
+        super().done(result)
 
     # ── 动作 ──────────────────────────────────────────────────────
     def _show_error(self, text):

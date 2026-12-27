@@ -234,7 +234,7 @@ class TaskConversation(QWidget):
         theme.style_widget(
             self.state_pill,
             f'QLabel#hubStatusPill {{ background:@{tone[0]}; color:@{tone[1]};'
-            ' border-radius:10px; padding:3px 10px; font-size:12px; }}',
+            ' border-radius:10px; padding:3px 10px; font-size:12px; }',
         )
         prefs = (getattr(self.host, '_appearance_preferences', None)
                  or getattr(self.host, 'preferences', None) or Preferences())
@@ -368,7 +368,7 @@ class TaskConversation(QWidget):
         theme.style_widget(
             self.state_pill,
             f'QLabel#hubStatusPill {{ background:@{tone[0]}; color:@{tone[1]};'
-            ' border-radius:10px; padding:3px 10px; font-size:12px; }}',
+            ' border-radius:10px; padding:3px 10px; font-size:12px; }',
         )
         self.toggle_button.setText('恢复' if task['state'] == 'paused' else '暂停')
 
@@ -405,7 +405,13 @@ class TaskConversation(QWidget):
                 for message, field in ((self.user_message, 'created'),
                                        (self.confirmation_message, 'updated')):
                     value = task.get(field)
-                    message.set_timestamp(datetime.fromisoformat(value).timestamp() if value else None)
+                    ts = None
+                    if value:
+                        try:
+                            ts = datetime.fromisoformat(str(value)).timestamp()
+                        except (ValueError, OSError, OverflowError, TypeError):
+                            ts = None
+                    message.set_timestamp(ts)
                 if not runs:
                     self.transcript.rows.removeWidget(self.results_message)
                     self.results_message.hide()

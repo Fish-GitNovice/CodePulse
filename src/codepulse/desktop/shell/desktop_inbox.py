@@ -1,6 +1,7 @@
 """Cross-session Inbox page built strictly with Usage dashboard primitives and typography."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -34,10 +35,10 @@ from codepulse.desktop.shell.desktop_usage_kit import (
     UsageKpiCard as _UsageKpiCard,
     UsagePillButton as _UsagePillButton,
     UsageRowRule,
+    UsageStatusDot,
     ensure_kit_icons as _ensure_compact_icons,
     paint_card_row_hover,
     style_usage_label,
-    usage_card_header,
     usage_max_width,
 )
 from codepulse.desktop.theme import desktop_theme as theme
@@ -48,6 +49,7 @@ from codepulse.desktop.theme.desktop_scaling import (
 )
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
 from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.glass.surface import window_corner_radius, window_surface_path
 
 
 class _MiniIconButton(QPushButton):
@@ -103,6 +105,8 @@ class InboxItem:
     session_id: str | None = None
     project: Path | None = None
     is_automation: bool = False
+    task_id: str | None = None
+    detail: str = ""
 
 
 def _format_relative(ts: float, now: float | None = None) -> str:
@@ -130,7 +134,7 @@ def _parse_run_timestamp(value: object, fallback: float) -> float:
     if isinstance(value, str) and value.strip():
         try:
             return datetime.fromisoformat(value.strip()).timestamp()
-        except ValueError:
+        except (ValueError, OSError, OverflowError):
             pass
     return fallback
 
@@ -140,7 +144,7 @@ def unseen_automation_runs(project: Path | str | None = None, *, limit: int = 20
     if not db_path.exists():
         return []
     try:
-        with sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.05) as db:
+        with contextlib.closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.05)) as db:
             db.row_factory = sqlite3.Row
             if project is not None:
                 proj_str = str(Path(project).resolve())
@@ -162,6 +166,50 @@ def unseen_automation_runs(project: Path | str | None = None, *, limit: int = 20
             return [dict(r) for r in rows]
     except (OSError, sqlite3.Error):
         return []
+
+
+def mark_automation_runs_seen(run_ids: list[str] | set[str] | tuple[str, ...]) -> int:
+    ids = [str(rid).strip() for rid in run_ids if str(rid).strip()]
+    if not ids:
+        return 0
+    db_path = automation_home() / "tasks.sqlite3"
+    if not db_path.exists():
+        return 0
+    updated = 0
+    try:
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=1.0)) as db:
+            with db:
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    cur = db.execute(
+                        f"UPDATE runs SET seen = 1 WHERE seen = 0 AND id IN ({placeholders})",
+                        tuple(chunk),
+                    )
+                    updated += int(cur.rowcount or 0)
+        return updated
+    except (OSError, sqlite3.Error):
+        return 0
+
+
+def mark_automation_task_runs_seen(project: Path | str, task_id: str) -> int:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return 0
+    db_path = automation_home() / "tasks.sqlite3"
+    if not db_path.exists():
+        return 0
+    try:
+        proj_str = str(Path(project).resolve())
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=1.0)) as db:
+            with db:
+                cur = db.execute(
+                    "UPDATE runs SET seen = 1 WHERE seen = 0 AND status != 'running' AND project = ? AND task_id = ?",
+                    (proj_str, tid),
+                )
+                return int(cur.rowcount or 0)
+    except (OSError, sqlite3.Error):
+        return 0
 
 
 def collect_inbox_items(window) -> list[InboxItem]:
@@ -223,10 +271,16 @@ def collect_inbox_items(window) -> list[InboxItem]:
             pass
         proj_path = Path(row["project"]) if row.get("project") else None
         is_err = status in {"failed", "error", "interrupted"}
-        summary = str(row.get("result") or "").strip().splitlines()
+        raw_result = str(row.get("result") or "").strip()
+        summary = raw_result.splitlines()
         subtitle = summary[0][:72] if summary else ("定时任务运行失败" if is_err else "定时任务已完成")
         ts = _parse_run_timestamp(row.get("ended_at"), now)
-        items.append(InboxItem(key, "error" if is_err else "schedule", title, subtitle, proj_path.name if proj_path else "", ts, "查看", project=proj_path, is_automation=True))
+        task_id = str(row.get("task_id") or "") or None
+        items.append(InboxItem(
+            key, "error" if is_err else "schedule", title, subtitle,
+            proj_path.name if proj_path else "", ts, "查看",
+            project=proj_path, is_automation=True, task_id=task_id, detail=raw_result,
+        ))
 
     priority = {"waiting": 0, "error": 1, "schedule": 2, "done": 3}
     items.sort(key=lambda it: (priority.get(it.kind, 9), -it.timestamp))
@@ -240,9 +294,14 @@ def inbox_badge_tone(window) -> str | None:
     return "danger" if any(it.kind in {"waiting", "error"} for it in items) else "accent"
 
 
-def automation_badge_tone(window) -> str | None:
+_UNSET = object()
+
+
+def automation_badge_tone(window, project: object = _UNSET) -> str | None:
+    if project is _UNSET:
+        project = getattr(window, "project", None)
     dismissed: set[str] = getattr(window, "_inbox_dismissed_keys", set())
-    rows = unseen_automation_runs(None, limit=10)
+    rows = unseen_automation_runs(project, limit=10)
     active = [r for r in rows if f"auto:{r.get('id')}" not in dismissed]
     if not active:
         return None
@@ -301,8 +360,8 @@ class _InboxRow(QFrame):
 
         inner = QWidget(self)
         row = QHBoxLayout(inner)
-        row.setContentsMargins(ui_px(16), ui_px(10), ui_px(14), ui_px(10))
-        row.setSpacing(ui_px(11))
+        row.setContentsMargins(ui_px(16), ui_px(11), ui_px(14), ui_px(11))
+        row.setSpacing(ui_px(12))
 
         row.addWidget(
             UsageAccentBadge(_kind_symbol(item.kind), tone=_kind_tone(item.kind), size=28, icon_size=14, radius=7.0, parent=inner),
@@ -391,10 +450,19 @@ class InboxPage(QWidget):
         ("done", "已完成"),
     )
 
+    def paintEvent(self, event) -> None:
+        if theme.animation_enabled():
+            return
+        bg = theme.token_color("canvas" if theme.is_dark() else "page")
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, bool(window_corner_radius(self)))
+            painter.fillPath(window_surface_path(self), bg)
+
     def __init__(self, window) -> None:
         super().__init__(window)
         self.w = window
         self._filter = "all"
+        self._dismissed_session_count = 0
         self.setObjectName("inboxPage")
         self.setProperty("_codepulseDeferredTheme", True)
         self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
@@ -433,26 +501,20 @@ class InboxPage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(ui_px(10))
 
-        # Toolbar reusing Usage dashboard's _SegmentedTrack + _UsagePillButton + _RefreshIconButton
+        # Single-row Usage-grade toolbar (status summary on left, contextual actions on right)
         bar = QHBoxLayout()
-        bar.setSpacing(ui_px(10))
-        self._seg = _SegmentedTrack(inner)
-        self._filter_buttons: dict[str, _PillSegmentButton] = {}
-        for key, label in self.FILTERS:
-            btn = _PillSegmentButton(label, self._seg)
-            btn.setChecked(key == self._filter)
-            btn.clicked.connect(lambda _c=False, k=key: self._set_filter(k))
-            self._filter_buttons[key] = btn
-            self._seg._row.addWidget(btn)
-        bar.addWidget(self._seg, 0, Qt.AlignmentFlag.AlignVCenter)
+        bar.setSpacing(ui_px(8))
+        self._status_dot = UsageStatusDot("muted", inner)
+        bar.addWidget(self._status_dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._summary_lbl = QLabel("", inner)
-        style_usage_label(self._summary_lbl, 11.5, 400, color="@muted", tnum=True)
+        self._summary_lbl = QLabel("暂无新通知", inner)
+        style_usage_label(self._summary_lbl, 12, 400, color="@muted", tnum=True)
         bar.addWidget(self._summary_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         bar.addStretch(1)
 
         self._clear_btn = _UsagePillButton("全部已读", height=34, parent=inner)
         self._clear_btn.clicked.connect(self._dismiss_all)
+        self._clear_btn.hide()
         bar.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._refresh_btn = _RefreshIconButton(inner)
@@ -462,31 +524,31 @@ class InboxPage(QWidget):
         bar.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(bar)
 
-        # 4-column compact KPI summary strip aligned 1-to-1 with filter tabs
+        # 4-column compact KPI summary strip aligned 1-to-1 with filter categories
         kpi_grid = QGridLayout()
         kpi_grid.setContentsMargins(0, 0, 0, 0)
         kpi_grid.setHorizontalSpacing(ui_px(10))
         kpi_grid.setVerticalSpacing(ui_px(10))
         self._kpi_all = _UsageKpiCard(
-            "待处理", "0", "跨会话与定时汇总", "kit_inbox", "ink",
+            "全部通知", "0", "跨会话与定时汇总", "kit_inbox", "muted",
             on_click=lambda: self._set_filter("all"),
-            tooltip="查看全部",
+            tooltip="查看全部通知",
             parent=inner,
         )
         self._kpi_waiting = _UsageKpiCard(
-            "待回应", "0", "授权请求与补充问题", "kit_bell", "ink",
+            "待回应", "0", "暂无授权或提问", "kit_bell", "muted",
             on_click=lambda: self._toggle_filter("waiting"),
             tooltip="筛选待回应",
             parent=inner,
         )
         self._kpi_error = _UsageKpiCard(
-            "未完成", "0", "执行异常或中断任务", "kit_alert", "ink",
+            "未完成", "0", "暂无异常或中断", "kit_alert", "muted",
             on_click=lambda: self._toggle_filter("error"),
             tooltip="筛选未完成",
             parent=inner,
         )
         self._kpi_done = _UsageKpiCard(
-            "已完成", "0", "后台完成与定时回报", "compact_check", "ink",
+            "已完成", "0", "暂无结果回报", "compact_check", "muted",
             on_click=lambda: self._toggle_filter("done"),
             tooltip="筛选已完成",
             parent=inner,
@@ -497,10 +559,47 @@ class InboxPage(QWidget):
             kpi_grid.setColumnStretch(idx, 1)
         outer.addLayout(kpi_grid)
 
+        # Main notifications card with card-level segmented filter (matching Usage dashboard)
         self._sheet = _UsageCard(inner, radius=12)
-        self._list_layout = QVBoxLayout(self._sheet)
-        self._list_layout.setContentsMargins(1, 1, 1, 1)
+        sheet_col = QVBoxLayout(self._sheet)
+        sheet_col.setContentsMargins(1, 1, 1, 1)
+        sheet_col.setSpacing(0)
+
+        sheet_hdr = QWidget(self._sheet)
+        sheet_hdr.setMinimumHeight(ui_px(44))
+        hdr_row = QHBoxLayout(sheet_hdr)
+        hdr_row.setContentsMargins(ui_px(16), ui_px(8), ui_px(14), ui_px(8))
+        hdr_row.setSpacing(ui_px(10))
+
+        self._sheet_title = QLabel("通知列表", sheet_hdr)
+        style_usage_label(self._sheet_title, 13, 500, color="@ink")
+        hdr_row.addWidget(self._sheet_title, 0, Qt.AlignmentFlag.AlignVCenter)
+        hdr_row.addStretch(1)
+
+        self._seg = _SegmentedTrack(sheet_hdr)
+        self._filter_buttons: dict[str, _PillSegmentButton] = {}
+        for key, label in self.FILTERS:
+            btn = _PillSegmentButton(label, self._seg)
+            btn.setChecked(key == self._filter)
+            btn.clicked.connect(lambda _c=False, k=key: self._set_filter(k))
+            self._filter_buttons[key] = btn
+            self._seg._row.addWidget(btn)
+        self._seg.hide()
+        hdr_row.addWidget(self._seg, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._sheet_meta = QLabel("0 项", sheet_hdr)
+        style_usage_label(self._sheet_meta, 11.5, 400, color="@muted", tnum=True)
+        hdr_row.addWidget(self._sheet_meta, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        sheet_col.addWidget(sheet_hdr)
+        sheet_col.addWidget(UsageRowRule(self._sheet))
+
+        self._list_host = QWidget(self._sheet)
+        self._list_host.setStyleSheet("background:transparent;")
+        self._list_layout = QVBoxLayout(self._list_host)
+        self._list_layout.setContentsMargins(0, 0, 0, 0)
         self._list_layout.setSpacing(0)
+        sheet_col.addWidget(self._list_host)
         outer.addWidget(self._sheet)
 
         self._timer = QTimer(self)
@@ -518,6 +617,7 @@ class InboxPage(QWidget):
             theme.refresh_widgets(self)
             for card in self._kpi_cards:
                 card.refresh_theme()
+            self._status_dot.update()
             self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
             self.update()
             for child in self.findChildren(QWidget):
@@ -541,6 +641,7 @@ class InboxPage(QWidget):
 
     def hideEvent(self, event) -> None:
         self._timer.stop()
+        self._dismissed_session_count = 0
         super().hideEvent(event)
 
     def _toggle_filter(self, key: str) -> None:
@@ -559,8 +660,20 @@ class InboxPage(QWidget):
             self.w._inbox_dismissed_keys = store
         return store
 
+    @staticmethod
+    def _persist_dismissed_automation(items: list[InboxItem]) -> None:
+        run_ids = [
+            it.key.removeprefix("auto:")
+            for it in items
+            if it.is_automation and it.key.startswith("auto:")
+        ]
+        if run_ids:
+            mark_automation_runs_seen(run_ids)
+
     def _dismiss_item(self, item: InboxItem) -> None:
         self._dismiss_store().add(item.key)
+        self._persist_dismissed_automation([item])
+        self._dismissed_session_count += 1
         self.refresh()
         rail = getattr(self.w, "left_rail", None)
         if rail is not None:
@@ -568,8 +681,11 @@ class InboxPage(QWidget):
 
     def _dismiss_all(self) -> None:
         store = self._dismiss_store()
-        for item in collect_inbox_items(self.w):
+        all_items = collect_inbox_items(self.w)
+        for item in all_items:
             store.add(item.key)
+        self._persist_dismissed_automation(all_items)
+        self._dismissed_session_count += len(all_items)
         self.refresh()
         rail = getattr(self.w, "left_rail", None)
         if rail is not None:
@@ -577,7 +693,34 @@ class InboxPage(QWidget):
 
     def _open_item(self, item: InboxItem) -> None:
         if item.is_automation:
+            if item.project is not None and not item.project.is_dir():
+                detail = item.detail or item.subtitle
+                body = f"定时任务「{item.title}」的工作目录已不存在：\n{item.project}"
+                if detail:
+                    body += f"\n\n{detail}"
+                body += "\n\n是否将该通知标记为已读？"
+                confirm = getattr(self.w, "_confirm", None)
+                if callable(confirm):
+                    if confirm("任务工作目录已不存在", body, "标记已读"):
+                        self._dismiss_item(item)
+                    return
+                self._dismiss_item(item)
+                return
+            if item.project is not None and hasattr(self.w, "_set_project"):
+                current = getattr(self.w, "project", None)
+                if current is None or Path(current).resolve() != item.project.resolve():
+                    self.w._set_project(item.project, opened=False, silent=True)
+                    updated = getattr(self.w, "project", None)
+                    if updated is None or Path(updated).resolve() != item.project.resolve():
+                        return
             self.w._open_automation()
+            page = getattr(self.w, "_automation_page", None)
+            if page is not None and item.task_id:
+                if page._find_task(item.task_id):
+                    page.open_task(item.task_id)
+                else:
+                    page.pending_selection = item.task_id
+            self._dismiss_item(item)
             return
         if item.session_id and hasattr(self.w, "conversation_view"):
             self.w._show_chat()
@@ -599,6 +742,14 @@ class InboxPage(QWidget):
         n_error = sum(1 for it in all_items if it.kind == "error")
         n_schedule = sum(1 for it in all_items if it.kind == "schedule")
         n_done_total = sum(1 for it in all_items if it.kind in {"done", "schedule"})
+
+        if n_total > 0:
+            self._dismissed_session_count = 0
+        elif self._filter != "all":
+            self._filter = "all"
+            for k, btn in self._filter_buttons.items():
+                btn.setChecked(k == "all")
+
         counts = {
             "all": n_total,
             "waiting": n_waiting,
@@ -610,33 +761,43 @@ class InboxPage(QWidget):
             btn = self._filter_buttons[key]
             btn.setText(f"{base} {n}" if n and key != "all" else base)
             btn._sync_metrics()
+        self._seg.updateGeometry()
+        self._seg.adjustSize()
 
+        urgent = n_waiting + n_error
         self._kpi_all.set_data(
             str(n_total),
-            f"{n_waiting + n_error} 项优先关注" if (n_waiting + n_error) else ("跨会话与定时汇总" if not n_total else "均为常规结果回报"),
-            tone="blue" if n_total else "ink",
+            f"{urgent} 项需优先关注" if urgent else ("跨会话与定时汇总" if not n_total else "均为后台与定时回报"),
+            tone="blue" if n_total else "muted",
         )
+        self._kpi_all.set_interactive(n_total > 0)
         self._kpi_all.set_selected(False)
+
         self._kpi_waiting.set_data(
             str(n_waiting),
-            "需要你尽快回复" if n_waiting else "授权请求与补充问题",
-            tone="amber" if n_waiting else "ink",
+            "需要你尽快回复" if n_waiting else "暂无授权或提问",
+            tone="amber" if n_waiting else "muted",
         )
+        self._kpi_waiting.set_interactive(n_waiting > 0 or self._filter == "waiting")
         self._kpi_waiting.set_selected(self._filter == "waiting")
+
         self._kpi_error.set_data(
             str(n_error),
-            "请查看失败原因" if n_error else "执行异常或中断任务",
-            tone="red" if n_error else "ink",
+            "请查看失败或中断原因" if n_error else "暂无异常或中断",
+            tone="red" if n_error else "muted",
         )
+        self._kpi_error.set_interactive(n_error > 0 or self._filter == "error")
         self._kpi_error.set_selected(self._filter == "error")
+
         done_sub = (
-            f"含 {n_schedule} 条定时回报" if n_schedule else ("可点击回看会话" if n_done_total else "后台完成与定时回报")
+            f"含 {n_schedule} 条定时回报" if n_schedule else ("可点击回看会话" if n_done_total else "暂无结果回报")
         )
         self._kpi_done.set_data(
             str(n_done_total),
             done_sub,
-            tone="green" if n_done_total else "ink",
+            tone="green" if n_done_total else "muted",
         )
+        self._kpi_done.set_interactive(n_done_total > 0 or self._filter == "done")
         self._kpi_done.set_selected(self._filter == "done")
 
         if self._filter == "all":
@@ -646,8 +807,32 @@ class InboxPage(QWidget):
         else:
             shown = [it for it in all_items if it.kind == self._filter]
 
-        self._summary_lbl.setText(f"共 {len(all_items)} 项待处理" if all_items else "全部已处理")
+        if n_total > 0:
+            dot_tone = "red" if n_error else ("amber" if n_waiting else "blue")
+            summary_txt = f"共 {n_total} 项通知 · {urgent} 项需优先关注" if urgent else f"共 {n_total} 项通知"
+        else:
+            dot_tone = "muted"
+            summary_txt = (
+                f"已标记 {self._dismissed_session_count} 项已读 · 暂无新通知"
+                if self._dismissed_session_count > 0
+                else "暂无新通知"
+            )
+        self._status_dot.set_tone(dot_tone)
+        self._summary_lbl.setText(summary_txt)
         self._clear_btn.setEnabled(bool(all_items))
+        self._clear_btn.setVisible(bool(all_items))
+
+        filter_titles = dict(self.FILTERS)
+        if n_total > 0:
+            title_suffix = f" · {filter_titles.get(self._filter, '')}" if self._filter != "all" else ""
+            self._sheet_title.setText(f"通知列表{title_suffix}")
+            self._seg.setVisible(True)
+            self._sheet_meta.setVisible(False)
+        else:
+            self._sheet_title.setText("通知列表")
+            self._seg.setVisible(False)
+            self._sheet_meta.setText("0 项")
+            self._sheet_meta.setVisible(True)
 
         while self._list_layout.count():
             child = self._list_layout.takeAt(0)
@@ -656,58 +841,43 @@ class InboxPage(QWidget):
                 widget.hide()
                 widget.deleteLater()
 
-        filter_titles = dict(self.FILTERS)
-        header_title = "通知列表" if self._filter == "all" else f"通知列表 · {filter_titles.get(self._filter, '')}"
-        header_right = f"{len(shown)} 项 · 按优先级排序" if shown else "全部已清空"
-        hdr_widget = usage_card_header(
-            header_title,
-            "查看全部" if (self._filter != "all" and not shown and all_items) else header_right,
-            self._sheet,
-            right_action=(lambda: self._set_filter("all")) if (self._filter != "all" and not shown and all_items) else None,
-        )
-        self._list_layout.addWidget(hdr_widget)
-        hdr_widget.show()
-        rule_widget = UsageRowRule(self._sheet)
-        self._list_layout.addWidget(rule_widget)
-        rule_widget.show()
-
         if not shown:
-            empty_wrap = QWidget(self._sheet)
+            empty_wrap = QWidget(self._list_host)
             ec = QVBoxLayout(empty_wrap)
-            ec.setContentsMargins(ui_px(24), ui_px(32), ui_px(24), ui_px(30))
+            ec.setContentsMargins(ui_px(40), ui_px(44), ui_px(40), ui_px(46))
             ec.setSpacing(ui_px(8))
             ec.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
             ec.addWidget(
-                UsageAccentBadge("kit_inbox", tone="blue", size=34, icon_size=16, radius=9.0, parent=empty_wrap),
+                UsageAccentBadge("kit_inbox", tone="muted", size=38, icon_size=18, radius=10.0, parent=empty_wrap),
                 0,
                 Qt.AlignmentFlag.AlignHCenter,
             )
-            title_txt = "没有待处理的通知" if self._filter == "all" else "该分类下暂无通知"
+            if self._filter != "all":
+                title_txt = "该分类下暂无通知"
+                hint_txt = "切换到「全部」可查看其他分类的未读通知。"
+            else:
+                title_txt = "当前没有待处理的通知"
+                hint_txt = "各会话中的授权请求、补充问题、执行异常和定时任务回报都会自动汇总在这里。"
+
             empty_t = QLabel(title_txt, empty_wrap)
             style_usage_label(empty_t, 13.5, 500, color="@ink")
             ec.addWidget(empty_t, 0, Qt.AlignmentFlag.AlignHCenter)
 
-            hint_t = QLabel("各会话中需要你回答的问题、授权请求、执行异常和定时任务结果都会汇总在这里。", empty_wrap)
+            hint_t = QLabel(hint_txt, empty_wrap)
             hint_t.setAlignment(Qt.AlignmentFlag.AlignCenter)
             hint_t.setWordWrap(True)
             hint_t.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             style_usage_label(hint_t, 12, 400, color="@muted")
             ec.addWidget(hint_t)
 
-            btn_row = QHBoxLayout()
-            btn_row.setContentsMargins(0, ui_px(6), 0, 0)
-            btn_row.setSpacing(ui_px(8))
-            btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            if hasattr(self.w, "_open_automation"):
-                b_auto = _UsagePillButton("定时任务", height=28, parent=empty_wrap)
-                b_auto.clicked.connect(self.w._open_automation)
-                btn_row.addWidget(b_auto)
-            if hasattr(self.w, "_open_runtime"):
-                b_rt = _UsagePillButton("运行与诊断", height=28, parent=empty_wrap)
-                b_rt.clicked.connect(self.w._open_runtime)
-                btn_row.addWidget(b_rt)
-            if btn_row.count():
+            if self._filter != "all" and all_items:
+                btn_row = QHBoxLayout()
+                btn_row.setContentsMargins(0, ui_px(6), 0, 0)
+                btn_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                b_all = _UsagePillButton("查看全部通知", height=28, parent=empty_wrap)
+                b_all.clicked.connect(lambda: self._set_filter("all"))
+                btn_row.addWidget(b_all)
                 ec.addLayout(btn_row)
 
             self._list_layout.addWidget(empty_wrap)
@@ -721,7 +891,7 @@ class InboxPage(QWidget):
                 self._dismiss_item,
                 show_rule=idx > 0,
                 round_bottom=(idx == len(shown) - 1),
-                parent=self._sheet,
+                parent=self._list_host,
             )
             self._list_layout.addWidget(row_widget)
             row_widget.show()

@@ -390,7 +390,8 @@ class _GlassAppearanceMixin:
             # 只依赖 `_on_appearance_changed` 之后那一次 `_apply_appearance`。
             preferences = self._appearance_preferences or self.preferences
             transcript = self.transcript
-            if transcript is not None and getattr(transcript, "messages", None):
+            # 空会话也要同步外观，首次初始化仍由 _restore_preferences 完整应用。
+            if transcript is not None and (transcript.messages or transcript.appearance is not None):
                 transcript.apply_appearance(preferences, {"theme"}, smooth=smooth, slicer=slicer)
             slicer.tick()
             automation = self._automation_page
@@ -448,8 +449,12 @@ class _GlassAppearanceMixin:
         reveal = self._begin_pending_theme_reveal(appearance.theme)
         try:
             self.apply_theme(appearance.theme)
-            self._apply_appearance(appearance, fields=controller.preview_fields,
-                                   live=controller.live_preview)
+            fields = controller.preview_fields
+            # apply_theme 已经用本次新建的外观快照更新过消息时，不再重复刷新
+            # 消息、输入框、工作区和自动化页。同时改字号时仍走正常路径。
+            if fields == {"theme"} and self.transcript.appearance is self._appearance_preferences:
+                fields = frozenset()
+            self._apply_appearance(appearance, fields=fields, live=controller.live_preview)
             # 拖动中的中间态不必再核一遍壁纸：它读 QSettings，还会对壁纸文件做一次
             # stat——外观调节期间壁纸不可能被别的窗口换掉，逐帧核纯属白读。
             if not controller.live_preview:

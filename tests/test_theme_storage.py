@@ -310,6 +310,20 @@ def test_font_only_save_preserves_a_newer_theme_and_all_unchanged_preferences(se
     assert panels.load_window_preferences(tmp_path, 3, settings=reopen(settings)) == expected
 
 
+def test_theme_only_save_keeps_newer_profile_values_in_project_yaml(settings, tmp_path):
+    stale = Preferences(theme="light", chat_font_size=14)
+    newer = replace(stale, provider_index=2, chat_font_size=18, show_usage=False)
+    panels.save_window_preferences(tmp_path, newer, settings=settings)
+    write_project(tmp_path, theme="light", chat_font_size=15)
+    settings.writes.clear()
+
+    panels.save_window_preferences(tmp_path, replace(stale, theme="dark"),
+                                  settings=settings, changed_fields={"theme"})
+
+    assert settings.writes == ["preferences/theme", panels.THEME_COMMIT_KEY]
+    assert panels.load_window_preferences(tmp_path, 3) == replace(newer, theme="dark")
+
+
 def test_selective_runtime_save_preserves_other_runtime_and_appearance_values(settings, tmp_path):
     committed = replace(Preferences(), theme="dark", provider_index=1,
                         capability_mode="thorough", enabled_tools=("read",),
