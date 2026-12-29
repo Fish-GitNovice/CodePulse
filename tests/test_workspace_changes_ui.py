@@ -7,7 +7,7 @@ from PySide6.QtGui import QFont, QFontInfo
 from test_desktop_workspace import qapp, window  # noqa: F401
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode, workbench_ui_font
-from codepulse.font_catalog import BUNDLED_FAMILY, LATIN_FONT_FAMILY, UI_FONT_STACK
+from codepulse.font_catalog import FONT_FAMILY, LATIN_FONT_FAMILY, UI_FONT_STACK
 
 
 def test_workspace_tree_and_workbench_font_use_rounded_medium_grayscale_strategy(window):
@@ -20,7 +20,7 @@ def test_workspace_tree_and_workbench_font_use_rounded_medium_grayscale_strategy
 
     for font in (tree.font(), title.font(), workbench_ui_font(12.5)):
         assert font.families()[0] == LATIN_FONT_FAMILY == UI_FONT_STACK[0]
-        assert BUNDLED_FAMILY in font.families()
+        assert FONT_FAMILY in font.families()
         assert int(font.weight()) == 500
         assert font.styleStrategy() & QFont.StyleStrategy.NoSubpixelAntialias
         assert QFontInfo(font).family() == LATIN_FONT_FAMILY

@@ -44,10 +44,7 @@ def check(directory: Path) -> None:
             raise ValueError(f'Runtime data in source archive: {name}')
     with zipfile.ZipFile(wheels[0]) as archive:
         packaged = set(archive.namelist())
-    assets = {'codepulse/assets/fonts/ResourceHanRoundedCN-Medium.ttf',
-              'codepulse/assets/fonts/ResourceHanRoundedCN-Bold.ttf',
-              'codepulse/assets/fonts/OFL-License.txt',
-              'codepulse/assets/fonts/Inter-Variable.ttf',
+    assets = {'codepulse/assets/fonts/Inter-Variable.ttf',
               'codepulse/assets/fonts/Inter-Italic-Variable.ttf',
               'codepulse/assets/fonts/Inter-OFL.txt',
               'codepulse/assets/fonts/GoogleSansCode-Variable.ttf',
@@ -55,9 +52,7 @@ def check(directory: Path) -> None:
               'codepulse/prompt/text/tools.json',
               'codepulse/skills/builtin/commit/SKILL.md',
               'codepulse/subagent/builtin/explore.md',
-              'codepulse/desktop/settings/settings_panel.html',
-              'codepulse/desktop_web/index.html',
-              'codepulse/desktop_web/app.js'}
+              'codepulse/desktop/settings/settings_panel.html'}
     if missing := (assets | runtime_modules) - packaged:
         raise ValueError(f'Wheel is missing assets: {sorted(missing)}')
     print(f'Distributions verified: {len(names)} source files, {len(packaged)} wheel entries; '

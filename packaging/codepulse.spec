@@ -38,7 +38,6 @@ datas = [
     (str(PKG / "skills" / "builtin"), "codepulse/skills/builtin"),
     (str(PKG / "subagent" / "builtin"), "codepulse/subagent/builtin"),
     (str(PKG / "desktop" / "settings" / "settings_panel.html"), "codepulse/desktop/settings"),
-    (str(PKG / "desktop_web"), "codepulse/desktop_web"),
 ]
 
 # codepulse/tool/__init__.py 用 importlib.import_module 懒加载工具模块，

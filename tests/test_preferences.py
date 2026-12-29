@@ -215,10 +215,10 @@ def test_previous_rounded_default_migrates_to_unified_font_without_resetting_pre
                                        'theme': 'dark'}, provider_count=1)
     assert loaded.chat_font_family == FONT_FAMILY
     assert loaded.chat_font_size == 18 and loaded.theme == 'dark'
-    # Explicit selection at version 5 round-trips without being overwritten.
+    # Removed bundled rounded font cleanly falls back to unified default on load.
     path = tmp_path / "settings.yaml"
     save_preferences(path, Preferences(chat_font_family=BUNDLED_FAMILY))
-    assert load_preferences(path, provider_count=1).chat_font_family == BUNDLED_FAMILY
+    assert load_preferences(path, provider_count=1).chat_font_family == FONT_FAMILY
 
 
 def test_custom_font_remains_selectable_after_upgrade(tmp_path):

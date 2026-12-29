@@ -2,11 +2,11 @@
 import pytest
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QImage, QPainter, QRawFont
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontInfo, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.font_catalog import BUNDLED_FAMILY, CODE_FONT_FAMILY, FONT_FAMILY, LATIN_FONT_FAMILY
+from codepulse.font_catalog import CODE_FONT_FAMILY, FONT_FAMILY, LATIN_FONT_FAMILY
 
 
 @pytest.fixture(scope="module")
@@ -16,28 +16,14 @@ def qapp():
     return app
 
 
-def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
+def test_bundled_latin_and_code_resolve_without_system_install(qapp):
     families = typography.load_bundled_fonts()
-    assert BUNDLED_FAMILY in families
     assert LATIN_FONT_FAMILY in families
     assert CODE_FONT_FAMILY in families
-    assert set(QFontDatabase.styles(BUNDLED_FAMILY)) >= {"Medium", "Bold"}
     assert set(QFontDatabase.styles(LATIN_FONT_FAMILY)) >= {"Regular", "Medium", "SemiBold", "Bold"}
     assert set(QFontDatabase.styles(CODE_FONT_FAMILY)) >= {"Regular", "Medium", "Bold"}
-    font = typography.text_font(family=BUNDLED_FAMILY)
-    info = QFontInfo(font)
-    assert info.family() == BUNDLED_FAMILY and info.styleName() == "Medium"
-    assert font.families()[:2] == [BUNDLED_FAMILY, LATIN_FONT_FAMILY]
-    font.setWeight(QFont.Weight.Bold)
-    assert QFontInfo(font).styleName() == "Bold"
-    rounded_raw = QRawFont.fromFont(font)
-    assert all(rounded_raw.supportsCharacter(ord(character)) for character in "帧率1440×900 38.3 FPS")
-    code_font = typography.text_font(family=BUNDLED_FAMILY, mono=True)
+    code_font = typography.text_font(mono=True)
     assert QFontInfo(code_font).family() == CODE_FONT_FAMILY
-    cjk_font = QFont(BUNDLED_FAMILY)
-    cjk_font.setWeight(QFont.Weight.Medium)
-    cjk_raw = QRawFont.fromFont(cjk_font)
-    assert all(cjk_raw.supportsCharacter(ord(character)) for character in "新任务项目最近取消选择输入框")
     assert typography.load_bundled_fonts() == families
 
 
@@ -89,8 +75,6 @@ def test_default_chat_keeps_mixed_text_in_one_face_and_preserves_ui_and_code_fon
             font = factory(size, family=FONT_FAMILY)
             if FONT_FAMILY in QFontDatabase.families() and LATIN_FONT_FAMILY in QFontDatabase.families():
                 assert families_for("实测帧率 1440×900 共 339 发 38.3 FPS", font) == {LATIN_FONT_FAMILY, FONT_FAMILY}
-            rounded = factory(size, family=BUNDLED_FAMILY)
-            assert families_for("实测帧率 1440×900 共 339 发 38.3 FPS", rounded) == {BUNDLED_FAMILY}
             assert typography.font_families(font.families()) == font.families()
     for font in (
         typography.text_font(14),
@@ -139,7 +123,7 @@ def test_sidebar_text_keeps_greyscale_edges_on_opaque_surfaces(qapp, ratio, back
     assert any(0 < abs(color.red() - background.red()) < 100 for color in glyphs)
 
 
-@pytest.mark.parametrize('family', [FONT_FAMILY, BUNDLED_FAMILY, 'Segoe UI'])
+@pytest.mark.parametrize('family', [FONT_FAMILY, 'Microsoft YaHei UI', 'Segoe UI'])
 def test_emphasis_keeps_body_family_spacing_and_raster_settings(qapp, family):
     normal = typography.text_font(18, family=family)
     bold = typography.emphasis_font(18, family=family)
@@ -299,7 +283,7 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
         message.deleteLater()
 
 
-@pytest.mark.parametrize('family', [FONT_FAMILY, BUNDLED_FAMILY, 'Segoe UI'])
+@pytest.mark.parametrize('family', [FONT_FAMILY, 'Microsoft YaHei UI', 'Segoe UI'])
 def test_activity_titles_follow_their_message_body_font(qapp, family):
     from PySide6.QtGui import QFontMetricsF
     from codepulse.agent import ToolPhase, ToolEvent

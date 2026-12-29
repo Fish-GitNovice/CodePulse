@@ -624,37 +624,18 @@ def test_settings_dialog_is_roomy_on_a_normal_screen(window):
 
 def test_settings_categories_match_the_definition_and_save_immediately(window):
     import json
-    from PySide6.QtWidgets import QCheckBox, QListWidget, QStackedWidget
-
-    from codepulse.desktop.settings.desktop_preferences_ui import CATEGORY_DEFS
+    from codepulse.desktop.settings.desktop_settings_web import WEB_CATEGORY_IDS
 
     window._open_settings_now()
     page = window._settings_dialog
-    if getattr(page, "web_bridge", None) is not None:
-        from codepulse.desktop.settings.desktop_settings_web import WEB_CATEGORY_IDS
-        for cat_id in WEB_CATEGORY_IDS:
-            assert window._settings_builder.show_named_category(cat_id) is True
-        before = window.preferences.show_usage
-        ack = json.loads(page.web_bridge.savePreferencesWithAck(json.dumps({"usage": not before})))
-        assert ack["ok"] is True
-        QApplication.processEvents()
-        assert window.preferences.show_usage is (not before)
-    else:
-        navigation = page.findChild(QListWidget, "settingsCategories")
-        contents = page.findChild(QStackedWidget, "settingsContents")
-        expected = [title for _name, title, _symbol in CATEGORY_DEFS]
-        assert [navigation.item(i).text() for i in range(navigation.count())] == expected
-        # 导航顺序就是内容栈顺序：改分类表时这条会一起红。
-        for row in range(len(expected)):
-            navigation.setCurrentRow(row)
-            assert contents.currentIndex() == row
-        # 没有「保存」按钮：改完立刻生效。
-        box = page.findChild(QCheckBox, "settingsUsage")
-        assert box is not None
-        before = window.preferences.show_usage
-        box.setChecked(not before)
-        QApplication.processEvents()
-        assert window.preferences.show_usage is (not before)
+    assert getattr(page, "web_bridge", None) is not None
+    for cat_id in WEB_CATEGORY_IDS:
+        assert window._settings_builder.show_named_category(cat_id) is True
+    before = window.preferences.show_usage
+    ack = json.loads(page.web_bridge.savePreferencesWithAck(json.dumps({"usage": not before})))
+    assert ack["ok"] is True
+    QApplication.processEvents()
+    assert window.preferences.show_usage is (not before)
     page.reject()
     QApplication.processEvents()
 

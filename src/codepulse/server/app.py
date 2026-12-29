@@ -63,7 +63,6 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_DIR_ENTRIES = 500
 VALID_PERMISSION_MODES = frozenset({"default", "acceptEdits", "plan", "bypassPermissions"})
 VALID_PERMISSION_DECISIONS = frozenset({"allow_once", "allow_session", "allow_always", "deny"})
-STATIC_WEB_DIR = Path(__file__).resolve().parents[1] / "desktop_web"
 
 _SKIP_DIR_NAMES = frozenset(IGNORED_DIRS) | frozenset({
     ".codepulse", ".pytest_cache", ".mypy_cache", ".ruff_cache", "__pycache__",
@@ -554,7 +553,7 @@ class ServerState:
         self.rejected_turns_total = 0
         self.extra_projects = [Path(p).resolve() for p in (extra_projects or ())]
         self.allowed_hosts = set(allowed_hosts) if allowed_hosts is not None else None
-        self.web_dir = (web_dir or STATIC_WEB_DIR).resolve()
+        self.web_dir = Path(web_dir).resolve() if web_dir is not None else None
         self.user_config_file = Path(user_config_file) if user_config_file is not None else cp_config.user_config_path()
         self.service_builder = service_builder or _build_daemon_service
         self._custom_service_builder = service_builder is not None
@@ -2404,6 +2403,18 @@ def create_app(state: ServerState) -> Starlette:
         rel = request.path_params.get("asset_path", "").lstrip("/")
         if rel == "favicon.ico":
             return Response(status_code=204)
+        if state.web_dir is None:
+            if rel:
+                return JSONResponse({"error": "not_found"}, status_code=404)
+            return JSONResponse(
+                {"ok": True, "service": "CodePulse API"},
+                headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "X-Frame-Options": "DENY",
+                    "Cache-Control": "no-store",
+                },
+            )
         if rel:
             candidate = (state.web_dir / rel).resolve()
             if not candidate.is_relative_to(state.web_dir) or not candidate.is_file():
@@ -2420,7 +2431,7 @@ def create_app(state: ServerState) -> Starlette:
             )
         index_path = state.web_dir / "index.html"
         if not index_path.is_file():
-            return JSONResponse({"error": "desktop_web/index.html missing"}, status_code=500)
+            return JSONResponse({"error": "index.html missing"}, status_code=404)
         return FileResponse(
             index_path,
             media_type="text/html; charset=utf-8",

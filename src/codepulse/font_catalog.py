@@ -20,7 +20,6 @@ FONT_STACK = (
     "Microsoft YaHei",
     "PingFang SC",
     "Segoe UI",
-    BUNDLED_FAMILY,
 )
 # Controls and navigation share the same Inter + Noto Sans SC stack.
 UI_FONT_FAMILY = FONT_FAMILY
@@ -30,7 +29,6 @@ NAVIGATION_FONT_STACK = UI_FONT_STACK
 CHAT_FONT_CHOICES = (
     FONT_FAMILY,
     "Microsoft YaHei UI",
-    BUNDLED_FAMILY,
     "PingFang SC Medium",
     "PingFang SC",
     "Segoe UI",

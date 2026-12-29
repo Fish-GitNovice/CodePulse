@@ -68,7 +68,7 @@ def two_projects(qapp, monkeypatch, tmp_path):
     proj_a.mkdir()
     proj_b.mkdir()
     _write_settings(proj_a, theme="dark", glass_opacity=30,
-                    chat_font_family="Resource Han Rounded CN",
+                    chat_font_family="Microsoft YaHei UI",
                     enabled_tools=["read", "edit"])
     _write_settings(proj_b, **OTHER_PROJECT_SETTINGS)
 

@@ -5,7 +5,6 @@ import asyncio
 import base64
 import gc
 import os
-import re
 import time
 from pathlib import Path
 
@@ -297,21 +296,6 @@ def test_hook_loader_parses_false_strings() -> None:
     assert _parse_bool("true", False, "h", "async") is True
     with pytest.raises(ValueError):
         _parse_bool("maybe", False, "h", "async")
-
-
-def test_desktop_web_highlight_regex_no_redos() -> None:
-    js_path = Path(__file__).resolve().parents[1] / "src" / "codepulse" / "desktop_web" / "app.js"
-    js_text = js_path.read_text(encoding="utf-8")
-    match = re.search(r"return escaped\.replace\(\s*/(.*)/g,", js_text)
-    assert match is not None
-    # Convert JS-escaped forward slashes \/ -> / for Python re
-    py_pattern = match.group(1).replace(r"\/", "/")
-    pattern = re.compile(py_pattern)
-    adversarial = "'" + ("\\" * 40) + "x"
-    t0 = time.perf_counter()
-    list(pattern.finditer(adversarial))
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 0.05, f"highlight regex took {elapsed:.3f}s (potential ReDoS)"
 
 
 def test_bundled_mcp_trust_cross_platform_python() -> None:

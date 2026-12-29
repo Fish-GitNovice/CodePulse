@@ -93,9 +93,7 @@ jobs:
             "prompt/text/tools.json",
             "skills/builtin/commit/SKILL.md",
             "subagent/builtin/explore.md",
-            "desktop/settings/settings_panel.html",
-            "desktop_web/index.html",
-            "desktop_web/app.js"
+            "desktop/settings/settings_panel.html"
           )) {
             if (-not (Test-Path "$root/$rel")) { throw "Missing bundled resource: $root/$rel" }
           }
@@ -222,9 +220,7 @@ jobs:
             "prompt/text/tools.json" \
             "skills/builtin/commit/SKILL.md" \
             "subagent/builtin/explore.md" \
-            "desktop/settings/settings_panel.html" \
-            "desktop_web/index.html" \
-            "desktop_web/app.js"; do
+            "desktop/settings/settings_panel.html"; do
             test -f "dist/CodePulse.app/Contents/Resources/codepulse/$rel" || test -f "dist/CodePulse.app/Contents/Frameworks/codepulse/$rel"
           done
 

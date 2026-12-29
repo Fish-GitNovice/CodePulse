@@ -2399,8 +2399,22 @@ class SettingsDialog:
         )
         if web_settings_available():
             return build_web_settings(self)
-        from codepulse.desktop.settings.desktop_preferences_ui import build_settings
-        return build_settings(self)
+        from PySide6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout
+        dialog = QDialog(self.window)
+        dialog.setWindowTitle("偏好设置")
+        dialog.resize(460, 180)
+        layout = QVBoxLayout(dialog)
+        cfg_path = self.window._model_config_path()
+        msg = QLabel(
+            "桌面端设置面板需要 PySide6-WebEngine 组件。\n"
+            f"请安装 PySide6-WebEngine，或直接编辑配置文件：\n{cfg_path}"
+        )
+        msg.setWordWrap(True)
+        layout.addWidget(msg)
+        close_btn = QPushButton("关闭", dialog)
+        close_btn.clicked.connect(dialog.reject)
+        layout.addWidget(close_btn)
+        return dialog
 
     def appearance_changed_fields(self):
         return {name for name in APPEARANCE_FIELDS

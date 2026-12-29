@@ -2257,7 +2257,7 @@ const NAV_GROUPS = { 0: "基础", 3: "智能体", 7: "安全与系统", 9: "账�
 
 const FONT_CHOICES = (Array.isArray(window.__CP_INITIAL_STATE__?.fontChoices) && window.__CP_INITIAL_STATE__.fontChoices.length)
   ? [...window.__CP_INITIAL_STATE__.fontChoices]
-  : ["Noto Sans SC", "Microsoft YaHei UI", "Resource Han Rounded CN", "PingFang SC", "Segoe UI"];
+  : ["Noto Sans SC", "Microsoft YaHei UI", "PingFang SC", "Segoe UI"];
 if (S.font && !FONT_CHOICES.includes(S.font)) FONT_CHOICES.push(S.font);
 const SHELL_CHOICES = [["自动检测", "auto"], ["Git Bash", "git_bash"], ["PowerShell", "powershell"], ["命令提示符 (CMD)", "cmd"]];
 const CAPABILITY_MODE_CHOICES = [["快速", "fast"], ["均衡（默认）", "balanced"], ["极致", "thorough"]];

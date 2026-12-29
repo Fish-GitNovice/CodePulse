@@ -170,19 +170,6 @@ def _safe_inline_json(data: Any) -> str:
 def _bundled_fonts_css() -> str:
     """Point optical font families to CodePulse's bundled TTF assets when present."""
     rules: list[str] = []
-    if (ASSETS_FONTS_DIR / "ResourceHanRoundedCN-Medium.ttf").is_file():
-        rules.append(
-            "@font-face { font-family: 'Rounded Optical'; "
-            "src: url('ResourceHanRoundedCN-Medium.ttf') format('truetype'), local('Resource Han Rounded CN'); "
-            "font-weight: 100 500; ascent-override: 92%; descent-override: 18%; line-gap-override: 0%; }"
-        )
-    if (ASSETS_FONTS_DIR / "ResourceHanRoundedCN-Bold.ttf").is_file():
-        rules.append(
-            "@font-face { font-family: 'Rounded Optical'; "
-            "src: url('ResourceHanRoundedCN-Bold.ttf') format('truetype'), "
-            "local('Resource Han Rounded CN Bold'), local('Resource Han Rounded CN'); "
-            "font-weight: 600 900; ascent-override: 92%; descent-override: 18%; line-gap-override: 0%; }"
-        )
     if (ASSETS_FONTS_DIR / "Inter-Variable.ttf").is_file():
         rules.append(
             "@font-face { font-family: 'Inter'; "

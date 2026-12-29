@@ -20,7 +20,6 @@ from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton
 
 from codepulse.desktop import desktop_glass
-from codepulse.desktop.settings.desktop_preferences_ui import category_row
 from codepulse.config import project_config_path
 
 
@@ -61,18 +60,6 @@ def window(qapp, tmp_path):
     client.deleteLater()
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     QApplication.processEvents()
-
-
-def open_models_page(window):
-    """打开设置窗，返回 (dialog, models_page)。"""
-    window._open_settings_now()
-    assert window._settings_dialog is not None
-    from PySide6.QtWidgets import QListWidget
-    window._settings_dialog.findChild(QListWidget, 'settingsCategories').setCurrentRow(category_row('models'))
-    builder = window._settings_builder
-    page = builder._models_page
-    assert page is not None, "设置窗应当有一页「模型」"
-    return window._settings_dialog, page
 
 
 def test_window_loads_the_project_config(window):
