@@ -50,29 +50,10 @@ _WRAPPER_PREFIX_RE = re.compile(
 _WRAPPER_END_RE = re.compile(
     r"\n\s*\n\s*(?:说明[：:]|注[：:]|注意[：:]|以上(?:为|是|内容)|希望(?:这|能)帮到|如需|如果(?:你)?还(?:需要|有))",
 )
-_NON_VERB_START_RE = re.compile(
-    r"^\s*(?:[-*+•]\s+|\d{1,2}[.)、]\s*|[一二三四五六七八九十]+[、.．]\s*)"
-    r"(?:小而|大而|尽量|最好|建议|应当|应该|通常|一般|往往|经常|总是|有时|"
-    r"提交前|发布前|合并前|修改前|上线前|编码前|运行前|部署前|"
-    r"在[^，。！？\n]{1,12}[时前中后]|当[^，。！？\n]{1,12}时|为了|关于|通过|如果|若)",
-)
-_EXTRA_SECTION_EXPLAIN_RE = re.compile(
-    r"\n\s*\n\s*(?:等价(?:写法|代码)|(?:几个|两个|常见)?(?:要点|细节|注意|易忽略点|区别)|顺带|补充|效果等同)",
-)
-_MULTI_ISSUE_RE = re.compile(
-    r"另外|此外|同时还|若还考虑|第二个|其次|还有一个|顺便(?:提|说)",
-)
-_REDUNDANT_PLAN_SECTIONS_RE = re.compile(
-    r"(?:^|\n)\s*(?:[一二三四五六七八九十]+[、.]\s*)?(?:目标|背景|前提|准备|通过标准|验收标准|风险控制|交付物)\s*[：:\n]",
-)
 _MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+\S")
 _MD_BOLD_RE = re.compile(r"\*\*[^*\n]+\*\*")
 _MD_FENCE_RE = re.compile(r"```|~~~")
 _MD_BULLET_RE = re.compile(r"(?m)^\s*[-*+]\s+\S")
-_BRIEF_MULTIPART_RE = re.compile(
-    r"、|和|以及|功能|隐患|风险|机制|流程|原因|步骤|如何|怎么|\.[A-Za-z0-9]{1,6}\b",
-    re.I,
-)
 _PATH_OR_LINK_RE = re.compile(
     r"(?:\[[^\]]+\]\([^)]+\)|file://\S+|[A-Za-z0-9_.\u4e00-\u9fff/\\-]+\.(?:html?|svg|md|txt|py|json|csv|png|js|css))",
     re.I,
@@ -321,22 +302,7 @@ def audit_reply_ux(
                 target_chars=chars,
             ))
 
-    # 6. Multi-turn per-item verb-start drift
-    if spec.verb_start_per_item and total_list_lines >= 2:
-        bad_lines = [
-            line.strip()[:24]
-            for line in _strip_fences(text).splitlines()
-            if _LIST_ITEM_LINE_RE.match(line) and _NON_VERB_START_RE.match(line)
-        ]
-        if bad_lines:
-            violations.append(UxViolation(
-                "verb_start_per_item_drift",
-                f"前轮累积约束「每条以动词开头」未完全遵守（非动词开头条目：{'；'.join(bad_lines[:3])}）；"
-                "请将每条都改写为直接以明确动作动词开头（如“检查…/保持…/拆分…”），并同时满足全部禁词、条数与格式要求。",
-                target_chars=max(160, chars),
-            ))
-
-    # 7. Exact item/step count (BOTH collapsed structure AND sub-bullet over-expansion)
+    # 6. Exact item/step count (BOTH collapsed structure AND sub-bullet over-expansion)
     if spec.exact_item_count is not None and not skip_max_items:
         n = spec.exact_item_count
         if top_items < n:
@@ -403,78 +369,6 @@ def audit_reply_ux(
                 target_chars=95,
             ))
 
-    # 10b. Compact one-sentence-per-item steps with brief cue
-    if (
-        spec.exact_item_count is not None
-        and spec.one_sentence_per_item
-        and re.search(r"简短|精简|简明", spec.latest_text)
-        and chars > spec.exact_item_count * 60
-    ):
-        target = spec.exact_item_count * 52
-        violations.append(UxViolation(
-            "brief_steps_overlong",
-            f"简短分步篇幅偏长：当前 {chars} 字，用户要求仅 {spec.exact_item_count} 步、每步一句话的简短方案；"
-            f"请把每步压缩为 1 句凝练短句，总计控制在 ≤{target} 字，保留恰好 {spec.exact_item_count} 条独立步骤。",
-            target_chars=target,
-        ))
-
-    # 11. Targeted scope over-expansion (Boundary 1 root fix)
-    if spec.local_explain and not spec.code_only:
-        has_fence = bool(_FENCE_BLOCK_RE.search(text))
-        has_extra_sec = bool(_EXTRA_SECTION_EXPLAIN_RE.search(text))
-        if chars > 155 or sents > 3 or has_fence or has_extra_sec:
-            violations.append(UxViolation(
-                "local_explain_bloat",
-                f"局部单点解释过度展开：当前 {chars} 字 / {sents} 句，用户只要求解释指定一处；"
-                "请重写为单段 1–3 句，直白讲清该行核心作用，彻底删去重复复述、等价代码、额外要点清单和未请求的底层细节。",
-                target_chars=145,
-            ))
-
-    if spec.key_config_only and chars > 245:
-        violations.append(UxViolation(
-            "key_config_bloat",
-            f"关键配置回答过度展开：当前 {chars} 字，用户仅要求直接给关键配置；"
-            "请保留关键配置及必要的生效条件，"
-            "删除与本次问题无关的扩展说明。",
-            target_chars=220,
-        ))
-
-    if spec.brief_requested:
-        is_multipart_brief = len(spec.latest_text) > 30 or bool(_BRIEF_MULTIPART_RE.search(spec.latest_text))
-        brief_threshold = 320 if is_multipart_brief else 140
-        brief_target = 240 if is_multipart_brief else 110
-        if chars > brief_threshold:
-            violations.append(UxViolation(
-                "brief_request_bloat",
-                f"用户明确要求简短/简要回答，当前长达 {chars} 字；"
-                "请直奔核心要点，删去铺陈背景、完整示例代码与冗长清单。",
-                target_chars=brief_target,
-            ))
-
-    if spec.prior_compressed and not spec.command_only and not spec.code_only:
-        target_cap = 190 if (spec.no_wrapper or spec.plain_text) else 220
-        has_redundant_sec = bool(_REDUNDANT_PLAN_SECTIONS_RE.search(text))
-        if chars > target_cap + 25 or (has_redundant_sec and chars > 175):
-            keep_hint = (
-                f"务必完整保留指定核心项（{'、'.join(spec.required_keep_terms)}）"
-                if spec.required_keep_terms
-                else "保留核心步骤与前序前提条件"
-            )
-            violations.append(UxViolation(
-                "prior_compression_drift",
-                f"未落实前轮精简压缩要求：当前 {chars} 字，仍偏冗长；请围绕核心内容精简，"
-                f"直接紧凑列出核心步骤（每步 1 短句），删去多余的目标/铺垫/通过标准/风控/交付物等重复小节，同时{keep_hint}。",
-                target_chars=target_cap,
-            ))
-
-    if spec.single_issue_only and (chars > 145 or bool(_MULTI_ISSUE_RE.search(text))):
-        violations.append(UxViolation(
-            "single_issue_bloat",
-            f"用户要求只指出一个核心隐患/Bug，草稿偏长（{chars} 字）或附带了第二个额外问题；"
-            "请只保留最核心的一个真实问题，删去其余延伸讨论，遵守用户要求的篇幅。",
-            target_chars=135,
-        ))
-
     return violations
 
 
@@ -509,10 +403,8 @@ def _accept_calibrated(
     if len(after) < len(before):
         return True
     length_codes = {
-        "explicit_max_chars", "explicit_max_sentences", "brief_steps_overlong",
-        "local_explain_bloat", "key_config_bloat",
-        "brief_request_bloat", "link_only_bloat",
-        "prior_compression_drift", "single_issue_bloat", "structure_over_expanded",
+        "explicit_max_chars", "explicit_max_sentences",
+        "link_only_bloat", "structure_over_expanded",
         "command_only_bloat", "value_only_bloat",
     }
     if after_codes and after_codes <= length_codes and len(rev) <= int(len(orig) * 0.78):
@@ -543,11 +435,6 @@ async def calibrate_reply(
     if labels and trace is not None:
         trace.write("reply_readability", iteration=iteration, codes=labels)
     violations = [v for v in violations if not v.advisory]
-    # Keep heuristic scores available to diagnostics without rewriting a useful
-    # explanation merely because its length crossed an internal threshold.
-    if not (spec.brief_requested or spec.explicit_max_chars or spec.explicit_max_sentences):
-        hints = {"local_explain_bloat", "key_config_bloat"}
-        violations = [item for item in violations if item.code not in hints]
     if not violations:
         return CalibrationResult(draft, "not_needed")
 

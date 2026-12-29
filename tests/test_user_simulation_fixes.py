@@ -248,25 +248,7 @@ def test_p2_prompt_and_deliver_discourage_unsolicited_file_creation():
 
 
 def test_p3_turn_ux_spec_and_audit_cover_simulation_bloat_cases():
-    # 1. CF05 T4: "简要讲核心机制"
-    cf05 = [
-        Message("user", "我们做个日均 5 万任务的异步邮件和报表导出系统，队列用什么好？"),
-        Message("assistant", "用 PostgreSQL 队列。"),
-        Message("user", "那万一将来某天任务失败需要指数退避重试和死信查看，PG 方案具体怎么避免两个 worker 抢同一条任务？简要讲核心机制。"),
-    ]
-    sp_cf05 = extract_turn_ux_spec(cf05)
-    assert sp_cf05 is not None and sp_cf05.brief_requested is True
-    assert "简明直答" in reply_strategy_reminder(cf05)
-    assert any(v.code == "brief_request_bloat" for v in audit_reply_ux(cf05, "机制说明。" * 200))
-    assert audit_reply_ux(cf05, "核心用 SELECT ... FOR UPDATE SKIP LOCKED 抢占未锁定任务，失败按重试次数递增 scheduled_at，超上限转死信状态。") == []
-
-    # 2. LH02 T1: "简短告诉我..."
-    lh02_t1 = [Message("user", "先看一下 todo.py，简短告诉我它现在支持什么功能、有什么明显隐患。")]
-    sp_lh02_t1 = extract_turn_ux_spec(lh02_t1)
-    assert sp_lh02_t1 is not None and sp_lh02_t1.brief_requested is True
-    assert any(v.code == "brief_request_bloat" for v in audit_reply_ux(lh02_t1, "详细隐患说明。" * 80))
-
-    # 3. LH02 T4: "一句答" + task switch + semicolon run-on caught, while non-semicolon enumeration passes
+    # 1. LH02 T4: "一句答" + task switch + semicolon run-on caught, while non-semicolon enumeration passes
     lh02_t4 = [
         Message("user", "再加个 delete_task(task_id) 函数。顺便注意：删完以后再 add_task 不能跟现有 id 冲突。"),
         Message("assistant", "已修改。"),
@@ -349,12 +331,12 @@ def test_p3_agent_preserves_calibration_status_and_reminds_after_tool_round(tmp_
         [ToolCallComplete("c1", "read", {"path": "todo.py"}), StreamEnd(stop_reason="tool_calls")],
         [TextDelta("目前支持 load_tasks() 返回空列表；隐患是未持久化任务。"), StreamEnd(stop_reason="stop")],
     ])
-    conv2 = Conversation([Message("user", "先看一下 todo.py，简短告诉我它现在支持什么功能、有什么明显隐患。")])
+    conv2 = Conversation([Message("user", "先看一下 todo.py，用一句话告诉我它现在支持什么功能。")])
     agent2 = Agent(main_tool, new_default_registry(tmp_path))
     asyncio.run(_run(agent2, conv2))
     assert len(main_tool.requests) == 2
-    assert "简明直答" in main_tool.requests[0].reminder
-    assert "简明直答" in main_tool.requests[1].reminder
+    assert "严格一句" in main_tool.requests[0].reminder
+    assert "严格一句" in main_tool.requests[1].reminder
 
 
 def test_eval_checks_handles_optional_cjk_whitespace():

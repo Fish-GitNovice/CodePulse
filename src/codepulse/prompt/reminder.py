@@ -167,38 +167,14 @@ _ONE_SENT_PER_ITEM_RE = re.compile(
     re.I,
 )
 _PER_ITEM_PREFIX_RE = re.compile(r"(?:每|单)(?:个|条|行|步|项|段|句|页|款|列)(?:要点|条目|标题|摘要|描述)?\s*(?:字数|长度)?\s*$")
-_VERB_START_RE = re.compile(r"每(?:条|项|步|点)都?(?:以|用)动词开头", re.I)
 _COMMAND_ONLY_RE = re.compile(
     r"(?:只|仅)(?:给|输出|返回)(?:我)?(?:一条|一个)?命令|只要(?:一条|一个)?命令|"
     r"\b(?:command\s+only|only\s+(?:the\s+)?command)\b",
     re.I,
 )
-_LOCAL_EXPLAIN_RE = re.compile(
-    r"只(?:解释|讲|看|说)(?:这|那|某)?\s*(?:一|1)?\s*(?:行|处|句|段)",
-    re.I,
-)
-_KEY_CONFIG_ONLY_RE = re.compile(
-    r"(?:直接|只|仅)给(?:关键|核心)?配置",
-    re.I,
-)
-_SINGLE_ISSUE_RE = re.compile(
-    r"只(?:指出|说|列|找|写)[^，。！？\n]{0,24}?(?:一|1)\s*个(?:隐患|问题|Bug|bug|原因|错误|缺陷|风险)",
-    re.I,
-)
-_LOCAL_FOCUS_RE = re.compile(
-    r"只(?:解释|讲|看|说|改|修|换|列|找|指出|提取|输出)(?:这|那|某)?\s*(?:一|1|两|2|三|3)?\s*"
-    r"(?:行|处|句|个|条|点|段|列|字段|关键|核心|差异|问题|原因|Bug|bug)|"
-    r"简单的就行|直接给(?:关键)?配置|只给(?:一条|一个)?命令|不要解释.{0,12}(?:原理|整个|其他|基础)|"
-    r"不要重构其他|不要讲.{0,10}其他",
-    re.I,
-)
 _CONCISE_LIMIT_RE = re.compile(
     r"(?:不超过|限|控制在|压到|以内|最多|至多|砍到|≤|<=)\s*(?:\*{1,2})?\s*\d+\s*(?:个)?(?:字|字符|句|条|行|词|步)|"
     r"简短|简要|精简|压缩|极简|简明|太长了?|两句话|三句话|2\s*句话|3\s*句话",
-    re.I,
-)
-_PRIOR_COMPRESS_RE = re.compile(
-    r"太长了?|精简一点|精简|压缩成|压缩到|有点啰嗦|太啰嗦",
     re.I,
 )
 _RETAIN_STEPS_RE = re.compile(
@@ -247,12 +223,6 @@ _NEG_CONSTRAINT_RE = re.compile(
     r"不能出现|严禁|禁止|原样保留|一字不改|一字不差|别老反问|别每次|别再提",
     re.I,
 )
-_BRIEF_ASK_RE = re.compile(
-    r"(?:简短|简要|极简|简明)(?:地)?(?:说明|介绍|回答|概括|解释|总结|答|告诉我?|讲(?:讲|一下)?|说(?:说|一下)?|给|列(?:出|一下)?|分析)|"
-    r"(?:说明|介绍|回答|概括|解释|总结|讲|说)(?:得)?(?:简短|简要|简明)(?:一点|些)?",
-    re.I,
-)
-_NO_GUESS_RE = re.compile(r"不要猜测|不要编造|不知道就(?:直接)?说", re.I)
 _CN_NUM = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5}
 _CN_EXACT_NUM = {"二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
@@ -271,20 +241,14 @@ class TurnUxSpec:
     exact_item_count: int | None
     max_item_count: int | None
     one_sentence_per_item: bool
-    verb_start_per_item: bool
     command_only: bool
     code_only: bool
     plain_text: bool
     no_wrapper: bool
-    local_explain: bool
-    key_config_only: bool
-    single_issue_only: bool
-    prior_compressed: bool
     forbidden_terms: tuple[str, ...]
     required_keep_terms: tuple[str, ...]
     active_constraints: tuple[str, ...]
     value_only: bool = False
-    brief_requested: bool = False
     no_process_report: bool = False
     link_only: bool = False
 
@@ -492,16 +456,12 @@ def _collect_active_constraints(active_prior: Sequence[str], latest: str) -> tup
                 )
                 if not later_has_count:
                     parts.append(f"条数/步数限恰好 {ex} 项" if ex is not None else f"条数/步数不超过 {mx} 项")
-        if _VERB_START_RE.search(t):
-            parts.append("每条严格以明确动词开头（勿用副词或“在…前/提交前”开头）")
         if _ONE_SENT_PER_ITEM_RE.search(t):
             parts.append("每步/每条限一句话，独立分列")
         if _RETAIN_STEPS_RE.search(t):
             parts.append(t[:80])
         elif re.search(r"前提|不能用|零.{0,6}预算|内网|离线|必须包含", t):
             parts.append(t[:80])
-        if _PRIOR_COMPRESS_RE.search(t) and not _DETAILED_REQ_RE.search(latest):
-            parts.append("保持精简压缩、去背景铺垫")
         if _PLAIN_TEXT_RE.search(t) and not re.search(r"用\s*Markdown", latest, re.I):
             parts.append("纯文本无 Markdown")
         for fm in _FORBID_WORDS_CLAUSE_RE.finditer(t):
@@ -552,7 +512,6 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         if p_ex is not None and re.search(r"概念|是什么|为什么|怎么|原理|靠什么|区别", latest):
             exact_items, max_items = p_ex, p_mx
     one_sent_per_item = any(_ONE_SENT_PER_ITEM_RE.search(t) for t in task_turns)
-    verb_start_per_item = any(_VERB_START_RE.search(t) for t in task_turns)
     command_only = bool(_COMMAND_ONLY_RE.search(latest))
     code_only = bool(_CODE_ONLY_RE.search(latest))
     value_only = bool(_VALUE_ONLY_RE.search(latest)) and not is_detailed and not command_only and not code_only
@@ -564,25 +523,6 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
     if any(_TEMP_SCOPE_RE.search(t) and _PLAIN_TEXT_RE.search(t) for t in active_prior) and not _PLAIN_TEXT_RE.search(latest):
         plain_text = False
     no_wrapper = bool(_NO_WRAPPER_RE.search(latest))
-    local_explain = bool(_LOCAL_EXPLAIN_RE.search(latest)) and not is_detailed
-    key_config_only = bool(_KEY_CONFIG_ONLY_RE.search(latest)) and not is_detailed
-    single_issue_only = bool(_SINGLE_ISSUE_RE.search(latest)) and not is_detailed
-    brief_requested = (
-        not is_detailed
-        and not is_verbatim
-        and explicit_max_chars is None
-        and explicit_max_sentences is None
-        and exact_items is None
-        and max_items is None
-        and not command_only
-        and not code_only
-        and bool(_BRIEF_ASK_RE.search(latest))
-    )
-    prior_compressed = (
-        bool(active_prior)
-        and not is_detailed
-        and any(_PRIOR_COMPRESS_RE.search(t) for t in active_prior)
-    )
     forbidden_terms = _parse_forbidden_terms(task_turns)
     required_keep_terms = _parse_required_keep_terms(task_turns)
     active_constraints = _collect_active_constraints(active_prior, latest)
@@ -598,20 +538,14 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         exact_item_count=exact_items,
         max_item_count=max_items,
         one_sentence_per_item=one_sent_per_item,
-        verb_start_per_item=verb_start_per_item,
         command_only=command_only,
         code_only=code_only,
         plain_text=plain_text,
         no_wrapper=no_wrapper,
-        local_explain=local_explain,
-        key_config_only=key_config_only,
-        single_issue_only=single_issue_only,
-        prior_compressed=prior_compressed,
         forbidden_terms=forbidden_terms,
         required_keep_terms=required_keep_terms,
         active_constraints=active_constraints,
         value_only=value_only,
-        brief_requested=brief_requested,
         no_process_report=no_process_report,
         link_only=link_only,
     )
@@ -665,21 +599,6 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
             cues.append("【严格一句】仅输出 1 句凝练完整话（单句、单段），准确涵盖核心含义，不加开场白、额外解释、举例、对比建议或总结。")
         elif spec.command_only:
             cues.append("【严格单命令】只输出最直接有效的 1 条核心命令本身，禁止附带 # 注释、前置查询、诊断命令、替代变体或解释文字。")
-        elif spec.local_explain:
-            cues.append(
-                "【严格局部单点】聚焦用户指定的部分，简洁解释用户点名的那一处，直接讲清核心作用；"
-                "严禁第二段换词复述、等价代码写法、要点清单或未请求的底层细节。"
-            )
-        elif spec.key_config_only:
-            cues.append(
-                "【严格关键配置】聚焦用户指定的配置，说明生效条件和必要的验证步骤。"
-            )
-        elif spec.single_issue_only:
-            cues.append("【仅指一处】只指出最核心的 1 个真实隐患/Bug，绝不顺带补充第二个问题或多余假设。")
-        elif spec.brief_requested:
-            cues.append("【简明直答】用户明确要求简短/简要回答：直奔核心机制与要点，篇幅紧凑精炼，不铺陈背景、完整示例代码、冗长排查清单或总结段。")
-        elif _LOCAL_FOCUS_RE.search(latest):
-            cues.append("【严格局部聚焦】只答用户明确点名的部分，不展开未问及的周边背景、替代方案或扩展建议。")
         elif spec.explicit_max_chars is not None or spec.explicit_max_sentences is not None or _CONCISE_LIMIT_RE.search(latest):
             extra = (
                 f"（硬上限 ≤{spec.explicit_max_chars} 字）"
@@ -688,15 +607,6 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
                       if spec.explicit_max_sentences is not None else "")
             )
             cues.append(f"【精简控长】严格遵守字数/句数/条数上限{extra}，直奔核心结论，零开场白、零多余铺垫、零额外建议与总结。")
-        elif spec.prior_compressed and not spec.is_verbatim_task:
-            keep_hint = (
-                f"；务必完整保留：{'、'.join(spec.required_keep_terms)}"
-                if spec.required_keep_terms else ""
-            )
-            cues.append(
-                "【延续本任务精简约束】前轮已要求精简压缩，最终成品务必紧凑短小（直接列核心步骤，"
-                "删去冗余的目标/前提/风控/通过标准/交付物等重复小节）" + keep_hint + "。"
-            )
         elif spec.is_detailed:
             cues.append("【充分完整】用户要求详细或完整交付，须覆盖全部指定阶段、前提与边界，切勿敷衍过简。")
 
@@ -710,9 +620,6 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
                 cues.append(
                     f"【条数精确】严格输出恰好 {spec.exact_item_count} 条清晰紧凑的独立编号条目，不合并压扁，也不要在每条下展开多余子清单。"
                 )
-
-        if _NO_GUESS_RE.search(latest) and not spec.is_detailed:
-            cues.append("【诚实克制】若缺少依据无法确认，直接简明说明原因即可，不要猜测，也无需附加长篇排查指南或套话邀约。")
 
         if spec.code_only:
             cues.append("【纯代码块】仅输出单个代码块，代码块之外禁止任何文字、道歉、解释或调用示例。")
@@ -731,7 +638,7 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
         cues.append("【负面约束】输出前逐条自检本轮及前轮所有“不要/禁止/不能出现/原样保留”条款，做到零违背。")
 
     # 5. Multi-turn refinement / correction continuity (prevent repeating mistakes)
-    if spec.active_prior and (_CORRECTION_SIGNAL_RE.search(latest) or (spec.prior_compressed and _COPY_READY_RE.search(latest))):
+    if spec.active_prior and (_CORRECTION_SIGNAL_RE.search(latest) or _COPY_READY_RE.search(latest)):
         chain = [t[:85] for t in spec.active_prior[-3:] if t]
         cues.append(
             "【多轮修正】同时满足本任务前序有效要求（"

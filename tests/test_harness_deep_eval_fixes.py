@@ -10,7 +10,6 @@ from codepulse.agent import Agent
 from codepulse.agent.context import active_agent
 from codepulse.agent.plan import PlanStore
 from codepulse.agent.repair_guard import RepairGuard
-from codepulse.agent.reply_calibration import audit_reply_ux
 from codepulse.agent.reply_review import REVIEW_TIMEOUT, review_reply
 from codepulse.compact.budget import input_limit, safety_margin
 from codepulse.conversation import Conversation
@@ -451,13 +450,7 @@ def test_round2_polish_spec_check_steering_zero_req_tools_and_english_pref(tmp_p
     violations = audit_spec(constraints, "已完成", project=tmp_path)
     assert any("manifest.json" in v for v in violations)
 
-    # 2. Explicit brief ask and English persistent preference.
-    sp_brief = extract_turn_ux_spec([Message("user", "简短说明什么是死信队列（DLQ），不要加总结。")])
-    assert sp_brief is not None and sp_brief.brief_requested is True
-    assert any(
-        v.code == "brief_request_bloat"
-        for v in audit_reply_ux([Message("user", "简短说明什么是死信队列（DLQ），不要加总结。")], "说明。" * 80)
-    )
+    # 2. English persistent preference with explicit char/sentence limits.
     en_msgs = [
         Message("user", "Permanent preference for this entire chat: reply in English only, strictly 1 concise sentence (under 110 chars). First: What is DNS?"),
         Message("user", "What is an API gateway?"),
