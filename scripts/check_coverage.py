@@ -27,6 +27,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
@@ -90,38 +91,62 @@ def target_modules(group: str) -> list[Path]:
 
 
 def run_coverage(modules: list[Path], data_dir: Path, *, allow_failures: bool,
-                 timeout: float = 300) -> tuple[float, dict[str, float], list[str]]:
-    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONUTF8": "1",
-           "COVERAGE_FILE": str(data_dir / ".coverage")}
+                 timeout: float = 300, jobs: int = 1) -> tuple[float, dict[str, float], list[str]]:
+    base_env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONUTF8": "1"}
     sources = ",".join(f"codepulse.{name}" for name in SOURCES)
+    total = len(modules)
     failed: list[str] = []
-    for index, module in enumerate(modules, 1):
-        print(f"[{index}/{len(modules)}] {module.name}", flush=True)
-        command = [sys.executable, "-m", "coverage", "run", "--parallel-mode", "--source", sources,
+
+    def _run_one(index: int, module: Path) -> tuple[int, str, str | None, list[str]]:
+        # Give each subprocess its own coverage data path so parallel runs never
+        # contend on one file; `coverage combine` merges all `data_dir/.coverage.*`.
+        env = {**base_env, "COVERAGE_FILE": str(data_dir / f".coverage.{index:04d}")}
+        command = [sys.executable, "-m", "coverage", "run", "--source", sources,
                    "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:randomly", str(module)]
         try:
             outcome = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,
                                      encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
-            # 一个挂住的模块不能把整个门禁拖成"job 时间用完了"：那种报错看不出是谁
-            # 挂的。超时值与 run_regressions.py 同义，谁挂了一目了然。
-            print(f"    超时 >{timeout:.0f}s", flush=True)
-            failed.append(f"{module.name}(超时)")
-            continue
+            return index, module.name, f"{module.name}(超时)", [f"    超时 >{timeout:.0f}s"]
         if outcome.returncode not in (0, 5):  # 5 = no tests collected
-            failed.append(module.name)
-            print(f"    exit {outcome.returncode}", flush=True)
-            # 只报退出码等于没报：覆盖率门禁最需要知道的是"哪个用例、为什么"。
-            # 两路都要打——被外部策略拦下时，原因只出现在 stderr 里。
+            logs = [f"    exit {outcome.returncode}"]
             for stream, text in (("out", outcome.stdout), ("err", outcome.stderr)):
                 for line in (text or "").strip().splitlines()[-8:]:
-                    print(f"      | {stream} {line}", flush=True)
+                    logs.append(f"      | {stream} {line}")
+            return index, module.name, module.name, logs
+        return index, module.name, None, []
+
+    workers = max(1, min(int(jobs), total))
+    if workers == 1:
+        for index, module in enumerate(modules, 1):
+            print(f"[{index}/{total}] {module.name}", flush=True)
+            _i, _name, fail_label, logs = _run_one(index, module)
+            for line in logs:
+                print(line, flush=True)
+            if fail_label is not None:
+                failed.append(fail_label)
+    else:
+        completed = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_run_one, index, module): module for index, module in enumerate(modules, 1)}
+            for fut in as_completed(futures):
+                completed += 1
+                _i, name, fail_label, logs = fut.result()
+                print(f"[{completed}/{total}] {name}", flush=True)
+                for line in logs:
+                    print(line, flush=True)
+                if fail_label is not None:
+                    failed.append(fail_label)
+
     if failed and not allow_failures:
         raise SystemExit("这些模块的用例没有全绿，覆盖率不可比：" + ", ".join(failed))
-    subprocess.run([sys.executable, "-m", "coverage", "combine", "--quiet"], cwd=ROOT, env=env, check=True)
+    combine_env = {**base_env, "COVERAGE_FILE": str(data_dir / ".coverage")}
+    data_files = sorted(str(p) for p in data_dir.glob(".coverage.*"))
+    subprocess.run([sys.executable, "-m", "coverage", "combine", "--quiet", *data_files],
+                   cwd=ROOT, env=combine_env, check=True)
     report = data_dir / "coverage.json"
     subprocess.run([sys.executable, "-m", "coverage", "json", "--quiet", "-o", str(report)],
-                   cwd=ROOT, env=env, check=True)
+                   cwd=ROOT, env=combine_env, check=True)
     payload = json.loads(report.read_text(encoding="utf-8"))
     return float(payload["totals"]["percent_covered"]), package_percentages(payload["files"]), failed
 
@@ -133,6 +158,8 @@ def main() -> int:
     parser.add_argument("--allow-test-failures", action="store_true",
                         help="用例失败时仍然统计（只用于本地量基线，CI 不要用）")
     parser.add_argument("--timeout", type=float, default=300, help="单个测试模块的超时秒数")
+    parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1),
+                        help="并发测试进程数（每模块独立进程与独立 .coverage 文件）")
     args = parser.parse_args()
     if args.update and (args.allow_test_failures or args.group != "core"):
         parser.error("仅可使用全部通过的 core 测试更新基线")
@@ -142,7 +169,8 @@ def main() -> int:
         raise SystemExit("没有匹配的测试模块")
     with tempfile.TemporaryDirectory(prefix="codepulse-coverage-") as directory:
         percent, packages, failed = run_coverage(modules, Path(directory),
-                                                allow_failures=args.allow_test_failures, timeout=args.timeout)
+                                                allow_failures=args.allow_test_failures,
+                                                timeout=args.timeout, jobs=args.jobs)
     print("各包覆盖率 " + "  ".join(f"{key} {value:.2f}%" for key, value in packages.items()))
     if failed or args.group != "core":
         print(f"{args.group} 组覆盖率 {percent:.2f}%，仅供参考。失败模块数 {len(failed)}")

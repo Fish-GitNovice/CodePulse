@@ -100,6 +100,11 @@ jobs:
       - name: Exercise portable session, stream, tool, security and filesystem behavior
         run: >-
           uv run --locked --extra test python -m pytest -q -rs
+          tests/test_agent.py tests/test_agent_permission.py
+          tests/test_permission_modes.py tests/test_permission_scope.py
+          tests/test_tool.py tests/test_tool_loading.py
+          tests/test_preferences.py tests/test_reply_review.py
+          tests/test_account_server.py tests/test_web_server.py
           tests/test_audit_compaction.py tests/test_compact.py
           tests/test_compact_archive_reread.py tests/test_audit_stream_events.py
           tests/test_audit_serial_tools.py
