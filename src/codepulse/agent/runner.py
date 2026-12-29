@@ -114,35 +114,64 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                             include_environment: bool = True,
                             options: AgentOptions | None = None, runtime: AgentRuntime | None = None) -> None:
         if options is not None:
-            version = options.version or version
-            cwd = options.cwd if options.cwd is not None else cwd
-            max_iterations = options.max_iterations
-            max_unknown_tool_rounds = options.max_unknown_tool_rounds
-            max_turns = options.max_turns
-            permission_mode = options.permission_mode if options.permission_mode is not None else permission_mode
-            dont_ask = options.dont_ask or dont_ask
-            origin = options.origin
-            allowed_tools = options.allowed_tools if options.allowed_tools is not None else allowed_tools
-            denied_tools = options.denied_tools if options.denied_tools is not None else denied_tools
-            max_parallel_tools = options.max_parallel_tools
-            output_contract = options.output_contract if options.output_contract is not None else output_contract
-            turn_limits = options.turn_limits if options.turn_limits is not None else turn_limits
-            stall_policy = options.stall_policy if options.stall_policy is not None else stall_policy
-            tool_loading = options.tool_loading if options.tool_loading is not None else tool_loading
-            include_environment = options.include_environment
+            defaults = AgentOptions()
+            if options.version != defaults.version:
+                version = options.version
+            if options.cwd is not None:
+                cwd = options.cwd
+            if options.max_iterations != defaults.max_iterations:
+                max_iterations = options.max_iterations
+            if options.max_unknown_tool_rounds != defaults.max_unknown_tool_rounds:
+                max_unknown_tool_rounds = options.max_unknown_tool_rounds
+            if options.max_turns != defaults.max_turns:
+                max_turns = options.max_turns
+            if options.permission_mode is not None:
+                permission_mode = options.permission_mode
+            if options.dont_ask != defaults.dont_ask:
+                dont_ask = options.dont_ask
+            if options.origin != defaults.origin:
+                origin = options.origin
+            if options.allowed_tools is not None:
+                allowed_tools = options.allowed_tools
+            if options.denied_tools is not None:
+                denied_tools = options.denied_tools
+            if options.max_parallel_tools != defaults.max_parallel_tools:
+                max_parallel_tools = options.max_parallel_tools
+            if options.output_contract is not None:
+                output_contract = options.output_contract
+            if options.turn_limits is not None:
+                turn_limits = options.turn_limits
+            if options.stall_policy is not None:
+                stall_policy = options.stall_policy
+            if options.tool_loading is not None:
+                tool_loading = options.tool_loading
+            if options.include_environment != defaults.include_environment:
+                include_environment = options.include_environment
         if runtime is not None:
-            permission_engine = runtime.permission_engine or permission_engine
-            permission_prompt = runtime.permission_prompt or permission_prompt
-            context_runtime = runtime.context_runtime or context_runtime
-            on_loop_complete = runtime.on_loop_complete or on_loop_complete
-            file_history = runtime.file_history or file_history
-            active_skills = runtime.active_skills or active_skills
-            hook_engine = runtime.hook_engine or hook_engine
-            approval_upgrader = runtime.approval_upgrader or approval_upgrader
-            notification_fn = runtime.notification_fn or notification_fn
-            tool_filter = runtime.tool_filter or tool_filter
-            summary_provider = runtime.summary_provider or summary_provider
-            reply_review_provider = runtime.reply_review_provider or reply_review_provider
+            if runtime.permission_engine is not None:
+                permission_engine = runtime.permission_engine
+            if runtime.permission_prompt is not None:
+                permission_prompt = runtime.permission_prompt
+            if runtime.context_runtime is not None:
+                context_runtime = runtime.context_runtime
+            if runtime.on_loop_complete is not None:
+                on_loop_complete = runtime.on_loop_complete
+            if runtime.file_history is not None:
+                file_history = runtime.file_history
+            if runtime.active_skills is not None:
+                active_skills = runtime.active_skills
+            if runtime.hook_engine is not None:
+                hook_engine = runtime.hook_engine
+            if runtime.approval_upgrader is not None:
+                approval_upgrader = runtime.approval_upgrader
+            if runtime.notification_fn is not None:
+                notification_fn = runtime.notification_fn
+            if runtime.tool_filter is not None:
+                tool_filter = runtime.tool_filter
+            if runtime.summary_provider is not None:
+                summary_provider = runtime.summary_provider
+            if runtime.reply_review_provider is not None:
+                reply_review_provider = runtime.reply_review_provider
         self.provider = provider
         self.include_environment = bool(include_environment)
         self.stop_after_tool_batch = bool(options and options.stop_after_tool_batch)

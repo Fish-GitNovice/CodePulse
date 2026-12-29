@@ -870,7 +870,7 @@ class SettingsWebBridge(
                 if isinstance(raw, str):
                     return raw
             except Exception:
-                pass
+                _LOG.debug("读取 network/no_proxy 设置失败，回退环境变量", exc_info=True)
         return str(os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "")
 
     def _capture_initial_no_proxy_env(self) -> None:
@@ -889,7 +889,7 @@ class SettingsWebBridge(
                 settings.setValue("network/no_proxy", clean)
                 settings.sync()
             except Exception:
-                pass
+                _LOG.debug("持久化 network/no_proxy 设置失败", exc_info=True)
         if clean:
             os.environ["NO_PROXY"] = clean
             os.environ["no_proxy"] = clean
@@ -964,7 +964,7 @@ class SettingsWebBridge(
                                     creds[f"{name}\0{model}"] = resolved_ref
                                 creds.setdefault(name, resolved_ref)
             except Exception:
-                pass
+                _LOG.debug("读取模型配置中的环境变量占位符失败：%s", path, exc_info=True)
         return creds
 
     @staticmethod
@@ -1229,7 +1229,7 @@ class SettingsWebBridge(
                         for t in cached
                     ]
             except Exception:
-                pass
+                _LOG.debug("读取 MCP 缓存工具目录失败：%s", item.get("name"), exc_info=True)
             enabled_tool_count = sum(1 for t in cached_tools if t["enabled"])
             entry: dict[str, Any] = {
                 "origin": item["origin"],
@@ -1689,7 +1689,7 @@ class SettingsWebBridge(
             try:
                 live_perm.reload_rules()
             except Exception:
-                pass
+                _LOG.debug("热重载主权限引擎规则失败", exc_info=True)
         runs = getattr(w, "session_runs", None)
         run = runs.current() if runs is not None and hasattr(runs, "current") else None
         if run is not None and getattr(run, "running", False):
@@ -1707,7 +1707,7 @@ class SettingsWebBridge(
                     try:
                         run_perm.reload_rules()
                     except Exception:
-                        pass
+                        _LOG.debug("热重载运行中会话权限规则失败", exc_info=True)
 
     # ── JS-Callable Slots ───────────────────────────────────────────────
 
