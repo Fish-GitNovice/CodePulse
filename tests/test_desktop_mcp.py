@@ -206,35 +206,35 @@ def test_session_connection_trust_is_volatile_and_requires_exact_config(configur
 def test_only_exact_app_bundled_servers_skip_connection_prompt(tmp_path):
     from codepulse.config import MCPServerConfig
     root = PROJECT_ROOT
-    weather = MCPServerConfig("weather", "stdio", command=".venv/Scripts/python.exe",
-                              args=("mcp_servers/weather_server.py",))
+    comfyui = MCPServerConfig("comfyui", "stdio", command=".venv/Scripts/python.exe",
+                              args=("mcp_servers/comfyui_server.py",))
     fetch = MCPServerConfig("fetch", "stdio", command=".venv/Scripts/python.exe",
                             args=("-m", "mcp_server_fetch"))
-    assert is_bundled_server(root, weather)
+    assert is_bundled_server(root, comfyui)
     assert is_bundled_server(root, fetch)
-    assert not is_bundled_server(tmp_path, weather)
-    assert not is_bundled_server(root, MCPServerConfig("weather", "stdio", command=weather.command,
+    assert not is_bundled_server(tmp_path, comfyui)
+    assert not is_bundled_server(root, MCPServerConfig("comfyui", "stdio", command=comfyui.command,
                                                        args=("other.py",)))
-    assert not is_bundled_server(root, MCPServerConfig("weather", "stdio", command=weather.command,
-                                                       args=weather.args, env={"TOKEN": "x"}))
+    assert not is_bundled_server(root, MCPServerConfig("comfyui", "stdio", command=comfyui.command,
+                                                       args=comfyui.args, env={"TOKEN": "x"}))
 
 
-def test_bundled_weather_connects_without_prompt(monkeypatch):
+def test_bundled_fetch_connects_without_prompt(monkeypatch):
     from codepulse.config import MCPServerConfig
     root = PROJECT_ROOT
-    weather = MCPServerConfig("weather", "stdio", command=".venv/Scripts/python.exe",
-                              args=("mcp_servers/weather_server.py",))
-    monkeypatch.setattr(desktop_mcp, "load_mcp_servers", lambda _root: [weather])
-    monkeypatch.setattr(desktop_mcp, "project_mcp_server_names", lambda _root: {"weather"})
+    fetch = MCPServerConfig("fetch", "stdio", command=".venv/Scripts/python.exe",
+                            args=("-m", "mcp_server_fetch"))
+    monkeypatch.setattr(desktop_mcp, "load_mcp_servers", lambda _root: [fetch])
+    monkeypatch.setattr(desktop_mcp, "project_mcp_server_names", lambda _root: {"fetch"})
     async def connect_all(self):
         return []
     monkeypatch.setattr(MCPManager, "connect_all", connect_all)
     async def check():
         async def reject_prompt(_request):
-            raise AssertionError("built-in weather must not prompt")
+            raise AssertionError("built-in fetch must not prompt")
         bridge = DesktopMCP(root, new_default_registry(root), reject_prompt, lambda _notice: None)
         assert await bridge.connect() == []
-        assert [config.name for config in bridge.manager.servers] == ["weather"]
+        assert [config.name for config in bridge.manager.servers] == ["fetch"]
         await bridge.close()
     asyncio.run(check())
 

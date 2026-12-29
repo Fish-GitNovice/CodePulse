@@ -22,7 +22,7 @@ from pathlib import Path
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).resolve()             # packaging/
 PROJECT = ROOT.parent                        # 项目根目录
@@ -45,27 +45,7 @@ datas = [
 hiddenimports = collect_submodules("codepulse")
 hiddenimports.extend(collect_submodules("mcp_server_fetch"))
 
-# 可选桌面插件打包开关：默认纯净版（=0）不包含约 24.5 MB 的透明主题媒体资产；
-# 设 CODEPULSE_BUNDLE_TRANSPARENT_THEME=1 可将透明主题插件连同 dist-info 元数据一并打入。
-BUNDLE_TRANSPARENT_THEME = os.environ.get("CODEPULSE_BUNDLE_TRANSPARENT_THEME", "0").strip().lower() in {
-    "1", "true", "yes", "on",
-}
-TRANSPARENT_PLUGIN_SRC = PROJECT / "plugins" / "transparent-theme" / "src"
-TRANSPARENT_PLUGIN_PKG = TRANSPARENT_PLUGIN_SRC / "codepulse_transparent_theme"
 _pathex = [str(SRC)]
-if BUNDLE_TRANSPARENT_THEME:
-    if not TRANSPARENT_PLUGIN_PKG.is_dir():
-        raise RuntimeError(f"CODEPULSE_BUNDLE_TRANSPARENT_THEME=1 但插件源码目录不存在：{TRANSPARENT_PLUGIN_PKG}")
-    _pathex.append(str(TRANSPARENT_PLUGIN_SRC))
-    datas.append((str(TRANSPARENT_PLUGIN_PKG / "assets"), "codepulse_transparent_theme/assets"))
-    try:
-        datas.extend(copy_metadata("codepulse-plugin-transparent-theme"))
-    except Exception as exc:
-        raise RuntimeError(
-            "CODEPULSE_BUNDLE_TRANSPARENT_THEME=1 需要先安装插件 dist-info 元数据"
-            "（如 `uv pip install -e plugins/transparent-theme`），否则运行时 entry_points 无法发现主题插件"
-        ) from exc
-    hiddenimports.extend(collect_submodules("codepulse_transparent_theme"))
 
 a = Analysis(
     [str(PROJECT / "scripts" / "launch_desktop.py")],

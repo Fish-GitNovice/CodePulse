@@ -300,5 +300,5 @@ def test_hook_loader_parses_false_strings() -> None:
 
 def test_bundled_mcp_trust_cross_platform_python() -> None:
     for cmd in (".venv/Scripts/python.exe", ".venv/bin/python", ".venv/bin/python3"):
-        cfg = MCPServerConfig("weather", "stdio", command=cmd, args=("mcp_servers/weather_server.py",))
+        cfg = MCPServerConfig("fetch", "stdio", command=cmd, args=("-m", "mcp_server_fetch"))
         assert is_bundled_server(APP_ROOT, cfg) is True

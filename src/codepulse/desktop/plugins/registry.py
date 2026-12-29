@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from importlib import metadata
 import logging
-import sys
 from typing import Any
 
 from codepulse.desktop.plugins.contracts import DesktopPlugin, VisualThemePlugin, is_visual_theme_plugin
@@ -125,15 +124,6 @@ def ensure_discovered() -> None:
             if plugin is None or not getattr(plugin, "key", ""):
                 continue
             _entry_plugins.setdefault(plugin.key, plugin)
-        if getattr(sys, "frozen", False) and "transparent-theme" not in _entry_plugins:
-            try:
-                import codepulse_transparent_theme
-
-                plugin = codepulse_transparent_theme.create_plugin()
-                if plugin is not None and getattr(plugin, "key", ""):
-                    _entry_plugins.setdefault(plugin.key, plugin)
-            except ImportError:
-                pass
         from codepulse.desktop.plugins.builtin_quota import ProviderQuotaPlugin
 
         _entry_plugins.setdefault(ProviderQuotaPlugin.key, ProviderQuotaPlugin())

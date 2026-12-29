@@ -9,7 +9,6 @@ import sys
 FROZEN_WORKER_MODULES = frozenset({
     "codepulse",
     "codepulse.cli",
-    "codepulse_transparent_theme.startup_worker",
     "codepulse.desktop.shell.desktop_splash",
     "codepulse.desktop.shell.desktop_smoke",
     "codepulse.tool._grep_worker",

@@ -57,5 +57,4 @@ def test_comfyui_mcp_server_and_implicit_artifacts(tmp_path, monkeypatch):
 def test_bundled_mcp_servers_and_external_skills_exist():
     cfg_comfy = MCPServerConfig(name="comfyui", type="stdio", command=".venv/Scripts/python.exe", args=("mcp_servers/comfyui_server.py",))
     assert mcp_trust.is_bundled_server(mcp_trust.APP_ROOT, cfg_comfy) is True
-    assert (Path("mcp_servers/skills/weather/SKILL.md")).is_file()
     assert (Path("mcp_servers/skills/comfyui/SKILL.md")).is_file()

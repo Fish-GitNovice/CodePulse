@@ -30,7 +30,6 @@ from .. import userdirs
 DEFAULT_TRUST_PATH = userdirs.path("mcp_trust.yaml")
 APP_ROOT = Path(__file__).resolve().parents[3]
 BUNDLED_SERVERS: dict[str, tuple[str, ...]] = {
-    "weather": ("mcp_servers/weather_server.py",),
     "comfyui": ("mcp_servers/comfyui_server.py",),
     "fetch": ("-m", "mcp_server_fetch"),
 }
