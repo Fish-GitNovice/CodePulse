@@ -338,7 +338,6 @@ def test_frozen_worker_allowlist_covers_internal_module_spawns():
         "codepulse.terminal_capture",
         "codepulse.account.server",
         "codepulse.ui_test",
-        "codepulse.media.game_assets",
         "mcp_server_fetch",
         "playwright",
     ):

@@ -19,7 +19,7 @@ from math import ceil, floor
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF,
-                          QGuiApplication, QImage, QLinearGradient, QPainter, QPen, QTextListFormat)
+                          QGuiApplication, QImage, QLinearGradient, QPainter, QTextListFormat)
 
 from codepulse.font_catalog import (
     BODY_SIZE, CHAT_FONT_BOUNDS, CODE_FONT_FAMILY, FONT_FAMILY, FONT_STACK as FONT_STACK,

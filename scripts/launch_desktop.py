@@ -21,7 +21,6 @@ FROZEN_WORKER_MODULES = frozenset({
     "codepulse.account.server",
     "codepulse.agent.headless_runtime",
     "codepulse.ui_test",
-    "codepulse.media.game_assets",
     "mcp_server_fetch",
     "playwright",
 })

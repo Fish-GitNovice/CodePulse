@@ -14,9 +14,6 @@ SIL OFL 1.1 in `GoogleSansCode-OFL.txt`,
 
 ## Additional assets
 
-`GoogleSans-Variable.ttf` and its license (`GoogleSans-OFL.txt`) remain bundled
-as an unmodified Google Fonts asset ([source](https://github.com/google/fonts/tree/main/ofl/googlesans)).
-
 Resource Han Rounded CN 0.990 is the Simplified Chinese variant of
 [Resource Han Rounded](https://github.com/CyanoHao/Resource-Han-Rounded).
 Only the unmodified Medium and Bold static TrueType files are bundled.

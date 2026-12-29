@@ -15,7 +15,7 @@ from PySide6.QtGui import (
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import BUNDLED_FAMILY, text_brush
+from codepulse.desktop.theme.desktop_typography import text_brush
 
 _STYLED_TABLE = QTextFormat.Property.UserProperty + 38
 _TABLE_KIND = QTextFormat.Property.UserProperty + 39
