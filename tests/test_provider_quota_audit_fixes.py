@@ -4,7 +4,6 @@ from __future__ import annotations
 import gzip
 import http.client
 import json
-from pathlib import Path
 import re
 import subprocess
 import threading
@@ -846,9 +845,12 @@ def test_transient_errors_use_short_cache_ttl(tmp_path):
 # ── Issues 8 & 11: Frontend JS syntax & quota state machine via Node ───────
 
 
-def test_settings_panel_js_quota_ordering_and_state_machine():
-    html_path = Path(__file__).resolve().parents[1] / "src" / "codepulse" / "desktop" / "settings" / "settings_panel.html"
-    html = html_path.read_text(encoding="utf-8")
+def test_settings_panel_js_quota_ordering_and_state_machine(tmp_path):
+    from codepulse.desktop.settings.desktop_settings_web import _load_html_template
+
+    html = _load_html_template()
+    html_path = tmp_path / "settings_panel.html"
+    html_path.write_text(html, encoding="utf-8")
     scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, flags=re.S)
     main_js = max(scripts, key=len)
 

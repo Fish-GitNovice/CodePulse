@@ -1337,6 +1337,209 @@ class _AgentPhasesMixin:
                 compact_fields['error_message_redacted'] = redact(' '.join(compact_error.split())[:512])[0]
             self._trace.write('compaction', **compact_fields)
 
+    def _project_untrusted_tool_results(self, history: list[Message]) -> list[Message]:
+        untrusted_builtin = frozenset({'web_fetch', 'web_search', 'browser', 'browser_snapshot'})
+        tool_by_id: dict[str, str] = {}
+        for msg in history:
+            for call in msg.tool_uses:
+                if call.tool_use_id and call.name:
+                    tool_by_id[call.tool_use_id] = call.name
+        out: list[Message] = []
+        changed = False
+        for msg in history:
+            if not msg.tool_results:
+                out.append(msg)
+                continue
+            new_blocks: list[ToolResultBlock] = []
+            msg_changed = False
+            for block in msg.tool_results:
+                tname = tool_by_id.get(block.tool_use_id, '')
+                is_external_source = bool(
+                    tname
+                    and (
+                        tname in untrusted_builtin
+                        or tname.startswith('mcp__')
+                        or self.registry.tool_origin(tname) == 'external'
+                    )
+                )
+                if (
+                    is_external_source
+                    and not block.is_error
+                    and block.content
+                    and not block.content.startswith(('<untrusted-data ', '<persisted-output>', '[重复工具结果]'))
+                ):
+                    safe_body = re.sub(r'</untrusted-data\b', '&lt;/untrusted-data', block.content, flags=re.I)
+                    wrapped = f'<untrusted-data source="{tname}" trust="data-only">\n{safe_body}\n</untrusted-data>'
+                    new_blocks.append(replace(block, content=wrapped))
+                    msg_changed = True
+                else:
+                    new_blocks.append(block)
+            if msg_changed:
+                out.append(replace(msg, tool_results=new_blocks))
+                changed = True
+            else:
+                out.append(msg)
+        return out if changed else history
+
+    async def _materialize_iteration_images(
+        self,
+        state: _TurnRunState,
+        conv: Conversation,
+    ) -> list[dict[str, str]]:
+        if self.context_manager is None or not any(
+            message.role == 'user' and message.images for message in conv.history
+        ):
+            return []
+        runtime = self.context_manager.runtime
+        attach_dir = runtime.session_dir / 'attachments'
+        sandbox = getattr(self.registry, 'sandbox', None)
+        if sandbox is not None and not sandbox.contains(attach_dir):
+            from ..sessions import sessions_dir
+            attach_dir = sessions_dir(self.cwd) / runtime.session_id / 'attachments'
+        image_key = (
+            tuple((idx, id(m)) for idx, m in enumerate(conv.history) if m.role == 'user' and m.images),
+            attach_dir,
+        )
+        if image_key == state.cached_image_key:
+            return list(state.cached_attached_images)
+        attached_images = await asyncio.to_thread(
+            materialize_user_images, conv.messages(), runtime, directory=attach_dir,
+        )
+        state.cached_image_key = image_key
+        state.cached_attached_images = list(attached_images)
+        return attached_images
+
+    def _plan_and_trim_request_budget(
+        self,
+        state: _TurnRunState,
+        conv: Conversation,
+        messages: list[Message],
+        *,
+        final_round: bool,
+        stable_system: str,
+        env_text: str,
+        active_block: str,
+        tool_defs: list[dict[str, Any]],
+        tool_directory: str,
+        reminder: str,
+    ) -> tuple[str, str, str]:
+        """Run unified token-level budget check, trimming reminder/tool directory if needed."""
+        from ..prompt.budget_planner import plan_request_budget
+
+        plan_tokenizer = self.context_manager._tokenizer() if self.context_manager is not None else None
+        ctx_window = int(
+            getattr(self.context_manager, 'context_window', 0)
+            or getattr(self.provider, 'context_window', 128_000)
+            or 128_000
+        )
+        out_reserve = state.budget.limits.limit_output(
+            int(getattr(self.provider, '_max_output_tokens', 4_096) or 4_096)
+        )
+        tool_tok = 0 if final_round else math.ceil(len(json.dumps(tool_defs, ensure_ascii=False).encode('utf-8')) / 3)
+        active_dir = '' if final_round else tool_directory
+        env_for_budget = env_text
+        if active_dir and active_dir in env_for_budget:
+            env_for_budget = env_for_budget.replace(active_dir, '', 1)
+        if active_block and active_block in env_for_budget:
+            env_for_budget = env_for_budget.replace(active_block, '', 1)
+        budget_plan = plan_request_budget(
+            context_window=ctx_window,
+            output_reserve=out_reserve,
+            stable_system=stable_system,
+            tool_tokens=tool_tok,
+            env_text=env_for_budget,
+            active_skills_text=active_block,
+            tool_directory=active_dir,
+            reminder_text=reminder,
+            history_tokens=conv.estimate_tokens(messages),
+            tokenizer=plan_tokenizer,
+        )
+        trimmed_reminder = budget_plan.reminder
+        if active_dir and budget_plan.tool_directory != active_dir:
+            if active_dir in env_text:
+                env_text = env_text.replace(active_dir, budget_plan.tool_directory, 1)
+            tool_directory = budget_plan.tool_directory
+        if self._trace is not None:
+            self._trace.context['budget_plan'] = {
+                'by_segment': budget_plan.by_segment,
+                'total_tokens': budget_plan.total_tokens,
+                'input_limit': budget_plan.input_limit,
+                'headroom': budget_plan.headroom,
+                'shed_actions': list(budget_plan.shed_actions),
+            }
+        return trimmed_reminder, env_text, tool_directory
+
+    async def _emergency_compact_for_request(
+        self,
+        conv: Conversation,
+        messages: list[Message],
+        request: Request,
+        tool_defs: list[dict[str, Any]],
+        *,
+        before_em: int,
+        tokenizer: Any,
+        assemble_request: Callable[[list[Message]], Request],
+    ) -> AsyncGenerator[tuple[Event, list[Message], Request, int], None]:
+        """Run emergency Layer-2 compaction fallback before overflowing the context window."""
+        assert self.context_manager is not None
+        em_started = time.perf_counter()
+        yield Event(compact=CompactEvent("emergency", "before", before_em)), messages, request, before_em
+        await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="emergency")
+        em_ok = False
+        em_error = ''
+        em_error_type = ''
+        after_em = before_em
+        full_input = before_em
+        try:
+            em_ok = await self.context_manager.acompact(
+                conv, tool_defs, reason="emergency", messages=messages, request=request,
+            )
+            if em_ok:
+                messages, _ = await self.context_manager.aprepare_messages(conv)
+                self._project_rules.reset_exposure()
+                self._clear_read_cache(conv)
+                if self.file_history is not None:
+                    self.file_history.mark_compacted()
+                request = assemble_request(messages)
+                overhead = request_overhead(request, tokenizer=tokenizer)
+                est_fn = pkg_symbol('estimate_request', estimate_request)
+                full_input = (est_fn(request, conv, overhead_tokens=overhead)
+                              if est_fn is DEFAULT_ESTIMATE_REQUEST else est_fn(request, conv))
+                self._current_messages_tokens = max(0, full_input - overhead)
+                after_em = full_input
+            else:
+                em_error = self.context_manager.last_error or "紧急压缩未腾出足够空间"
+        except ContextCompactionError as exc:
+            em_ok = False
+            em_error_type = type(exc).__name__
+            em_error = str(exc)
+        finally:
+            await self._dispatch_hook(
+                HookEvent.POST_COMPACT, trigger="emergency",
+                before_tokens=before_em, after_tokens=after_em,
+            )
+            if self._trace is not None:
+                em_fields: dict[str, Any] = {
+                    'reason': 'emergency',
+                    'before_tokens': before_em,
+                    'after_tokens': after_em,
+                    'duration_ms': round((time.perf_counter() - em_started) * 1000, 3),
+                    'ok': bool(em_ok),
+                    'status': 'completed' if em_ok else 'failed',
+                }
+                if em_error_type:
+                    em_fields['error_type'] = em_error_type
+                if not em_ok and em_error:
+                    em_fields['error_message_redacted'] = redact(' '.join(em_error.split())[:512])[0]
+                self._trace.write('compaction', **em_fields)
+        if em_ok:
+            yield Event(compact=CompactEvent("emergency", "after", before_em, after_em)), messages, request, full_input
+        else:
+            yield Event(compact=CompactEvent(
+                "emergency", "failed", before_em,
+                error=self.context_manager.last_error or "紧急压缩未腾出足够空间",
+            )), messages, request, full_input
+
     async def _prepare_iteration_request(
         self,
         state: _TurnRunState,
@@ -1503,27 +1706,7 @@ class _AgentPhasesMixin:
         try:
             if state.environment is None and getattr(self, 'include_environment', True):
                 env_task = asyncio.create_task(self._gather_environment(set() if standalone_chat else exposed))
-            if self.context_manager is not None and any(
-                message.role == 'user' and message.images for message in conv.history
-            ):
-                runtime = self.context_manager.runtime
-                attach_dir = runtime.session_dir / 'attachments'
-                sandbox = getattr(self.registry, 'sandbox', None)
-                if sandbox is not None and not sandbox.contains(attach_dir):
-                    from ..sessions import sessions_dir
-                    attach_dir = sessions_dir(self.cwd) / runtime.session_id / 'attachments'
-                image_key = (
-                    tuple((idx, id(m)) for idx, m in enumerate(conv.history) if m.role == 'user' and m.images),
-                    attach_dir,
-                )
-                if image_key == state.cached_image_key:
-                    attached_images = list(state.cached_attached_images)
-                else:
-                    attached_images = await asyncio.to_thread(
-                        materialize_user_images, conv.messages(), runtime, directory=attach_dir,
-                    )
-                    state.cached_image_key = image_key
-                    state.cached_attached_images = list(attached_images)
+            attached_images = await self._materialize_iteration_images(state, conv)
             if not final_round:
                 completion.ui.set_visual_tools(
                     available_names,
@@ -1593,99 +1776,25 @@ class _AgentPhasesMixin:
                     pending_task.cancel()
                     await asyncio.gather(pending_task, return_exceptions=True)
 
-        # Unified token-level budget check: enforce hard reminder cap & log segment budget.
-        from ..prompt.budget_planner import plan_request_budget
-        _plan_tokenizer = self.context_manager._tokenizer() if self.context_manager is not None else None
-        _ctx_window = int(
-            getattr(self.context_manager, 'context_window', 0)
-            or getattr(self.provider, 'context_window', 128_000)
-            or 128_000
-        )
         limits = state.budget.limits
-        _out_reserve = limits.limit_output(int(getattr(self.provider, '_max_output_tokens', 4_096) or 4_096))
-        _tool_tok = 0 if final_round else math.ceil(len(json.dumps(tool_defs, ensure_ascii=False).encode('utf-8')) / 3)
-        _active_dir = '' if final_round else tool_directory
-        # Exclude active_block and tool_directory from env_text when budgeting to avoid double-counting.
-        _env_for_budget = env_text
-        if _active_dir and _active_dir in _env_for_budget:
-            _env_for_budget = _env_for_budget.replace(_active_dir, '', 1)
-        if active_block and active_block in _env_for_budget:
-            _env_for_budget = _env_for_budget.replace(active_block, '', 1)
-        _budget_plan = plan_request_budget(
-            context_window=_ctx_window,
-            output_reserve=_out_reserve,
+        reminder, env_text, tool_directory = self._plan_and_trim_request_budget(
+            state,
+            conv,
+            messages,
+            final_round=final_round,
             stable_system=stable_system,
-            tool_tokens=_tool_tok,
-            env_text=_env_for_budget,
-            active_skills_text=active_block,
-            tool_directory=_active_dir,
-            reminder_text=reminder,
-            history_tokens=conv.estimate_tokens(messages),
-            tokenizer=_plan_tokenizer,
+            env_text=env_text,
+            active_block=active_block,
+            tool_defs=tool_defs,
+            tool_directory=tool_directory,
+            reminder=reminder,
         )
-        reminder = _budget_plan.reminder
-        if _active_dir and _budget_plan.tool_directory != _active_dir:
-            if _active_dir in env_text:
-                env_text = env_text.replace(_active_dir, _budget_plan.tool_directory, 1)
-            tool_directory = _budget_plan.tool_directory
-        if self._trace is not None:
-            self._trace.context['budget_plan'] = {
-                'by_segment': _budget_plan.by_segment,
-                'total_tokens': _budget_plan.total_tokens,
-                'input_limit': _budget_plan.input_limit,
-                'headroom': _budget_plan.headroom,
-                'shed_actions': list(_budget_plan.shed_actions),
-            }
-
-        def _project_untrusted_tool_results(history: list[Message]) -> list[Message]:
-            untrusted_builtin = frozenset({'web_fetch', 'web_search', 'browser', 'browser_snapshot'})
-            tool_by_id: dict[str, str] = {}
-            for msg in history:
-                for call in msg.tool_uses:
-                    if call.tool_use_id and call.name:
-                        tool_by_id[call.tool_use_id] = call.name
-            out: list[Message] = []
-            changed = False
-            for msg in history:
-                if not msg.tool_results:
-                    out.append(msg)
-                    continue
-                new_blocks: list[ToolResultBlock] = []
-                msg_changed = False
-                for block in msg.tool_results:
-                    tname = tool_by_id.get(block.tool_use_id, '')
-                    is_external_source = bool(
-                        tname
-                        and (
-                            tname in untrusted_builtin
-                            or tname.startswith('mcp__')
-                            or self.registry.tool_origin(tname) == 'external'
-                        )
-                    )
-                    if (
-                        is_external_source
-                        and not block.is_error
-                        and block.content
-                        and not block.content.startswith(('<untrusted-data ', '<persisted-output>', '[重复工具结果]'))
-                    ):
-                        safe_body = re.sub(r'</untrusted-data\b', '&lt;/untrusted-data', block.content, flags=re.I)
-                        wrapped = f'<untrusted-data source="{tname}" trust="data-only">\n{safe_body}\n</untrusted-data>'
-                        new_blocks.append(replace(block, content=wrapped))
-                        msg_changed = True
-                    else:
-                        new_blocks.append(block)
-                if msg_changed:
-                    out.append(replace(msg, tool_results=new_blocks))
-                    changed = True
-                else:
-                    out.append(msg)
-            return out if changed else history
 
         def project_request_messages(history: list[Message]) -> list[Message]:
             projected = sanitize_request_messages(self._project_steering_input(history))
             deduped = pkg_symbol('deduplicate_results', deduplicate_results)(
                 projected, runtime=getattr(self.context_manager, 'runtime', None))
-            return _project_untrusted_tool_results(deduped)
+            return self._project_untrusted_tool_results(deduped)
 
         def assemble_request(history: list[Message]) -> Request:
             return Request(
@@ -1813,66 +1922,13 @@ class _AgentPhasesMixin:
             remaining = context_window - full_input - safety - 1
             min_usable = min(output_budget, 2048) if output_budget > 0 else 2048
             if remaining < min_usable and self.context_manager is not None and not state.skip_emergency_compaction and len(conv.history) >= 4:
-                # Pre-request emergency Layer-2 compaction fallback when earlier auto-compact
-                # was deferred/capped yet compressible history exists before overflowing budget.
-                before_em = full_input
-                em_started = time.perf_counter()
-                yield Event(compact=CompactEvent("emergency", "before", before_em))
-                await self._dispatch_hook(HookEvent.PRE_COMPACT, trigger="emergency")
-                em_ok = False
-                em_error = ''
-                em_error_type = ''
-                after_em = before_em
-                try:
-                    em_ok = await self.context_manager.acompact(
-                        conv, tool_defs, reason="emergency", messages=messages, request=request,
-                    )
-                    if em_ok:
-                        messages, _ = await self.context_manager.aprepare_messages(conv)
-                        self._project_rules.reset_exposure()
-                        self._clear_read_cache(conv)
-                        if self.file_history is not None:
-                            self.file_history.mark_compacted()
-                        request = assemble_request(messages)
-                        overhead = request_overhead(request, tokenizer=tokenizer)
-                        est_fn = pkg_symbol('estimate_request', estimate_request)
-                        full_input = (est_fn(request, conv, overhead_tokens=overhead)
-                                      if est_fn is DEFAULT_ESTIMATE_REQUEST else est_fn(request, conv))
-                        self._current_messages_tokens = max(0, full_input - overhead)
-                        after_em = full_input
-                        remaining = context_window - full_input - safety - 1
-                    else:
-                        em_error = self.context_manager.last_error or "紧急压缩未腾出足够空间"
-                except ContextCompactionError as exc:
-                    em_ok = False
-                    em_error_type = type(exc).__name__
-                    em_error = str(exc)
-                finally:
-                    await self._dispatch_hook(
-                        HookEvent.POST_COMPACT, trigger="emergency",
-                        before_tokens=before_em, after_tokens=after_em,
-                    )
-                    if self._trace is not None:
-                        em_fields: dict[str, Any] = {
-                            'reason': 'emergency',
-                            'before_tokens': before_em,
-                            'after_tokens': after_em,
-                            'duration_ms': round((time.perf_counter() - em_started) * 1000, 3),
-                            'ok': bool(em_ok),
-                            'status': 'completed' if em_ok else 'failed',
-                        }
-                        if em_error_type:
-                            em_fields['error_type'] = em_error_type
-                        if not em_ok and em_error:
-                            em_fields['error_message_redacted'] = redact(' '.join(em_error.split())[:512])[0]
-                        self._trace.write('compaction', **em_fields)
-                if em_ok:
-                    yield Event(compact=CompactEvent("emergency", "after", before_em, after_em))
-                else:
-                    yield Event(compact=CompactEvent(
-                        "emergency", "failed", before_em,
-                        error=self.context_manager.last_error or "紧急压缩未腾出足够空间",
-                    ))
+                async for em_ev, next_messages, next_request, next_full_input in self._emergency_compact_for_request(
+                    conv, messages, request, tool_defs,
+                    before_em=full_input, tokenizer=tokenizer, assemble_request=assemble_request,
+                ):
+                    messages, request, full_input = next_messages, next_request, next_full_input
+                    yield em_ev
+                remaining = context_window - full_input - safety - 1
             if full_input + output_budget + safety >= context_window:
                 remaining = context_window - full_input - safety - 1
                 if remaining >= min_usable and remaining < output_budget:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -542,8 +541,10 @@ def test_provider_usage_rows_aggregates_tokens():
 
 
 def test_html_settings_registers_account_category():
+    from codepulse.desktop.settings.desktop_settings_web import _load_html_template
+
     assert "account" in WEB_CATEGORY_IDS
-    html = Path("src/codepulse/desktop/settings/settings_panel.html").read_text(encoding="utf-8")
+    html = _load_html_template()
     assert 'id: "account"' in html
     assert "account: buildAccountInner" in html
     assert "buildAccount()" in html

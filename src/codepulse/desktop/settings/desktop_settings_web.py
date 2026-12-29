@@ -111,7 +111,8 @@ from codepulse.reasoning import (
 
 _LOG = logging.getLogger(__name__)
 
-SETTINGS_HTML_PATH = Path(__file__).resolve().with_name("settings_panel.html")
+SETTINGS_WEB_DIR = Path(__file__).resolve().with_name("web")
+SETTINGS_HTML_PATH = SETTINGS_WEB_DIR / "shell.html"
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets"
 ASSETS_FONTS_DIR = ASSETS_DIR / "fonts"
 _KEY_CHARSET = re.compile(r"[\x21-\x7E]+")
@@ -154,7 +155,17 @@ def web_settings_available() -> bool:
 def _load_html_template() -> str:
     global _HTML_CACHE
     if _HTML_CACHE is None:
-        _HTML_CACHE = SETTINGS_HTML_PATH.read_text(encoding="utf-8")
+        shell = (SETTINGS_WEB_DIR / "shell.html").read_text(encoding="utf-8")
+        css = (SETTINGS_WEB_DIR / "styles.css").read_text(encoding="utf-8").removesuffix("\n")
+        js = "\n".join(
+            part.read_text(encoding="utf-8").removesuffix("\n")
+            for part in sorted(SETTINGS_WEB_DIR.glob("*.js"))
+        )
+        _HTML_CACHE = (
+            shell
+            .replace("/* __SETTINGS_PANEL_CSS__ */", css, 1)
+            .replace("/* __SETTINGS_PANEL_JS__ */", js, 1)
+        )
     return _HTML_CACHE
 
 

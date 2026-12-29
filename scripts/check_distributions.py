@@ -52,7 +52,10 @@ def check(directory: Path) -> None:
               'codepulse/prompt/text/tools.json',
               'codepulse/skills/builtin/commit/SKILL.md',
               'codepulse/subagent/builtin/explore.md',
-              'codepulse/desktop/settings/settings_panel.html'}
+              'codepulse/desktop/settings/web/shell.html',
+              'codepulse/desktop/settings/web/styles.css',
+              'codepulse/desktop/settings/web/01_state_bridge.js',
+              'codepulse/desktop/settings/web/07_search_theme_init.js'}
     if missing := (assets | runtime_modules) - packaged:
         raise ValueError(f'Wheel is missing assets: {sorted(missing)}')
     print(f'Distributions verified: {len(names)} source files, {len(packaged)} wheel entries; '

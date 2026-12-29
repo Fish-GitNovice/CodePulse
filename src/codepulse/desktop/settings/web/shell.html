@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CodePulse · 偏好设置</title>
+<style>
+/* __SETTINGS_PANEL_CSS__ */
+</style>
+</head>
+<body>
+<div id="desk">
+  <div id="backdrop"></div>
+  <div id="panel">
+    <!-- 左侧边栏：置顶全局搜索 + 7 分类导航 -->
+    <aside id="sidebar">
+      <div id="searchWrap">
+        <span class="search-ico" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+            <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <input id="search" type="text" placeholder="搜索设置项…" autocomplete="off">
+        <kbd class="search-kbd" aria-hidden="true">/</kbd>
+        <button id="searchClear" aria-label="清空搜索">×</button>
+      </div>
+      <nav id="navlist" aria-label="设置分类"></nav>
+    </aside>
+
+    <!-- 右侧内容区：固定顶部关闭条 + 独立滚动内容画布 + MCP 侧滑检查器 -->
+    <div id="rightPane">
+      <div id="rightChrome">
+        <button class="tb-btn" id="btnClose" title="关闭 · Esc" aria-label="关闭设置">
+          <svg width="13" height="13" viewBox="0 0 14 14" fill="none">
+            <path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <main id="stack"></main>
+
+      <div id="drawerMask"></div>
+      <aside id="mcpDrawer" aria-label="MCP 服务检查器"></aside>
+
+      <!-- 搜索空态 -->
+      <div class="empty-page" id="emptyPage">
+        <div class="hint">没有匹配的设置项，试试以下常用关键词：</div>
+        <div class="empty-chips">
+          <button class="chip-btn" data-qchip="字体">字体</button>
+          <button class="chip-btn" data-qchip="快捷键">快捷键</button>
+          <button class="chip-btn" data-qchip="权限">权限</button>
+          <button class="chip-btn" data-qchip="MCP">MCP</button>
+          <button class="chip-btn" data-qchip="PowerShell">PowerShell</button>
+          <button class="chip-btn" data-qchip="模型">模型</button>
+        </div>
+        <button class="abtn" id="clearFilter">清空搜索</button>
+      </div>
+
+      <!-- 非抖动悬浮 Toast 胶囊 -->
+      <div id="toast" role="status" aria-live="polite">
+        <span class="t-dot"></span>
+        <span id="toastText"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 关闭后居中重开胶囊 -->
+  <button id="reopen">
+    <span class="dot"></span>
+    <span>重新打开设置</span>
+    <kbd id="reopenKbd">Ctrl+,</kbd>
+  </button>
+</div>
+
+<!-- 模态弹窗层 -->
+<div id="dlgLayer"></div>
+<!-- 第二层模型目录多选弹窗层 -->
+<div id="pickerLayer"></div>
+
+<script>
+/* __SETTINGS_PANEL_JS__ */
+</script>
+</body>
+</html>
