@@ -18,14 +18,14 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QRunnable, QThreadPool, Qt, QUrl
+from PySide6.QtCore import QEvent, QPointF, QRectF, QRunnable, QThreadPool, QTimer, Qt, QUrl
 from PySide6.QtGui import (
-    QBrush, QCursor, QFont, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
+    QBrush, QCursor, QFont, QFontMetricsF, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat,
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.desktop.chat.desktop_stream import MarkdownStream, set_prepared_markdown
+from codepulse.desktop.chat.desktop_stream import PROSE_BOUNDARY, PROSE_MIN_WIDTH, MarkdownStream, set_prepared_markdown
 from codepulse.desktop.workspace.desktop_tables import (
     TABLE_CELL_BLOCK, is_quantity, reflow_tables, strip_leading_empty_header_blocks, style_tables,
 )
@@ -40,9 +40,11 @@ from codepulse.stream_markdown import (
 CODE_HEADER_HEIGHT = 22
 CODE_VERTICAL_PADDING = 12
 # 行首就是行内代码芯片时，首行右移出左内边距，使胶囊左边框与上下段落齐平且不被裁切。
-INLINE_PILL_EDGE_INSET = 5
+INLINE_PILL_EDGE_INSET = 6
 PRIORITY_TIER_PROP = QTextFormat.Property.UserProperty + 106
 MAJOR_DIVIDER_PROP = QTextFormat.Property.UserProperty + 107
+_PROSE_CONTINUATION = QTextFormat.Property.UserProperty + 108
+_PROSE_SPLIT = QTextFormat.Property.UserProperty + 109
 
 _PRIORITY_HIGH_RE = re.compile(
     r'^(?:(?:高|紧急|严重)(?:优先级|风险)|Critical(?:\s*/\s*高优先级)?|High\s+Priority|P0(?:\b|[：:\s（(]))',
@@ -136,6 +138,180 @@ BOLD_HEADING_MAX_CHARS = 30
 # 以这些收尾的是句子/标签，不是标题。
 BOLD_HEADING_TAIL = '。！？.!?；;，,、：:'
 _NUMBERED_ITEM_PREFIX = re.compile(r'^(?:\d+(?:\.(?!\d)|[)、．])|[（(]\d+[)）])')
+_CSS_QUANTITY_RE = re.compile(
+    r'[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:px|dp|sp|pt|rem|em|vw|vh|vmin|vmax|ch|ex|rpx|x|倍)\b',
+    re.I,
+)
+
+
+def _split_long_prose(block):
+    """Lay out complete thoughts without changing source, copy or structured blocks."""
+    layout = block.blockFormat()
+    if (block.length() <= PROSE_MIN_WIDTH or layout.boolProperty(_PROSE_SPLIT)
+            or layout.headingLevel() or layout.indent() or block.textList()
+            or layout.intProperty(QTextFormat.Property.BlockQuoteLevel)
+            or layout.hasProperty(QTextFormat.Property.BlockCodeFence)
+            or layout.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
+        return
+    text = block.text()
+    if ('\u2028' in text or not PROSE_BOUNDARY.search(text) or QTextCursor(block).currentTable() is not None
+            or text.startswith(('{', '[', '    ', '\t'))):
+        return
+
+    # Work in approximate full-width characters, independent of viewport.
+    # Collect UTF-16 positions once, before inserting any visual breaks.
+    width = 0.
+    pos = block.position()
+    depth = 0
+    quoted = False
+    cursor = QTextCursor(block)
+    candidates = []
+    for i, ch in enumerate(text):
+        width += .5 if ch.isascii() else 1
+        pos += 1 + (ord(ch) > 0xffff)
+        if ch == '"':
+            quoted = not quoted
+        elif not quoted and ch in '“‘（「『《【(':
+            depth += 1
+        elif not quoted and ch in '”’）」』》】)':
+            depth = max(0, depth - 1)
+        elif not depth and not quoted and ch in '。！？；' and width >= 32:
+            if text[i + 1:i + 2] in ('！', '？', '。'):
+                continue
+            cursor.setPosition(pos)
+            style = cursor.charFormat()
+            if style.isAnchor() or style.fontFixedPitch() or style.fontWeight() >= 600:
+                continue
+            transition = text.startswith(('但', '而', '如果', '例如', '比如', '放在', '这意味', '因此',
+                                          '另外', '同时', '相反', '换句话说', '所以', '不过'), i + 1)
+            penalty = (45 if ch == '；' else 0) - (18 if transition else 0)
+            candidates.append((width, pos, penalty))
+
+    start = 0.
+    breaks = []
+    index = 0
+    while width - start >= PROSE_MIN_WIDTH:
+        target = min(78, (width - start) / 2)
+        choices = []
+        while index < len(candidates):
+            end, offset, penalty = candidates[index]
+            if width - end < 36 or (end - start > 108 and choices):
+                break
+            if end - start >= 32:
+                choices.append((abs(end - start - target) + penalty, end, offset, index))
+            index += 1
+        if not choices:
+            break
+        _, start, offset, chosen = min(choices)
+        breaks.append(offset)
+        index = chosen + 1
+    layout.setProperty(_PROSE_SPLIT, True)
+    layout.setProperty(_PROSE_CONTINUATION, 'join')
+    for offset in reversed(breaks):
+        cursor.setPosition(offset)
+        cursor.insertBlock(layout)
+
+
+def _prose_breaks(document, start, end):
+    """Yield only generated separators within the half-open UTF-16 range."""
+    block = document.findBlock(start).next()
+    while block.isValid() and block.position() <= end:
+        kind = block.blockFormat().property(_PROSE_CONTINUATION)
+        if kind:
+            separator = {'join': '', 'space': ' ', 'wide': '\u3000'}[kind]
+            yield block.position() - 1 - start, separator
+        block = block.next()
+
+
+def original_prose_text(browser):
+    """Remove visual breaks from whole-message copy and cached text."""
+    document = browser.document()
+    text = browser.toPlainText()
+    breaks = list(_prose_breaks(document, 0, document.characterCount() - 1))
+    if not breaks:
+        return text
+    raw = text.encode('utf-16-le')
+    chunks = []
+    offset = 0
+    for index, separator in breaks:
+        pos = index * 2
+        if raw[pos:pos + 2] == b'\n\x00':
+            chunks.append(raw[offset:pos])
+            chunks.append(separator.encode('utf-16-le'))
+            offset = pos + 2
+    chunks.append(raw[offset:])
+    return b''.join(chunks).decode('utf-16-le')
+
+
+def restore_prose_selection(cursor, mime):
+    """Join a private rich fragment, preserving the live selection and real paragraphs."""
+    if next(_prose_breaks(cursor.document(), cursor.selectionStart(), cursor.selectionEnd()), None) is None:
+        return
+    # Materialize Qt's lazy payload before replacing its text and HTML.
+    mime.text()
+    rich = QTextDocument()
+    target = QTextCursor(rich)
+    target.insertFragment(cursor.selection())
+    # Use the fragment's own positions: lists and tables can add frame markers.
+    for index, separator in reversed(list(_prose_breaks(rich, 0, rich.characterCount() - 1))):
+        target.setPosition(index)
+        target.deleteChar()
+        if separator:
+            target.insertText(separator)
+    mime.setText(rich.toPlainText())
+    mime.setHtml(rich.toHtml())
+
+
+def _separate_bold_lead(block):
+    """Use a short, complete bold lead as a visual subheading in long prose.
+
+    Run only on the temporary, parsed answer. Replace one separating space
+    with a paragraph break. Qt positions are UTF-16, including for emoji.
+    """
+    if block.length() < 100 or block.begin().atEnd():
+        return
+    first = block.begin().fragment()
+    if not first.isValid() or not 4 <= first.length() <= 110:
+        return
+    style = first.charFormat()
+    if (style.fontWeight() < 600 or style.isAnchor() or style.fontFixedPitch()
+            or not first.text().endswith(('。', '？', '！', '：', '?', '!', ':'))):
+        return
+    layout = block.blockFormat()
+    if (layout.headingLevel() or block.textList() is not None or layout.indent()
+            or layout.intProperty(QTextFormat.Property.BlockQuoteLevel)
+            or layout.hasProperty(QTextFormat.Property.BlockCodeFence)
+            or layout.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
+        return
+    cursor = QTextCursor(block)
+    if cursor.currentTable() is not None:
+        return
+    tail = block.text()[len(first.text()):]
+    ends_cjk_punct = first.text().endswith(('。', '？', '！', '：'))
+    ends_colon = first.text().endswith(('：', ':'))
+    short = first.length() <= BOLD_HEADING_MAX_CHARS
+    if not short and (block.length() < 130 or len(tail) < 45):
+        return
+    if short and len(tail) < 90:
+        return
+    if not tail or '\u2028' in tail:
+        return
+    has_sep_space = tail[0] in (' ', '\u3000')
+    if has_sep_space:
+        if len(tail) < 2 or tail[1].isspace():
+            return
+    elif not ends_cjk_punct or tail[0].isspace():
+        return
+    cursor.setPosition(first.position() + first.length())
+    if has_sep_space:
+        cursor.deleteChar()
+    separator = ('space' if tail[0] == ' ' else 'wide') if has_sep_space else 'join'
+    layout.setProperty(_PROSE_CONTINUATION, separator)
+    cursor.insertBlock(layout)
+    if short and not ends_colon:
+        heading = block.blockFormat()
+        heading.setHeadingLevel(3)
+        QTextCursor(block).setBlockFormat(heading)
 
 
 def _standalone_bold(block):
@@ -147,9 +323,11 @@ def _standalone_bold(block):
         return False
     if _NUMBERED_ITEM_PREFIX.match(text):
         return False
-    # Keep bold measurements at body size, including labels such as 约 44.7 FPS.
+    # Keep bold measurements at body size, including labels such as 约 44.7 FPS or 32px.
     result = re.search(r'[¥￥$€£+−-]?\d[\d.,\u202f]*\s*[^\s\d]*$', text)
-    if result and is_quantity(result.group()) and (not result.start() or not text[-1].isdigit()):
+    if result and (
+        is_quantity(result.group()) or _CSS_QUANTITY_RE.fullmatch(result.group().strip())
+    ) and (not result.start() or not text[-1].isdigit()):
         return False
     visible = 0
     bold = 0
@@ -354,6 +532,22 @@ def link_href(text, resolve=None):
     return QUrl.fromLocalFile(text.replace('\\', '/')).toString()
 
 
+def _qt_length(text):
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _text_link_spans(start, text, resolve):
+    # link_matches yields sorted, disjoint Python slices. Advance both
+    # cursors once per segment rather than re-encoding every prefix.
+    previous = 0
+    for offset, token in link_matches(text, resolve):
+        start += _qt_length(text[previous:offset])
+        length = _qt_length(token)
+        yield start, length, link_href(token, resolve)
+        start += length
+        previous = offset + len(token)
+
+
 def chip_links(start, text, resolve=None):
     """一整条行内芯片就是一条地址时，给出它的链接范围（否则空）。
 
@@ -370,7 +564,7 @@ def chip_links(start, text, resolve=None):
     if not openable:
         return []
     lead = len(text) - len(text.lstrip())
-    return [(start+lead, len(target), link_href(target, resolve))]
+    return [(start + _qt_length(text[:lead]), _qt_length(target), link_href(target, resolve))]
 
 
 def chat_font(size=BODY_SIZE, mono=False, *, family=None):
@@ -384,12 +578,14 @@ _ORIG_CHAT_FONT = chat_font
 _NORMALIZED_FORMAT_CACHE: dict[tuple, QTextCharFormat] = {}
 
 
-def _normalized_char_format(size: int, code: bool, preserve_bold: bool, inline_code: bool, family) -> QTextCharFormat:
+def _normalized_char_format(size: int, code: bool, preserve_bold: bool, inline_code: bool, family,
+                            body_size: int = 0) -> QTextCharFormat:
     key = (
         id(typography._USER_FONTS_LOADED),
         id(typography._BUNDLED_FONTS_LOADED),
         family,
         size,
+        body_size if inline_code else 0,
         code,
         preserve_bold,
         inline_code,
@@ -416,8 +612,11 @@ def _normalized_char_format(size: int, code: bool, preserve_bold: bool, inline_c
         # 行内代码使用 Google Sans Code，字重沿用正文字重，
         # 避免带底框的行内英文比同句普通英文更细。
         style.setFontWeight(typography.font_weight(family, mono=False))
-    elif code or not preserve_bold:
+        _, lift_pct = typography.inline_code_baseline_lift(body_size or size, size, family=family)
+        style.setBaselineOffset(lift_pct)
+    else:
         style.setFontWeight(font.weight())
+        style.setBaselineOffset(0.0)
     style.setFontHintingPreference(font.hintingPreference())
     style.setFontStyleStrategy(font.styleStrategy())
     if len(_NORMALIZED_FORMAT_CACHE) > 256:
@@ -480,7 +679,7 @@ class CodeCardMixin:
     ``_md_pending``、``_markdown_stream``、``_code_bottom_inset``。
     """
 
-    def _append_markdown(self, text, *, done=False, live=False):
+    def _append_markdown(self, text, *, done=False, live=False, force_live_rich=False):
         """Append to the unfinished tail; never reparse frozen document ranges."""
         if self._markdown_stream is None:
             self._markdown_stream = MarkdownStream(self)
@@ -503,8 +702,8 @@ class CodeCardMixin:
             self._markdown_stream.highlighted_until = None
         # In a single large initial fence, setting root padding and finishing
         # the edit can both force a full layout. Measure only the final state.
-        batch_layout = (self.role == 'assistant' and len(text) >= 4096 and text == self._md_text
-                        and document.isEmpty() and document.isLayoutEnabled()
+        batch_layout = (self.role == 'assistant' and len(text) >= 4096 and document.isLayoutEnabled()
+                        and (document.isEmpty() or not self._markdown_stream.tail)
                         and ('```' in text or '~~~' in text))
         if batch_layout:
             # Polishing a populated browser later changes its font metrics
@@ -531,9 +730,10 @@ class CodeCardMixin:
             else:
                 source = self._md_text
             plain_tail = self._markdown_stream.render(
-                source, done=done, live=live, previous_revision=previous_revision)
+                source, done=done, live=live, previous_revision=previous_revision,
+                force_live_rich=force_live_rich)
             if not plain_tail:
-                if len(text) < 4096 or text != self._md_text or not self._record_native_card():
+                if len(text) < 4096 or not self._record_native_card():
                     reflow_tables(self.body.document(), self.body.lineWrapColumnOrWidth(), self._body_font())
                 self._style_markdown(self._md_start, self._md_end)
                 if self._markdown_stream.code is not None or batch_layout:
@@ -547,6 +747,10 @@ class CodeCardMixin:
                 self._in_md_append = False
                 if not self._defer_depth and self._body_fit_dirty:
                     fit_deferred = True
+        # Only a plain append leaves the entire frozen prefix untouched.
+        # External edits, reparses and restyles must miss the viewport cache.
+        if (plain_tail and getattr(self.body, '_prefix_revision', None) == previous_revision):
+            self.body._prefix_revision = document.revision()
         if fit_deferred:
             self._body_fit_dirty = False
             self._fit_body()
@@ -580,6 +784,7 @@ class CodeCardMixin:
         lines = text.split("\n")
         out = []
         fence = None
+        continuation = False
         for index, line in enumerate(lines):
             if fence is not None:
                 out.append(line)
@@ -592,10 +797,21 @@ class CodeCardMixin:
                 out.append(line)
                 continue
             following = lines[index + 1] if index + 1 < len(lines) else ""
+            if continuation:
+                line = out.pop() + line.lstrip()
+                continuation = False
             if line.strip() and following.strip():
                 cur_list = cls._LIST_START_RE.match(line)
                 next_list = cls._LIST_START_RE.match(following)
-                if cur_list and next_list and len(next_list.group(1)) > len(cur_list.group(1)):
+                if (cur_list and not next_list and following.startswith(' ' * cur_list.end())
+                        and not following.startswith(' ' * (cur_list.end() + 4))
+                        and not following.lstrip().startswith(('>', '#', '|', '---', '***', '___'))
+                        and not _match_nested_fence_opener(following)):
+                    # Qt promotes a hard break inside a list to another numbered
+                    # item. Keep indented continuation lines in the same block.
+                    out.append(line.rstrip() + '\u2028')
+                    continuation = True
+                elif cur_list and next_list and len(next_list.group(1)) > len(cur_list.group(1)):
                     out.append(line.rstrip())
                     if next_list.group(2) is not None and int(next_list.group(2)) != 1:
                         out.append("")
@@ -614,10 +830,20 @@ class CodeCardMixin:
         scratch = QTextDocument()
         scratch.setUndoRedoEnabled(False)
         scratch.setLayoutEnabled(False)
+        scratch.setDocumentMargin(0)
         scratch.setDefaultFont(self._body_font())
         scratch.setIndentWidth(max(24, round(self.font_size * 1.8)))
         set_prepared_markdown(scratch, text)
         strip_leading_empty_header_blocks(scratch)
+        # When a streamed fragment starts with a rule, Qt inserts a dummy
+        # paragraph before it. Keep the rule and its format, not the extra gap.
+        first = scratch.firstBlock()
+        if not first.text() and first.next().isValid():
+            following = first.next().blockFormat()
+            if following.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth):
+                trim = QTextCursor(first)
+                trim.deleteChar()
+                trim.setBlockFormat(following)
         # Raw HTML is disabled; additionally strip all link schemes outside http(s)
         # (and strip Markdown image elements to prevent automatic SMB/local fetches).
         from codepulse.public_http import is_safe_markdown_href
@@ -626,6 +852,9 @@ class CodeCardMixin:
         unsafe = []
         unsafe_images = []
         while block.isValid():
+            if self.role == 'assistant' and block.length() >= 100:
+                _separate_bold_lead(block)
+                _split_long_prose(block)
             it = block.begin()
             while not it.atEnd():
                 fragment = it.fragment()
@@ -677,6 +906,7 @@ class CodeCardMixin:
             self._style_inline_code(scratch, important=important_code, code_ranges=code_ranges)
         # 链接最后收口：行内代码芯片会重写前景色，先上链接色就会被压回代码色。
         self._annotate_links(scratch, code_ranges=code_ranges)
+        self._apply_inline_code_margins(scratch, 0, end, code_ranges=code_ranges)
         source = QTextCursor(scratch)
         source.select(QTextCursor.SelectionType.Document)
         if with_formats:
@@ -737,8 +967,8 @@ class CodeCardMixin:
         while block.isValid() and block.position() <= end:
             cursor = QTextCursor(block)
             layout = block.blockFormat()
-            # Hidden thematic breaks and their empty separator blocks must not
-            # retain body-height lines. Keep blank lines inside fences intact.
+            # A native Markdown rule occupies an empty block. Keep its identity
+            # across font changes, but paint it ourselves in the theme colour.
             pos = block.position()
             while code_idx < code_len and code_ranges[code_idx][1] <= pos:
                 code_idx += 1
@@ -753,12 +983,19 @@ class CodeCardMixin:
                 seen_table = True
             separator = (not block.text() and not in_table
                          and block.textList() is None and not in_code)
+            rule = separator and (layout.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+                                  or layout.boolProperty(MAJOR_DIVIDER_PROP))
             layout.clearProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
             layout.clearProperty(PRIORITY_TIER_PROP)
             layout.clearProperty(MAJOR_DIVIDER_PROP)
             if separator:
                 layout.setTopMargin(0)
                 layout.setBottomMargin(0)
+                if rule:
+                    layout.setProperty(MAJOR_DIVIDER_PROP, True)
+                    # Margins collapse with neighboring paragraphs/headings.
+                    layout.setTopMargin(round(self.font_size * 1.35))
+                    layout.setBottomMargin(round(self.font_size * 1.35))
                 layout.setLineHeight(1, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
                 cursor.setBlockFormat(layout)
                 empty_fmt = cursor.blockCharFormat()
@@ -780,6 +1017,11 @@ class CodeCardMixin:
                 layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
             layout.setTopMargin(0)
             layout.setBottomMargin(round(self.font_size * typography.CHAT_PARAGRAPH_GAP_RATIO))
+            # A larger gap at the end of the author's paragraph distinguishes
+            # a change of subject from a reading pause within the same thought.
+            if (layout.boolProperty(_PROSE_SPLIT)
+                    and not block.next().blockFormat().boolProperty(_PROSE_SPLIT)):
+                layout.setBottomMargin(round(self.font_size * 1.45))
             layout.setLeftMargin(0)
             layout.setRightMargin(0)
             layout.setTextIndent(0)
@@ -810,8 +1052,10 @@ class CodeCardMixin:
                     emphasis.clearProperty(QTextFormat.Property.FontSizeAdjustment)
                     emphasis.clearProperty(QTextFormat.Property.FontPointSize)
                     emphasis.setProperty(QTextFormat.Property.FontPixelSize, size)
+                    emphasis.setBaselineOffset(0.0)
                     between_code = _is_between_code_fragments(run_flags, idx)
                     is_isolated = _isolated_emphasis(fragment_text, block.text(), between_code=between_code)
+                    emphasis.setFontStyleName('')
                     emphasis.setFontWeight(400 if is_isolated else 700)
                     if (not is_isolated and not quote_level and getattr(self, "role", None) != "user"
                             and not emphasis.isAnchor() and not emphasis.fontFixedPitch()):
@@ -943,35 +1187,148 @@ class CodeCardMixin:
 
     @staticmethod
     def _important_code_occurrences(text: str) -> set[tuple[str, int]]:
-        """Return ``(code_text, occurrence_index)`` pairs wrapped in ``**...**`` / ``__...__``."""
-        from codepulse.stream_markdown import _code_span_ranges
+        """Return ``(code_text, occurrence_index)`` pairs enclosed in ``**...**`` / ``__...__``."""
+        from codepulse.stream_markdown import (
+            _MD_LINK_DEST_RE, _URL_SKIP_RE, _blockquote_depth, _code_span_ranges,
+            _is_cjk_char, _is_md_punct,
+        )
 
         result: set[tuple[str, int]] = set()
         counts: dict[str, int] = {}
-        fence = None
-        for line in text.splitlines():
-            if fence is not None:
-                if _is_nested_fence_closer(line, fence[0], fence[1]):
-                    fence = None
-                continue
-            opened = _match_nested_fence_opener(line)
-            if opened is not None:
-                fence = (opened[0], opened[1])
-                continue
-            if '`' not in line:
-                continue
-            for s, e in _code_span_ranges(line):
-                raw = line[s:e]
+
+        def _process_paragraph(chunk: str) -> None:
+            if '`' not in chunk:
+                return
+            code_spans = _code_span_ranges(chunk)
+            if not code_spans:
+                return
+            strong_ranges: list[tuple[int, int]] = []
+            if '**' in chunk or '__' in chunk:
+                n = len(chunk)
+                skips = list(code_spans)
+                for m in _MD_LINK_DEST_RE.finditer(chunk):
+                    skips.append((m.start(1), m.end(1)))
+                for m in _URL_SKIP_RE.finditer(chunk):
+                    skips.append((m.start(), m.end()))
+                skips.sort()
+                merged_skips: list[tuple[int, int]] = []
+                for s0, e0 in skips:
+                    if merged_skips and s0 <= merged_skips[-1][1]:
+                        if e0 > merged_skips[-1][1]:
+                            merged_skips[-1] = (merged_skips[-1][0], e0)
+                    else:
+                        merged_skips.append((s0, e0))
+
+                stack: list[tuple[str, int, int]] = []
+                pos = 0
+                skip_idx = 0
+                skip_len = len(merged_skips)
+                while pos < n:
+                    if skip_idx < skip_len and pos >= merged_skips[skip_idx][0]:
+                        pos = max(pos, merged_skips[skip_idx][1])
+                        skip_idx += 1
+                        continue
+                    ch = chunk[pos]
+                    if ch == '\\' and pos + 1 < n:
+                        pos += 2
+                        continue
+                    if ch in ('*', '_'):
+                        end = pos
+                        while end < n and chunk[end] == ch:
+                            end += 1
+                        run = chunk[pos:end]
+                        if (ch == '*' and 1 <= len(run) <= 3) or (ch == '_' and len(run) == 2):
+                            before = chunk[pos - 1] if pos > 0 else ''
+                            after = chunk[end] if end < n else ''
+                            matched_idx = None
+                            split_len = 0
+                            if ch == '_':
+                                right_blocked = (
+                                    bool(after) and not after.isspace()
+                                    and not _is_md_punct(after) and not _is_cjk_char(after)
+                                )
+                                if before and not before.isspace() and not right_blocked:
+                                    for idx in range(len(stack) - 1, -1, -1):
+                                        if stack[idx][0] == '__':
+                                            matched_idx = idx
+                                            break
+                            elif before and not before.isspace():
+                                for idx in range(len(stack) - 1, -1, -1):
+                                    cand = stack[idx][0]
+                                    if cand == run:
+                                        matched_idx = idx
+                                        break
+                                    if (
+                                        cand == '***' and len(run) < 3
+                                        and (not after or after.isspace() or _is_md_punct(before) or not _is_md_punct(after))
+                                    ):
+                                        matched_idx = idx
+                                        split_len = 3 - len(run)
+                                        break
+                            if matched_idx is not None:
+                                cand, os_, oe = stack[matched_idx]
+                                inner = chunk[oe:pos]
+                                if inner and not inner[0].isspace() and not inner[-1].isspace():
+                                    if len(run) >= 2:
+                                        strong_ranges.append((oe, pos))
+                                    if split_len:
+                                        stack[matched_idx] = (cand[:split_len], os_, os_ + split_len)
+                                        del stack[matched_idx + 1:]
+                                    else:
+                                        del stack[matched_idx:]
+                                    pos = end
+                                    continue
+                            if after and not after.isspace():
+                                if ch == '_':
+                                    left_blocked = (
+                                        bool(before) and not before.isspace()
+                                        and not _is_md_punct(before) and not _is_cjk_char(before)
+                                    )
+                                    if left_blocked:
+                                        pos = end
+                                        continue
+                                stack.append((run, pos, end))
+                        pos = end
+                        continue
+                    pos += 1
+
+            for s, e in code_spans:
+                raw = chunk[s:e]
                 ticks = len(raw) - len(raw.lstrip('`'))
                 inner = raw[ticks:-ticks].strip()
                 if not inner:
                     continue
                 idx = counts.get(inner, 0)
                 counts[inner] = idx + 1
-                before = line[max(0, s - 2):s]
-                after = line[e:min(len(line), e + 2)]
-                if (before == '**' and after == '**') or (before == '__' and after == '__'):
+                if any(b0 <= s and e <= b1 for b0, b1 in strong_ranges):
                     result.add((inner, idx))
+
+        para_buf: list[str] = []
+        fence: tuple[int, str] | None = None
+        for line in text.splitlines(keepends=True):
+            raw = line.rstrip('\r\n')
+            if fence is not None:
+                if fence[0] > 0 and _blockquote_depth(raw) < fence[0]:
+                    fence = None
+                else:
+                    if _is_nested_fence_closer(raw, fence[0], fence[1]):
+                        fence = None
+                    continue
+            opened = _match_nested_fence_opener(raw)
+            if opened is not None:
+                if para_buf:
+                    _process_paragraph(''.join(para_buf))
+                    para_buf.clear()
+                fence = (opened[0], opened[1])
+                continue
+            if not raw.strip():
+                if para_buf:
+                    _process_paragraph(''.join(para_buf))
+                    para_buf.clear()
+                continue
+            para_buf.append(line)
+        if para_buf:
+            _process_paragraph(''.join(para_buf))
         return result
 
     def _style_inline_code(self, document, *, important=(), code_ranges=None):
@@ -1001,28 +1358,39 @@ class CodeCardMixin:
                 block = block.next()
                 continue
             if True:
+                merged_chips = []
                 iterator = block.begin()
                 while not iterator.atEnd():
                     fragment = iterator.fragment()
                     if (fragment.isValid() and fragment.charFormat().fontFixedPitch()
                             and not fragment.charFormat().isAnchor()):
-                        text = fragment.text().strip()
-                        occ_idx = occ_counts.get(text, 0)
-                        occ_counts[text] = occ_idx + 1
-                        weight = 0
-                        is_explicit = (
-                            (text, occ_idx) in important
-                            or text in important
-                            or (fragment.charFormat().fontWeight() >= 600 and not fmt.headingLevel())
-                        )
-                        if is_explicit:
-                            weight = 4
-                        elif re.search(r'(?:[/\\]|\.(?:py|java|js|jsx|ts|tsx|vue|html|css|json|ya?ml|toml|xml|md|sql|properties)\b)', text, re.I):
-                            weight = 3
-                        elif re.search(r'^@[A-Za-z]|\b[A-Za-z_]\w*\([^\n]*\)$', text):
-                            weight = 2
-                        spans.append((fragment.position(), fragment.length(), text, weight, block.position()))
+                        pos = fragment.position()
+                        length = fragment.length()
+                        ftext = fragment.text()
+                        fbold = fragment.charFormat().fontWeight() >= 600 and not fmt.headingLevel()
+                        if merged_chips and merged_chips[-1][0] + merged_chips[-1][1] == pos:
+                            prev_pos, prev_len, prev_text, prev_bold = merged_chips[-1]
+                            merged_chips[-1] = (prev_pos, prev_len + length, prev_text + ftext, prev_bold or fbold)
+                        else:
+                            merged_chips.append((pos, length, ftext, fbold))
                     iterator += 1
+                for pos, length, raw_text, is_bold_frag in merged_chips:
+                    text = raw_text.strip()
+                    occ_idx = occ_counts.get(text, 0)
+                    occ_counts[text] = occ_idx + 1
+                    weight = 0
+                    is_explicit = (
+                        (text, occ_idx) in important
+                        or text in important
+                        or is_bold_frag
+                    )
+                    if is_explicit:
+                        weight = 4
+                    elif re.search(r'(?:[/\\]|\.(?:py|java|js|jsx|ts|tsx|vue|html|css|json|ya?ml|toml|xml|md|sql|properties)\b)', text, re.I):
+                        weight = 3
+                    elif re.search(r'^@[A-Za-z]|\b[A-Za-z_]\w*\([^\n]*\)$', text):
+                        weight = 2
+                    spans.append((pos, length, text, weight, block.position()))
             block = block.next()
         if not spans:
             return
@@ -1061,24 +1429,42 @@ class CodeCardMixin:
                 fmt = previous.blockFormat()
                 if not (fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
                         or fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
+                    prev_chips = []
+                    accent_col = theme.token_color('inline_code_accent')
                     iterator = previous.begin()
                     while not iterator.atEnd():
                         fragment = iterator.fragment()
                         if fragment.isValid() and fragment.charFormat().fontFixedPitch() and not fragment.charFormat().isAnchor():
-                            previous_count += 1
-                            if fragment.charFormat().foreground().color() == theme.token_color('inline_code_accent'):
-                                previous_highlights += 1
-                                seen.add(fragment.text().strip())
+                            pos = fragment.position()
+                            length = fragment.length()
+                            is_acc = fragment.charFormat().foreground().color() == accent_col
+                            if prev_chips and prev_chips[-1][0] + prev_chips[-1][1] == pos:
+                                p0, pl, pt, pa = prev_chips[-1]
+                                prev_chips[-1] = (p0, pl + length, pt + fragment.text(), pa or is_acc)
+                            else:
+                                prev_chips.append((pos, length, fragment.text(), is_acc))
                         iterator += 1
+                    for _, _, chip_text, is_acc in prev_chips:
+                        previous_count += 1
+                        if is_acc:
+                            previous_highlights += 1
+                            seen.add(chip_text.strip())
                 previous = previous.next()
         budget = max(1, (previous_count + len(spans)) // 4) - previous_highlights
+        # Explicitly bolded inline code already lost its 700 weight during normalization;
+        # always preserve its blue accent regardless of heuristic budget/paragraph/dedup caps.
+        # Still record it in `seen`/`paragraphs`/`budget` so heuristic highlights stay sparse.
         for position, _, text, weight, paragraph in sorted(spans, key=lambda span: (-span[3], span[0])):
-            if budget > 0 and weight and text not in seen and paragraph not in paragraphs:
+            if weight == 4:
                 highlighted.add(position)
                 seen.add(text)
                 paragraphs.add(paragraph)
-                if len(highlighted) >= budget:
-                    break
+                budget -= 1
+            elif budget > 0 and weight and text not in seen and paragraph not in paragraphs:
+                highlighted.add(position)
+                seen.add(text)
+                paragraphs.add(paragraph)
+                budget -= 1
         accent_style = QTextCharFormat()
         accent_style.setForeground(text_brush(theme.token_color("inline_code_accent")))
         accent_style.setBackground(QBrush(Qt.BrushStyle.NoBrush))
@@ -1125,7 +1511,12 @@ class CodeCardMixin:
             deferred = getattr(self, '_deferred_relative_tokens', None)
             if deferred is None:
                 deferred = self._deferred_relative_tokens = set()
+            is_new = token not in deferred
             deferred.add(token)
+            unannotated = getattr(self, '_unannotated_relative_tokens', None)
+            if unannotated is None:
+                unannotated = self._unannotated_relative_tokens = set()
+            unannotated.add(token)
             with _PROBE_LOCK:
                 should_start = probe_key not in _INFLIGHT_RELATIVE_PROBES
                 if should_start:
@@ -1134,6 +1525,7 @@ class CodeCardMixin:
                 host_window = self.window() if hasattr(self, 'window') else None
                 cancel_event = getattr(host_window, '_shutdown_event', None) if host_window is not None else None
                 QThreadPool.globalInstance().start(_RelativeProbeTask(root, token, cancel_event))
+            self._schedule_live_link_poll(reset_retries=is_new)
             return None
         href = relative_file_href(root, token)
         if len(cache) > 512:
@@ -1141,10 +1533,101 @@ class CodeCardMixin:
         cache[token] = (href, now)
         return href
 
-    def _flush_deferred_links(self):
-        """Resolve any relative file links deferred during active streaming and re-annotate if valid."""
+    def _schedule_live_markdown_flush(self, wait_ms: int) -> None:
+        timer = getattr(self, '_live_markdown_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._flush_deferred_live_markdown)
+            self._live_markdown_timer = timer
+        if not timer.isActive():
+            timer.start(max(16, int(wait_ms)))
+
+    def _cancel_live_markdown_timer(self) -> None:
+        timer = getattr(self, '_live_markdown_timer', None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+    def _flush_deferred_live_markdown(self) -> None:
+        if (not getattr(self, '_generating', False)
+                or getattr(self, '_body', None) is None
+                or self._markdown_stream is None
+                or not getattr(self._markdown_stream, '_live_rich_deferred', False)):
+            return
+        with self._stream_frame(), self._render_batch():
+            self._append_markdown('', done=False, live=True, force_live_rich=True)
+
+    def _schedule_live_link_poll(self, *, reset_retries: bool = False) -> None:
+        if reset_retries:
+            self._link_poll_retries = 0
+        timer = getattr(self, '_link_probe_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(35)
+            timer.timeout.connect(self._poll_deferred_links)
+            self._link_probe_timer = timer
+        if not timer.isActive():
+            timer.start()
+
+    def _cancel_live_link_poll(self) -> None:
+        timer = getattr(self, '_link_probe_timer', None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+
+    def _poll_deferred_links(self) -> None:
+        if not getattr(self, '_generating', False) or getattr(self, '_body', None) is None:
+            return
         deferred = getattr(self, '_deferred_relative_tokens', None)
         if not deferred:
+            return
+        root = getattr(self, 'artifact_root', None)
+        if root is None:
+            return
+        cache = getattr(self, '_link_cache', None)
+        if cache is None:
+            cache = self._link_cache = {}
+        unannotated = getattr(self, '_unannotated_relative_tokens', None)
+        if unannotated is None:
+            unannotated = self._unannotated_relative_tokens = set()
+        now = time.monotonic()
+        still_inflight = False
+        need_annotate = False
+        for token in list(deferred):
+            probe_key = (str(root), token)
+            with _PROBE_LOCK:
+                probed = _ASYNC_RELATIVE_CACHE.get(probe_key)
+                inflight = probe_key in _INFLIGHT_RELATIVE_PROBES
+            if probed is not None and now - probed[1] < RELATIVE_LINK_TTL:
+                cache[token] = probed
+                if probed[0] is not None and token in unannotated:
+                    need_annotate = True
+                elif probed[0] is None:
+                    unannotated.discard(token)
+            elif inflight:
+                still_inflight = True
+        if need_annotate:
+            self._annotate_links(self.body.document())
+            for token in list(unannotated):
+                entry = cache.get(token)
+                if entry is not None and now - entry[1] < RELATIVE_LINK_TTL:
+                    unannotated.discard(token)
+            self._overlay_key = None
+            self._refresh_code_overlays()
+        if still_inflight:
+            retries = getattr(self, '_link_poll_retries', 0) + 1
+            self._link_poll_retries = retries
+            if retries < 20:
+                self._schedule_live_link_poll()
+
+    def _flush_deferred_links(self):
+        """Resolve any relative file links deferred during active streaming and re-annotate if valid."""
+        self._cancel_live_link_poll()
+        deferred = getattr(self, '_deferred_relative_tokens', None)
+        unannotated = getattr(self, '_unannotated_relative_tokens', None)
+        if not deferred:
+            if unannotated:
+                unannotated.clear()
             return
         tokens = list(deferred)
         deferred.clear()
@@ -1157,7 +1640,7 @@ class CodeCardMixin:
         for token in tokens:
             entry = cache.get(token)
             if entry is not None and now - entry[1] < RELATIVE_LINK_TTL:
-                if entry[0] is not None:
+                if entry[0] is not None and (unannotated is None or token in unannotated):
                     found_any = True
                 continue
             probe_key = (str(root), token) if root is not None else None
@@ -1170,8 +1653,10 @@ class CodeCardMixin:
             else:
                 href = relative_file_href(root, token)
             cache[token] = (href, now)
-            if href is not None:
+            if href is not None and (unannotated is None or token in unannotated):
                 found_any = True
+        if unannotated is not None:
+            unannotated.clear()
         if found_any and hasattr(self, 'body'):
             self._annotate_links(self.body.document())
 
@@ -1233,7 +1718,7 @@ class CodeCardMixin:
                     fragment = iterator.fragment()
                     if fragment.isValid():
                         text, fmt = fragment.text(), fragment.charFormat()
-                        start, stop = fragment.position(), fragment.position()+len(text)
+                        start, stop = fragment.position(), fragment.position() + fragment.length()
                         open_chip = fmt.fontFixedPitch() and not fmt.isAnchor() and bool(text.strip())
                         if not open_chip and chip is not None:
                             spans.extend(chip_links(*chip, resolve=resolve))
@@ -1249,8 +1734,7 @@ class CodeCardMixin:
                             else:
                                 chip[1] += text
                         elif text:
-                            for offset, token in link_matches(text, resolve):
-                                spans.append((start+offset, len(token), link_href(token, resolve)))
+                            spans.extend(_text_link_spans(start, text, resolve))
                     iterator += 1
                 if chip is not None:
                     spans.extend(chip_links(*chip, resolve=resolve))
@@ -1341,6 +1825,7 @@ class CodeCardMixin:
             typography.LIGHT_STRONG_INK, typography.DARK_STRONG_INK,
         }
         strong_ink = theme.color(typography.STRONG_INK)
+        strong_ink_hex = strong_ink.name().lower()
         strong_ranges: list[tuple[int, int]] = []
         merged: list[tuple[int, int, QTextCharFormat]] = []
         for begin, finish, code, weight, fenced, frag_quote, is_anchor, has_fg, fg in ranges:
@@ -1350,12 +1835,12 @@ class CodeCardMixin:
             size = inline_size if inline_code else self.font_size
             preserve_bold = not code and weight >= 600
             if (preserve_bold and not frag_quote and not is_anchor and getattr(self, "role", None) != "user"
-                    and (not has_fg or fg in neutral_inks)):
+                    and (not has_fg or (fg in neutral_inks and fg != strong_ink_hex))):
                 if strong_ranges and strong_ranges[-1][1] == begin:
                     strong_ranges[-1] = (strong_ranges[-1][0], finish)
                 else:
                     strong_ranges.append((begin, finish))
-            style = _normalized_char_format(size, code, preserve_bold, inline_code, family)
+            style = _normalized_char_format(size, code, preserve_bold, inline_code, family, body_size=self.font_size)
             if merged and merged[-1][1] == begin and merged[-1][2] is style:
                 prev_b, _, prev_s = merged[-1]
                 merged[-1] = (prev_b, finish, prev_s)
@@ -1376,28 +1861,170 @@ class CodeCardMixin:
                 cursor.setPosition(finish, QTextCursor.MoveMode.KeepAnchor)
                 cursor.mergeCharFormat(strong_style)
 
+    def _apply_inline_code_margins(self, document, start, end, *, code_ranges=None):
+        """Reserve real horizontal layout room around inline code pills next to tight neighbors.
+
+        Without layout advance before tight punctuation/CJK (e.g. ``beta``、``dense``、``gamma``三个),
+        Qt places ``、`` or ``三`` within ~1px of the last code glyph, forcing pill clamping to crush
+        the right padding while the left side keeps full padding. Applying ``AbsoluteSpacing`` only
+        on the boundary glyph adds exact physical breathing room without mutating document text.
+        """
+        from codepulse.desktop.chat.desktop_chat_widgets import ChatTextBrowser
+
+        if document is None or end <= start:
+            return
+        block = document.findBlock(start)
+        fences = iter(code_ranges) if code_ranges is not None else None
+        fence = next(fences, None) if fences is not None else None
+        default_font = document.defaultFont()
+        cursor = QTextCursor(document)
+        spacing_edits: list[tuple[int, float]] = []
+        clearance = 1.8
+        metrics_cache: dict[str, QFontMetricsF] = {}
+
+        def _clean_metrics(font: QFont) -> QFontMetricsF:
+            key = font.key()
+            hit = metrics_cache.get(key)
+            if hit is None:
+                clean = QFont(font)
+                clean.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.0)
+                hit = QFontMetricsF(clean)
+                metrics_cache[key] = hit
+            return hit
+
+        while block.isValid() and block.position() <= end:
+            bfmt = block.blockFormat()
+            if (bfmt.hasProperty(QTextFormat.Property.BlockCodeFence)
+                    or bfmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
+                if fences is not None:
+                    pos = block.position()
+                    while fence is not None and fence[1] <= pos:
+                        fence = next(fences, None)
+                    if fence is not None and fence[0] == pos and fence[1] > pos:
+                        end_block = document.findBlock(fence[1] - 1)
+                        if end_block.isValid() and (
+                            end_block.blockFormat().hasProperty(QTextFormat.Property.BlockCodeFence)
+                            or end_block.blockFormat().hasProperty(QTextFormat.Property.BlockCodeLanguage)
+                        ):
+                            block = end_block.next()
+                            continue
+                block = block.next()
+                continue
+            block_text = block.text()
+            if not block_text:
+                block = block.next()
+                continue
+            block_pos = block.position()
+            block_len = len(block_text)
+            spans: list[tuple[int, int, QFont]] = []
+            char_fonts: list[tuple[int, int, QFont]] = []
+            iterator = block.begin()
+            while not iterator.atEnd():
+                frag = iterator.fragment()
+                if frag.isValid() and frag.length():
+                    fpos = frag.position() - block_pos
+                    fend = min(block_len, fpos + frag.length())
+                    if fend > fpos:
+                        ffmt = frag.charFormat()
+                        ffont = ffmt.font().resolve(default_font)
+                        char_fonts.append((fpos, fend, ffont))
+                        if ffmt.fontFixedPitch():
+                            if spans and spans[-1][1] == fpos:
+                                spans[-1] = (spans[-1][0], fend, spans[-1][2])
+                            else:
+                                spans.append((fpos, fend, ffont))
+                iterator += 1
+            if not spans or (len(spans) == 1 and spans[0][0] == 0 and spans[0][1] == block_len):
+                block = block.next()
+                continue
+            cursor.setPosition(block_pos)
+            in_table = cursor.currentTable() is not None
+            if not in_table and len(spans) >= typography.INLINE_CODE_DENSE_COUNT:
+                # Dense inline code uses ink only, so it needs no pill padding.
+                block = block.next()
+                continue
+            pad_x = (ChatTextBrowser.INLINE_PILL_TABLE_PAD[0] if in_table
+                     else ChatTextBrowser.INLINE_PILL_PROSE_PAD[0])
+            needed = pad_x + clearance
+            code_indices = {idx for b, e, _ in spans for idx in range(b, e)}
+
+            def _font_at(offset: int) -> QFont:
+                for s0, s1, f in char_fonts:
+                    if s0 <= offset < s1:
+                        return f
+                return default_font
+
+            for b, e, code_font in spans:
+                cm = _clean_metrics(code_font)
+                # Right boundary: give real advance after the last glyph of the code span
+                # when immediately followed by a non-whitespace neighbor.
+                if e < block_len:
+                    next_ch = block_text[e]
+                    if not next_ch.isspace():
+                        last_ch = block_text[e - 1]
+                        nm = _clean_metrics(_font_at(e))
+                        code_rsb = cm.horizontalAdvance(last_ch) - cm.tightBoundingRect(last_ch).right()
+                        next_lsb = nm.tightBoundingRect(next_ch).left()
+                        extra_r = needed - (code_rsb + next_lsb)
+                        if extra_r > 0.25:
+                            spacing_edits.append((block_pos + e - 1, extra_r))
+                # Left boundary: give real advance after the immediately preceding
+                # non-whitespace, non-code glyph so the pill's left cap stays symmetric.
+                if b > 0 and (b - 1) not in code_indices:
+                    prev_ch = block_text[b - 1]
+                    if not prev_ch.isspace():
+                        first_ch = block_text[b]
+                        pm = _clean_metrics(_font_at(b - 1))
+                        prev_rsb = pm.horizontalAdvance(prev_ch) - pm.tightBoundingRect(prev_ch).right()
+                        code_lsb = cm.tightBoundingRect(first_ch).left()
+                        extra_l = needed - (prev_rsb + code_lsb)
+                        if extra_l > 0.25:
+                            spacing_edits.append((block_pos + b - 1, extra_l))
+            block = block.next()
+        if not spacing_edits:
+            return
+        # If the same boundary char sits between two spans, keep the larger spacing.
+        by_pos: dict[int, float] = {}
+        for pos, spacing in spacing_edits:
+            if spacing > by_pos.get(pos, 0.0):
+                by_pos[pos] = spacing
+        for pos, spacing in by_pos.items():
+            fmt = QTextCharFormat()
+            fmt.setFontLetterSpacingType(QFont.SpacingType.AbsoluteSpacing)
+            fmt.setFontLetterSpacing(spacing)
+            cursor.setPosition(pos)
+            cursor.setPosition(pos + 1, QTextCursor.MoveMode.KeepAnchor)
+            cursor.mergeCharFormat(fmt)
+
     def _record_native_card(self):
         """Record the literal range just inserted, without scanning its fragments."""
         stream = self._markdown_stream
-        if (not stream.code or stream.tail_position or stream.frozen or self._sealed_md_sources
-                or self.role != 'assistant' or self._md_text != stream.tail):
+        if (not stream.code or self._sealed_md_sources or self.role != 'assistant'
+                or not self._md_text.endswith(stream.tail)):
             return False
+        begin = stream.tail_position
+        if begin:
+            prefix = self._md_text[:-len(stream.tail)]
+            if (not stream.frozen or stream.start_pos or not prefix.endswith('\n\n')
+                    or '`' in prefix or '~~~' in prefix or '    ' in prefix or '\t' in prefix):
+                return False
         language, body, _closed = stream.code
         first_line, _, rest = body.partition('\n')
         if not first_line.strip() or not rest.strip():
             return False
         doc = self.body.document()
-        first = doc.firstBlock().blockFormat()
+        first = doc.findBlock(begin).blockFormat()
         if not first.hasProperty(QTextFormat.Property.BlockCodeLanguage):
             return False
-        if doc.toPlainText() != body:
+        plain = doc.toPlainText()
+        if plain != body and (not begin or not plain.endswith('\n' + body)):
             return False
         end = doc.characterCount()
         revision = doc.revision()
-        ranges = [(0, end)]
+        ranges = [(begin, end)]
         self._code_ranges_cache[id(doc)] = (doc, revision, ranges)
         key = (doc, revision, len(self._md_text), (), tuple(ranges))
-        self._framed_blocks_cache = (key, [(0, end, language or 'text')])
+        self._framed_blocks_cache = (key, [(begin, end, language or 'text')])
         return True
 
     def _code_block_ranges(self, *, document=None):
@@ -2175,8 +2802,8 @@ class CodeCardMixin:
             else:
                 anchor = QTextCursor(document)
                 anchor.setPosition(pending_position)
-                pending_x = max(10, viewport.width()-pending_label.width()-16)
-                pending_y = max(0, self.body.cursorRect(anchor).y()-CODE_HEADER_HEIGHT)
+                pending_x = max(10, viewport.width() - pending_label.width() - 14)
+                pending_y = max(0, self.body.cursorRect(anchor).y() - CODE_VERTICAL_PADDING + 8)
             if (pending_label.x(), pending_label.y()) != (pending_x, pending_y):
                 pending_label.move(pending_x, pending_y)
             if not pending_label.isVisible():

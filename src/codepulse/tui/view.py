@@ -115,7 +115,7 @@ class _BorderedCode(_markdown.CodeBlock):
     """
 
     def __rich_console__(self, console, options):
-        code = str(self.text).rstrip()
+        code = str(self.text).removesuffix("\n")
         syntax = Syntax(code, self.lexer_name, theme=self.theme, word_wrap=True, padding=0)
         yield Panel(
             syntax,
@@ -707,36 +707,40 @@ def tool_line(name: str, arguments: dict, *, status: str = "", frame: str = "⠋
     label = name if cell_len(name) < _TOOL_NAME_W else _clip_to(name, _TOOL_NAME_W)
     line.append(label + " " * max(_TOOL_NAME_W - cell_len(label), 1), style=TEXT)
 
-    # 摘要可用宽度 = 总宽 - 状态列预留；没有 width（单测直接调用）时用固定上限。
-    limit = (width - _TOOL_STATUS_COL - _TOOL_STATUS_W) if width else _SUMMARY_MAX
+    status_text = Text()
+    if status == "pending":
+        status_text.append("○", style=FAINT)
+    elif status == "waiting":
+        status_text.append("等待你的授权", style=AMBER)
+    elif status == "denied":
+        status_text.append("已拒绝", style=AMBER)
+    elif status == "running":
+        status_text.append(frame, style=ACCENT)
+    elif status == "ok":
+        status_text.append("✓", style=GREEN)
+    elif status == "error":
+        status_text.append("✗", style=RED)
+    elif status == "uncertain":
+        status_text.append("?", style=AMBER)
+    elif status == "notice":
+        status_text.append("未完成", style=TEXT)
+    elif status == "cancelled":
+        status_text.append("⊘", style=AMBER)
+    if status and duration is not None:
+        status_text.append(" ")
+        status_text.append(f"{duration:.1f}s" if duration < 10 else f"{duration:.0f}s", style=FAINT)
+    if status == "running":
+        status_text.append("  ....", style=FAINT)
+
+    # 摘要可用宽度 = 总宽 - 状态列实际预留（至少 _TOOL_STATUS_W）；没有 width（单测直接调用）时用固定上限。
+    status_w = max(_TOOL_STATUS_W, cell_len(status_text.plain))
+    limit = (width - _TOOL_STATUS_COL - status_w) if width else _SUMMARY_MAX
     summary = _clip_to(tool_summary(name, arguments), max(limit, 8))
     if summary:
         line.append(summary, style=FAINT)
 
     line.append(" " * max(_TOOL_STATUS_COL - cell_len(line.plain), 2))
-    if status == "pending":
-        line.append("○", style=FAINT)
-    elif status == "waiting":
-        line.append("等待你的授权", style=AMBER)
-    elif status == "denied":
-        line.append("已拒绝", style=AMBER)
-    elif status == "running":
-        line.append(frame, style=ACCENT)
-    elif status == "ok":
-        line.append("✓", style=GREEN)
-    elif status == "error":
-        line.append("✗", style=RED)
-    elif status == "uncertain":
-        line.append("?", style=AMBER)
-    elif status == "notice":
-        line.append("未完成", style=TEXT)
-    elif status == "cancelled":
-        line.append("⊘", style=AMBER)
-    if status and duration is not None:
-        line.append(" ")
-        line.append(f"{duration:.1f}s" if duration < 10 else f"{duration:.0f}s", style=FAINT)
-    if status == "running":
-        line.append("  ....", style=FAINT)
+    line.append_text(status_text)
     return line
 
 

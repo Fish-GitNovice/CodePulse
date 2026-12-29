@@ -44,7 +44,8 @@ def check_draft_budget(window, *, image=False, additional_bytes=192_000):
 def archive_version(project, session_id):
     path = sessions.get_session_file_path(project, session_id)
     paths = (path, path.with_name("metadata.json"), path.parent.parent / f"{session_id}.json",
-             path.with_name(sessions.USAGE_FILE_NAME), path.with_name("requests.jsonl"))
+             path.with_name(sessions.USAGE_FILE_NAME), path.with_name("requests.jsonl"),
+             path.with_name("requests.jsonl.prev"), path.with_name("usage-events.jsonl"))
     return tuple(sessions._file_fingerprint(item) for item in paths)
 
 

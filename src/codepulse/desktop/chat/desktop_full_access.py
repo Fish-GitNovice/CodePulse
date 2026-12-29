@@ -170,6 +170,10 @@ class FullAccessDialog(GlassDialog):
         self.layout().activate()
         self.setFixedWidth(width)
         self.resize(width, self.layout().totalHeightForWidth(width))
+        if self.isVisible():
+            area = visible_dialog_area(self)
+            if area is not None:
+                self.move(area.center() - self.rect().center())
 
     def _label(self, text: str, size: int, color: str = "ink", *, weight: int = 400) -> QLabel:
         label = QLabel(text)

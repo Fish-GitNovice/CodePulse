@@ -108,6 +108,72 @@ def test_dense_sidebar_page_stops_when_two_turns_fill_viewport(window):
     assert window.transcript.messages[-1] is last
 
 
+def test_paging_keeps_hidden_rows_out_of_visible_layout_until_commit(window, monkeypatch):
+    open_chat(window, "alpha")
+    page = window.transcript
+    view = window.conversation_view
+    existing = tuple(page.messages)
+    before = view._history_start
+    relayout = page._relayout_rows
+    premature = []
+    samples = []
+
+    def track(**kwargs):
+        for row in kwargs.get("changed") or ():
+            if row not in page.messages:
+                premature.append(row)
+        return relayout(**kwargs)
+
+    def sample():
+        job = view._earlier_restore
+        if job is not None:
+            samples.append((len(job["page"].messages), tuple(page.messages)))
+
+    monkeypatch.setattr(page, "_relayout_rows", track)
+    timer = QTimer(window)
+    timer.timeout.connect(sample)
+    timer.start(8)
+    try:
+        view._load_earlier_messages()
+        assert wait_for(lambda: view._history_start < before)
+    finally:
+        timer.stop()
+    assert not premature
+    assert len({count for count, _ in samples}) > 1
+    assert all(visible == existing for _, visible in samples)
+    assert tuple(page.messages[-len(existing):]) == existing
+    assert page.messages[0].history_index == view._history_start
+    assert all(not row.defer_width for row in page.messages)
+
+
+def test_first_open_reuses_the_measured_viewport_for_a_long_session(window, monkeypatch):
+    conversation = Conversation()
+    for index in range(150):
+        conversation.add_user(f"问题 {index} " + "字" * 100)
+        conversation.add_assistant(f"回答 {index} " + "文" * 500)
+    save_session(str(window.project), "long", conversation)
+    window._refresh_sessions()
+    transcript = type(window.transcript)
+    relayout = transcript._relayout_rows
+    forced = []
+
+    def track(page, **kwargs):
+        if page._restore_depth and page.messages and kwargs.get("force"):
+            forced.append(page)
+        return relayout(page, **kwargs)
+
+    monkeypatch.setattr(transcript, "_relayout_rows", track)
+    window.sessions_box.itemClicked.emit(session_item(window, "long"))
+    assert wait_for(lambda: window.session_id == "long", 20)
+    page = window.transcript
+    assert len(window.conversation.history) == 300
+    assert [row.history_index for row in page.messages if row.role == "user"] == [296, 298]
+    assert "回答 149" in page.messages[-1].body.toPlainText()
+    assert forced == [page]
+    assert all(row._available_width == page.viewport().width() for row in page.messages)
+    assert page.verticalScrollBar().value() == page.verticalScrollBar().maximum() > 0
+
+
 def test_short_sidebar_session_paints_after_parent_stage_resumes(window, qapp):
     from PySide6.QtCore import QObject
 
@@ -455,7 +521,8 @@ def test_close_cancels_navigation_rendering_and_logical_states(window):
 @pytest.mark.parametrize('fold_group', [False, True])
 def test_evicted_tool_details_are_restored_through_real_sidebar_navigation(window, fold_group):
     from codepulse.llm import ThinkingBlock, ToolUseBlock
-    window.show_thinking = True
+    # 隐藏思考时，淘汰后仍要保留原始记录，但不能创建思考行。
+    window.show_thinking = False
     conversation = Conversation()
     conversation.add_user("inspect the file")
     conversation.add_assistant("reading", tool_uses=[ToolUseBlock("read-delta", "read", {"path": "note.txt"})])
@@ -496,7 +563,9 @@ def test_incremental_render_yields_to_input_and_publishes_one_complete_page(wind
 
     def slow_records(*args, **kwargs):
         for record in original(*args, **kwargs):
-            sleep(.004)
+            # Exceed the 14 ms slice even when the first viewport fits only
+            # four rows. Otherwise two rows can share a single timer sample.
+            sleep(.020)
             yield record
 
     monkeypatch.setattr(view, "_iter_build_conversation", slow_records)
@@ -552,12 +621,12 @@ def test_failure_visibility_and_uncertain_status_survive_cold_session_reload(win
     from codepulse.llm import ToolUseBlock, ToolResultBlock
     from codepulse.tool import Result
     cases = [
-        ('run', {'command': 'pytest'}, 'nonzero_exit', 'uncertain', 'uncertain', '尝试运行'),
+        ('run', {'command': 'pytest'}, 'nonzero_exit', 'uncertain', 'uncertain', '已运行 · 退出码 3'),
         ('read', {'path': 'missing'}, 'file_not_found', '', 'notice', '未完成'),
         ('browser', {'action': 'click'}, 'automation_error', 'uncertain', 'uncertain', '结果不确定'),
         ('browser', {'action': 'close'}, 'automation_error', '', 'uncertain', '结果不确定'),
         ('run', {'command': 'blocked'}, 'permission_denied', 'failed', 'failed', '执行失败'),
-        ('run', {'command': 'large output'}, 'nonzero_exit', '', 'uncertain', '尝试运行'),
+        ('run', {'command': 'large output'}, 'nonzero_exit', '', 'uncertain', '已运行 · 退出码 3'),
     ]
     conversation = Conversation()
     conversation.add_user('检查工具结果')
@@ -744,7 +813,7 @@ def test_cold_open_leaves_process_unmounted_through_theme_changes_and_cache_swit
     assert row.body.toPlainText() == '最终答复。'
     assert row.copy_button.isEnabled() and activity.summary_toggle.isEnabled()
     assert activity.elapsed == (conversation.history[-1].created_at - conversation.history[0].created_at)
-    assert not activity.has_reasoning() and activity.has_details()
+    assert activity.has_reasoning() and activity.has_details()
     assert '读取文件' in activity.activities_toggle.text()
     # 失败的搜索不再被摘要当成"搜索了文件内容"，只留一句计数（那一行仍在过程区）。
     assert '另有 1 项未成功' in activity.activities_toggle.text()
@@ -777,16 +846,25 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     assert not activity.process_content.isHidden()
     assert (row.body.toPlainText(), row.clock, activity.elapsed) == before
     widgets = [activity.tools.itemAt(i).widget() for i in range(activity.tools.count())]
-    assert not activity._thought_rows and not activity.has_reasoning()
-    read_batch, search_batch = activity.timeline.batches
+    assert activity.has_reasoning()
+    first, second = activity._thought_rows.values()
+    assert (first.text, second.text) == ('先检查目录。', '核对依赖。')
+    intro_batch, work_batch = activity.timeline.batches
     assert widgets == [
-        activity._runs[0]['browser'], read_batch.button,
-        activity.records['cold-read'], activity._runs[1]['browser'], search_batch.button,
+        intro_batch.button, first,
+        activity._runs[0]['browser'], work_batch.button,
+        activity.records['cold-read'], second, activity._runs[1]['browser'],
         activity.records['cold-search'],
     ]
+    # Match the live timeline: retain the first thought in history, but start
+    # the visible timeline with the author's opening prose, without a wrapper.
+    assert intro_batch.button.isHidden() and first.isHidden() and first._suppress_initial
+    assert activity._runs[0]['browser'].isVisible()
+    assert second.isHidden() and not second._suppress_initial
     assert activity.records['cold-read'].isHidden() and activity.records['cold-search'].isHidden()
-    read_batch.button.click()
-    search_batch.button.click()
+    assert activity._runs[1]['browser'].isHidden()
+    work_batch.button.click()
+    assert second.isVisible() and activity._runs[1]['browser'].isVisible()
     assert activity.records['cold-read'].isVisible() and activity.records['cold-search'].isVisible()
     assert [r['text'] for r in activity._runs] == ['先读取项目文件。', '再搜索调用。']
     record = activity.records['cold-read']
@@ -794,8 +872,8 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     assert '完整文件内容' in record.content.toPlainText()
     assert activity.records['cold-search'].failed
     assert '执行失败 · 搜索 · 命中 note.txt:1' in activity.records['cold-search'].toggle.text()
-    assert '先检查目录。' not in activity.toPlainText()
-    assert '核对依赖。' not in activity.toPlainText()
+    assert '先检查目录。' in activity.toPlainText()
+    assert '核对依赖。' in activity.toPlainText()
     materialized = tuple(widgets)
     activity.summary_toggle.click()
     activity.summary_toggle.click()
@@ -806,7 +884,9 @@ def test_opening_historical_process_materializes_exact_order_and_preserves_answe
     open_chat(window, 'cold-process')
     restored = window.transcript.messages[-1].activity
     restored.ensure_history_details()
-    assert all(batch.button.expanded for batch in restored.timeline.batches)
+    assert restored.timeline.expanded_ids() == ('cold-read',)
+    assert restored._runs[1]['browser'].isVisible()
+    assert [t.text for t in restored._thought_rows.values()] == ['先检查目录。', '核对依赖。']
     assert '命中 note.txt:1' in restored.records['cold-search'].toggle.text()
     assert not restored.records['cold-search'].toggle.isChecked()
 

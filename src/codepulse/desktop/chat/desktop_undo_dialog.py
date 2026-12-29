@@ -83,6 +83,8 @@ class UndoConfirmDialog(GlassDialog):
         # 复选框
         self.restore_checkbox = QCheckBox("还原文件更改")
         self.restore_checkbox.setChecked(True)
+        self._restore_requested = True
+        self.restore_checkbox.toggled.connect(self._remember_restore)
         self.restore_checkbox.setCursor(Qt.CursorShape.PointingHandCursor)
         self.restore_checkbox.setFont(control_font(12.5))
         accent = theme.token("accent")
@@ -140,6 +142,8 @@ class UndoConfirmDialog(GlassDialog):
             name_lbl.setToolTip(rel_path)
             row_layout.addWidget(name_lbl)
 
+            if not added and not removed:
+                row_layout.addWidget(self._label("文件状态或换行有变化", 11, "muted"))
             for value, colour, sign in ((added, add_color, "+"), (removed, del_color, "-")):
                 if value > 0:
                     stat = QLabel(f"{sign}{value}", row)
@@ -190,8 +194,12 @@ class UndoConfirmDialog(GlassDialog):
 
         self._fit_geometry()
 
+    def _remember_restore(self, checked: bool):
+        self._restore_requested = checked
+
     def restore_files(self) -> bool:
-        return self.restore_checkbox.isChecked()
+        # WA_DeleteOnClose destroys child widgets before exec() returns.
+        return self._restore_requested
 
     def _fit_geometry(self):
         width = responsive_dialog_width(self, ui_px(380), min_floor=ui_px(280))

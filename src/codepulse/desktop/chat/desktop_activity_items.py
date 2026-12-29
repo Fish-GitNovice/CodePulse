@@ -238,6 +238,7 @@ class RowTitle(ContentHitButton):
         self.hover_path = ""
         self._file_pressed = False
         self.suffix = None
+        self._mono_arguments = False
         self._typography_key = None
         self._last_tooltip = ""
         # Set font metrics and compact row height together after global scaling.
@@ -246,26 +247,43 @@ class RowTitle(ContentHitButton):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.refresh_typography()
 
+    def set_mono_arguments(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self._mono_arguments:
+            return
+        self._mono_arguments = enabled
+        self.argument_font = self._mono_argument_font if enabled else self._regular_argument_font
+        self._layout_cache = None
+        self._fit_inline_suffix()
+        self._sync_tooltip()
+        self.updateGeometry()
+        self.update()
+
     def refresh_typography(self):
-        # Timeline sentences sit one quiet step below body prose: medium-weight
-        # verbs anchor the left edge while arguments stay calm and scannable.
+        # Match timeline text size to the conversation body so outer batches,
+        # inner rows, and prose read at one consistent visual scale.
         owner = self.parentWidget()
         from codepulse.desktop.chat.desktop_chat import ChatMessage
         while owner is not None and not isinstance(owner, ChatMessage):
             owner = owner.parentWidget()
         family = owner.font_family if owner is not None else None
         base_size = owner.font_size if owner is not None else typography.ui_px(BODY_SIZE)
-        size = max(12, base_size - 1)
+        size = max(12, base_size)
         typo_key = (family, size)
         if typo_key == getattr(self, "_typography_key", None):
             return
         self._typography_key = typo_key
+        self._layout_cache = None
         self.verb_font = chat_font(size, family=family)
-        self.verb_font.setWeight(QFont.Weight.Medium)
+        self.verb_font.setWeight(QFont.Weight.Normal)
         self.verb_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
-        self.argument_font = chat_font(size, family=family)
-        self.argument_font.setWeight(QFont.Weight.Normal)
-        self.argument_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
+        self._regular_argument_font = chat_font(size, family=family)
+        self._regular_argument_font.setWeight(QFont.Weight.Normal)
+        self._regular_argument_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
+        self._mono_argument_font = chat_font(max(12, round(size * 0.93)), mono=True)
+        self._mono_argument_font.setWeight(QFont.Weight.Normal)
+        self._mono_argument_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
+        self.argument_font = self._mono_argument_font if self._mono_arguments else self._regular_argument_font
         self.badge_font = chat_font(max(11, size - 1), family=family)
         self.badge_font.setWeight(QFont.Weight.Medium)
         self.badge_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
@@ -274,9 +292,9 @@ class RowTitle(ContentHitButton):
         # polished. Keep their native metrics aligned with the painted text.
         theme.style_widget(self,
             "QPushButton { text-align:left; padding:0; border:none; background:transparent;"
-            f" font-family:{typography.font_css(family)}; font-size:{size}px; font-weight:500; }}")
+            f" font-family:{typography.font_css(family)}; font-size:{size}px; font-weight:400; }}")
         line_height = math.ceil(_row_optical_metrics(self.verb_font)[0])
-        target_h = max(24, self.fontMetrics().height() + 5, line_height + 5)
+        target_h = max(24, self.fontMetrics().height() + 4, line_height + 4)
         if self.height() != target_h:
             self.setFixedHeight(target_h)
         parent = self.parentWidget()
@@ -517,8 +535,8 @@ class RowTitle(ContentHitButton):
                     badge_label,
                 )
 
-            verb_ink = theme.token_color('activity_hover' if hover else ('ink' if self.file_path else 'ink_soft'))
-            arg_ink = theme.token_color('activity_hover' if hover else ('ink_soft' if self.file_path else 'activity_ink'))
+            verb_ink = theme.token_color('ink_soft' if hover else 'activity_ink')
+            arg_ink = theme.token_color('ink_soft' if hover else 'activity_ink')
             meta_ink = theme.token_color('activity_ink' if hover else 'faint')
 
             if shown_rest:
@@ -552,7 +570,7 @@ class RowTitle(ContentHitButton):
                     painter.setPen(arg_ink)
                     typography.draw_text_centred(painter, QRect(left, 0, room, self.height()), shown)
             if self.property('persistentDisclosure') or self._content_hover or self.paints_keyboard_focus():
-                chevron_ink = theme.token_color('activity_hover' if hover else 'faint')
+                chevron_ink = theme.token_color('ink_soft' if hover else 'faint')
                 chevron_gap = self._chevron_gap(shown, shown_rest)
                 ui.draw_chevron(painter, QPointF(min(tail + self._suffix_room() + chevron_gap, self.width()-6), center_y), size=3.1,
                                 color=chevron_ink,

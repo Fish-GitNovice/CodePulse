@@ -26,7 +26,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSize, QRectF, QSignalBlocker, Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QPushButton, QVBoxLayout, QWidget
 
 from codepulse.desktop.chat.desktop_attachments import (
     IMAGE_SUFFIXES, image_pixmap, preview_image, read_image as read_image_file,
@@ -186,7 +186,8 @@ class ImageThumb(QPushButton):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             frame = QPainterPath()
-            frame.addRoundedRect(QRectF(self.rect()), self.RADIUS, self.RADIUS)
+            radius = ui_px(self.RADIUS)
+            frame.addRoundedRect(QRectF(self.rect()), radius, radius)
             painter.setClipPath(frame)
             painter.fillRect(self.rect(), theme.token_color('shell_bg'))
             side = ui_px(self.THUMB) - 2
@@ -245,15 +246,18 @@ class ImagePreviewStrip(QWidget):
         self.toggle.toggled.connect(self._user_toggle)
         layout.addWidget(self.toggle)
         self.grid = QWidget(self)
-        self.row = QHBoxLayout(self.grid)
-        self.row.setContentsMargins(26, 0, 0, 0)
-        self.row.setSpacing(ui_px(8))
+        self.row = QGridLayout(self.grid)
+        self.row.setContentsMargins(ui_px(26), 0, 0, 0)
+        self.row.setHorizontalSpacing(ui_px(8))
+        self.row.setVerticalSpacing(ui_px(8))
+        self.row.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         layout.addWidget(self.grid)
         self.sources: list[ImageViewSource] = []
+        self._thumbs: list[ImageThumb] = []
+        self._cols = 0
         self.user_toggled = False
         self._expanded = False
         self._show_all = False
-        self._has_stretch = False
         self._decodes: dict[int, WorkspaceJob] = {}  # id(source) → 在跑的解码任务
         self.setVisible(False)
 
@@ -311,40 +315,57 @@ class ImagePreviewStrip(QWidget):
             return self.sources[:self.MAX_INLINE], len(self.sources) - self.MAX_INLINE
         return self.sources, 0
 
-    def _sync_thumbs(self):
-        """把缩略图排同步到当前来源序列，尽量只动尾部。
+    def _column_count(self) -> int:
+        avail = self.grid.width() if self.grid.width() > 0 else self.width()
+        if avail <= 0:
+            return self.MAX_INLINE
+        left = ui_px(26)
+        thumb = ui_px(ImageThumb.THUMB)
+        gap = ui_px(8)
+        usable = max(thumb, avail - left)
+        return max(1, (usable + gap) // (thumb + gap))
 
-        此前每次 add_source 都整排 deleteLater 重建：流式里图片工具逐个
-        返回，是 O(n²) 的控件重建，还顺手丢掉每枚缩略图已解码的缩放缓存。
-        现在复用公共前缀，只补建/移除变化的尾部；「查看全部」覆层原地更新。
+    def _sync_thumbs(self):
+        """把缩略图网格同步到当前来源序列，尽量只动尾部并在超宽时自动换行。
+
+        复用公共前缀以保留每枚缩略图已解码的缩放缓存；列数随可用宽度变化时
+        重新排布行列位置，避免展开全部时单行溢出阅读栏宽度。
         """
         shown, more = self._visible_sources()
-        thumbs = [self.row.itemAt(i).widget() for i in range(self.row.count())
-                  if isinstance(self.row.itemAt(i).widget(), ImageThumb)]
+        cols = self._column_count()
+        self.row.setContentsMargins(ui_px(26), 0, 0, 0)
+        self.row.setHorizontalSpacing(ui_px(8))
+        self.row.setVerticalSpacing(ui_px(8))
         common = 0
-        for thumb, source in zip(thumbs, shown):
+        for thumb, source in zip(self._thumbs, shown):
             if thumb.source is not source:
                 break
             common += 1
-        for index in range(len(thumbs) - 1, common - 1, -1):
-            widget = thumbs[index]
+        relayout = cols != self._cols or common != len(self._thumbs) or len(shown) != len(self._thumbs)
+        for index in range(len(self._thumbs) - 1, common - 1, -1):
+            widget = self._thumbs.pop(index)
             self.row.removeWidget(widget)
             widget.deleteLater()
         for source in shown[common:]:
-            at = self.row.count() - 1 if self._has_stretch else self.row.count()
-            self.row.insertWidget(at, ImageThumb(source, self.grid))
-        thumbs = [self.row.itemAt(i).widget() for i in range(self.row.count())
-                  if isinstance(self.row.itemAt(i).widget(), ImageThumb)]
-        for index, thumb in enumerate(thumbs):
+            self._thumbs.append(ImageThumb(source, self.grid))
+        if relayout:
+            for thumb in self._thumbs:
+                self.row.removeWidget(thumb)
+            for index, thumb in enumerate(self._thumbs):
+                self.row.addWidget(thumb, index // cols, index % cols)
+            self._cols = cols
+        for index, thumb in enumerate(self._thumbs):
             overlay = more and index == len(shown) - 1
             want = more if overlay else 0
             if thumb.more_count != want:
                 thumb.more_count = want
                 thumb._show_all_request = self._show_everything if overlay else None
                 thumb.update()
-        if not self._has_stretch:
-            self.row.addStretch()
-            self._has_stretch = True
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._expanded and self._thumbs and self._column_count() != self._cols:
+            self._sync_thumbs()
 
     def _ensure_decoded(self, source):
         """路径来源交给工作线程解码；base64 来源与已就绪的跳过。"""

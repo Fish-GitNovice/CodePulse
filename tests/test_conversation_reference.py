@@ -1,13 +1,14 @@
 """Reference conversation: readable type, chronological tools and compact bubbles."""
 import pytest
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QFont, QImage, QRegion
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.agent import ToolEvent, ToolPhase
-from codepulse.desktop.chat.desktop_chat import ChatMessage
+from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript
+from codepulse.desktop.chat.desktop_chat_widgets import MessageAction
 from codepulse.preferences import Preferences
 from codepulse.tool import Result
 
@@ -122,7 +123,8 @@ def test_single_line_bubble_has_reference_scale_and_edit_action(row, app):
     user.set_width(640)
     app.processEvents()
     assert user.body.font().pixelSize() == Preferences().chat_font_size
-    assert user.body.font().weight() == QFont.Weight.Medium
+    assert user.body.font().weight() == QFont.Weight.Normal
+    assert user.body.font().families()[:2] == [typography.LATIN_FONT_FAMILY, typography.FONT_FAMILY]
     assert 30 <= user.user_bubble.height() <= 38
     assert user.time_label.isVisible() and user.copy_button.revealed
     # 撤回/编辑常驻页脚（时间 → 复制 → 撤回 → 编辑），用户消息的右键菜单已经关掉。
@@ -143,3 +145,35 @@ def test_single_line_bubble_has_reference_scale_and_edit_action(row, app):
     user.recallRequested.connect(recalled.append)
     user.recall_button.click()
     assert recalled == [user]
+
+
+def test_message_action_hover_paints_circular_backdrop(app, monkeypatch):
+    before = theme.current()
+    try:
+        theme.set_theme('dark')
+        button = MessageAction('recall')
+        monkeypatch.setattr(button, 'underMouse', lambda: True)
+        image = QImage(button.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        button.render(image, QPoint(), QRegion(button.rect()), QWidget.RenderFlag(0))
+        w, h = image.width(), image.height()
+        # (2, 2) 落在旧圆角矩形内，但严格落在内切圆外。
+        for x, y in ((2, 2), (w - 3, 2), (2, h - 3), (w - 3, h - 3)):
+            assert image.pixelColor(x, y).alpha() == 0
+        expected = theme.token_color('hover')
+        for x, y in ((w // 2, 2), (w // 2, h - 3), (2, h // 2), (w - 3, h // 2)):
+            pixel = image.pixelColor(x, y)
+            assert pixel.alpha() == expected.alpha()
+            assert (pixel.red(), pixel.green(), pixel.blue()) == (
+                expected.red(), expected.green(), expected.blue()
+            )
+    finally:
+        theme.set_theme(before)
+
+
+def test_transcript_keeps_breathing_room_above_composer(app):
+    transcript = ChatTranscript()
+    margins = transcript.rows.contentsMargins()
+    assert margins.top() == ChatTranscript.TOP_MARGIN == 40
+    assert margins.bottom() == ChatTranscript.BOTTOM_MARGIN == 32
+    assert margins.bottom() >= 28

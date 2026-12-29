@@ -10,6 +10,7 @@ DETAIL_FONT_SIZE = typography.BODY_SIZE - 2
 
 
 def apply_tool_detail_style(card):
+    card.setProperty('_toolDetailBgToken', 'glass_bg')
     theme.style_widget(card, f'QFrame#{card.objectName()} {{ background:@glass_bg; '
                        'border:1px solid @glass_edge; border-radius:10px; }')
     if card.layout() is not None:
@@ -44,6 +45,7 @@ def apply_tool_detail_style(card):
                            f'font-size:{DETAIL_FONT_SIZE}px; font-weight:400; }}')
         widget.ensurePolished()
         if isinstance(widget, QPlainTextEdit):
+            widget.setProperty('_toolDetailBgToken', 'glass_bg')
             widget.document().setDefaultFont(widget.font())
             sync = getattr(widget, 'sync_height', None)
             if callable(sync):

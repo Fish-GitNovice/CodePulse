@@ -8,6 +8,7 @@ https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import re
+import os
 
 
 REASONING_LEVELS = ("low", "high", "max")
@@ -269,6 +270,9 @@ def sampling_policy(config):
         enabled = True
     if _deepseek_toggle(config):
         if enabled:
+            # Explicit opt-in for compatible relays with a different sampling policy.
+            if os.getenv("CODEPULSE_DEEPSEEK_SAMPLING", "").lower() == "passthrough":
+                return SamplingPolicy()
             return SamplingPolicy(False, True, .95, '思考模式下温度不生效；关闭思考后可调整。')
         return SamplingPolicy(True, False, reason='非思考模式下 top_p 固定为 1。')
     if enabled and not (budget_dialect(config) or _dashscope_effort(config)):

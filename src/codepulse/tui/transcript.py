@@ -27,6 +27,8 @@ class Transcript(VerticalScroll):
         self._playing: TypingReply | None = None
         self._playback_only = False
         self._playback_frame = -1
+        self._playback_frame_char = "⠋"
+        self._playback_meta = ""
         self._completion_widgets: list[Static] = []
         self._streaming_widget: Static | None = None
 
@@ -129,23 +131,63 @@ class Transcript(VerticalScroll):
         if self._playback_only:
             if not self._animations:
                 self._playback_only = False
+                self._playback_meta = ""
                 self.update_stream()
             elif int(now * 10) != self._playback_frame:
                 self._playback_frame = int(now * 10)
                 frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-                frame = frames[self._playback_frame % len(frames)]
-                self.update_stream(status_line(frame, "Writing", indent=2, muted=True))
+                if self._playback_frame_char in frames:
+                    self._playback_frame_char = frames[(frames.index(self._playback_frame_char) + 1) % len(frames)]
+                else:
+                    self._playback_frame_char = frames[self._playback_frame % len(frames)]
+                self.update_stream(status_line(
+                    self._playback_frame_char, "Writing", meta=self._playback_meta,
+                    indent=2, muted=True,
+                ))
 
-    def end_stream(self) -> None:
+    def end_stream(self, *, frame: str | None = None, meta: str | None = None) -> None:
         """Keep visible feedback until presentation, as well as I/O, is done."""
+        if frame is not None:
+            self._playback_frame_char = frame
+        if meta is not None:
+            self._playback_meta = meta
         self._playback_only = bool(self._animations)
-        self.update_stream(
-            status_line("⠋", "Writing", indent=2, muted=True) if self._playback_only else None
-        )
+        if self._playback_only:
+            self.update_stream(
+                status_line(
+                    self._playback_frame_char, "Writing", meta=self._playback_meta,
+                    indent=2, muted=True,
+                )
+            )
+        else:
+            self._playback_meta = ""
+            self.update_stream(None)
 
     def begin_stream(self) -> None:
         """An automatic follow-up keeps earlier queued output, without its footer."""
         self._playback_only = False
+        self._playback_meta = ""
+
+    def discard_animation(self, renderable) -> None:
+        """Retire a hidden widget's pending animation so the queue never stalls."""
+        if not isinstance(renderable, TypingReply):
+            return
+        if renderable in self._animations:
+            renderable.finish()
+            del self._animations[renderable]
+            if self._playing is renderable:
+                self._playing = None
+            if renderable is self.typing_reply:
+                self.typing_reply = None
+                self._typing_widget = None
+            if not self._animations:
+                self._reveal_completion()
+                if self._typing_timer is not None:
+                    self._typing_timer.pause()
+                if self._playback_only:
+                    self._playback_only = False
+                    self._playback_meta = ""
+                    self.update_stream()
 
     def reset_typing(self) -> None:
         """Discard an active attempt (retry/reset) and its animation clock."""
@@ -183,11 +225,16 @@ class Transcript(VerticalScroll):
         self.typing_thinking = None
         self._typing_widget = None
 
-    def commit_reply(self, text: str, *, animate: bool = True) -> None:
+    def commit_reply(self, text: str, *, animate: bool = True,
+                     frame: str | None = None, meta: str | None = None) -> None:
         """Move the presentation to history without blocking stream completion."""
         reply = self.typing_reply
-        self.update_stream()
+        if frame is not None:
+            self._playback_frame_char = frame
+        if meta is not None:
+            self._playback_meta = meta
         if reply is None:
+            self.update_stream()
             self.write(assistant_block(text))
             return
         reply.sealed = True
@@ -197,6 +244,13 @@ class Transcript(VerticalScroll):
         self._animations[reply] = self._typing_widget
         if reply.finished:
             self.reset_typing()
+        if animate and self._animations:
+            self.update_stream(status_line(
+                self._playback_frame_char, "Writing", meta=self._playback_meta,
+                indent=2, muted=True,
+            ))
+        else:
+            self.update_stream()
 
     class LoadEarlierRequested(Message):
         """The reader asked for the page that precedes the current first record.
@@ -228,7 +282,7 @@ class Transcript(VerticalScroll):
         跟随，用户的上滚等于永久失效。内容只会变长、滚动位置不会自己上移，所以
         「落地时的位置比排队时更靠上」就只可能是用户手动上滚。
         """
-        if self.scroll_y < anchor:
+        if self.scroll_y < anchor and not self.is_vertical_scroll_end:
             return
         self.scroll_end(animate=False, immediate=True, x_axis=False)
 

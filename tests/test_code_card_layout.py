@@ -261,7 +261,7 @@ def test_code_card_uses_a_white_surface_and_reference_syntax_colours(window, qap
     )
     settle(qapp)
 
-    assert desktop_theme.token("code_bg") == "#f7f7f7"
+    assert desktop_theme.token("code_bg") == "#f6f7f8"
     assert desktop_theme.token("code_bg") != desktop_theme.token("canvas")
     cards, _ = cards_and_buttons(message)
     assert len(cards) == 1
@@ -527,15 +527,15 @@ def test_transcript_scrollbar_uses_a_thin_transparent_handle(window, qapp):
     assert isinstance(bar, RevealScrollBar)
     style = bar.styleSheet()
     assert "width:10px" in style
-    # 把手贴右缘：右侧只留 2px 缝，10px 槽里左侧留白 3px、可见把手 5px。
-    assert "margin:0 2px 0 3px" in style
-    assert "border-radius:2px" in style
+    # 10px 槽中把手占 7px，右侧仍留 2px。
+    assert "margin:0 2px 0 1px" in style
+    assert "border-radius:3px" in style
     assert "min-height:28px" in style
     assert "background:transparent" in style
     # 把手的显形由 RevealScrollBar 自绘，QSS 底色必须是透明的。
     assert "QScrollBar::handle:vertical { background:transparent" in style
     rect = bar.handle_rect()
-    assert rect.width() == 5
+    assert rect.width() == 7
     assert bar.width() - rect.right() - 1 == 2
 
 

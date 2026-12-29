@@ -1,4 +1,4 @@
-"""Hidden Markdown rules must not leave blank body lines between sections."""
+"""Markdown rules separate sections without leaving blank body lines."""
 from dataclasses import replace
 
 import pytest
@@ -9,8 +9,160 @@ from codepulse.desktop.chat.desktop_chat import ChatMessage
 from codepulse.preferences import Preferences
 
 
+@pytest.mark.parametrize("step", [0, 13, 47])
+def test_long_prose_uses_visual_paragraphs_without_changing_copy(step):
+    app = QApplication.instance() or QApplication([])
+    verdict = "总体判断：" + "系统已经具备真实业务能力，仍须核对容量和故障恢复的证据。"*2
+    evidence = "🔎" + "多次重试触发了计数变化，"*7 + "这里有一次回滚。"
+    impact = "如果请求再次提交，" + "幂等校验需要区分同一请求号携带不同金额的情况，"*3 + "否则统计可能失真。"
+    source = f"**{verdict}** {evidence}{impact}\n\n下一节。"
+    row = ChatMessage("assistant", "")
+    row.set_width(768)
+    if step:
+        row.set_generating(True)
+        for pos in range(0, len(source), step):
+            row.append(source[pos:pos + step])
+            row.stream.flush()
+    else:
+        row.append(source)
+    row.stream.finish()
+    row.set_generating(False)
+    for size in (14, 17):
+        row.apply_appearance(Preferences(chat_font_size=size))
+        app.processEvents()
+        assert row.body.toPlainText() == f"{verdict}\n{evidence}\n{impact}\n下一节。"
+        assert row.copy_text() == f"{verdict} {evidence}{impact}\n下一节。"
+        assert row._md_text == source
+    row.close()
+    row.deleteLater()
+
+
+@pytest.mark.parametrize('delimiter', ['。', '？', '！', '；'])
+def test_balanced_reading_breaks_preserve_original_paragraphs_and_utf16(delimiter):
+    app = QApplication.instance() or QApplication([])
+    sentence = '🌿同一个问题放在不同环境里，先观察它发生的条件，再判断下一步该做什么' + delimiter
+    text = sentence * 8
+    row = ChatMessage('assistant', '')
+    row.set_width(520)
+    row.set_generating(True)
+    for part in [text[:140], text[140:], '\n\n另一段。']:
+        row.append(part)
+        row.stream.flush()
+    row.stream.finish()
+    row.set_generating(False)
+    app.processEvents()
+    visible = row.body.toPlainText().splitlines()
+    assert len(visible) >= 4 and visible[-1] == '另一段。'
+    assert all(line.endswith(delimiter) for line in visible[:-1])
+    assert row.copy_text() == text + '\n另一段。'
+    row.set_width(768)
+    row.apply_appearance(Preferences(chat_font_size=18))
+    assert row.body.toPlainText().splitlines() == visible
+    assert row.copy_text() == text + '\n另一段。'
+    row.close()
+    row.deleteLater()
+
+
+def test_list_continuations_preserve_breaks_without_extra_numbers():
+    app = QApplication.instance() or QApplication([])
+    row = ChatMessage('assistant', '')
+    row.set_width(520)
+    row.append("1. **计算方法（示例）**  \n   `x + y`，  \n   再检查结果。\n2. 保存记录。\n   - 记录时间")
+    row.stream.finish()
+    app.processEvents()
+    first = row.body.document().begin()
+    assert first.textList().count() == 2
+    assert first.text().splitlines() == ["计算方法（示例）", "x + y，", "再检查结果。"]
+    assert first.next().text() == '保存记录。'
+    assert first.next().next().textList().count() == 1
+    row.close()
+    row.deleteLater()
+
+
+def test_prose_breaks_leave_structured_markdown_intact():
+    app = QApplication.instance() or QApplication([])
+    text = "证据和结论由同一行承载。" * 17
+    source = (f"- {text}\n\n> {text}\n\n```text\n{text}\n```\n\n"
+              f"| 指标 | 说明 |\n|---|---|\n| 延迟 | {text} |\n\n"
+              f"说明：`{text}`。\n\n“{text}”")
+    row = ChatMessage("assistant", "")
+    row.set_width(768)
+    row.append(source)
+    row.stream.finish()
+    app.processEvents()
+    assert row.body.toPlainText().count(text) == 6
+    row.close()
+    row.deleteLater()
+
+
+def test_dense_inline_code_keeps_ink_and_links_without_a_row_of_pills(monkeypatch):
+    from codepulse.desktop.chat import desktop_chat_widgets as widgets
+    from PySide6.QtGui import QTextCursor
+
+    app = QApplication.instance() or QApplication([])
+    row = ChatMessage("assistant", "")
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(768)
+    painted = []
+    monkeypatch.setattr(widgets, "_paint_inline_pill_slice",
+                        lambda painter, rect, *args, **kwargs: painted.append(rect.top()))
+    row.append("校验 `alpha`、`beta`、`gamma`、`https://example.org`。\n\n保留 `single`。")
+    row.stream.finish()
+    app.processEvents()
+    row.body.viewport().grab()
+    doc = row.body.document()
+    assert len(row.body._inline_codes) == 5
+    begin, end = row.body._inline_codes[3]
+    cursor = QTextCursor(doc)
+    cursor.setPosition(begin)
+    cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+    assert cursor.charFormat().isAnchor()
+    assert painted and min(painted) > doc.documentLayout().blockBoundingRect(doc.begin()).bottom()
+    row.close()
+    row.deleteLater()
+
+
+@pytest.mark.parametrize("step", [0, 7, 31])
+def test_review_table_and_bold_lead_have_stable_boundaries(step):
+    app = QApplication.instance() or QApplication([])
+    detail = "检查失败回滚和重试时的计数。" * 10
+    source = ("## 维度对照\n\n| 功能 | 证据 |\n|---|---|\n| 支付 | 重试 |\n\n"
+              "**可靠性如何？** " + detail + "参考 `check.py`。\n\n"
+              "- **列表不分开。** " + detail + "\n\n"
+              "> **引用不分开。** " + detail + "\n\n"
+              "```md\n**代码不分开。** " + detail + "\n```")
+    row = ChatMessage("assistant", "")
+    row.set_width(768)
+    if step:
+        row.set_generating(True)
+        for pos in range(0, len(source), step):
+            row.append(source[pos:pos + step])
+            row.stream.flush()
+    else:
+        row.append(source)
+    row.stream.finish()
+    row.set_generating(False)
+    app.processEvents()
+    doc = row.body.document()
+    assert row._md_text == source
+    assert row.plain_text().startswith("维度对照\n功能\n证据\n支付\n重试")
+    assert row.plain_text().count(detail) == 4
+    assert "check.py" in row.plain_text()
+    block = doc.begin()
+    headings = []
+    while block.isValid():
+        if block.blockFormat().headingLevel():
+            headings.append((block.blockFormat().headingLevel(), block.text()))
+        block = block.next()
+    assert headings == [(2, "维度对照"), (3, "可靠性如何？")]
+    row.close()
+    row.deleteLater()
+
+
 @pytest.mark.parametrize('streamed', [False, True])
 def test_section_gaps_remain_compact_after_streaming_and_font_changes(streamed):
+    from codepulse.desktop.chat.desktop_chat_code import MAJOR_DIVIDER_PROP
     app = QApplication.instance() or QApplication([])
     source = ('读完了整个项目的核心代码，以下是我的直接评价：\n\n---\n\n'
               '## 项目概览\n\n这是一个智能实验室预约系统。\n\n---\n\n'
@@ -35,21 +187,23 @@ def test_section_gaps_remain_compact_after_streaming_and_font_changes(streamed):
         document = row.body.document()
         layout = document.documentLayout()
         previous = None
+        rules = 0
         block = document.firstBlock()
         while block.isValid():
+            if block.blockFormat().boolProperty(MAJOR_DIVIDER_PROP):
+                rules += 1
+                assert not block.text() and block.blockFormat().lineHeight() == 1
             if block.text():
                 if block.blockFormat().headingLevel() and previous is not None:
                     gap = layout.blockBoundingRect(block).top() - layout.blockBoundingRect(previous).bottom()
-                    # 边界要跟着**标题自己的**行盒走：标题阶梯按倍数（h2 = 1.4×）
-                    # 之后，行盒比正文高一大截，原来按 `size * 1.8` 卡的口径会把
-                    # 正常排版判成"多出一个空行"。真正要挡的是隐藏的 `---` 留下的
-                    # 空正文块——它会在上面再加一整行 `chat_line_height`。
+                    # An explicit divider must not add a body-height blank line.
                     top_margin = block.blockFormat().topMargin()
                     heading_px = (block.begin().fragment().charFormat().font().pixelSize()
                                   if not block.begin().atEnd() else size)
                     assert 0 <= gap <= top_margin + round(heading_px * 1.65) + 1
                 previous = block
             block = block.next()
+        assert rules == 2
         assert '项目概览' in row.copy_text()
         assert '后端 MVC 分层清晰' in row.copy_text()
     row.close()
@@ -92,7 +246,7 @@ def test_heading_levels_step_clearly_above_the_body(size):
 
     body = sizes['body']
     assert body == size, "正文字号没按档位落下来"
-    assert sizes[3] == body + 1, "h3 应保持克制阶梯（既不与正文同号，也不过大）"
+    assert sizes[3] == body + 2, "h3 应保持清晰克制的阶梯（既分明又不过大）"
     assert sizes[1] <= round(body * 1.4), "h1 过于庞大，挤压对话阅读区"
     assert sizes[3] < sizes[2] < sizes[1], "标题阶梯必须保持 h1 > h2 > h3"
     row.close()
@@ -138,7 +292,7 @@ def test_a_fully_bold_line_reads_as_a_section_heading(size):
 
     # 键是段落前 10 个字；markdown 的 `**` 不进正文文本。
     heading_px, heading_top = look('他的身份和内容方向')
-    assert heading_px == size + 1, "短小节名应适度升档且不过大"
+    assert heading_px == size + 2, "短小节名应适度升档且不过大"
     assert heading_top > 0, "伪标题上面没有留白，会和上一段粘在一起"
     assert look('2. 修复编辑图书会')[0] == size, "编号加粗条目不应被放大成大标题"
     assert look('他是 B 站综合生活')[0] == size, "正文被连坐放大了"
@@ -272,7 +426,7 @@ def test_bold_measurements_keep_body_size_in_chat_and_markdown(size):
                 assert fmt.font().pixelSize() == size
                 assert fmt.fontWeight() == 700
             for heading in ('实测 60 FPS', '实测帧率'):
-                assert doc.find(heading).charFormat().font().pixelSize() == size + 1
+                assert doc.find(heading).charFormat().font().pixelSize() == size + 2
     finally:
         row.close()
         row.deleteLater()
@@ -624,8 +778,10 @@ def test_contiguous_quote_rule_is_uniform_without_overlap_spot():
         if col_max > 35:
             bar_lumas.append(col_max)
     assert len(bar_lumas) > 10
-    # A seamless opaque quote rule must not spike brighter at the inter-block join.
-    assert max(bar_lumas) - min(bar_lumas) <= 6
+    # Exclude the 2px rounded end-caps at top/bottom; the seamless bar interior
+    # must stay completely uniform across the inter-block join.
+    interior = bar_lumas[2:-2]
+    assert max(interior) - min(interior) <= 6
     row.close()
     row.deleteLater()
 

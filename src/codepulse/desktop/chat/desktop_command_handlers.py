@@ -132,7 +132,7 @@ class DesktopCommandHandlers:
             w._command_output("已重新读取权限规则。")
         else:
             w._command_output(
-                "用法：/permission [mode default|acceptEdits|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]",
+                "用法：/permission [mode default|plan|bypassPermissions | reload | policies | trust project|local | revoke project|local]",
                 True,
             )
 
@@ -175,8 +175,7 @@ class DesktopCommandHandlers:
         elif arguments in {"clear", "clear project", "clear user", "clear all"}:
             scope = arguments.partition(" ")[2] or "project"
             if w._confirm("清空长期记忆", f"将删除 {scope} 范围的记忆笔记文件，此操作不可撤销。", "清空"):
-                manager.clear(scope)
-                w._command_output(f"已清空 {scope} 范围的长期记忆。")
+                w._command_output(manager.clear(scope))
         else:
             w._command_output("用法：/memory [review | trust | revoke | list | rebuild | prune | clear project | clear user | clear all]", True)
 
@@ -209,6 +208,9 @@ class DesktopCommandHandlers:
         w._rewind_command(str(target_index))
 
     def show_turn_diff(self, files, *, backups=None, title="本轮代码变更") -> None:
+        import re
+        from codepulse.desktop.workspace.desktop_workspace_data import ChangeRow, read_change_text, text_change
+
         w = self.window
         transcript = getattr(w, "transcript", None)
         card = getattr(transcript, "_requested_diff_card", None) if transcript is not None else None
@@ -247,22 +249,27 @@ class DesktopCommandHandlers:
             if backup_name is None:
                 posix_rel = rel_name.replace("\\", "/")
                 backup_name = backups.get(posix_rel)
-            before = w._backup_text(history, backup_name)
-            if isinstance(card_after, dict) and rel_name in card_after:
-                after = card_after[rel_name]
-            else:
-                from codepulse.mutations import win_long_path
-                io_target = win_long_path(target)
-                if io_target.is_file():
-                    try:
-                        after = io_target.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        after = ""
+            try:
+                if (not target.is_relative_to(root) or target.resolve() != target
+                        or rel_name in getattr(card, 'turn_unreadable', ())):
+                    raise ValueError("文件不可用")
+                before = None
+                if backup_name is not None:
+                    if history is None or not re.fullmatch(r'[0-9a-f]{64}\.bak', backup_name):
+                        raise ValueError("备份不可用")
+                    before = read_change_text(history.directory / backup_name)
+                if isinstance(card_after, dict) and rel_name in card_after:
+                    after = card_after[rel_name]
                 else:
-                    after = ""
-            rows.append((rel_name, before, after))
-        from codepulse.desktop.workspace.desktop_diff import show_turn_diff
-        show_turn_diff(w, title, rows)
+                    try:
+                        after = read_change_text(target)
+                    except FileNotFoundError:
+                        after = None
+                if before != after:
+                    rows.append(text_change(rel_name, before, after))
+            except (OSError, ValueError):
+                rows.append(ChangeRow(rel_name, 0, 0, '无法完整读取文件或检查点，未生成补丁', '?', ''))
+        w.file_workspace.show_turn_changes(rows, title=title)
 
     def rewind_command(self, arguments: str) -> None:
         w = self.window
@@ -300,28 +307,16 @@ class DesktopCommandHandlers:
         detail = f"恢复到检查点 {index}（{snapshot.label}），并回退对话历史。项目内的内置文件改动会被撤销。"
         if has_external:
             detail += "\n注意：此期间执行过命令行、浏览器或外部 MCP 工具，其本机或外部副作用不在检查点内，不会被自动撤销。"
-        if not w._confirm("回滚检查点", detail, "回滚"):
-            return
         try:
-            changes, messages = history.rewind(index, restore_files=True)
-        except (OSError, ValueError) as exc:
+            preview = history.preview_rewind(index, count_lines=False)
+            if not w._confirm("回滚检查点", detail, "回滚"):
+                return
+            if history is not w.file_history or conv is not w.conversation or w.busy:
+                raise ValueError("当前会话已变化，请重新选择检查点")
+            changes = w._edit_rewind._commit_rewind(preview, restore=True)
+        except (OSError, ValueError, RuntimeError) as exc:
             w._command_output(f"回滚失败：{exc}", True)
             return
-        finish = getattr(w, "_finish_rewind", None)
-        if callable(finish):
-            finish(messages, changes)
-        else:
-            w.conversation.replace_messages(messages)
-            view = getattr(w, "conversation_view", None)
-            if view is not None and hasattr(view, "note_user_activity"):
-                view.note_user_activity()
-            w._render_conversation()
-            w._set_chat_mode(bool(messages))
-            if w.session_id is not None:
-                try:
-                    w.session_controller.save()
-                except (OSError, ValueError):
-                    pass
         summary = f"已回滚到检查点 {index}；恢复的文件：{', '.join(changes) if changes else '无'}"
         if has_external:
             summary += "（命令行 / 外部工具副作用需手动确认）"

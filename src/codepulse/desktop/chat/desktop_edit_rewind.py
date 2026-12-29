@@ -7,7 +7,9 @@ from PySide6.QtCore import QThreadPool, QTimer, Qt
 from PySide6.QtWidgets import QDialog
 
 from codepulse import sessions
+from codepulse.desktop.chat.desktop_document_attachments import snapshot_files
 from codepulse.desktop.chat.desktop_attachments import extract_attached_files
+from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
 from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
 
 
@@ -16,6 +18,10 @@ class EditRewindController:
 
     def __init__(self, app) -> None:
         self._app = app
+
+    def _report_failure(self, text):
+        self._app._set_status(text)
+        self._app.status_toast.show_message(text, tone="danger", timeout=6500)
 
     def _edit_view_from_top(self):
         """编辑长消息时视图停回开头，光标仍留在末尾。
@@ -65,16 +71,8 @@ class EditRewindController:
 
     def _probe_checkpoint(self, history, index):
         """工作线程入口：定位检查点并汇总其后文件改动，不碰任何 Qt 对象。"""
-        try:
-            snap_idx = history.snapshot_for_history_index(index)
-        except (OSError, ValueError):
-            return None, []
-        if snap_idx is None:
-            return None, []
-        backups = getattr(history.snapshots[snap_idx], "backups", None) or {}
-        if not backups:
-            return snap_idx, []
-        return snap_idx, history.summarize_changes(snap_idx)
+        preview = history.preview_rewind(index, for_message=True)
+        return preview, list(preview.changes) if preview else []
 
     def _recall_message(self, message):
         """页脚 ↩：整条撤回。未读补充直接摘掉；历史行先确认，确认后若本轮仍在跑
@@ -157,6 +155,8 @@ class EditRewindController:
         )
         if error:
             logging.getLogger(__name__).warning("检查点比对失败：%s", error)
+            self._report_failure(f"检查点比对失败，未执行操作：{error}")
+            return
         snap_idx, changed_files = result if isinstance(result, tuple) else (None, [])
         if mode != "recall" and self._app.busy:
             return
@@ -196,8 +196,8 @@ class EditRewindController:
                 )
                 if not self._app._confirm("确认撤回", prompt, "撤回"):
                     return
-                # 弹窗期间仍在跑的回复可能刚改过文件：有检查点时一并还原，无改动则是空操作。
-                restore = bool(was_busy and snap_idx is not None)
+                # Never restore a file the user has not reviewed.
+                restore = False
             if not _still_valid(require_idle=False):
                 return
             self._execute_confirmed_recall(message, index, target_content, snap_idx, restore)
@@ -214,13 +214,42 @@ class EditRewindController:
                 return
         self._enter_message_edit(message, target_content, target_images, target_files)
 
+    def _commit_rewind(self, checkpoint=None, *, restore=False, messages=None):
+        """Drain earlier writes, commit the new archive, then publish UI changes."""
+        w = self._app
+        commit = None
+        if w.session_id is not None:
+            if w._flush_persistence() is False:
+                raise OSError("上一笔保存尚未完成，请稍后重试")
+            commit = w.session_controller.commit_rewind
+        if checkpoint is not None:
+            changes, messages = w.file_history.rewind(
+                checkpoint, restore_files=restore, commit_messages=commit)
+        else:
+            changes = []
+            if commit is not None:
+                commit(messages)
+        self._finish_rewind(messages, changes, persisted=commit is not None)
+        return changes
+
+    def _hold_draft(self, text, files, images):
+        if text or files or images:
+            self._app._pending_prompt_queue.append(
+                PendingMessage(text, dict(files), dict(images), kind="held"))
+
     def _rewind_to_checkpoint(self, snap_idx, target_content, target_images, target_files=None):
-        try:
-            changes, messages = self._app.file_history.rewind(snap_idx, restore_files=True)
-        except (OSError, ValueError) as exc:
-            self._app._set_status(f"还原文件失败：{exc}")
+        w = self._app
+        if w._document_imports.pending_paths() or (
+                w._edit_attachments and getattr(w._edit_attachments[0], "pending", None)):
+            self._report_failure("附件仍在读取，请完成后再还原并编辑。")
             return
-        self._finish_rewind(messages, changes)
+        try:
+            self._commit_rewind(snap_idx, restore=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._report_failure(f"还原失败：{exc}")
+            return
+        self._hold_draft(w.input.toPlainText(), w._attached_files, w._attached_images)
+        w._sync_pending_messages()
         # 消息已随历史撤掉，正文与附件回到输入框当作新草稿继续编辑。
         self._app.input.setPlainText(target_content)
         self._app._attached_files = dict(target_files or {})
@@ -234,27 +263,23 @@ class EditRewindController:
     def _recall_rewind(self, snap_idx, restore_files):
         """撤回：回退对话到该消息之前，按确认框的选择决定是否还原本轮文件。"""
         try:
-            changes, messages = self._app.file_history.rewind(snap_idx, restore_files=restore_files)
-        except (OSError, ValueError) as exc:
-            self._app._set_status(f"撤回失败：{exc}")
-            return
-        self._finish_rewind(messages, changes)
+            self._commit_rewind(snap_idx, restore=restore_files)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._report_failure(f"撤回失败：{exc}")
 
     def _recall_truncate(self, index):
-        """消息早于第一个检查点：没有文件可还原，只截断对话。"""
-        self._finish_rewind(self._app.conversation.messages()[:index], [])
+        try:
+            self._commit_rewind(messages=self._app.conversation.messages()[:index])
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._report_failure(f"撤回失败：{exc}")
 
-    def _finish_rewind(self, messages, changes):
-        """撤回/回滚共用的收尾：截掉消息、刷新各处视图并落盘会话。"""
+    def _finish_rewind(self, messages, changes, *, persisted=False):
         from codepulse.desktop.chat.desktop_clarification import close_question
 
         close_question(self._app)
         if self._app._editing_message is not None:
-            self._cancel_message_edit(restore=False)
-            self._app.input.clear()
-            self._app._attached_files.clear()
-            self._app._attached_images.clear()
-            self._app._refresh_attachments()
+            self._hold_draft(self._app.input.toPlainText(), self._app._attached_files, self._app._attached_images)
+            self._cancel_message_edit(restore=True)
         self._app._turn_outcome = ""
         self._app._last_error = ""
         self._app._stopped = False
@@ -263,24 +288,14 @@ class EditRewindController:
         self._app._overview_tool_calls = []
         self._app._overview_plan = None
         self._app._overview_last_elapsed_sec = 0.0
-        drop_guidance = getattr(self._app, "_drop_pending_guidance", None)
-        if callable(drop_guidance):
-            if not messages:
-                drop_guidance()
-            else:
-                kept_ids = {getattr(m, "steering_id", "") for m in messages if getattr(m, "steering_id", "")}
-                queue_items = getattr(self._app, "_pending_prompt_queue", None)
-                if queue_items is not None:
-                    stale = [item for item in list(queue_items) if item.kind == "pending" and item.steering_id not in kept_ids]
-                    for item in stale:
-                        queue_items.remove(item)
-                        remove_row = getattr(self._app, "_remove_pending_row", None)
-                        if callable(remove_row):
-                            remove_row(item)
-                    sync_pending = getattr(self._app, "_sync_pending_messages", None)
-                    if callable(sync_pending):
-                        sync_pending()
-        self._app.conversation.replace_messages(messages)
+        # Queued and held drafts belong to the composer, even when history becomes empty.
+        kept_ids = {m.steering_id for m in messages if m.steering_id}
+        for item in list(self._app._pending_prompt_queue):
+            if item.kind == "pending" and item.steering_id not in kept_ids:
+                self._app._pending_prompt_queue.remove(item)
+                self._app._remove_pending_row(item)
+        self._app.conversation.replace_messages(messages, persisted=persisted)
+        self._app._sync_pending_messages()
         # 与 TUI 对齐：回滚后上下文回到检查点，重置自动压缩熔断计数以免永久失效。
         runtime = getattr(self._app, "context_runtime", None)
         auto_compact = getattr(runtime, "auto_compact", None)
@@ -314,11 +329,6 @@ class EditRewindController:
                 except Exception:
                     logging.getLogger(__name__).debug("撤回后刷新工作区变更失败", exc_info=True)
         if sid is not None:
-            self._app._flush_persistence()
-            try:
-                self._app.session_controller.save(title=None if has_override else rewound_title)
-            except (OSError, ValueError):
-                pass
             sessions.forget_session_meta(self._app.project, sid)
         overview = getattr(self._app, "overview_store", None)
         if overview is not None:
@@ -332,7 +342,7 @@ class EditRewindController:
     def _enter_message_edit(self, message, target_content, target_images, target_files=None):
         if self._app._editing_message is None:
             self._app._edit_draft = self._app.input.toPlainText()
-            self._app._edit_attachments = (dict(self._app._attached_files), dict(self._app._attached_images))
+            self._app._edit_attachments = (snapshot_files(self._app._attached_files), dict(self._app._attached_images))
         self._app._editing_message = message
         # Historical rows may show a short preview. Edit the original message,
         # rather than the text currently laid out in its widget.
@@ -359,12 +369,16 @@ class EditRewindController:
             self._app.input.setPlainText(self._app._edit_draft)
             if self._app._edit_attachments is not None:
                 self._app._attached_files, self._app._attached_images = self._app._edit_attachments
+                self._app._document_imports.resumed()
                 self._app._refresh_attachments()
         self._app._input_changed()
         self._app._edit_draft = ""
         self._app._edit_attachments = None
-        # edit_notice.hide() 只是把布局失效投递出去，此刻同步读
-        # compose_layout.sizeHint() 拿到的仍是编辑态高度，输入卡会永远
-        # 停在编辑时的尺寸。延后一拍再排，与输入框长高的处理一致。
-        self._app._schedule_compose_relayout()
+        # _layout_stage() 内部会先调用 _invalidate_compose_chain() 再量高度，
+        # 因此可以同步重排避免取消编辑时闪一帧旧高度。
+        layout_stage = getattr(self._app, "_layout_stage", None)
+        if callable(layout_stage):
+            layout_stage()
+        else:
+            self._app._schedule_compose_relayout()
 

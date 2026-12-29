@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop.chat.desktop_chat import ChatMessage
-from codepulse.desktop.workspace.desktop_tables import table_geometry, table_kind, tables
+from codepulse.desktop.workspace.desktop_tables import _balance_prose_columns, table_geometry, table_kind, tables
 from codepulse.preferences import Preferences
 from codepulse.desktop.theme import desktop_theme as theme
 
@@ -249,6 +249,71 @@ def test_wide_numeric_table_uses_less_padding_without_shrinking_text(app):
     row.deleteLater()
 
 
+def test_prose_columns_borrow_only_when_it_improves_wrapping():
+    widths = ((60,), (180, 185, 252), (95, 110, 320))
+    alloc = {0: 80, 1: 190, 2: 190}
+    _balance_prose_columns(alloc, [1, 2], widths, 8, 14)
+    assert alloc[0] == 80
+    assert alloc[1] > 190 and alloc[2] < 190
+    assert sum(alloc.values()) == 460
+    narrow = {0: 80, 1: 115, 2: 115}
+    _balance_prose_columns(narrow, [1, 2], widths, 8, 14)
+    assert narrow == {0: 80, 1: 115, 2: 115}
+
+
+def test_prose_table_reclaims_only_horizontal_space_then_restores_it(app):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.show()
+    row.set_width(768)
+    row.append('| 维度 | 本地设备 | 远程服务 | 独立副本 |\n|---|---|---|---|\n'
+               '| 日常访问 | 手机和电脑直接打开 | 通过浏览器分享给家人 | 手动连接后查看备份 |\n'
+               '| 恢复方式 | 从本地快照恢复文件 | 在回收站里找回原文件 | 从备份设备复制回来 |')
+    row.stream.finish()
+    row.apply_appearance(replace(Preferences(), chat_font_size=14))
+    settle(app)
+    original = row.copy_text()
+
+    def padding():
+        table, = tables(row.body.document())
+        cell = table.cellAt(1, 1).format().toTableCellFormat()
+        return cell.leftPadding(), cell.topPadding()
+
+    wide = padding()
+    row.set_width(520)
+    settle(app)
+    horizontal, vertical = padding()
+    assert 0 < horizontal < wide[0]
+    assert vertical == wide[1]
+    assert row.copy_text() == original
+    row.set_width(768)
+    settle(app)
+    assert padding() == wide
+    row.close()
+    row.deleteLater()
+
+
+def test_narrow_prose_cells_keep_the_final_phrase_together_and_preserve_alignment(app):
+    from codepulse.desktop.workspace.desktop_tables import _prose_insets, cell_text
+    from PySide6.QtGui import QTextLength
+
+    row = ChatMessage('assistant', '')
+    row.set_width(480)
+    row.append('| 方案 | 访问 | 维护 |\n|---|---|---:|\n| 本地 | 需要连接设备 | 需要定期更新 |')
+    row.stream.finish()
+    settle(app)
+    table, = tables(row.body.document())
+    constraints = [QTextLength(QTextLength.Type.PercentageLength, 100 / 3)] * 3
+    widths = ((26, 26), (26, 78), (26, 78))
+    narrow = _prose_insets(table, widths, constraints, 246, 8, 13, ('left', 'left', 'right'))
+    assert [(i, j) for i, j, delta in narrow if delta > 0] == [(1, 1), (1, 2)]
+    assert not _prose_insets(table, widths, constraints, 480, 8, 13, ('left', 'left', 'right'))
+    assert cell_text(table.cellAt(1, 2)) == '需要定期更新'
+    assert table.cellAt(1, 2).firstCursorPosition().blockFormat().alignment() & Qt.AlignmentFlag.AlignRight
+    row.close()
+    row.deleteLater()
+
+
 def test_table_context_copy_has_spreadsheet_cells_and_safe_html(app):
     row = ChatMessage('assistant', '')
     row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -275,7 +340,7 @@ def test_table_context_copy_has_spreadsheet_cells_and_safe_html(app):
 
 
 @pytest.mark.parametrize('width', [640, 768, 800])
-def test_weather_table_right_border_is_painted_inside_viewport(app, width):
+def test_weather_table_has_only_horizontal_rules_inside_viewport(app, width):
     row = ChatMessage('assistant', '')
     row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     row.show()
@@ -290,32 +355,37 @@ def test_weather_table_right_border_is_painted_inside_viewport(app, width):
     table, = tables(row.body.document())
     rect, _, rows = table_geometry(row.body.document(), table)
     assert rect.right() <= row.body.viewport().width()
-    # Check the actual stroke between row separators, at fractional DPI too.
-    # 框线是"以线为边缘"的：压在表格边界**内侧那一格**上，而且是整格纯色。
-    # 以前这里只看视口最外侧两列，靠的是描边跨在边界上留下的 25% 混色——那
-    # 正是"说不清哪一侧是边缘"的那种像素，不能拿来当初的样子用。
+    # No vertical frame or shaded header. Check both ends of each rule,
+    # including at non-integral scale factors.
     capture = row.body.viewport().grab()
     pixels = capture.toImage()
     scale = capture.devicePixelRatio()
-    y = round((rows[0] + rows[1]) / 2 * scale)
-    border = theme.token_color('border')
+    x_left, x_right = round(2 * scale), round((rect.right() - 2) * scale)
+    for x in (x_left, x_right):
+        canvas = theme.token_color('canvas')
+        assert pixels.pixelColor(x, round((rows[0] + rows[1]) * scale / 2)) == canvas
+        assert pixels.pixelColor(x, round((rect.top() + rows[0]) * scale / 2)) == canvas
+        for y in rows:
+            assert any(pixels.pixelColor(x, round(y * scale) + dy) != canvas for dy in (-1, 0, 1))
+    row.close()
+    row.deleteLater()
 
-    def painted(x):
-        color = pixels.pixelColor(x, y)
-        return max(abs(color.red() - border.red()),
-                   abs(color.green() - border.green()),
-                   abs(color.blue() - border.blue())) < 16
 
-    band = max(3, round(6 * scale))
-    left_hits = [x for x in range(0, band) if painted(x)]
-    right_hits = [x for x in range(pixels.width() - band, pixels.width()) if painted(x)]
-    assert left_hits and right_hits, "表格左右边框没画出来"
-    assert left_hits[0] <= 1, "左边框要贴着表格左缘"
-    assert pixels.width() - right_hits[-1] <= 4 * scale, "右边框要贴着右缘，不能被裁掉"
-    # 线外侧那一格不能是"半条线"：要么整格都在表格外（透明），要么是干净底色
-    for outside in (left_hits[0] - 1, right_hits[-1] + 1):
-        if 0 <= outside < pixels.width():
-            assert pixels.pixelColor(outside, y).alpha() in (0, 255)
+def test_prose_tables_use_secondary_type_and_preserve_cell_text(app):
+    detail = "先核对重试与事务状态，再验证故障后的计数。" * 3
+    row = ChatMessage("assistant", "")
+    row.set_width(640)
+    row.append(f"| 维度 | 证据 |\n|---|---|\n| 可靠性 | {detail} |")
+    row.stream.finish()
+    for size in (14, 18, 14):
+        row.apply_appearance(Preferences(chat_font_size=size))
+        settle(app)
+        table, = tables(row.body.document())
+        block = table.cellAt(1, 1).firstCursorPosition().block()
+        assert block.text() == detail
+        assert block.begin().fragment().charFormat().font().pixelSize() == round(size * .9)
+        assert block.layout().lineCount() > 1
+        assert block.layout().lineAt(1).y() - block.layout().lineAt(0).y() > block.layout().lineAt(0).height()
     row.close()
     row.deleteLater()
 
@@ -428,8 +498,9 @@ def test_minimalist_table_paints_clean_header_row_and_inline_code_pills(app, pal
     assert capture.pixelColor(col_x, row2_mid_y) == canvas
 
     # Inline code inside table cells paints a distinct pill backdrop around its glyphs.
+    pad_x, pad_y = row.body.INLINE_PILL_TABLE_PAD
     pills = row.body._inline_code_span_rects(
-        *row.body._inline_codes[0], pad_x=5.5, pad_y=2.5, uniform_height=True
+        *row.body._inline_codes[0], pad_x=pad_x, pad_y=pad_y, uniform_height=True
     )
     assert pills
     pill_edge = capture.pixelColor(

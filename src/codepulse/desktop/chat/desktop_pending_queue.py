@@ -66,9 +66,14 @@ class DesktopPendingQueue:
         height = sum(row.sizeHint().height() for row, _kind in w._pending_guidance_rows)
         height += max(0, len(w._pending_guidance_rows) - 1) * w.pending_messages_layout.spacing()
         w.pending_messages_content.setMinimumHeight(height)
-        w.pending_messages.setFixedHeight(min(ui_px(144), height))
+        max_h = max(ui_px(144), ui_px(44) * 3 + w.pending_messages_layout.spacing() * 2)
+        w.pending_messages.setFixedHeight(min(max_h, height))
         w.pending_messages.setVisible(bool(staged))
-        w._schedule_compose_relayout()
+        layout_stage = getattr(w, "_layout_stage", None)
+        if callable(layout_stage) and not getattr(getattr(w, "transcript", None), "_restore_depth", 0):
+            layout_stage()
+        else:
+            w._schedule_compose_relayout()
 
     def sync_pending_transcript_rows(self) -> None:
         """Ensure each submitted steering supplement has a visible transcript row."""

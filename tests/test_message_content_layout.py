@@ -7,7 +7,7 @@ import time
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QColor, QFontMetricsF, QImage, QTextCursor, QTextDocument
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QTextCursor, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -548,25 +548,40 @@ def test_prose_inline_code_pills_paint_and_respect_tight_neighbors(window, qapp)
     settle(qapp)
     document = row.body.document()
     assert len(row.body._inline_codes) == 3
+    pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
     for begin, end in row.body._inline_codes:
         block = document.findBlock(begin)
         layout = block.layout()
         rects = row.body._inline_code_span_rects(
-            begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+            begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
+        )
+        unclamped = row.body._inline_code_span_rects(
+            begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=False
         )
         assert len(rects) == 1
         origin_x = document.documentLayout().blockBoundingRect(block).left()
-        x0 = layout.lineAt(0).cursorToX(begin - block.position())[0] + origin_x
-        x1 = layout.lineAt(0).cursorToX(end - block.position())[0] + origin_x
-        text = block.text()[begin - block.position():end - block.position()]
+        first = begin - block.position()
+        last = end - block.position()
+        line = layout.lineAt(0)
+        text = block.text()[first:last]
         if text in {"context7", "tight"}:
-            assert rects[0].left() >= x0 - 1.0
-            assert rects[0].right() <= x1 + 1.0
+            # 紧邻汉字或括号通过边界让位留出真实空间，底框左右对称且不压盖相邻字形。
+            body_font = QFont(document.defaultFont())
+            body_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.0)
+            body_metrics = QFontMetricsF(body_font)
+            prev_ch = block.text()[first - 1]
+            next_ch = block.text()[last]
+            prev_ink_right = origin_x + line.cursorToX(first - 1)[0] + body_metrics.tightBoundingRect(prev_ch).right()
+            next_ink_left = origin_x + line.cursorToX(last)[0] + body_metrics.tightBoundingRect(next_ch).left()
+            assert rects[0].left() >= prev_ink_right + 0.5
+            assert rects[0].right() <= next_ink_left - 0.5
+            assert rects[0].left() == pytest.approx(unclamped[0].left(), abs=0.2)
+            assert rects[0].right() == pytest.approx(unclamped[0].right(), abs=0.2)
     capture = row.body.viewport().grab().toImage()
     scale = capture.devicePixelRatio()
     background = capture.pixelColor(1, 1)
     first_pill = row.body._inline_code_span_rects(
-        *row.body._inline_codes[0], pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+        *row.body._inline_codes[0], pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
     )[0]
     assert capture.pixelColor(round((first_pill.left() + 2) * scale),
                               round((first_pill.top() + 2) * scale)) != background
@@ -584,8 +599,9 @@ def test_wrapped_inline_code_pills_leave_split_edges_open(window, qapp):
     row.set_width(360)
     settle(qapp)
     begin, end = row.body._inline_codes[0]
+    pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
     rects = row.body._inline_code_span_rects(
-        begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+        begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
     )
     assert len(rects) >= 2
     capture = row.body.viewport().grab().toImage()
@@ -613,8 +629,9 @@ def test_line_leading_complete_code_pill_keeps_closed_left_border(window, qapp):
     settle(qapp)
     assert len(row.body._inline_codes) == 1
     begin, end = row.body._inline_codes[0]
+    pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
     rects = row.body._inline_code_span_rects(
-        begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+        begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
     )
     assert len(rects) == 1
     pill = rects[0]
@@ -651,6 +668,7 @@ def test_inline_code_pill_keeps_symmetric_clearance_before_cjk_punctuation(windo
     document.documentLayout()
     checked = 0
     stacked_tops_bottoms = []
+    pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
     for begin, end in row.body._inline_codes:
         cursor = QTextCursor(document)
         cursor.setPosition(begin)
@@ -660,13 +678,13 @@ def test_inline_code_pill_keeps_symmetric_clearance_before_cjk_punctuation(windo
         block_text = block.text()
         end_in_block = end - block.position()
         next_ch = block_text[end_in_block] if end_in_block < len(block_text) else ""
-        tight = row.body._inline_code_span_rects(begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True)
-        unclamped = row.body._inline_code_span_rects(begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=False)
+        tight = row.body._inline_code_span_rects(begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True)
+        unclamped = row.body._inline_code_span_rects(begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=False)
         assert tight and unclamped
         if text in {"island-house.html", "a", "x"} and next_ch in "，：！":
             checked += 1
             lost_right = unclamped[-1].right() - tight[-1].right()
-            right_pad = 5.0 - lost_right
+            right_pad = pad_x - lost_right
             assert right_pad >= 1.2, f"{text!r} before {next_ch!r} pinched right_pad={right_pad:.2f}"
         if text in {"alpha_token_one", "beta_token_two"}:
             stacked_tops_bottoms.append((tight[0].top(), tight[-1].bottom()))
@@ -674,3 +692,88 @@ def test_inline_code_pill_keeps_symmetric_clearance_before_cjk_punctuation(windo
     if len(stacked_tops_bottoms) == 2 and stacked_tops_bottoms[1][0] > stacked_tops_bottoms[0][1] - 4.0:
         assert stacked_tops_bottoms[1][0] - stacked_tops_bottoms[0][1] >= 1.5
     assert_body_fits(row)
+
+
+def test_inline_code_pills_share_uniform_height_regardless_of_glyph_shape(window, qapp):
+    """同一行内不同字形（无下伸、有下伸、纯小写短词、含下划线）的胶囊底框高度与上下沿必须完全一致。"""
+    source = "支持 `beta`、`dense`、`gamma`、`a`、`Ag_`、`dashscope-2-2` 模式。"
+    row = window._start_message("assistant", source)
+    row.set_width(720)
+    settle(qapp)
+    assert len(row.body._inline_codes) == 6
+    pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
+    pills = [
+        row.body._inline_code_span_rects(
+            begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
+        )[0]
+        for begin, end in row.body._inline_codes
+    ]
+    ref = pills[0]
+    for pill in pills[1:]:
+        assert pill.top() == pytest.approx(ref.top(), abs=1e-4)
+        assert pill.bottom() == pytest.approx(ref.bottom(), abs=1e-4)
+        assert pill.height() == pytest.approx(ref.height(), abs=1e-4)
+    assert_body_fits(row)
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+def test_inline_code_pills_center_align_with_cjk_and_keep_symmetric_padding(window, qapp, mode):
+    """列表圆点、行内代码胶囊与同行汉字中心对中心，且紧邻顿号/汉字时左右留白对称无裁压。"""
+    before_prefs = window.preferences
+    window._apply_appearance(replace(before_prefs, theme=mode, chat_font_size=16))
+    window.apply_theme(mode)
+    try:
+        source = "- `beta`、`dense`、`gamma`三个测试数据目录"
+        row = window._start_message("assistant", source)
+        row.set_width(720)
+        settle(qapp)
+        assert len(row.body._inline_codes) == 3
+        pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
+        pills = []
+        for begin, end in row.body._inline_codes:
+            tight = row.body._inline_code_span_rects(
+                begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
+            )[0]
+            unclamped = row.body._inline_code_span_rects(
+                begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=False
+            )[0]
+            assert tight.left() == pytest.approx(unclamped.left(), abs=0.1)
+            assert tight.right() == pytest.approx(unclamped.right(), abs=0.1)
+            pills.append(tight)
+
+        capture = row.body.viewport().grab().toImage()
+        scale = capture.devicePixelRatio()
+        pw, ph = capture.width(), capture.height()
+
+        def is_ink(color):
+            if color.alpha() <= 120:
+                return False
+            luma = color.red() * 0.299 + color.green() * 0.587 + color.blue() * 0.114
+            return (luma > 120) if mode == "dark" else (luma < 140)
+
+        bullet_x1 = max(1, int(pills[0].left() * scale) - 2)
+        bullet_ys = [y for y in range(ph) if any(is_ink(capture.pixelColor(x, y)) for x in range(0, bullet_x1))]
+        cjk_x0 = int(pills[-1].right() * scale) + 3
+        cjk_ys = [y for y in range(ph) if any(is_ink(capture.pixelColor(x, y)) for x in range(cjk_x0, min(pw, cjk_x0 + int(160 * scale))))]
+        assert bullet_ys and cjk_ys
+        bullet_mid = (min(bullet_ys) + max(bullet_ys)) / 2.0
+        cjk_mid = (min(cjk_ys) + max(cjk_ys)) / 2.0
+        assert abs(bullet_mid - cjk_mid) <= max(1.5, scale), f"bullet_mid={bullet_mid} vs cjk_mid={cjk_mid}"
+
+        for idx, pill in enumerate(pills):
+            px0 = round(pill.left() * scale)
+            px1 = round(pill.right() * scale) - 1
+            py0 = round(pill.top() * scale)
+            py1 = round(pill.bottom() * scale) - 1
+            pill_mid = (py0 + py1) / 2.0
+            assert abs(pill_mid - cjk_mid) <= max(1.5, scale), f"pill {idx} mid={pill_mid} vs cjk_mid={cjk_mid}"
+            inks = [(x, y) for x in range(px0, px1 + 1) for y in range(py0, py1 + 1) if is_ink(capture.pixelColor(x, y))]
+            assert inks
+            pad_l = min(x for x, _ in inks) - px0
+            pad_r = px1 - max(x for x, _ in inks)
+            assert pad_l >= round(4.0 * scale) and pad_r >= round(4.0 * scale), f"pill {idx} pinched: padL={pad_l}, padR={pad_r}"
+            assert abs(pad_l - pad_r) <= max(2, round(1.5 * scale)), f"pill {idx} asymmetric: padL={pad_l}, padR={pad_r}"
+        assert_body_fits(row)
+    finally:
+        window._apply_appearance(before_prefs)
+        window.apply_theme(before_prefs.theme)

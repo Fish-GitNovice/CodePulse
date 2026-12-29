@@ -159,7 +159,11 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
         meta = self._meta_for_row()
         if meta is None:
             return
-        from ..sessions import delete_session
+        from ..sessions import SessionInUseError, delete_session
+        from ..session.lease import inspect_session_lease
+        if inspect_session_lease(self._project_dir, meta.session_id):
+            self.query_one("#history-detail", Static).update("会话正在使用中，请等待任务结束后再删除。")
+            return
 
         current_sid = getattr(getattr(self.app, "context_runtime", None), "session_id", None)
         if current_sid == meta.session_id:
@@ -172,6 +176,9 @@ class SessionScreen(ModalScreen[tuple[str, str | None]]):
                 switch_new()
         try:
             delete_session(self._project_dir, meta.session_id)
+        except SessionInUseError as exc:
+            self.query_one("#history-detail", Static).update(str(exc))
+            return
         except OSError as exc:
             # 正在使用的会话把 conversation.jsonl 以追加模式常开，Windows 上删不掉。
             # 桌面端会先关句柄再删；终端这里不换会话身份，只能如实拒绝，别崩。

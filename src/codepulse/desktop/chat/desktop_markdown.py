@@ -176,6 +176,7 @@ def _apply_font_attrs(char, attrs, fixed, pixel_size, *, bold=False,
     char.clearProperty(_adj_prop)
     char.setProperty(_px_prop, pixel_size)
     if bold:
+        char.setFontStyleName('')
         char.setFontWeight(700)
 
 
@@ -343,6 +344,9 @@ def refresh_markdown_typography(document, *, family=typography.FONT_FAMILY, size
                 )
                 if not bold_block and char.fontWeight() < 600:
                     char.setFontWeight(mono.weight() if code else body.weight())
+                elif not bold_block and char.fontWeight() >= 600:
+                    char.setFontStyleName('')
+                    char.setFontWeight(700)
                 if code:
                     if code_offset is None:
                         code_offset = 100 * typography.visual_centre_shift(mono) / mono_px
@@ -449,8 +453,11 @@ def markdown_selections(document):
     range_idx = 0
     quote_fmt = QTextCharFormat()
     quote_fmt.setForeground(typography.text_brush(theme.token_color('muted')))
+    ink_color = theme.color(typography.INK)
+    strong_color = theme.color(typography.STRONG_INK)
+    distinct_strong = strong_color != ink_color
     strong_fmt = QTextCharFormat()
-    strong_fmt.setForeground(typography.text_brush(theme.color(typography.STRONG_INK)))
+    strong_fmt.setForeground(typography.text_brush(strong_color))
     inline_fmt = QTextCharFormat()
     inline_fmt.setForeground(typography.text_brush(theme.token_color('inline_code')))
     inline_fmt.setBackground(theme.token_color('field'))
@@ -487,7 +494,7 @@ def markdown_selections(document):
                         selection.cursor = cursor
                         selection.format = quote_fmt
                         result.append(selection)
-                    elif (not in_quote and not in_code and not frag_fmt.isAnchor()
+                    elif (distinct_strong and not in_quote and not in_code and not frag_fmt.isAnchor()
                           and not frag_fmt.fontFixedPitch() and frag_fmt.fontWeight() >= 600):
                         selection = QTextEdit.ExtraSelection()
                         cursor = QTextCursor(base_cursor)

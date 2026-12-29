@@ -57,6 +57,10 @@ _BOLD_PREFIX = re.compile(r'^(?:\*\*|__)[ \t]*')
 _SQRT_OPERAND = re.compile(r'[\dA-Za-z(.]')
 _REDUNDANT_POSITIVE = re.compile(r'^(?:支持|有|是|已|成功|完成|启用|开启|可用|通过)')
 _REDUNDANT_NEGATIVE = re.compile(r'^(?:无|没有|不|未|失败|禁用|关闭|暂不)')
+# Single-char leading prefixes of multi-char redundant words above; defer on
+# unclosed streaming lines/cells to avoid flashing `支持：成` -> `成功`.
+_REDUNDANT_POS_PREFIX = frozenset(('支', '成', '完', '启', '开', '可', '通'))
+_REDUNDANT_NEG_PREFIX = frozenset(('没', '失', '禁', '关', '暂'))
 _TICKS = re.compile(r'`+')
 _LIST_HEADING = re.compile(
     r'^(?P<indent>[ \t]*)(?P<marker>(?P<num>\d+)[.)]|[-*+])[ \t]+'
@@ -242,14 +246,24 @@ def _prepare_cjk_paragraph(chunk: str, sentinel: str) -> str:
     if len(tokens) < 2:
         return chunk
 
-    inserts: dict[int, str] = {}
+    edits: dict[tuple[int, int], str] = {}
     stack: list[tuple[str, int, int]] = []
     for run, s, e in tokens:
         before = chunk[s - 1] if s > 0 else ''
         after = chunk[e] if e < n else ''
         matched_idx = None
         split_len = 0
-        if before and not before.isspace():
+        if run == '__':
+            right_blocked = (
+                bool(after) and not after.isspace()
+                and not _is_md_punct(after) and not _is_cjk_char(after)
+            )
+            if before and not before.isspace() and not right_blocked:
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx][0] == '__':
+                        matched_idx = idx
+                        break
+        elif before and not before.isspace():
             for idx in range(len(stack) - 1, -1, -1):
                 cand = stack[idx][0]
                 if cand == run:
@@ -312,27 +326,40 @@ def _prepare_cjk_paragraph(chunk: str, sentinel: str) -> str:
                         if after_close and not after_close.isspace() and not _is_md_punct(after_close):
                             need_right = True
                 elif run == '__':
+                    # Qt 6's MarkdownDialectGitHub enables MD_FLAG_UNDERLINE, rendering `__text__`
+                    # as underline instead of GFM/CommonMark/Rich strong emphasis. Normalize valid
+                    # paired `__...__` (excluding ASCII intraword dunders) to `**...**`.
+                    edits[(os, oe)] = '**'
+                    edits[(s, e)] = '**'
                     if _is_cjk_char(before_open) or _is_cjk_char(after_close):
                         if before_open and not before_open.isspace() and not _is_md_punct(before_open):
                             need_left = True
                         if after_close and not after_close.isspace() and not _is_md_punct(after_close):
                             need_right = True
                 if need_left:
-                    inserts[os if split_len else open_pos] = sentinel
+                    lpos = os if split_len else open_pos
+                    edits[(lpos, lpos)] = sentinel
                 if need_right:
-                    inserts[e] = sentinel
+                    edits[(e, e)] = sentinel
                 continue
         if after and not after.isspace():
+            if run == '__':
+                left_blocked = (
+                    bool(before) and not before.isspace()
+                    and not _is_md_punct(before) and not _is_cjk_char(before)
+                )
+                if left_blocked:
+                    continue
             stack.append((run, s, e))
 
-    if not inserts:
+    if not edits:
         return chunk
     out: list[str] = []
     last = 0
-    for offset in sorted(inserts):
-        out.append(chunk[last:offset])
-        out.append(inserts[offset])
-        last = offset
+    for (start, end) in sorted(edits):
+        out.append(chunk[last:start])
+        out.append(edits[(start, end)])
+        last = end
     out.append(chunk[last:])
     return ''.join(out)
 
@@ -384,7 +411,9 @@ def prepare_cjk_markdown(source: str) -> tuple[str, str | None]:
         para_buf.append(line)
     flush_para()
     result = ''.join(out)
-    return (result, sentinel) if sentinel in result else (source, None)
+    if result == source:
+        return source, None
+    return result, sentinel if sentinel in result else None
 
 
 def ensure_table_blank_line(source: str) -> str:
@@ -580,7 +609,13 @@ def _split_table_cells(line: str) -> list[str]:
     return cells
 
 
-def _status_words(text, table_headers: tuple[str, ...] | None = None):
+def _status_words(text, table_headers: tuple[str, ...] | None = None, *, line_closed: bool = True):
+    # A status marker must start the line (including its optional list or
+    # heading prefix) or a table cell. Avoid scanning the whole paragraph
+    # twice for code spans and possible replacements on ordinary prose.
+    if '|' not in text and not _STATUS_LABEL.match(text):
+        return text
+
     def _column_for_pos(pos: int) -> int:
         prefix_text = _mask_code_spans(text[:pos])
         pipes = len(re.findall(r'(?<!\\)\|', prefix_text))
@@ -622,6 +657,14 @@ def _status_words(text, table_headers: tuple[str, ...] | None = None):
         redundant_tail = _REDUNDANT_POSITIVE_ANY if positive else _REDUNDANT_NEGATIVE_ANY
         if redundant.match(content) or (content and redundant_tail.search(content)):
             return match.group('prefix')
+        if not line_closed:
+            in_table_cell = match.group('prefix').lstrip().startswith('|')
+            cell_closed = in_table_cell and '|' in _mask_code_spans(tail)
+            if not cell_closed:
+                if not content:
+                    return match.group(0) if mark == '√' else match.group('prefix')
+                if content in (_REDUNDANT_POS_PREFIX if positive else _REDUNDANT_NEG_PREFIX):
+                    return match.group('prefix')
         pos_word, neg_word = '支持', '不支持'
         if table_headers and match.group('prefix').lstrip().startswith('|'):
             col = _column_for_pos(match.start('mark'))
@@ -787,7 +830,7 @@ def _label_line(line: str, state: dict) -> str:
         line = f'{indent}{hashes} {clean}{eol}'
         state['pending_dedent'] = (indent_cols, strip_cols)
         state['dedent_active'] = False
-    line = _status_words(line, state['table_headers'])
+    line = _status_words(line, state['table_headers'], line_closed=line.endswith(('\n', '\r')))
     # Require Markdown heading syntax; ordinary sentences are literal.
     if _HEADING_PREFIX.match(line):
         line = _HEADING_ICON.sub(r'\1', line)

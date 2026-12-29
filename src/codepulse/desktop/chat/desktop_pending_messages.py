@@ -155,6 +155,7 @@ class PendingMessageRow(QFrame):
     def __init__(self, message, guide, remove, edit, parent):
         super().__init__(parent)
         self.message = message
+        self._sized = False
         self.setObjectName('pendingMessageRow')
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(ui_px(44))
@@ -206,11 +207,21 @@ class PendingMessageRow(QFrame):
         self.updateGeometry()
 
     def _elide(self):
+        attachment_summary = '、'.join(self._attachments)
+        if not self._sized or self.preview.width() <= 0:
+            self.preview.setText(self._text)
+            parts = []
+            if self.message.text.strip():
+                if attachment_summary:
+                    parts.append(f'附件：{attachment_summary}')
+            elif attachment_summary and self._text != attachment_summary:
+                parts.append(f'附件：{attachment_summary}')
+            self.preview.setToolTip('\n'.join(parts))
+            return
         elided = self.preview.fontMetrics().elidedText(
             self._text, Qt.TextElideMode.ElideRight, max(0, self.preview.width()))
         self.preview.setText(elided)
         truncated = elided != self._text
-        attachment_summary = '、'.join(self._attachments)
         parts = []
         if self.message.text.strip():
             if truncated:
@@ -223,12 +234,15 @@ class PendingMessageRow(QFrame):
 
     def eventFilter(self, watched, event):
         if watched is self.preview and event.type() == QEvent.Type.Resize:
+            if self.preview.width() > 0:
+                self._sized = True
             self._elide()
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._elide()
+        if self._sized:
+            self._elide()
 
     def paintEvent(self, event):
         with QPainter(self) as painter:

@@ -7,12 +7,13 @@ each frame. The worker receives the decision after the closing animation.
 from __future__ import annotations
 
 import json
+import math
 import time
 import weakref
 from collections import deque
 
 from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QObject, QPoint, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut, QTextDocument
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QSpacerItem, QVBoxLayout, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -215,12 +216,15 @@ class ApprovalCard(QWidget):
                 scrolls = True
                 details_h = min(max_details_h, MAX_DETAIL_LINES * (line_h + 1) + 4)
             else:
-                wrapped = metrics.boundingRect(
-                    0, 0, text_width, 10000,
-                    Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextWrapAnywhere,
-                    self._text,
-                )
-                natural_h = max(line_h + 4, wrapped.height() + 4)
+                scratch = QTextDocument()
+                scratch.setDefaultFont(self.details.font())
+                scratch.setDocumentMargin(0)
+                option = scratch.defaultTextOption()
+                option.setWrapMode(self.details.wordWrapMode())
+                scratch.setDefaultTextOption(option)
+                scratch.setPlainText(self._text)
+                scratch.setTextWidth(text_width)
+                natural_h = max(line_h + 4, math.ceil(scratch.size().height()) + 4)
                 if natural_h > max_details_h:
                     scrolls = True
                     details_h = max_details_h

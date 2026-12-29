@@ -64,6 +64,9 @@ class ComposerMenuController:
             on_submenu_close=self.close_add_panel,
         )
         self.add_menu = menu
+        menu.ensurePolished()
+        if menu.layout() is not None:
+            menu.layout().activate()
         menu.move(self.add_menu_origin(menu))
         menu.show()
         self.sync_add_button_open(True)
@@ -112,6 +115,9 @@ class ComposerMenuController:
         self.add_panel = panel
         self.add_panel_anchor = anchor
         self.cascade_guard.attach()
+        panel.ensurePolished()
+        if panel.layout() is not None:
+            panel.layout().activate()
         self.fit_add_panel(panel)
         panel.move(self.submenu_origin(panel, anchor))
         panel.show()

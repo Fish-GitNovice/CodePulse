@@ -133,7 +133,7 @@ async def consume_stream(app) -> None:
                         app.cur_reply = ""
                         app.query_one("#log", Transcript).reset_typing()
                         app.refresh_streaming_view()
-                    review_usage = getattr(event, "usage_purpose", "") == "reply_review"
+                    review_usage = getattr(event, "usage_purpose", "") in {"reply_review", "reply_calibration", "decision_check"}
                     if event.input_tokens:
                         app.total_input_tokens += event.input_tokens
                         app.turn_input_tokens += event.input_tokens

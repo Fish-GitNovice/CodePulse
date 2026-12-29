@@ -366,6 +366,10 @@ class ToolRecord(QFrame):
         self.dot.set_pulsing(self.state in {"requested", "start", "waiting"} and not self._frozen)
         if self.kind.isVisible():
             self.kind.hide()
+        if self.in_batch and self.name in {'run', 'shell'}:
+            self.toggle.set_mono_arguments(True)
+        else:
+            self.toggle.set_mono_arguments(False)
         reason = '' if attempt else self.failure_reason()
         title = '尝试' + tool_display(self.name)[0] if attempt else tool_activity_title(self.name, self.state, reason)
         if self.in_batch and self.state == 'end' and not self.failed:
@@ -375,6 +379,8 @@ class ToolRecord(QFrame):
                 title = f'已在 {span_text(duration_ms / 1000)} 内运行'
             else:
                 title = {'read': '已读取', 'run': '已运行', 'edit': '已编辑', 'write': '已写入'}.get(self.name, title)
+        elif self.in_batch and attempt and self.name == 'run' and self.exit_code:
+            title = f'已运行 · 退出码 {self.exit_code}'
         summary, summary_hover = tool_row_summary(self.name, self.arguments)
         raw_path = str(self.arguments.get('path') or self.arguments.get('file_path') or '')
         file_path = str(self.arguments.get('path') or '') if self.name in EDIT_TOOLS else ''
@@ -444,7 +450,8 @@ class ToolRecord(QFrame):
             left, gap = (0, 2)
         else:
             left, gap = (20 if grouped else 0, 0)
-        if self.layout().contentsMargins().left() != left:
+        margins = self.layout().contentsMargins()
+        if margins.left() != left or margins.top() != gap or margins.bottom() != gap:
             self.layout().setContentsMargins(left, gap, 0, gap)
         if grouped == self._grouped and revealed == self._group_revealed:
             return
@@ -804,6 +811,57 @@ _THOUGHT_MD_PREFIX_RE = re.compile(r'^\s*(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s+)+
 _THOUGHT_MD_MARK_RE = re.compile(r'[*_`~]+')
 
 
+def format_thought_duration(seconds: float) -> str:
+    """Format per-thought elapsed seconds as compact Chinese duration (e.g. '1秒', '14秒', '1分5秒')."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}秒"
+    minutes, rem = divmod(total, 60)
+    return f"{minutes}分{rem}秒" if rem else f"{minutes}分"
+
+
+def _clean_thought_line(line: str) -> str:
+    cleaned = _THOUGHT_MD_PREFIX_RE.sub('', line.strip())
+    cleaned = _THOUGHT_MD_MARK_RE.sub('', cleaned)
+    return ' '.join(cleaned.split()).strip()
+
+
+def opening_thought_preview(text: str, *, max_chars: int = 240) -> str:
+    """Flatten the opening of completed reasoning into a single line that elides naturally at row width."""
+    if not text:
+        return ''
+    parts = []
+    length = 0
+    for raw_line in str(text)[:max_chars * 4].splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(('```', '~~~', '---', '***')):
+            continue
+        cleaned = _clean_thought_line(line)
+        if not cleaned:
+            continue
+        parts.append(cleaned)
+        length += len(cleaned) + 1
+        if length >= max_chars:
+            break
+    joined = ' '.join(parts)
+    return joined[:max_chars] if len(joined) > max_chars else joined
+
+
+def live_thought_preview(text: str, *, tail_window: int = 800, max_chars: int = 240) -> str:
+    """Extract the latest active reasoning line for single-line live streaming preview."""
+    if not text:
+        return ''
+    chunk = str(text)[-tail_window:]
+    for raw_line in reversed(chunk.splitlines()):
+        line = raw_line.strip()
+        if not line or line.startswith(('```', '~~~', '---', '***')):
+            continue
+        cleaned = _clean_thought_line(line)
+        if cleaned:
+            return cleaned[:max_chars] if len(cleaned) > max_chars else cleaned
+    return opening_thought_preview(text, max_chars=max_chars)
+
+
 def summarize_thought_text(text: str, *, max_chars: int = 46) -> str:
     """Extract a crisp 1-line Codex-style heading or first clause from reasoning markdown."""
     for raw_line in str(text or '').splitlines():
@@ -832,6 +890,7 @@ class ActivityDisclosure(ContentHitButton):
 
     CHEVRON_ROOM = 16
     PREVIEW_SEP = ' · '
+    INLINE_PREVIEW_GAP = 8
     SWEEP_SECONDS = 1.8
 
     def __init__(self, parent=None):
@@ -842,6 +901,8 @@ class ActivityDisclosure(ContentHitButton):
         self.trailing = ''
         # 思考首句摘要（与计时 trailing 分离，不污染 text() 与无耗时契约）。
         self.preview = ''
+        # 批次内展开的单行思考样式：左侧柔和计时标签 + 间距 + 右侧正文色单行省略预览。
+        self.inline_thought_style = False
         self._shimmer = False
         self._shimmer_started = 0.0
         self._shimmer_timer = None
@@ -894,13 +955,15 @@ class ActivityDisclosure(ContentHitButton):
     def _display_preview(self, text_width: int) -> str:
         if not self.preview:
             return ''
-        avail = self.width() - self._text_left() - text_width - self.CHEVRON_ROOM - 4
+        gap = self.INLINE_PREVIEW_GAP if self.inline_thought_style else 0
+        avail = self.width() - self._text_left() - text_width - gap - self.CHEVRON_ROOM - 4
         if self.trailing:
             avail -= QFontMetrics(self.label_font).horizontalAdvance(self.trailing) + 20
         if avail <= 24:
             return ''
+        source = self.preview if self.inline_thought_style else (self.PREVIEW_SEP + self.preview)
         return QFontMetrics(self._preview_font()).elidedText(
-            self.PREVIEW_SEP + self.preview, Qt.TextElideMode.ElideRight, avail,
+            source, Qt.TextElideMode.ElideRight, avail,
         )
 
     def set_trailing(self, text):
@@ -960,7 +1023,8 @@ class ActivityDisclosure(ContentHitButton):
         metrics = QFontMetrics(self.label_font)
         text_w = metrics.horizontalAdvance(self._display_text())
         preview = self._display_preview(text_w)
-        preview_w = QFontMetrics(self._preview_font()).horizontalAdvance(preview) if preview else 0
+        gap = self.INLINE_PREVIEW_GAP if (self.inline_thought_style and preview) else 0
+        preview_w = (gap + QFontMetrics(self._preview_font()).horizontalAdvance(preview)) if preview else 0
         left = self._text_left() + text_w + preview_w + 20
         return QRect(left, 0, max(0, self.width()-left-self.CHEVRON_ROOM-4), self.height())
 
@@ -970,6 +1034,8 @@ class ActivityDisclosure(ContentHitButton):
         end = self._text_left() + text_w
         preview = self._display_preview(text_w)
         if preview:
+            if self.inline_thought_style:
+                end += self.INLINE_PREVIEW_GAP
             end += QFontMetrics(self._preview_font()).horizontalAdvance(preview)
         if self.trailing:
             end += 20+metrics.horizontalAdvance(self.trailing)
@@ -983,9 +1049,13 @@ class ActivityDisclosure(ContentHitButton):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
             hover = self._content_hover or self.paints_keyboard_focus()
-            idle = 'faint' if self.property('batchDisclosure') and not theme.is_dark() else 'activity_ink'
-            ink = theme.token_color('activity_hover' if hover else idle)
-            preview_ink = theme.token_color('activity_ink' if hover else 'faint')
+            if self.inline_thought_style:
+                ink = theme.token_color('ink_soft' if hover else 'activity_ink')
+                preview_ink = theme.token_color('ink_soft' if hover else 'activity_ink')
+            else:
+                idle = 'faint' if self.property('batchDisclosure') and not theme.is_dark() else 'activity_ink'
+                ink = theme.token_color('ink_soft' if hover else idle)
+                preview_ink = theme.token_color('activity_ink' if hover else 'faint')
             center_y = _row_optical_center_y(self.label_font, self.height())
             if hover:
                 pill = self.interactive_rect().adjusted(max(0, self._text_left() - 3), 2, 2, -2).intersected(self.rect())
@@ -1005,8 +1075,13 @@ class ActivityDisclosure(ContentHitButton):
                 ICONS.setdefault('thought', '<ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(45 12 12)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-45 12 12)"/><circle cx="12" cy="12" r="1"/>')
                 paint_icon(painter, self.leading_symbol, ink.name(),
                            QRectF(1.5, center_y - 7.5, 15, 15))
-            if self.property('persistentDisclosure') or hover or (self.property('batchDisclosure') and self.isChecked()):
-                chevron_ink = theme.token_color('activity_hover' if hover else 'faint')
+            show_chevron = (
+                (hover or self.isChecked())
+                if self.inline_thought_style
+                else (self.property('persistentDisclosure') or hover or (self.property('batchDisclosure') and self.isChecked()))
+            )
+            if show_chevron:
+                chevron_ink = theme.token_color('ink_soft' if hover else 'faint')
                 ui.draw_chevron(painter, QPointF(min(self._content_end()+10, self.width()-6), center_y), size=3.0,
                                 color=chevron_ink, direction="down" if self.isChecked() else "right")
             painter.setFont(self.label_font)
@@ -1031,7 +1106,8 @@ class ActivityDisclosure(ContentHitButton):
                 pfont = self._preview_font()
                 painter.setFont(pfont)
                 painter.setPen(preview_ink)
-                p_left = self._text_left() + text_w
+                gap = self.INLINE_PREVIEW_GAP if self.inline_thought_style else 0
+                p_left = self._text_left() + text_w + gap
                 p_w = max(0, self.width() - p_left - self.CHEVRON_ROOM - 4)
                 typography.draw_text_centred(painter, QRect(p_left, 0, p_w, self.height()), preview)
             if self.trailing:
@@ -1061,7 +1137,11 @@ class ActivityThought(QFrame):
         self.shown = ""
         self.completed = False
         self.streaming = False
+        self.in_batch = False
         self._standalone = False
+        self._started_at = None
+        self._duration_s = None
+        self._tick_timer = None
         self.browser = None
         self.markdown = None
         layout = QVBoxLayout(self)
@@ -1079,13 +1159,85 @@ class ActivityThought(QFrame):
         self._sync_label()
         self.hide()
 
+    def set_in_batch(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if enabled == self.in_batch and self.toggle.inline_thought_style == enabled:
+            return
+        self.in_batch = enabled
+        self.toggle.inline_thought_style = enabled
+        if enabled:
+            self.toggle.setProperty('persistentDisclosure', False)
+            self.toggle.leading_symbol = 'brain'
+            # Share the exact vertical rhythm of BatchDisclosure rows so header->thought
+            # and thought->sealed-run match the spacing around batch rows.
+            self.layout().setContentsMargins(0, 0, 0, 0)
+        else:
+            self.toggle.setProperty('persistentDisclosure', True)
+            self.toggle.leading_symbol = None if self._standalone else 'timeline_dot'
+            self.layout().setContentsMargins(0, 0 if self._standalone else 4, 0, 0 if self._standalone else 4)
+        self._sync_toggle_typography()
+        self._sync_label()
+        self._sync_tick_timer()
+        self.toggle.update()
+
+    def set_duration(self, duration_s: float | None) -> None:
+        if duration_s is None:
+            return
+        value = float(duration_s)
+        if value <= 0:
+            return
+        self._duration_s = value
+        self._sync_label()
+
+    def thought_duration_seconds(self) -> float | None:
+        if self.completed:
+            return self._duration_s
+        if self._started_at is not None:
+            return max(0.0, time.monotonic() - self._started_at)
+        return self._duration_s
+
+    def _sync_tick_timer(self) -> None:
+        want = bool(self.in_batch and self.streaming and not self.completed and self.isVisible())
+        if want:
+            if self._tick_timer is None:
+                self._tick_timer = QTimer(self)
+                self._tick_timer.setTimerType(Qt.TimerType.CoarseTimer)
+                self._tick_timer.setInterval(500)
+                self._tick_timer.timeout.connect(self.tick)
+            if not self._tick_timer.isActive():
+                self._tick_timer.start()
+        elif self._tick_timer is not None and self._tick_timer.isActive():
+            self._tick_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.in_batch:
+            self._sync_label()
+            self._sync_tick_timer()
+
+    def hideEvent(self, event):
+        if self._tick_timer is not None and self._tick_timer.isActive():
+            self._tick_timer.stop()
+        super().hideEvent(event)
+
+    def tick(self) -> None:
+        if not self.in_batch or self.completed or self._started_at is None:
+            return
+        win = self.window()
+        if win is not None and win is not self and win.isMinimized():
+            return
+        if self.isVisible():
+            self._sync_label()
+
     def _sync_toggle_typography(self):
         font = self._font() if self._font else chat_font(typography.ui_px(typography.BODY_SIZE))
         families = font.families() or list(typography.FONT_STACK)
         base_px = font.pixelSize() if font.pixelSize() > 0 else typography.ui_px(typography.BODY_SIZE)
-        label_size = max(12, base_px - 1)
+        label_size = max(12, base_px)
+        label_weight = QFont.Weight.Normal if self.in_batch else QFont.Weight.Medium
+        css_weight = 400 if self.in_batch else 500
         label_font = chat_font(label_size, family=families)
-        label_font.setWeight(QFont.Weight.Medium)
+        label_font.setWeight(label_weight)
         label_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
         self.toggle._lock_label_font = True
         self.toggle.label_font = label_font
@@ -1093,46 +1245,73 @@ class ActivityThought(QFrame):
         theme.style_widget(
             self.toggle,
             "QPushButton { background:transparent; border:0; padding:0; color:@muted; text-align:left;"
-            f" font-family:{typography.font_css(families)}; font-size:{label_size}px; font-weight:500; }}",
+            f" font-family:{typography.font_css(families)}; font-size:{label_size}px; font-weight:{css_weight}; }}",
         )
         self.toggle.ensurePolished()
         self.toggle.label_font = label_font
         self.toggle.setFont(label_font)
         line_height = math.ceil(_row_optical_metrics(label_font)[0])
-        target_h = max(24, QFontMetrics(label_font).height() + 5, line_height + 5)
+        target_h = max(24, QFontMetrics(label_font).height() + 4, line_height + 4)
         if self.toggle.height() != target_h:
             self.toggle.setFixedHeight(target_h)
         self.toggle.update()
 
     def _sync_label(self):
-        if getattr(self, 'in_batch', False):
-            self.toggle.setText("思考摘要" if self.completed else "思考中")
+        if self.in_batch:
+            if self.completed:
+                if self._duration_s is not None and self._duration_s > 0:
+                    label = f"思考了 {format_thought_duration(max(1.0, round(self._duration_s)))}"
+                else:
+                    label = "已思考"
+                preview = opening_thought_preview(self.text) if not self.toggle.isChecked() else ''
+            else:
+                elapsed = self.thought_duration_seconds()
+                if elapsed is not None and elapsed >= 1.0:
+                    label = f"思考中... {format_thought_duration(elapsed)}"
+                else:
+                    label = "思考中..."
+                preview = live_thought_preview(self.text) if not self.toggle.isChecked() else ''
+            if self.toggle.text() != label:
+                self.toggle.setText(label)
+                self.toggle.update()
+            self.toggle.set_preview(preview)
         else:
-            self.toggle.setText("深度思考" if self.completed else "思考过程")
-        preview = summarize_thought_text(self.text) if self.completed and not self.toggle.isChecked() else ''
-        self.toggle.set_preview(preview)
-        self.toggle.setAccessibleDescription(
-            f"{len(self.text)} 字 · 点击" + ("收起思考" if self.toggle.isChecked() else "展开完整思考"))
+            label = "深度思考" if self.completed else "思考过程"
+            if self.toggle.text() != label:
+                self.toggle.setText(label)
+            preview = summarize_thought_text(self.text) if self.completed and not self.toggle.isChecked() else ''
+            self.toggle.set_preview(preview)
+        desc = f"{len(self.text)} 字 · 点击" + ("收起思考" if self.toggle.isChecked() else "展开完整思考")
+        if self.toggle.accessibleDescription() != desc:
+            self.toggle.setAccessibleDescription(desc)
 
     def set_completed(self):
         if self.completed:
             return
+        if self._duration_s is None and self._started_at is not None:
+            self._duration_s = max(0.0, time.monotonic() - self._started_at)
         self.completed = True
         self.toggle.setChecked(False)
         self.set_streaming(False)
+        self._sync_tick_timer()
         if self.markdown is not None:
             self.markdown.append(done=True, live=False)
             self.browser.moveCursor(QTextCursor.MoveOperation.Start)
             self.browser.verticalScrollBar().setValue(0)
         self._sync_label()
-        self.changed.emit()
+        if not self.in_batch or self.isVisible():
+            self.changed.emit()
 
     def set_streaming(self, streaming):
         """Only live reasoning follows new output; every state stays scrollable."""
         streaming = bool(streaming)
         if streaming == self.streaming:
+            self._sync_tick_timer()
             return
         self.streaming = streaming
+        if streaming and not self.completed and self._started_at is None and self._duration_s is None:
+            self._started_at = time.monotonic()
+        self._sync_tick_timer()
         if self.browser is not None:
             self.browser.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._fit()
@@ -1141,8 +1320,22 @@ class ActivityThought(QFrame):
         """就地追加一段思考内容（保留完整原文，展开时在有界视口内滚动阅读）。"""
         if not text:
             return
+        if live and not self.completed and self._started_at is None and self._duration_s is None:
+            self._started_at = time.monotonic()
         self.text += text
         self.shown += text
+        if self.in_batch:
+            if self.isVisible():
+                self._sync_label()
+                self._sync_tick_timer()
+            if self.browser is not None:
+                follow = self._follows_bottom()
+                self.markdown.append(text, live=live)
+                self._fit()
+                if follow:
+                    self._scroll_to_bottom()
+                self.changed.emit()
+            return
         self._sync_label()
         if live and not self.completed and self.browser is None:
             self.toggle.setChecked(True)

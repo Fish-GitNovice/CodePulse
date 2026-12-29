@@ -4,15 +4,77 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QRectF
+from PySide6.QtCore import QRect, QRectF, Qt
 from PySide6.QtGui import QFont, QImage, QPainter, QTextCursor, QTextDocument
 from PySide6.QtWidgets import QTextBrowser
 
 from codepulse.desktop.workspace import desktop_tables
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.chat.desktop_chat import ChatTranscript, message_appearance_signature
+from codepulse.desktop.chat.desktop_chat import ChatMessage, ChatTranscript, message_appearance_signature
 from test_busy_chat_responsiveness import populate
 from test_message_content_layout import qapp, window, settle  # noqa: F401
+
+
+@pytest.mark.parametrize('ratio', [1.25, 1.5, 1.75])
+def test_stream_scroll_reuses_frozen_pixels_only_and_matches_fresh_paint(qapp, ratio, monkeypatch):
+    row = ChatMessage('assistant', '')
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    row.set_width(640)
+    row.set_generating(True)
+    row.show()
+    row.append(('### 说明\n\n中文段落和 **强调**。\n\n- 第一条\n- 第二条\n\n'
+                '| 维度 | 数量 |\n|---|---|\n| 甲 | 20 |\n\n') * 14)
+    row.stream.flush()
+    row.append('尚未结束')
+    row.stream.flush()
+    browser = row.body
+    painter_spy = Mock(wraps=browser._paint_layers_onto)
+    monkeypatch.setattr(browser, '_paint_layers_onto', painter_spy)
+
+    def paint(y):
+        width = browser.viewport().width()
+        image = QImage(round(width * ratio), round(400 * ratio), QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(ratio)
+        image.fill(Qt.GlobalColor.transparent)
+        with QPainter(image) as painter:
+            painter.translate(0, -y)
+            browser._paint_partial_layer(painter, QRect(0, y, width, 400), ratio)
+        return image
+
+    paint(811)
+    for y in (774, 813):
+        row.append('新增尾部')
+        row.stream.flush()
+        painter_spy.reset_mock()
+        scrolled = paint(y)
+        assert sum(c.kwargs['clip_rect'].height() for c in painter_spy.call_args_list) < 50
+        browser._prefix_layer = None
+        assert scrolled == paint(y)
+
+    cursor = QTextCursor(browser.document())
+    cursor.insertText('前文发生了改变。' * 10)
+    painter_spy.reset_mock()
+    paint(813)
+    assert painter_spy.call_args.kwargs['clip_rect'].height() >= 400
+    cursor.select(QTextCursor.SelectionType.Document)
+    browser.setTextCursor(cursor)
+    paint(813)
+    assert browser._prefix_layer is None
+    cursor.clearSelection()
+    browser.setTextCursor(cursor)
+    row.set_generating(False)
+    paint(813)
+    painter_spy.reset_mock()
+    completed = paint(792)
+    assert sum(c.kwargs['clip_rect'].height() for c in painter_spy.call_args_list) < 30
+    browser._prefix_layer = None
+    assert completed == paint(792)
+    row.set_width(520)
+    painter_spy.reset_mock()
+    paint(792)
+    assert painter_spy.call_args.kwargs['clip_rect'].height() >= 400
+    row.close()
+    row.deleteLater()
 
 
 @pytest.mark.parametrize('tools', [0, 40])

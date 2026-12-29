@@ -1255,8 +1255,8 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
     def _clear_memory(self, scope: str) -> None:
         for task in self.memory_tasks:
             task.cancel()
-        self.memory_manager.clear(scope)
-        self.query_one("#log", Transcript).write(assistant_block("已清空指定范围的长期记忆。"))
+        result = self.memory_manager.clear(scope)
+        self.query_one("#log", Transcript).write(assistant_block(result))
 
     def _handle_rewind(self, choice: tuple[int, str] | None) -> None:
         if choice is None:

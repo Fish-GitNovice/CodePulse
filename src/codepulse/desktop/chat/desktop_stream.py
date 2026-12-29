@@ -3,21 +3,24 @@ from __future__ import annotations
 
 import json
 import base64
+import re
 import time
 from dataclasses import replace
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QTimer
-from PySide6.QtGui import QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QFont, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtGui import QTextDocument, QTextFormat
 
 from codepulse.stream_contract import initialState, reduce
 from codepulse.stream_markdown import (
-    UTF8Stream, _is_nested_fence_closer, _match_fence_opener, _match_nested_fence_opener, ensure_table_blank_line,
+    UTF8Stream, _MD_SPACE_SENTINELS, _pick_sentinel, _is_nested_fence_closer, _match_fence_opener,
+    _match_nested_fence_opener, ensure_table_blank_line,
     fence_tail, stream_tail, has_link_reference_definition, prepare_cjk_markdown, prepare_table_line_breaks,
 )
 from codepulse.stream.adapt import adapt
 from codepulse.desktop.chat.frame_batcher import FrameBatcher
+from codepulse.desktop.workspace.desktop_tables import TABLE_CELL_BLOCK
 from codepulse.render.typewriter import advance
 from codepulse.desktop.theme.desktop_typography import BODY_SIZE, chat_line_height, list_indent_width
 from codepulse.desktop.desktop_tools import quiet_tool_activity, tool_display, tool_summary
@@ -42,8 +45,13 @@ def set_prepared_markdown(document: QTextDocument, source: str, features=None) -
     prepared = ensure_table_blank_line(source)
     prepared, space_sentinel = prepare_cjk_markdown(prepared)
     prepared, br_sentinel = prepare_table_line_breaks(prepared)
+    # MD4C needs a space delimiter after closing emphasis next to punctuation.
+    # Restore the visual break inside its list item after Markdown import.
+    line_sentinel = _pick_sentinel(prepared, _MD_SPACE_SENTINELS) if '\u2028' in prepared else None
+    if line_sentinel:
+        prepared = prepared.replace('\u2028', line_sentinel)
     document.setMarkdown(prepared, features)
-    if space_sentinel is None and br_sentinel is None:
+    if space_sentinel is None and br_sentinel is None and line_sentinel is None:
         return
     cursor = QTextCursor(document)
     cursor.beginEditBlock()
@@ -54,12 +62,14 @@ def set_prepared_markdown(document: QTextDocument, source: str, features=None) -
                 pos = found.selectionStart()
                 found.removeSelectedText()
                 found = document.find(space_sentinel, pos)
-        if br_sentinel is not None:
-            found = document.find(br_sentinel)
+        for marker in (br_sentinel, line_sentinel):
+            if marker is None:
+                continue
+            found = document.find(marker)
             while not found.isNull():
                 pos = found.selectionStart()
                 found.insertText('\u2028')
-                found = document.find(br_sentinel, pos + 1)
+                found = document.find(marker, pos + 1)
     finally:
         cursor.endEditBlock()
 
@@ -188,8 +198,56 @@ def native_tool_kind(name):
             'web_fetch': 'read', 'get_weather': 'search', 'run': 'execute'}.get(name, 'other')
 
 
+_LIVE_MD_BLOCK_RE = re.compile(
+    r'(?:^|\n)[ \t]{0,3}(?:#{1,6}[ \t]+\S|[-*+][ \t]+\S|\d+[.)][ \t]+\S|>[ \t]+\S)',
+)
+_LIVE_MD_RULE_RE = re.compile(r'(?:^|\n)[ \t]{0,3}(?:---+|===+|\*\*\*+|___+)[ \t]*\n')
+_LIVE_MD_TABLE_SEP_RE = re.compile(
+    r'(?:^|\n)[ \t]{0,3}\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*(?:\n|$)'
+)
+_LIVE_MD_URL_RE = re.compile(r'https?://\S+\s')
+_LIVE_MD_STRONG_RE = re.compile(
+    r'\*\*[^\s*](?:[^*\n]*?[^\s*])?\*\*'
+    r'|(?<![A-Za-z0-9_])__[^\s_](?:[^_\n]*?[^\s_])?__(?![A-Za-z0-9_])'
+)
+_LIVE_MD_ITALIC_RE = re.compile(
+    r'(?<!\*)\*[^\s*](?:[^*\n]{0,120}?[^\s*])?\*(?!\*)'
+    r'|(?<![A-Za-z0-9_])_[^\s_](?:[^_\n]{0,120}?[^\s_])?_(?![A-Za-z0-9_])'
+)
+
+
+PROSE_MIN_WIDTH = 116
+PROSE_BOUNDARY = re.compile(r'[。！？；]')
+
+
+def _needs_live_markdown(tail: str) -> bool:
+    """Return True once an unfrozen tail carries completed/block Markdown worth previewing live."""
+    if not tail:
+        return False
+    # Use the same paragraph breaks before and after freezing. Switching
+    # from a plain tail only at completion shifts the reader's scroll anchor.
+    if (PROSE_BOUNDARY.search(tail)
+            and any(len(line) >= PROSE_MIN_WIDTH for line in tail.splitlines())):
+        return True
+    if tail.count('~~') >= 2 or tail.count('`') >= 2 or '](' in tail:
+        return True
+    if ('**' in tail or '__' in tail) and _LIVE_MD_STRONG_RE.search(tail):
+        return True
+    if ('*' in tail or '_' in tail) and _LIVE_MD_ITALIC_RE.search(tail):
+        return True
+    if _LIVE_MD_BLOCK_RE.search(tail):
+        return True
+    if _LIVE_MD_RULE_RE.search(tail):
+        return True
+    if '|' in tail and _LIVE_MD_TABLE_SEP_RE.search(tail):
+        return True
+    if '://' in tail and _LIVE_MD_URL_RE.search(tail):
+        return True
+    return False
+
+
 class MarkdownStream:
-    """Freeze stable document ranges; append a plain-text tail in place."""
+    """Freeze stable document ranges; live-preview Markdown tails and append plain prose in place."""
 
     def __init__(self, row):
         self.row = row
@@ -204,6 +262,23 @@ class MarkdownStream:
         self._ref_done_source = None
         self.highlighted_until = None
         self.code_revision = None
+        self._live_rich_tail = False
+        self._live_rich_cost = 0.0
+        self._live_rich_at = 0.0
+        self._live_rich_deferred = False
+
+    def _clear_row_caches(self):
+        for attr in ('_code_ranges_scan', '_code_ranges_cache'):
+            mapping = getattr(self.row, attr, None)
+            if isinstance(mapping, dict):
+                mapping.clear()
+        for attr in (
+            '_inline_code_prefix_scan', '_framed_prefix_cache', '_inline_scan',
+            '_inline_codes_cache', '_card_cache', '_framed_blocks_cache',
+            '_overlay_key',
+        ):
+            if hasattr(self.row, attr):
+                setattr(self.row, attr, None)
 
     def reset_document(self):
         if self.start_pos == 0:
@@ -223,21 +298,32 @@ class MarkdownStream:
         self.code_revision = None
         self.tail_position = self.start_pos
         self._ref_done_source = None
-        for attr in ('_code_ranges_scan', '_code_ranges_cache'):
-            mapping = getattr(self.row, attr, None)
-            if isinstance(mapping, dict):
-                mapping.clear()
-        for attr in (
-            '_inline_code_prefix_scan', '_framed_prefix_cache', '_inline_scan',
-            '_inline_codes_cache', '_card_cache', '_framed_blocks_cache',
-        ):
-            if hasattr(self.row, attr):
-                setattr(self.row, attr, None)
+        self._live_rich_tail = False
+        self._live_rich_cost = 0.0
+        self._live_rich_at = 0.0
+        self._live_rich_deferred = False
+        cancel = getattr(self.row, '_cancel_live_markdown_timer', None)
+        if callable(cancel):
+            cancel()
+        self._clear_row_caches()
 
     def _cursor(self):
         return QTextCursor(self.row.body.document())
 
-    def _remove_tail(self):
+    def _remove_tail(self, *, clear_caches=False):
+        if clear_caches:
+            self._clear_row_caches()
+        if self._live_rich_tail and self.end == self.start_pos:
+            if self.start_pos == 0:
+                self.row.body.clear()
+                return self._cursor()
+            cursor = self._cursor()
+            cursor.setPosition(self.start_pos)
+            cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+            cursor.removeSelectedText()
+            cursor.setBlockFormat(QTextBlockFormat())
+            cursor.setBlockCharFormat(QTextCharFormat())
+            return cursor
         cursor = self._cursor()
         cursor.setPosition(self.end)
         block = cursor.block()
@@ -259,6 +345,26 @@ class MarkdownStream:
             cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
 
     def _rich(self, cursor, source, *, highlight=True):
+        # Large literal paragraphs (e.g. pasted logs without Markdown
+        # delimiters) need only one insertion. Keep all links, whitespace
+        # rules, Markdown syntax and control characters on the importer path.
+        long_answer = len(source) >= 8192 and getattr(self.row, 'role', None) == 'assistant'
+        han_only = long_answer and re.fullmatch(r'[\u4e00-\u9fff]+', source)
+        if han_only or (long_answer and '_' not in source and re.fullmatch(r'[\w，。！？、；：“”（）]+', source)):
+            from codepulse.desktop.theme.desktop_typography import CHAT_PARAGRAPH_GAP_RATIO
+            layout = QTextBlockFormat()
+            layout.setLineHeight(chat_line_height(self.row.font_size),
+                                 QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+            layout.setBottomMargin(round(self.row.font_size * CHAT_PARAGRAPH_GAP_RATIO))
+            cursor.setBlockFormat(layout)
+            style = self.row._plain_stream_format()
+            # Basic Han ideographs need no contextual shaping. Keep the
+            # selected font stack, metrics and fallbacks, and leave mixed
+            # scripts, variation selectors and combining marks to Qt.
+            if han_only:
+                style.setFontStyleStrategy(style.font().styleStrategy() | QFont.StyleStrategy.PreferNoShaping)
+            cursor.insertText(source, style)
+            return
         self.parses += 1
         position = cursor.position()
         fragment, layout, marker = self.row._markdown_fragment(
@@ -266,6 +372,21 @@ class MarkdownStream:
             at_start=position == 0)
         cursor.insertFragment(fragment)
         block = self.row.body.document().findBlock(position)
+        # A table imported on its own starts with an empty frame boundary.
+        # Reuse the preceding paragraph boundary just like a single import.
+        # Never merge into a list, quote, code card or another table.
+        if (not block.text() and block.next().isValid() and block.previous().isValid()
+                and block.previous().text() and block.next().blockFormat().boolProperty(TABLE_CELL_BLOCK)
+                and not layout.hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
+                and layout.topMargin() == 0):
+            prev = block.previous()
+            fmt = prev.blockFormat()
+            if (prev.textList() is None and not fmt.boolProperty(TABLE_CELL_BLOCK)
+                    and not fmt.intProperty(QTextFormat.Property.BlockQuoteLevel)
+                    and not fmt.hasProperty(QTextFormat.Property.BlockCodeFence)
+                    and not fmt.hasProperty(QTextFormat.Property.BlockCodeLanguage)):
+                QTextCursor(block).deletePreviousChar()
+                return
         if not block.text() and block.next().isValid() and block.next().textList() is not None:
             trim = QTextCursor(block)
             trim.deleteChar()
@@ -313,12 +434,60 @@ class MarkdownStream:
                     paint.mergeCharFormat(ink)
                 # Only fresh literal text with a uniform code format. Qt uses
                 # UTF-16 positions, so a length mismatch needs the block path.
-                row._highlight_code_blocks([(begin, finish)], literal=inserted)
+                self._highlight_literal(doc, begin, inserted)
             else:
                 row._highlight_code_blocks([(begin, finish)])
             self.highlighted_until = finish
         if reuse:
             row._code_ranges_cache[id(doc)] = (doc, doc.revision(), cached[2])
+
+    def _highlight_literal(self, doc, begin, text):
+        """Colour both visible ends first for a large, final literal card.
+
+        Line offsets here have already been checked against Qt's UTF-16
+        positions. The text and copy range are complete before the first
+        paint. Only token colours may be pending between event loop turns.
+        """
+        row = self.row
+        stream = row.stream
+        if (not stream.adapter.stopped or not stream.state.blocks
+                or stream.state.blocks[-1].id != stream.active_text
+                or text.count('\n') < 1024):
+            row._highlight_code_blocks([(begin, begin + len(text) + 1)], literal=text)
+            return
+
+        # Each slice contains complete lines. Keep the usual synchronous
+        # path for a live fence that might be sealed into a process run.
+        offsets = [0]
+        for i, match in enumerate(re.finditer('\n', text), 1):
+            if i % 128 == 0:
+                offsets.append(match.end())
+        offsets.append(len(text) + 1)
+
+        def colour(index):
+            start, end = offsets[index:index + 2]
+            row._highlight_code_blocks([(begin + start, begin + end)], literal=text[start:end - 1])
+
+        last = len(offsets) - 2
+        colour(0)
+        colour(last)
+        source = row._md_text
+
+        def resume(index=1):
+            # A reset, new answer or browser pool reuse invalidates the job.
+            if (row._markdown_stream is not self or row._md_text is not source
+                    or row._body is None or row._body.document() is not doc):
+                return
+            cursor = QTextCursor(doc)
+            cursor.beginEditBlock()
+            try:
+                colour(index)
+            finally:
+                cursor.endEditBlock()
+            if index + 1 < last:
+                QTimer.singleShot(1, row, lambda: resume(index + 1))
+
+        QTimer.singleShot(1, row, resume)
 
     def _split_closed_code_suffix(self, segment):
         """Return trailing Markdown after a live fence closes in the same segment."""
@@ -429,7 +598,9 @@ class MarkdownStream:
         block.setRightMargin(14)
         card = stream_code and '\n' in fence[1] and bool(fence[1].strip())
         if not card:
-            block.setTopMargin(30)
+            # Match desktop_chat_code.CODE_VERTICAL_PADDING (12) so single-line
+            # streaming fences don't jump -18px upward when line 2 arrives.
+            block.setTopMargin(12 if stream_code else 30)
             block.setBottomMargin(12)
         cursor.setBlockFormat(block)
         if stream_code and fence[2] and len(fence[1]) >= 4096:
@@ -447,7 +618,7 @@ class MarkdownStream:
         elif fence[2]:
             row._highlight_code_blocks([(self.tail_position, cursor.position()+1)])
 
-    def render(self, source, *, done=False, live=False, previous_revision=None):
+    def render(self, source, *, done=False, live=False, previous_revision=None, force_live_rich=False):
         row = self.row
         stream_code = getattr(row, 'role', None) == 'assistant'
         if done and has_link_reference_definition(source):
@@ -455,7 +626,7 @@ class MarkdownStream:
                 return False
             if self.frozen or self.tail or self.code is not None:
                 self.reset_document()
-            cursor = self._remove_tail()
+            cursor = self._remove_tail(clear_caches=self._live_rich_tail)
             if source:
                 self._separate(cursor)
                 self.tail_position = cursor.position()
@@ -464,7 +635,12 @@ class MarkdownStream:
             self.frozen = len(source)
             self.tail = ''
             self.code = None
+            self._live_rich_tail = False
+            self._live_rich_deferred = False
             self._ref_done_source = source
+            cancel = getattr(row, '_cancel_live_markdown_timer', None)
+            if callable(cancel):
+                cancel()
             row._md_pending = False
             row._md_start = 0
             row._md_end = row.body.document().characterCount() - 1
@@ -472,6 +648,17 @@ class MarkdownStream:
         self._ref_done_source = None
         initial = stream_code and not self.frozen and not self.tail and not self.start_pos
         fence = self._single_closed_card(source) if initial and len(source) >= 4096 else None
+        # The last delta can contain both more code and its closer. Reuse the
+        # literal prefix (including its syntax colours) even after a paragraph
+        # has already frozen. Ambiguous mixed Markdown still uses the importer.
+        if (not fence and stream_code and len(source) - self.frozen >= 4096
+                and source.endswith(('```', '~~~', '```\n', '~~~\n'))
+                and (self.code or (not self.tail and self.frozen))
+                and (not self.frozen or source.endswith('\n\n', 0, self.frozen))):
+            candidate = self._single_closed_card(source[self.frozen:])
+            if (candidate and self._literal_matches_import(candidate[1])
+                    and (not self.code or candidate[1].startswith(self.code[1]))):
+                fence = candidate
         if fence is None:
             advance_by, fence = stream_tail(source[self.frozen:], self.tail, self.code)
         else:
@@ -504,7 +691,7 @@ class MarkdownStream:
         if froze:
             segment = source[self.frozen:cut]
             if initial_card is not None:
-                cursor = self._remove_tail()
+                cursor = self._remove_tail(clear_caches=self._live_rich_tail)
                 if introduction:
                     self._rich(cursor, introduction)
                     self._separate(cursor)
@@ -537,7 +724,7 @@ class MarkdownStream:
                 self._separate(cursor)
                 self._rich(cursor, segment[len(self.tail):])
             else:
-                cursor = self._remove_tail()
+                cursor = self._remove_tail(clear_caches=self._live_rich_tail)
                 self._separate(cursor)
                 self._rich(cursor, segment)
             self.end = cursor.position()
@@ -545,14 +732,77 @@ class MarkdownStream:
             self.tail = ''
             self.code = None
             self.highlighted_until = None
+            self._live_rich_tail = False
+            self._live_rich_deferred = False
+            cancel = getattr(row, '_cancel_live_markdown_timer', None)
+            if callable(cancel):
+                cancel()
         tail = source[self.frozen:]
-        # Plain append never reparses any existing content, including long
-        # unterminated paragraphs. Code closure changes ink only, not geometry.
-        incremental = live and not done and tail.startswith(self.tail) and self.code is None and fence is None
+        # Plain prose appends in place without reparsing. Once the unfrozen tail
+        # holds lists, tables or completed Markdown (which stable_cut keeps open
+        # until EOF), preview it richly while streaming with adaptive throttling.
+        want_live_rich = (
+            stream_code and live and not done and fence is None and bool(tail)
+            and (self._live_rich_tail or _needs_live_markdown(tail))
+        )
+        incremental = (
+            live and not done and not want_live_rich
+            and tail.startswith(self.tail) and self.code is None and fence is None
+        )
         code_append = (fence is not None and self.code is not None
                        and fence[0] == self.code[0] and fence[1].startswith(self.code[1]))
         plain_tail = False
-        if incremental and self.tail:
+        if want_live_rich:
+            if not force_live_rich and self._live_rich_tail and tail == self.tail:
+                self._live_rich_deferred = False
+                row._md_pending = False
+                row._md_start = 0
+                row._md_end = row.body.document().characterCount() - 1
+                return True
+            added = tail[len(self.tail):] if tail.startswith(self.tail) else tail
+            now = time.monotonic()
+            interval = min(0.22, max(0.032, self._live_rich_cost * 4.0))
+            newline_fast = '\n' in added and self._live_rich_cost < 0.025
+            should_render = (
+                force_live_rich
+                or not self._live_rich_tail
+                or newline_fast
+                or (now - self._live_rich_at) >= interval
+            )
+            if not should_render:
+                self._live_rich_deferred = True
+                schedule = getattr(row, '_schedule_live_markdown_flush', None)
+                if callable(schedule):
+                    wait_ms = max(16, int((interval - (now - self._live_rich_at)) * 1000) + 4)
+                    schedule(wait_ms)
+                row._md_pending = False
+                row._md_start = 0
+                row._md_end = row.body.document().characterCount() - 1
+                return True
+            t0 = time.perf_counter()
+            cursor = self._remove_tail(clear_caches=self._live_rich_tail)
+            self._separate(cursor)
+            self.tail_position = cursor.position()
+            self._rich(cursor, tail)
+            self._live_rich_tail = True
+            self._live_rich_cost = time.perf_counter() - t0
+            self._live_rich_at = time.monotonic()
+            self._live_rich_deferred = False
+            cancel = getattr(row, '_cancel_live_markdown_timer', None)
+            if callable(cancel):
+                cancel()
+        elif done and not froze and fence is None and self._live_rich_tail and tail == self.tail:
+            # The live-rich tail already matches the final Markdown; freeze it
+            # in place so completion produces zero reparse or visual jump.
+            self.end = row.body.document().characterCount() - 1
+            self.frozen = len(source)
+            tail = ''
+            self._live_rich_tail = False
+            self._live_rich_deferred = False
+            cancel = getattr(row, '_cancel_live_markdown_timer', None)
+            if callable(cancel):
+                cancel()
+        elif incremental and self.tail:
             cursor = row.body.textCursor()
             end = row.body.document().characterCount() - 1
             if cursor.hasSelection() or cursor.position() != end:
@@ -580,7 +830,13 @@ class MarkdownStream:
                                      previous_revision=None if suffix else previous_revision)
         else:
             self.highlighted_until = None
-            cursor = self._remove_tail()
+            was_rich = self._live_rich_tail
+            cursor = self._remove_tail(clear_caches=was_rich)
+            self._live_rich_tail = False
+            self._live_rich_deferred = False
+            cancel = getattr(row, '_cancel_live_markdown_timer', None)
+            if callable(cancel):
+                cancel()
             if tail:
                 self._separate(cursor)
                 self.tail_position = cursor.position()
@@ -603,15 +859,22 @@ class MarkdownStream:
 def regular_process_text(document):
     """Remove emphasis faces from process text without losing links or code."""
     cursor = QTextCursor(document)
-    cursor.select(QTextCursor.SelectionType.Document)
     style = QTextCharFormat()
     style.setFontWeight(400)
     style.setFontStyleName('')
-    cursor.mergeCharFormat(style)
-    block = document.firstBlock()
-    while block.isValid():
-        QTextCursor(block).mergeBlockCharFormat(style)
-        block = block.next()
+    # Batch char and block-char edits so Qt relayouts instead of leaving
+    # modified blocks stuck at lineCount() == 0 after font size changes.
+    cursor.beginEditBlock()
+    try:
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.mergeCharFormat(style)
+        block = document.firstBlock()
+        while block.isValid():
+            cursor.setPosition(block.position())
+            cursor.mergeBlockCharFormat(style)
+            block = block.next()
+    finally:
+        cursor.endEditBlock()
 
 
 class ReasoningMarkdown:
@@ -782,6 +1045,8 @@ class StreamRenderer(QObject):
         self.timer = FrameBatcher(self, self.flush)
         self.native_tools = {}
         self._full_sealed_texts = {}
+        self._sealed_times = {}
+        self._thought_durations = {}
         self.decoders = {}
         self.presented = None
         self.animated = False
@@ -806,6 +1071,7 @@ class StreamRenderer(QObject):
         self._hydrating = False
         self._pending_events = []
         self._pending_ids = set()
+        self.deferred_tool_ids: set[str] = set()
 
     def _settled(self):
         self.settling = False
@@ -911,9 +1177,16 @@ class StreamRenderer(QObject):
     def notice(self, text, name='meta'):
         self.feed(self.adapter.notice(text, name), immediate=not self.live())
 
-    def thinking(self, text):
+    def thinking(self, text, *, duration_s=None, close=False):
         self.animated = self.animated or self.live()
-        self.feed(self.adapter.delta('thinking', text), immediate=not self.live())
+        events = self.adapter.delta('thinking', text)
+        if duration_s is not None:
+            for ev in events:
+                if ev.get('t') == 'thought.delta' and ev.get('itemId') is not None:
+                    self._thought_durations[ev['itemId']] = float(duration_s)
+        if close:
+            self.adapter.close('thinking')
+        self.feed(events, immediate=not self.live())
 
     def tool(self, event, *, immediate=False):
         from codepulse.agent_events import ToolPhase
@@ -972,7 +1245,35 @@ class StreamRenderer(QObject):
         else:
             self.finish('error', {'code': 'transport', 'message': message})
 
-    def finish(self, reason='end', error=None):
+    _DEFER_TOOL_THRESHOLD = 5
+    _TOOL_REPLAY_BATCH = 2
+
+    def _defer_completed_tools(self):
+        """Leave the unpainted tail of a completed turn as native receipts.
+
+        Existing rows, including in-flight approvals, must still be updated.
+        Only defer a consecutive group before the final answer so expanding
+        later never reorders thoughts, commentary or previously visible rows.
+        """
+        if (self.replaying_history or self.defer_history_details
+                or len(self.native_tools) < self._DEFER_TOOL_THRESHOLD):
+            return
+        from codepulse.agent.contracts import ToolPhase
+        pending = set()
+        for block in reversed(self.state.blocks):
+            if not pending and block.kind == 'text':
+                continue
+            if block.kind != 'tool' or block.id in self.rendered:
+                break
+            event = self.native_tools.get(block.id)
+            if (event is None or event.phase != ToolPhase.END or event.result is None
+                    or event.approval_status or not block.done):
+                break
+            pending.add(block.id)
+        if len(pending) >= self._DEFER_TOOL_THRESHOLD:
+            self.deferred_tool_ids = pending
+
+    def finish(self, reason='end', error=None, *, defer_tools=False):
         if self.row._body is None and getattr(self.row, "_dehydrated", False):
             if reason == 'end' and not error:
                 return
@@ -989,6 +1290,8 @@ class StreamRenderer(QObject):
             self._drain_pending(track_deliveries=not self.defer_history_details)
         if error:
             self.state = replace(self.state, error=error)
+        if defer_tools:
+            self._defer_completed_tools()
         if self.finishing and revealed:
             self.flush()
         if not self.finishing:
@@ -1004,6 +1307,7 @@ class StreamRenderer(QObject):
         self.decoders.clear()
 
     def reset(self):
+        self.deferred_tool_ids.clear()
         self._hydrate_timer.stop()
         self._hydrate_state = None
         self._hydrate_skip_ids = set()
@@ -1019,6 +1323,7 @@ class StreamRenderer(QObject):
         self.presented = None
         self.native_tools.clear()
         self._full_sealed_texts.clear()
+        self._thought_durations.clear()
         self.decoders.clear()
         self.requesting.stop()
         self.finish_timer.stop()
@@ -1033,6 +1338,7 @@ class StreamRenderer(QObject):
         activity = self.row.activity
         self._hydrate_state = None
         self._hydrate_skip_ids.clear()
+        self.deferred_tool_ids.clear()
         error_message = (
             (saved_error.get('message') if isinstance(saved_error, dict) else '')
             or '请求失败'
@@ -1056,7 +1362,7 @@ class StreamRenderer(QObject):
             return
         self._hydrating = True
         try:
-            self.flush(max_blocks=4)
+            self.flush(max_blocks=self._TOOL_REPLAY_BATCH if self.deferred_tool_ids else 4)
         except Exception:
             self._hydrate_state = None
             if self.row.activity is not None:
@@ -1077,7 +1383,7 @@ class StreamRenderer(QObject):
         if self._hydrating:
             return
         self._hydrate_timer.stop()
-        if not self.defer_history_details and self._hydrate_state is None:
+        if not self.defer_history_details and not self.deferred_tool_ids and self._hydrate_state is None:
             return
         row = self.row
         activity = row.activity
@@ -1092,27 +1398,35 @@ class StreamRenderer(QObject):
                 self.state.error,
                 row._full_body_text,
             )
-            self.rendered.clear()
-            self.active_text = None
-            self.marker = False
-            self.presented = None
-            last_tool = self._last_sealing_tool_index()
-            has_sealed_prose = any(
-                i < last_tool and b.kind == 'text' and b.buf
-                and self.adapter.notices.get(b.id, b.name) not in {'meta', 'error', 'command'}
-                for i, b in enumerate(self.state.blocks)
-            )
-            if not has_sealed_prose and row._md_text:
-                self._hydrate_skip_ids = {
-                    b.id for i, b in enumerate(self.state.blocks)
-                    if i > last_tool and b.kind == 'text'
-                    and self.adapter.notices.get(b.id, b.name) not in {'meta', 'error', 'command'}
-                }
+            if self.deferred_tool_ids:
+                # Live prose was already sealed before the first deferred tool.
+                # Preserve the final document, selection and existing records.
+                for key in self.deferred_tool_ids:
+                    self.rendered.pop(key, None)
             else:
-                self._hydrate_skip_ids.clear()
-                row.reset_body(keep_stream=True)
+                self.rendered.clear()
+                self.active_text = None
+                self.marker = False
+                self.presented = None
+                last_tool = self._last_sealing_tool_index()
+                has_sealed_prose = any(
+                    i < last_tool and b.kind == 'text' and b.buf
+                    and self.adapter.notices.get(b.id, b.name) not in {'meta', 'error', 'command'}
+                    for i, b in enumerate(self.state.blocks)
+                )
+                if not has_sealed_prose and row._md_text:
+                    self._hydrate_skip_ids = {
+                        b.id for i, b in enumerate(self.state.blocks)
+                        if i > last_tool and b.kind == 'text'
+                        and self.adapter.notices.get(b.id, b.name) not in {'meta', 'error', 'command'}
+                    }
+                else:
+                    self._hydrate_skip_ids.clear()
+                    row.reset_body(keep_stream=True)
         self._hydrating = True
         try:
+            if self.deferred_tool_ids and batch_limit is not None:
+                batch_limit = min(batch_limit, self._TOOL_REPLAY_BATCH)
             use_batch = batch_limit is not None and len(self.state.blocks) > batch_limit
             if use_batch:
                 self.flush(max_blocks=batch_limit)
@@ -1131,9 +1445,11 @@ class StreamRenderer(QObject):
         finally:
             self._hydrating = False
 
-    def record_full_sealed_text(self, full_text: str) -> None:
-        """Remember the untruncated text for the active pre-tool block during deferred history restore."""
+    def record_full_sealed_text(self, full_text: str, *, at=None) -> None:
+        """Keep original timing and any truncated prose across deferred history restore."""
         block_id = self.adapter.channels.get('text')
+        if block_id and at is not None:
+            self._sealed_times[block_id] = at
         if block_id and full_text:
             self._full_sealed_texts[block_id] = full_text
 
@@ -1141,7 +1457,7 @@ class StreamRenderer(QObject):
         full_sealed = self._full_sealed_texts.get(self.active_text) if self.active_text else None
         if full_sealed is not None:
             self.row._pending_seal_text = full_sealed
-        self.row.seal_before_tool()
+        self.row.seal_before_tool(at=self._sealed_times.get(self.active_text))
 
     def _block_tool_name(self, block) -> str:
         if block.kind == 'tool':
@@ -1198,11 +1514,15 @@ class StreamRenderer(QObject):
             self.state = replace(self.state, blocks=tuple(kept), error=None)
             for block_id in dropped:
                 self.rendered.pop(block_id, None)
+                self._thought_durations.pop(block_id, None)
+            if self.row.activity is not None and hasattr(self.row.activity, 'drop_thought_rows'):
+                self.row.activity.drop_thought_rows(dropped)
         self.active_text = None
         self.adapter.channels.pop('text', None)
         self.adapter.channels.pop('thinking', None)
         self.timer.stop()
         self.row.reset_body(keep_stream=True)
+        return dropped
 
     def _reveal_fence(self, buf, previous_length, shown):
         """Keep a buffered closing fence together so a partial marker
@@ -1222,7 +1542,7 @@ class StreamRenderer(QObject):
         return shown
 
     def flush(self, *, animate=False, max_blocks=None):
-        if self.replaying_history:
+        if self.replaying_history or (self._hydrate_state is not None and not self._hydrating):
             return
         self._drain_pending(track_deliveries=not self.defer_history_details)
         self.timer.stop()
@@ -1322,20 +1642,32 @@ class StreamRenderer(QObject):
                             row._render_text('\n\n', live=live_reveal)
                         self.active_text = block.id
                     before = previous.buf if previous else ''
-                    row._render_text(block.buf[len(before):], done=block.done, live=live_reveal)
+                    row._render_text(block.buf[len(before):], done=block.done, live=live_reveal,
+                                     force_live_rich=not animate)
                 elif block.kind == 'thinking':
                     before = previous.buf if previous else ''
                     if len(block.buf) > len(before):
                         activity = row.add_activity()
-                        activity._render_reasoning(block.buf[len(before):], block_id=block.id)
+                        activity._render_reasoning(
+                            block.buf[len(before):],
+                            block_id=block.id,
+                            duration_s=self._thought_durations.get(block.id),
+                        )
                     if block.done and row.activity is not None:
                         thought = row.activity._thought_rows.get(block.id)
                         if thought is not None:
                             thought.set_completed()
                 elif block.kind == 'tool':
-                    if previous is None and not self._hydrate_skip_ids and self._seals_preceding_text(block):
+                    deferred = block.id in self.deferred_tool_ids
+                    if (previous is None and not self._hydrate_skip_ids and not (deferred and self._hydrating)
+                            and self._seals_preceding_text(block)):
                         self._seal_before_tool()
-                    self._canonical_tool(block, previous)
+                    if deferred and not self._hydrating:
+                        activity = row.add_activity()
+                        activity._deferred_stream = self
+                        activity._observe_tool_progress(self.native_tools[block.id])
+                    else:
+                        self._canonical_tool(block, previous)
                 else:
                     if previous is None and not self._hydrate_skip_ids and block.kind == 'tool_use' and self._seals_preceding_text(block):
                         self._seal_before_tool()
@@ -1383,7 +1715,10 @@ class StreamRenderer(QObject):
             row._refresh_footer()
             row.changed.emit()
         if self.pending():
-            self.timer.schedule()
+            # Disclosure replay has its own timer. A simultaneous live frame
+            # would bypass the batch limit and skip still-deferred receipts.
+            if not self._hydrating:
+                self.timer.schedule()
         elif self.finishing and not self.finish_timer.isActive() and not self.settling:
             self.settling = True
             self.finish_timer.start()
@@ -1420,7 +1755,7 @@ class StreamRenderer(QObject):
             phase, result = native.phase, native.result
         activity._render_tool_event(ToolEvent(block.id, name, arguments, phase, result, status, approval,
                                                duration_ms=native.duration_ms if native else None))
-        record = activity.records[block.id]
+        record = activity._records[block.id]
         kind = tool_display(name)[1] if native else {
             'read': '读取', 'edit': '编辑', 'search': '搜索',
             'execute': '运行', 'other': '工具'}.get(block.tool_kind, '工具')

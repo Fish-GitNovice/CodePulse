@@ -742,15 +742,18 @@ def test_long_historical_reasoning_renders_in_scrollbox_without_expand_button(qa
         QTest.qWait(40)
 
         row = window.transcript.current
-        assert not row.activity.has_reasoning()
-        assert not row.activity._thought_rows
+        assert row.activity.has_reasoning()
         assert window.conversation.history[-1].thinking_blocks[0].thinking == long_thinking
-        # Keep the bounded scroll regression independent of private raw thinking.
-        row.activity._render_reasoning(long_thinking.replace("思考", "摘要"))
-        row.activity.complete_active_thought()
-        row.activity._refresh_summary()
         row.activity.summary_toggle.click()
         qapp.processEvents()
+        deadline = time.monotonic() + 3
+        while row.activity._deferred_stream is not None and time.monotonic() < deadline:
+            QTest.qWait(10)
+            qapp.processEvents()
+        batch = row.activity.timeline.batches[-1]
+        if batch.button.isVisible():
+            batch.button.click()
+            qapp.processEvents()
         thought = next(iter(row.activity._thought_rows.values()))
         assert thought.findChild(QPushButton, 'expandHistoricalReasoning') is None
         thought.toggle.click()
@@ -762,8 +765,7 @@ def test_long_historical_reasoning_renders_in_scrollbox_without_expand_button(qa
         assert thought.browser is not None
         assert thought.browser.height() == thought.LIVE_HEIGHT
         assert thought.browser.verticalScrollBar().maximum() > 0
-        assert '摘要结尾标记。' in thought.browser.toPlainText()
-        assert '思考结尾标记。' not in thought.browser.toPlainText()
+        assert '思考结尾标记。' in thought.browser.toPlainText()
     finally:
         window.close()
         window.deleteLater()

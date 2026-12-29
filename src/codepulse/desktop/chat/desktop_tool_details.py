@@ -121,7 +121,7 @@ class ShellOutput(ChatPlainTextEdit):
         horizontal = self.horizontalScrollBar()
         if (self.horizontalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
                 and horizontal.maximum() > horizontal.minimum()):
-            height += horizontal.sizeHint().height()
+            height += 6
         height = min(self.MAX_HEIGHT, max(self.fontMetrics().lineSpacing() + 2, round(height)))
         if self.height() != height:
             self.setFixedHeight(height)
@@ -154,7 +154,7 @@ class ShellOutput(ChatPlainTextEdit):
                 clear = QColor(0, 0, 0, 0)
                 painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
             else:
-                solid = theme.token_color('shell_bg')
+                solid = theme.token_color(self.property('_toolDetailBgToken') or 'shell_bg')
                 clear = QColor(solid)
                 clear.setAlpha(0)
             if top:

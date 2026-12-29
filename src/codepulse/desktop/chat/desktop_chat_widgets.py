@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QTextLayout,
     QTextListFormat,
     QTextOption,
+    QTransform,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -43,7 +44,7 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
-from codepulse.desktop.chat.desktop_chat_code import MAJOR_DIVIDER_PROP, PRIORITY_TIER_PROP
+from codepulse.desktop.chat.desktop_chat_code import MAJOR_DIVIDER_PROP, PRIORITY_TIER_PROP, restore_prose_selection
 from codepulse.desktop.chat.desktop_chat_navigator import _timestamp_moment
 from codepulse.desktop.chat.desktop_stream_widgets import span_text
 from codepulse.desktop.theme import desktop_theme as theme
@@ -65,7 +66,7 @@ def message_appearance_signature(preferences):
     """One comparison contract for eagerly and lazily refreshed message rows."""
     return (theme.current(), preferences.chat_font_size, preferences.chat_font_family,
             preferences.show_elapsed, getattr(preferences, 'stream_animation', True),
-            theme.animation_enabled())
+            theme.overlay_revision(), theme.animation_enabled())
 
 
 
@@ -216,8 +217,57 @@ def _paint_inline_pill_slice(painter: QPainter, rect: QRectF, radius: float, *,
     painter.restore()
 
 
+def _blit_device_pixmap(
+    painter: QPainter,
+    pixmap: QPixmap,
+    phys_x0: int = 0,
+    phys_y0: int = 0,
+) -> None:
+    """Blit a DPR-matched offscreen pixmap onto exact integer device pixels.
+
+    On fractional DPRs (1.25x/1.5x/1.75x) with a non-integer device translation
+    (e.g. an odd logical scroll offset at 150% DPI), Qt 6's QRasterPaintEngine
+    switches rounding mid-pixmap in ``drawPixmap``, shifting one half by 1px and
+    causing text lines to jump or slice when toggling between cached and layer
+    painting. Toggling the pixmap's DPR metadata to 1.0 (zero-copy when unique)
+    and drawing at a 1:1 integer device offset removes the midpoint seam.
+    """
+    ratio = pixmap.devicePixelRatioF() or 1.0
+    dt = painter.deviceTransform()
+    if (dt.isRotating() or dt.m11() <= 0.0 or dt.m22() <= 0.0
+            or abs(dt.m11() - ratio) > 1e-4 or abs(dt.m22() - ratio) > 1e-4):
+        painter.drawPixmap(QPointF(phys_x0 / ratio, phys_y0 / ratio), pixmap)
+        return
+    sx, sy = float(dt.m11()), float(dt.m22())
+    base_x = math.floor(dt.dx() + 0.5)
+    base_y = math.floor(dt.dy() + 0.5)
+    if (ratio == float(int(ratio))
+            and abs(dt.dx() - base_x) < 1e-6 and abs(dt.dy() - base_y) < 1e-6):
+        painter.drawPixmap(QPointF(phys_x0 / ratio, phys_y0 / ratio), pixmap)
+        return
+    painter.save()
+    try:
+        painter.setTransform(
+            QTransform.fromTranslate(
+                (base_x + phys_x0 - dt.dx()) / sx,
+                (base_y + phys_y0 - dt.dy()) / sy,
+            ),
+            True,
+        )
+        painter.scale(1.0 / sx, 1.0 / sy)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        pixmap.setDevicePixelRatio(1.0)
+        try:
+            painter.drawPixmap(0, 0, pixmap)
+        finally:
+            pixmap.setDevicePixelRatio(ratio)
+    finally:
+        painter.restore()
+
+
 _CACHED_BROWSER_REFS: list[weakref.ref] = []
 _MAX_CACHED_BROWSERS = 36
+_LAST_SCROLL_BROWSER = None
 
 
 class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
@@ -226,6 +276,8 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
     resized = Signal()
     _code_cards = ()
     _inline_codes = ()
+    _prefix_layer = None
+    _prefix_revision = None
     # 悬停中的那条链接：(begin, finish, 字色, 字体)；None = 指针没压在链接上。
     # 下划线是画出来的，不进文档格式（见 `_paint_link_underline`）。
     _hover_link = None
@@ -396,6 +448,12 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 origin = line.cursorToX(inside)[0]
                 left = anchor.x() + line.cursorToX(first)[0] - origin
                 right = anchor.x() + line.cursorToX(last)[0] - origin
+                if last > first:
+                    tail_cursor = self._cursor_at(document, base + last)
+                    tail_fmt = tail_cursor.charFormat()
+                    if (tail_fmt.fontLetterSpacingType() == QFont.SpacingType.AbsoluteSpacing
+                            and tail_fmt.fontLetterSpacing() > 0):
+                        right -= tail_fmt.fontLetterSpacing()
                 if right <= left:
                     continue
                 rects.append((left, right, anchor.y() + line.ascent()))
@@ -502,16 +560,8 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
 
     def anchor_stop(self, position):
         """`position` 落在某个锚点里时返回它右侧边界，否则 None。"""
-        iterator = self.document().findBlock(position).begin()
-        while not iterator.atEnd():
-            fragment = iterator.fragment()
-            if fragment.isValid():
-                start = fragment.position()
-                stop = start + len(fragment.text())
-                if start <= position < stop and fragment.charFormat().isAnchor():
-                    return stop
-            iterator += 1
-        return None
+        span = self._link_span_at(position)
+        return span[1] if span is not None else None
 
     def drop_anchor_focus_ring(self):
         """把落在链接上的光标（和那层看不见的选中）收掉，焦点框就不会画出来。"""
@@ -590,6 +640,8 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 # latter exposes internal frame markers inside table selections.
                 mime.setText(rich.toPlainText())
                 mime.setHtml(rich.toHtml())
+        if cursor.hasSelection():
+            restore_prose_selection(cursor, mime)
         return mime
 
     def _owner_message(self):
@@ -728,14 +780,14 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         return (
             w, h, ratio, doc.revision(), doc.textWidth(),
             self.lineWrapMode().value, self.lineWrapColumnOrWidth(),
-            theme.current(), theme.animation_enabled(), font_sig,
+            theme.current(), theme.overlay_revision(), font_sig,
             self.palette().color(self.palette().ColorRole.Text).rgba(),
             cards_sig,
             inlines_sig,
             table_sig,
         )
 
-    def _cached_browser_pixmap(self) -> QPixmap | None:
+    def _cached_browser_pixmap(self, ratio: float | None = None) -> QPixmap | None:
         doc = self.document()
         if not self._can_use_paint_cache(doc):
             if getattr(self, "_disable_paint_cache", False) or doc.isEmpty():
@@ -743,11 +795,15 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             return None
         vp = self.viewport()
         w, h = vp.width(), vp.height()
-        ratio = vp.devicePixelRatioF() or 1.0
+        ratio = ratio or vp.devicePixelRatioF() or 1.0
         key = self._paint_cache_key(doc, w, h, ratio)
         cached = getattr(self, "_paint_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
+        # 分栏拖动时宽度每帧都变。命中仍可复用（如短气泡），否则走
+        # paintEvent 的局部绘制，避免为长回复反复生成整篇离屏位图。
+        if getattr(doc, '_codepulse_live_resize', False):
+            return None
         target_w = max(1, math.ceil(w * ratio))
         target_h = max(1, math.ceil(h * ratio))
         image = QPixmap(target_w, target_h)
@@ -781,54 +837,113 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         return image
 
     def paintEvent(self, event):
-        cached = self._cached_browser_pixmap()
-        if cached is not None:
-            dirty = event.rect()
-            if not dirty.isEmpty():
-                with QPainter(self.viewport()) as painter:
-                    painter.setClipRegion(event.region())
-                    painter.drawPixmap(0, 0, cached)
-                    if self._hover_link is not None:
-                        self._paint_link_underline(painter=painter)
-            return
         vp = self.viewport()
         dirty = event.rect().intersected(vp.rect())
         if dirty.isEmpty():
             return
+        with QPainter(vp) as painter:
+            # 重定向绘制时，目标缩放可能与视口不同。整页缓存与选区局部层
+            # 必须按同一目标像素网格栅格化，否则奇数滚动偏移会让正文跳动。
+            transform = painter.deviceTransform()
+            ratio = vp.devicePixelRatioF() or 1.0
+            if not transform.isRotating() and transform.m11() == transform.m22() > 0:
+                ratio = transform.m11()
+            painter.setClipRegion(event.region())
+            cached = self._cached_browser_pixmap(ratio)
+            if cached is None:
+                self._paint_partial_layer(painter, dirty, ratio)
+            else:
+                _blit_device_pixmap(painter, cached)
+                if self._hover_link is not None:
+                    self._paint_link_underline(painter=painter)
+
+    def _stable_region(self, dirty, ratio):
+        """Reuse the previous viewport above a live tail or in a long, finished message."""
+        if (dirty.width() != self.viewport().width() or dirty.height() < 96
+                or dirty.width() * dirty.height() * ratio ** 2 > 3_000_000
+                or self._hover_link is not None or self.textCursor().hasSelection()
+                or self.extraSelections() or self.verticalScrollBar().value()
+                or self.horizontalScrollBar().value() or getattr(self, '_disable_paint_cache', False)):
+            return None
+        owner = self._owner_message()
+        if owner is None or owner._body is not self:
+            return None
+        doc = self.document()
+        if getattr(doc, '_codepulse_live_resize', False):
+            return None
+        if owner._generating:
+            stream = owner._markdown_stream
+            if not stream or not stream.tail_position:
+                return None
+            tail = doc.findBlock(stream.tail_position)
+            if not tail.isValid():
+                return None
+            boundary = stream.tail_position
+            end = doc.documentLayout().blockBoundingRect(tail).top() - 4
+        else:
+            boundary = None
+            end = self.viewport().height()
+            if end <= dirty.height():
+                return None
+        if end <= dirty.top():
+            return None
+        key = (doc, boundary, ratio, dirty.width(), doc.textWidth(),
+               self.font().key(), self.palette().cacheKey(), theme.current(), theme.overlay_revision(),
+               self._code_cards, self._inline_codes)
+        return key, math.floor(end * ratio)
+
+    def _paint_partial_layer(self, vp_painter: QPainter, dirty: QRect, ratio: float) -> None:
         # 无论是否选中都统一先画到按设备像素对齐的透明离屏 QPixmap 再合成到视口：
         # 避免 Windows DirectWrite 在不透明视口上切换 ClearType RGB 亚像素渲染，
         # 让未选中行在产生/撤销选区时零字形抖动、零彩边变化。
-        ratio = vp.devicePixelRatioF() or 1.0
         phys_x0 = math.floor(dirty.left() * ratio)
         phys_y0 = math.floor(dirty.top() * ratio)
         phys_x1 = math.ceil((dirty.right() + 1) * ratio)
         phys_y1 = math.ceil((dirty.bottom() + 1) * ratio)
         layer = QPixmap(max(1, phys_x1 - phys_x0), max(1, phys_y1 - phys_y0))
-        layer.setDevicePixelRatio(ratio)
         layer.fill(Qt.GlobalColor.transparent)
+        prefix = self._stable_region(dirty, ratio)
+        previous, self._prefix_layer = self._prefix_layer, None
+        revision = self.document().revision()
+        strips = [(phys_y0, phys_y1)]
+        if (prefix and previous and self._prefix_revision == revision and previous[0] == prefix[0]):
+            _, old_y, old_end, old = previous
+            top = max(phys_y0, old_y)
+            bottom = min(phys_y1, old_end, prefix[1])
+            if top < bottom:
+                # Copy in integer device coordinates, including on odd logical
+                # scroll offsets at fractional DPR. Never resample text.
+                with QPainter(layer) as painter:
+                    painter.setClipRect(QRect(0, top - phys_y0, layer.width(), bottom - top))
+                    painter.drawPixmap(0, old_y - phys_y0, old)
+                strips = [(phys_y0, top), (bottom, phys_y1)]
+        layer.setDevicePixelRatio(ratio)
         origin = QPointF(phys_x0 / ratio, phys_y0 / ratio)
-        clip_rect = QRectF(origin.x(), origin.y(), layer.width() / ratio, layer.height() / ratio)
-        clip_aligned = QRect(
-            math.floor(clip_rect.left()),
-            math.floor(clip_rect.top()),
-            math.ceil(clip_rect.right()) - math.floor(clip_rect.left()),
-            math.ceil(clip_rect.bottom()) - math.floor(clip_rect.top()),
-        )
         with QPainter(layer) as painter:
             painter.translate(-origin)
-            self._paint_layers_onto(
-                painter,
-                clip_aligned,
-                draw_document=True,
-                clip_rect=clip_rect,
-                include_selections=True,
-                transparent_layer=True,
-            )
+            for start, stop in strips:
+                if start >= stop:
+                    continue
+                clip_rect = QRectF(origin.x(), start / ratio, layer.width() / ratio, (stop - start) / ratio)
+                painter.save()
+                painter.setClipRect(clip_rect)
+                self._paint_layers_onto(painter, clip_rect.toAlignedRect(), draw_document=True,
+                                        clip_rect=clip_rect, include_selections=True)
+                painter.restore()
             # 下划线画在文字之上、只在指针压着的那条链接下面。
             self._paint_link_underline(painter=painter)
-        with QPainter(vp) as vp_painter:
-            vp_painter.setClipRect(dirty)
-            vp_painter.drawPixmap(origin, layer)
+        _blit_device_pixmap(vp_painter, layer, phys_x0, phys_y0)
+        if prefix:
+            # Keep at most one extra viewport in memory across the transcript.
+            global _LAST_SCROLL_BROWSER
+            last = _LAST_SCROLL_BROWSER() if _LAST_SCROLL_BROWSER else None
+            if last is not self:
+                if last is not None and isValid(last):
+                    last._prefix_layer = None
+                _LAST_SCROLL_BROWSER = weakref.ref(self)
+            layer.setDevicePixelRatio(1.0)
+            self._prefix_layer = (prefix[0], phys_y0, min(phys_y1, prefix[1]), layer)
+            self._prefix_revision = revision
 
     def _first_block_near(self, clip_top: float, doc_layout, offset_y: int):
         """从裁切带上沿定位起始块，并在表格或带底边距的块之前多回退一步。"""
@@ -956,6 +1071,21 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             if owns_painter and active_painter is not None:
                 active_painter.end()
 
+    def _list_marker_body_font(self, block) -> QFont:
+        """Return the prose font driving bullet size and midline (skipping leading inline code)."""
+        default = self.document().defaultFont()
+        if block.blockFormat().headingLevel():
+            if not block.begin().atEnd():
+                return block.begin().fragment().charFormat().font().resolve(default)
+            return default
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid() and frag.text().strip() and not frag.charFormat().fontFixedPitch():
+                return frag.charFormat().font().resolve(default)
+            it += 1
+        return default
+
     def _paint_list_marker(
         self,
         painter,
@@ -967,7 +1097,7 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         *,
         transparent_layer: bool = False,
     ):
-        """按 Qt 的基线与几何落点重画一枚项目符号（`_paint_selected_list_markers` 的实现）。"""
+        """按 Qt 的基线与几何落点重画一枚项目符号（实心/空心圆点统一抗锯齿居中）。"""
         layout = block.layout()
         if layout is None or layout.lineCount() == 0:
             return
@@ -981,9 +1111,18 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         position = layout.position() + line.naturalTextRect().topLeft() + offset
         space_w = metrics.horizontalAdvance(' ')
         text = ''
+        qt_size = metrics.lineSpacing() / 3.0
+        body_font = self._list_marker_body_font(block)
         if style in (QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle,
                      QTextListFormat.Style.ListSquare):
-            size = metrics.lineSpacing() / 3.0
+            body_px = body_font.pixelSize() if body_font.pixelSize() > 0 else max(12.0, metrics.height() * 0.72)
+            # 实心一级圆点取精致的 ~5.0px（14px 字号，150% 屏约 7.5px），空心二级圆点略小一圈形成层级。
+            if style == QTextListFormat.Style.ListDisc:
+                size = max(4.6, min(6.2, body_px * 0.34))
+            elif style == QTextListFormat.Style.ListCircle:
+                size = max(4.4, min(5.8, body_px * 0.32))
+            else:
+                size = qt_size
             width = height = size
         elif style == QTextListFormat.Style.ListStyleUndefined:
             return
@@ -994,15 +1133,12 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         table_fill = None
         current_table = QTextCursor(block).currentTable()
         if current_table is not None:
-            if current_table.cellAt(QTextCursor(block)).row() == 0:
-                if theme.animation_enabled():
-                    table_fill = QColor(theme.token_color('table_header'))
-                else:
-                    table_fill = QColor(theme.token_color('sheet_alt'))
-                    table_fill.setAlpha(140 if theme.is_dark() else 190)
-            else:
-                table_fill = QColor(theme.token_color('table_bg' if theme.animation_enabled() else 'canvas'))
-        left = position.x() - space_w - width
+            table_fill = QColor(theme.token_color('table_bg' if theme.animation_enabled() else 'canvas'))
+        left = position.x() - space_w - qt_size if not text else position.x() - space_w - width
+        if not text:
+            # 保持圆点几何中心与 Qt 原位置对齐，避免增大/微调直径后左右偏心。
+            center_x = left + qt_size / 2.0
+            left = center_x - width / 2.0
         if text:
             marker = QTextLayout(text, font)
             option = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignAbsolute)
@@ -1052,15 +1188,21 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 marker.draw(text_painter, QPointF(pad_x, 1.0))
             painter.drawImage(QPointF(left - pad_x, marker_top - 1.0), layer)
             return
-        top = position.y() + line.ascent() - metrics.ascent() + metrics.height() / 2.0 - height / 2.0
-        if style == QTextListFormat.Style.ListDisc:
-            top -= 0.5
+        # 垂直锚定到首行正文大写字母/汉字墨迹中线，使圆点与同行文字及行内代码胶囊严格中心对齐。
+        body_metrics = QFontMetricsF(body_font)
+        cap = body_metrics.capHeight() or body_metrics.ascent() * 0.72
+        baseline = position.y() + line.ascent()
+        optical_mid = baseline - cap * 0.50
+        qt_top = position.y() + line.ascent() - metrics.ascent() + metrics.height() / 2.0 - qt_size / 2.0
+        top = optical_mid - height / 2.0
         rect = QRectF(left, top, width, height)
-        erase_left = max(0.0, rect.left() - 3.0)
-        erase_right = max(erase_left, min(position.x() - 0.5, rect.right() + 3.0))
+        erase_left = max(0.0, min(rect.left(), position.x() - space_w - qt_size) - 3.0)
+        erase_right = max(erase_left, min(position.x() - 0.5, max(rect.right(), position.x() - space_w) + 3.0))
+        erase_top = min(rect.top(), qt_top) - 3.0
+        erase_bottom = max(rect.bottom(), qt_top + qt_size) + 3.0
         self._erase_marker_backdrop(
             painter,
-            QRectF(erase_left, rect.top() - 3.0, erase_right - erase_left, rect.height() + 6.0),
+            QRectF(erase_left, erase_top, erase_right - erase_left, erase_bottom - erase_top),
             backdrop,
             transparent_layer=transparent_layer,
             table_fill=table_fill,
@@ -1070,10 +1212,10 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         if style == QTextListFormat.Style.ListSquare:
             painter.fillRect(rect, ink)
         elif style == QTextListFormat.Style.ListCircle:
-            stroke = max(1.15, min(1.55, metrics.height() * 0.075))
+            stroke = max(1.15, min(1.5, body_metrics.height() * 0.068))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(ink, stroke))
-            inset = stroke * 0.2
+            inset = stroke * 0.25
             painter.drawEllipse(rect.adjusted(inset, inset, -inset, -inset))
         else:  # ListDisc
             painter.setPen(Qt.PenStyle.NoPen)
@@ -1089,9 +1231,10 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         include_selections: bool = False,
         transparent_layer: bool = True,
     ):
-        """重绘嵌套无序列表的空心圆点，替代 Qt 0 宽细线在 HiDPI 下的暗淡锯齿环。"""
+        """重绘无序列表的实心/空心圆点，确保 HiDPI 下绝对圆润居中且无锯齿。"""
         doc = self.document()
         rev = doc.revision()
+        bullet_styles = (QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle)
         if getattr(self, '_circle_marker_rev', None) != rev:
             has_circles = False
             probe = doc.begin()
@@ -1103,7 +1246,7 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                         style = QTextListFormat.Style(
                             probe.blockFormat().intProperty(QTextFormat.Property.ListStyle)
                         )
-                    if style == QTextListFormat.Style.ListCircle:
+                    if style in bullet_styles:
                         has_circles = True
                         break
                 probe = probe.next()
@@ -1135,7 +1278,7 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                         block.blockFormat().intProperty(QTextFormat.Property.ListStyle)
                     )
                 already_selected = has_sel and sel_start < block.position() <= sel_end
-                if style == QTextListFormat.Style.ListCircle and not already_selected:
+                if style in bullet_styles and not already_selected:
                     block_fmt = block.charFormat()
                     ink = (
                         QColor(block_fmt.foreground().color())
@@ -1205,7 +1348,7 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                         else:
                             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                         if divider:
-                            rule_y = round(bounds.top() - max(8, fmt.topMargin() * .55))
+                            rule_y = round(bounds.top())
                             painter.fillRect(QRectF(bounds.left(), rule_y, max(0.0, viewport_w - bounds.left()), 1.0),
                                              theme.token_color('divider'))
                         if (tier in tier_tokens or quote) and block.layout().lineCount() > 0:
@@ -1273,29 +1416,71 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             if owns_painter and painter is not None:
                 painter.end()
 
+    INLINE_PILL_TABLE_PAD = (6.8, 2.6)
+    INLINE_PILL_PROSE_PAD = (5.6, 2.3)
+    INLINE_PILL_TABLE_RADIUS = 6.0
+    INLINE_PILL_PROSE_RADIUS = 5.5
+    _INLINE_PILL_V_BOUNDS: dict[tuple[str, str, float, float], tuple[float, float]] = {}
+
+    @classmethod
+    def _inline_pill_vertical_bounds(
+        cls,
+        code_font: QFont,
+        code_metrics: QFontMetricsF,
+        body_font: QFont,
+        pad_y: float,
+        baseline_offset_pct: float = 0.0,
+    ) -> tuple[float, float]:
+        """Compute font-uniform pill bounds strictly centered on the prose optical midline."""
+        key = (code_font.key(), body_font.key(), round(float(pad_y), 3), round(float(baseline_offset_pct), 2))
+        cached = cls._INLINE_PILL_V_BOUNDS.get(key)
+        if cached is not None:
+            return cached
+        code_px = code_font.pixelSize()
+        body_px = body_font.pixelSize()
+        if body_px > 0 and code_px > 0 and code_px < body_px:
+            body_metrics = QFontMetricsF(body_font)
+            center_above = (body_metrics.capHeight() or body_metrics.ascent() * 0.72) * 0.50
+        else:
+            center_above = (code_metrics.capHeight() or code_metrics.ascent() * 0.72) * 0.50
+        lift_dp = float(round(baseline_offset_pct * max(1.0, code_metrics.height()) / 100.0)) if baseline_offset_pct else 0.0
+        asc_ink = -code_metrics.tightBoundingRect("Adh").top()
+        desc_ink = code_metrics.tightBoundingRect("gpy_").bottom()
+        glyph_top = asc_ink + lift_dp
+        glyph_bot = desc_ink - lift_dp
+        half_h = max(glyph_top - center_above + pad_y, center_above + glyph_bot + 1.0)
+        uniform_above = center_above + half_h
+        uniform_below = half_h - center_above
+        bounds = (uniform_above, uniform_below)
+        if len(cls._INLINE_PILL_V_BOUNDS) > 128:
+            cls._INLINE_PILL_V_BOUNDS.clear()
+        cls._INLINE_PILL_V_BOUNDS[key] = bounds
+        return bounds
+
     def _inline_code_span_rects(self, begin, end, pad_x=4., pad_y=2., *, uniform_height=False, clamp_tight=False):
         document = self.document()
         cursor = QTextCursor(document)
         cursor.setPosition(begin)
         cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         fmt = cursor.charFormat()
-        metrics = QFontMetricsF(fmt.font().resolve(document.defaultFont()))
+        default_font = document.defaultFont()
+        resolved_font = fmt.font().resolve(default_font)
+        measure_font = QFont(resolved_font)
+        measure_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.0)
+        metrics = QFontMetricsF(measure_font)
+        baseline_offset_pct = float(fmt.baselineOffset()) if fmt.hasProperty(QTextFormat.Property.TextBaselineOffset) else 0.0
         block = document.findBlock(begin)
         block_text = block.text()
         layout = block.layout()
         origin = document.documentLayout().blockBoundingRect(block).topLeft()
-        cap = metrics.capHeight() or metrics.ascent() * .72
-        # Anchor the base pill optically around cap height + baseline so spans
-        # without descenders (e.g. `island-house.before-offline.html`, `80`)
-        # stay centered with adjacent parentheses instead of drooping downward.
-        # Expand only when the span actually carries deeper descenders (p, g, y, _).
-        uniform_above = max(cap + pad_y, metrics.ascent())
-        base_below = max(2.2, cap * 0.24)
-        cursor.setPosition(begin)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        span_text = cursor.selectedText()
-        span_ink = metrics.tightBoundingRect(span_text)
-        uniform_below = max(base_below, min(metrics.descent() + 1.0, span_ink.bottom() + 0.5))
+        # Use pure font-level metrics centered on the body optical midline so every
+        # inline code pill shares identical height and aligns center-to-center with CJK prose.
+        uniform_above, uniform_below = self._inline_pill_vertical_bounds(
+            measure_font, metrics, default_font, pad_y, baseline_offset_pct,
+        )
+        body_measure_font = QFont(default_font)
+        body_measure_font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.0)
+        body_metrics = QFontMetricsF(body_measure_font)
         rects = []
         for index in range(layout.lineCount()):
             line = layout.lineAt(index)
@@ -1305,9 +1490,8 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             last = min(end-block.position(), line_end)
             if last <= first:
                 continue
-            # cursorToX 返回的是"笔位"：末位已含字体右侧边距，直接拿它做
-            # 右边界会让右边比左边宽一个 rsb（实测 1~2px），左右看着不对
-            # 称。取整段墨迹的真实左右沿再统一加内边距。
+            # cursorToX 返回的是"笔位"：末位已含字体右侧边距（以及边界让位），
+            # 取整段墨迹的真实左右沿再对称加 pad_x，确保左右留白一致。
             x0 = line.cursorToX(first)[0]
             x1 = line.cursorToX(last)[0]
             cursor.setPosition(block.position()+first)
@@ -1317,23 +1501,20 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             left = anchor_x+ink.left()-pad_x
             width = max(1., ink.width()+pad_x*2)
             if clamp_tight:
-                # Tight non-space neighbors (e.g. `(tight)` or `调用`x`接口`) leave no
-                # word space for external horizontal padding; clamp to 0 (not 1px) so
-                # pill edges never overlap adjacent glyphs like `(` when rsb is 0.
+                # Guard against overlapping adjacent glyphs using their actual laid-out ink edges.
                 right = left + width
                 if first > line_start and first - 1 < len(block_text):
                     prev_ch = block_text[first - 1]
-                    if not (prev_ch.isspace() or prev_ch in "。，、；：？！）》」』】—…"):
-                        body_metrics = QFontMetricsF(document.defaultFont())
-                        prev_rsb = body_metrics.horizontalAdvance(prev_ch) - body_metrics.tightBoundingRect(prev_ch).right()
-                        left_margin = min(pad_x, max(0.0, prev_rsb - 0.5))
-                        left = max(left, anchor_x - left_margin)
+                    if not prev_ch.isspace():
+                        prev_x = origin.x() + line.cursorToX(first - 1)[0]
+                        prev_ink_right = prev_x + body_metrics.tightBoundingRect(prev_ch).right()
+                        left = max(left, prev_ink_right + 0.5)
                 if last < line_end and last < len(block_text):
                     next_ch = block_text[last]
-                    if not (next_ch.isspace() or next_ch in "（《「『【"):
-                        next_left = QFontMetricsF(document.defaultFont()).tightBoundingRect(next_ch).left()
-                        right_margin = min(pad_x, max(0.0, next_left - 0.5))
-                        right = min(right, origin.x() + max(x0, x1) + right_margin)
+                    if not next_ch.isspace():
+                        next_x = origin.x() + max(x0, x1)
+                        next_ink_left = next_x + body_metrics.tightBoundingRect(next_ch).left()
+                        right = min(right, next_ink_left - 0.5)
                 width = max(1., right - left)
             # Keep pill borders inside the paintable viewport so a span starting
             # at column 0 or ending at the right wrap edge never loses its rounded cap.
@@ -1369,13 +1550,11 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         dark = theme.is_dark()
         animated = theme.animation_enabled()
         if dark:
-            # High-alpha muted cold-obsidian tints stay cohesive with #08090c
-            # and keep uncomposited transparent-layer RGB channels calm.
-            accent_fill = QColor(22, 29, 46, 225)
-            neutral_fill = QColor(28, 31, 40, 220)
+            accent_fill = QColor(30, 44, 74, 145)
+            neutral_fill = QColor(34, 38, 48, 170)
         else:
-            accent_fill = QColor(234, 240, 253, 155)
-            neutral_fill = QColor(238, 239, 241, 185)
+            accent_fill = QColor(227, 236, 253, 105)
+            neutral_fill = QColor(232, 234, 234, 145)
         accent_stroke = None
         if animated:
             neutral_fill = QColor(theme.token_color('table_header'))
@@ -1425,10 +1604,16 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
                 char_fmt = cursor.charFormat()
                 fg_color = char_fmt.foreground().color()
-                # Link chips inside backticks use `link` ink; pair them with the
-                # soft blue accent pill instead of a neutral gray box.
+                # Dense paragraphs are readable with monospace and link ink
+                # alone. The ranges are sorted by document position.
+                first = bisect_left(self._inline_codes, (block.position(),))
+                threshold = first + typography.INLINE_CODE_DENSE_COUNT - 1
+                if (not in_table and threshold < len(self._inline_codes)
+                        and self._inline_codes[threshold][0] < block.position() + block.length()):
+                    span_cache[key] = ()
+                    continue
                 is_accent = (fg_color == accent_color) or char_fmt.isAnchor() or (fg_color == link_color)
-                pad_x, pad_y = (5.5, 2.5) if in_table else (5.0, 2.3)
+                pad_x, pad_y = self.INLINE_PILL_TABLE_PAD if in_table else self.INLINE_PILL_PROSE_PAD
                 rects = self._inline_code_span_rects(
                     begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=not in_table
                 )
@@ -1450,13 +1635,14 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                 continue
             fill, stroke = ((accent_fill, accent_stroke) if is_accent
                             else (neutral_fill, neutral_stroke))
+            radius = self.INLINE_PILL_TABLE_RADIUS if in_table else self.INLINE_PILL_PROSE_RADIUS
             last_idx = len(rects) - 1
             for idx, rect in enumerate(rects):
                 pill = rect.translated(offset)
                 if not pill.intersects(clip):
                     continue
                 _paint_inline_pill_slice(
-                    painter, pill, 4.0, fill=fill, border=stroke,
+                    painter, pill, radius, fill=fill, border=stroke,
                     open_left=idx > 0, open_right=idx < last_idx,
                 )
 
@@ -1618,10 +1804,13 @@ class MessageAction(QPushButton):
         with QPainter(self) as painter:
             hovered = self.underMouse() and self.isEnabled()
             if hovered:
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(theme.token_color("hover"))
-                painter.drawRoundedRect(theme.inside_stroke_rect(painter, self.rect(), 2.0), 5, 5)
+                theme.paint_surface(
+                    painter,
+                    self.rect(),
+                    min(self.width(), self.height()) / 2.0,
+                    fill="hover",
+                    border=None,
+                )
             ratio = painter.device().devicePixelRatioF() or 1.0
             effective_ink = "ink" if (hovered or self.copied) else self.ink
             pixmap = _render_action_icon_pixmap(
@@ -1713,9 +1902,8 @@ class ImageThumbnail(QPushButton):
         return super().event(event)
 
 
-# 用户消息气泡内边距：正文与气泡边框的上下视觉留白需对齐（`_fit_body` 底部留 +2px，
-# 上下给 6/5 可在 14–16px 字号下让中英文与胶囊上下边界保持对称）。
-USER_BUBBLE_MARGINS = (16, 6, 16, 5)
+# 平衡 14px/16px 字号下的气泡总高与上下墨迹留白（14px 35px / 11-11；16px 38px / 11-12）。
+USER_BUBBLE_MARGINS = (16, 4, 16, 4)
 
 
 class UserBubble(QWidget):
@@ -1774,7 +1962,7 @@ class TurnSummaryCard(MessageSurface):
         self._compact_rows = False
         self.checkpoint_index: int | None = None
         self.turn_backups: dict[str, str | None] | None = None
-        self.turn_after: dict[str, str] | None = None
+        self.turn_after: dict[str, str | None] | None = None
         added = sum(item[1] for item in self.files)
         removed = sum(item[2] for item in self.files)
         layout = QGridLayout(self)

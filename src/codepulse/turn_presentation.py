@@ -162,7 +162,8 @@ class TurnPresentation:
             if total > ok:
                 self.summary += ("，" if ok else "") + f"{total - ok} 项未确认成功"
             if kind == "test" and item.get("exit_code") is not None:
-                self.summary = f"测试命令退出码为 {item['exit_code']}"
+                exit_summary = f"测试命令退出码为 {item['exit_code']}"
+                self.summary = exit_summary if total == 1 else f"{self.summary}，{exit_summary}"
             elif total == ok == 1:
                 self.summary = f"{_STAGES[kind][1]}已完成"
             self.stage = self.summary + "，正在核对结果。"

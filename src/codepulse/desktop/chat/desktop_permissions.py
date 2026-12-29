@@ -1,4 +1,4 @@
-"""Three desktop permission modes: default, restrained acceptEdits, and full access."""
+"""Two desktop permission modes, selected with one full-access switch."""
 from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QVBoxLayout
 
@@ -12,41 +12,38 @@ from codepulse.permission.settings import MODE_DESCRIPTIONS
 
 PERMISSION_CHOICES = (
     ("默认", "default", MODE_DESCRIPTIONS['default'], "permission-default"),
-    ("允许编辑", "acceptEdits", MODE_DESCRIPTIONS['acceptEdits'], "permission-approve"),
     ("完全访问", "bypassPermissions", MODE_DESCRIPTIONS['bypassPermissions'], "permission-full"),
 )
-PERMISSION_SHORT_TITLES = {
-    "default": "默认权限",
-    "acceptEdits": "允许编辑",
-    "bypassPermissions": "完全访问",
-}
+PERMISSION_SHORT_TITLES = {"default": "默认权限", "bypassPermissions": "完全访问"}
 
-# 桌面端已恢复克制的「允许编辑」档位（自动修改工作区源码并运行已信任项目测试，
-# 敏感配置写入与其他命令仍先确认），消除默认到完全访问的陡峭悬崖。
-LEGACY_PERMISSION_MODES: frozenset[str] = frozenset()
+# 桌面对话只保留「默认 / 完全访问」（另加规划模式开关），不提供「允许编辑」；
+# 保留旧档位解析并安全降级为「默认」，绝不因读到历史 acceptEdits 配置就放开写文件。
+# （定时任务与终端仍支持 acceptEdits，用于允许编辑项目文件而不放开任意命令。）
+LEGACY_PERMISSION_MODES = frozenset({"acceptEdits"})
 
-# 弹层文案区约 228px（每行约 17 字）：三档说明都收在三行内、末行接近写满。
+# 弹层文案区约 228px（每行约 17 字）：两档说明都收在三行内、末行接近写满。
 # 折成五行带短尾的旧文案用户已经打回过一次；加字前先跑
 # test_permission_hint_stays_three_lines_with_a_full_tail。
 PERMISSION_HINTS = {
     "default": ("当前为默认权限。项目内读取和网页查询自动执行，其余先确认；"
                 "命令以当前账号执行，不是系统级隔离。"),
-    "acceptEdits": ("允许编辑：自动修改项目文件并运行受信任测试，敏感配置与其余命令"
-                    "先确认；当前账号执行，非系统隔离。"),
     "bypassPermissions": ("完全访问：联网和操作电脑文件，拒绝规则与危险命令拦截仍有效；"
                           "命令以当前账号执行，不是系统级隔离。"),
 }
 
 
 def desktop_permission_mode(mode):
+    # Older desktop chat profiles used an edit-only mode. Fall back to the
+    # default approval policy rather than silently granting write access.
     return "default" if mode in LEGACY_PERMISSION_MODES else mode
 
 
 def legacy_permission_notice(mode) -> str:
-    """保留兼容入口；当前三个桌面档位均直接可用。"""
+    """旧档位在桌面对话中被降级时给用户明确提示；不是旧档位就返回空串。"""
     if mode not in LEGACY_PERMISSION_MODES:
         return ""
-    return ("桌面对话中该旧权限档位已不可用，当前按「默认」权限运行（改动仍会先确认）。")
+    return ("桌面对话中「允许编辑」权限已不可用，当前按「默认」权限运行（改动仍会先确认）；"
+            "需要直接改文件请在权限菜单选择「完全访问」。")
 
 
 class PermissionPopup(WhitePopup):
@@ -57,7 +54,7 @@ class PermissionPopup(WhitePopup):
         self.selector = selector
         layout = QVBoxLayout(self)
         layout.setContentsMargins(POPUP_MARGIN+6, POPUP_MARGIN+6,
-                                  POPUP_MARGIN+6, POPUP_MARGIN+6)
+                                  POPUP_MARGIN+6, POPUP_MARGIN+5)
         layout.setSpacing(6)
         self.description = QLabel()
         self.description.setTextFormat(Qt.TextFormat.PlainText)
@@ -70,20 +67,6 @@ class PermissionPopup(WhitePopup):
         divider.setFixedHeight(1)
         theme.style_widget(divider, "background:@border; border:none;")
         layout.addWidget(divider)
-        edit_row = QHBoxLayout()
-        edit_row.setContentsMargins(6, 0, 6, 0)
-        edit_row.setSpacing(16)
-        edit_title = QLabel("允许编辑")
-        edit_title.setFont(control_font(13))
-        theme.style_widget(edit_title, "color:@ink; font-size:13px; background:transparent; border:none;")
-        edit_row.addWidget(edit_title)
-        edit_row.addStretch()
-        self.edit_switch = SettingsSwitch()
-        self.edit_switch.setAccessibleName("允许编辑")
-        self.edit_switch.setChecked(selector.currentData() == "acceptEdits")
-        self.edit_switch.toggled.connect(self._request_edit_mode)
-        edit_row.addWidget(self.edit_switch)
-        layout.addLayout(edit_row)
         row = QHBoxLayout()
         row.setContentsMargins(6, 0, 6, 0)
         row.setSpacing(16)
@@ -108,13 +91,6 @@ class PermissionPopup(WhitePopup):
         # heightForWidth 才准（desktop_popup 的卡片同样绕开 adjustSize）。
         self.setFixedHeight(self.layout().totalHeightForWidth(self.minimumWidth()))
 
-    def _request_edit_mode(self, enabled):
-        if enabled:
-            self.selector.select_mode("acceptEdits")
-        elif self.selector.currentData() == "acceptEdits":
-            self.selector.select_mode("default")
-        self.sync_mode()
-
     def _request_mode(self, enabled):
         if enabled:
             self.sync_mode()
@@ -123,17 +99,16 @@ class PermissionPopup(WhitePopup):
             self.selector.select_mode("default")
 
     def sync_mode(self):
-        mode = self.selector.currentData()
-        edit_mode = mode == "acceptEdits"
-        full_access = mode == "bypassPermissions"
-        with QSignalBlocker(self.edit_switch):
-            self.edit_switch.setChecked(edit_mode)
+        full_access = self.selector.currentData() == "bypassPermissions"
         with QSignalBlocker(self.switch):
             self.switch.setChecked(full_access)
-        # 三档说明都是定稿的三行版（见 PERMISSION_HINTS），别在这里临时加字。
-        self.description.setText(PERMISSION_HINTS.get(mode, PERMISSION_HINTS["default"]))
-        # 模式文案长度不同，切换后要按新文案重新适配弹层高度。
+        # 两档说明都是定稿的三行版（见 PERMISSION_HINTS），别在这里临时加字。
+        self.description.setText(
+            PERMISSION_HINTS["bypassPermissions"] if full_access else PERMISSION_HINTS["default"])
+        # 两种模式文案长度不同，切换后要按新文案重新适配弹层高度。
         self._fit_height()
+        if self.isVisible() and self.selector is not None and callable(getattr(self.selector, "position_popup", None)):
+            self.selector.position_popup()
 
     def showEvent(self, event):
         super().showEvent(event)

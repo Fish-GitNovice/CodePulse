@@ -32,15 +32,22 @@ _DENSE_ASCII_DEL = dict.fromkeys(map(ord, '0123456789{}[]":,;/\\|<>@#$%^&*+~`=')
 _CONVERSATION_IDS = itertools.count(1)
 
 
-def _ascii_units(text: str) -> int:
-    n = len(text)
-    if n == 0:
-        return 0
-    dense = n - len(text.translate(_DENSE_ASCII_DEL))
-    if dense == 0:
-        return n * 2 // 7
-    # 普通字母/空白按 2/7（~3.5 字符/token），数字与密集 JSON/CSV 标点按 4/7（~1.75 字符/token）。
-    return ((n - dense) * 2 + dense * 4) // 7
+def _text_weight(text: str) -> int:
+    """Integer sevenths of a unit, additive across arbitrary transport chunks."""
+    rest = text if text.isascii() else _CJK_RUN_RE.sub("", text)
+    dense = len(rest) - len(rest.translate(_DENSE_ASCII_DEL))
+    return 7 * (len(text) - len(rest)) + 2 * (len(rest) + dense)
+
+
+class StreamUnits:
+    """One carry per stream channel. Never retain the underlying text."""
+
+    def __init__(self) -> None:
+        self._carry = 0
+
+    def feed(self, text: str) -> int:
+        whole, self._carry = divmod(self._carry + _text_weight(text), 7)
+        return whole
 
 
 def text_units(text: str) -> int:
@@ -52,11 +59,7 @@ def text_units(text: str) -> int:
     """
     if not text:
         return 0
-    if text.isascii():
-        return _ascii_units(text)
-    rest = _CJK_RUN_RE.sub("", text)
-    cjk = len(text) - len(rest)
-    return cjk + _ascii_units(rest)
+    return _text_weight(text) // 7
 
 
 def _block_breakdown(m: Message) -> tuple[int, int, int, int]:
@@ -582,10 +585,11 @@ class Conversation:
         with self._lock:
             return list(self.history)
 
-    def replace_messages(self, messages: list[Message]) -> None:
+    def replace_messages(self, messages: list[Message], *, persisted: bool = False) -> None:
         """用压缩后的历史替换当前历史，并清空旧 usage 锚点。"""
         with self._lock:
-            self._notify(self.on_replace, messages)
+            if not persisted:
+                self._notify(self.on_replace, messages)
             self.history = deepcopy(messages)
             # 换上一份新历史时增量计数必然失效，于是**下一次**读用量会重扫一遍全历史。
             # 而这"下一次"通常就是压缩刚结束时上下文环在 GUI 线程上刷新那一次——压缩

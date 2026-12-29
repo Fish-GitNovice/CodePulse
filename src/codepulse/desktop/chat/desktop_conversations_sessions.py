@@ -743,6 +743,9 @@ class _ConversationSessionsMixin:
         registry = getattr(w, "project_registry", None)
         if registry is not None:
             registry.forget_session(project, session_id)
+        runs = getattr(w, "session_runs", None)
+        if runs is not None and hasattr(runs, "forget_completed"):
+            runs.forget_completed(project, session_id)
 
     def delete_project_sessions(self, project):
         """移除项目时把它名下的聊天记录一并删掉。

@@ -154,6 +154,29 @@ def test_streaming_still_follows_bottom_but_preserves_reader_position(transcript
     assert not chat._scroll_timer.isActive()
 
 
+def test_delayed_prepend_keeps_selected_turn_at_navigation_inset(transcript, qapp):
+    """The first loaded turn gains a row gap when an older page arrives."""
+    chat = transcript
+    with chat.restore_batch():
+        _history(chat, turns=5)
+    selected = chat.messages[0]
+    chat.scroll_to_message(selected)
+    qapp.processEvents()  # Finish the posted jump before the older page arrives.
+    assert chat._pending_scroll_message is None
+    prefix = ChatTranscript()
+    try:
+        prefix.apply_appearance(Preferences())
+        with prefix.restore_batch():
+            _history(prefix, turns=2)
+        chat.prepend_history(prefix)
+        qapp.processEvents()
+        assert abs(selected.mapTo(chat.viewport(), QPoint()).y() - 10) <= 2
+        assert not chat.follow_bottom
+    finally:
+        prefix.close()
+        prefix.deleteLater()
+
+
 @pytest.mark.parametrize("source_width", [150, 1100])
 def test_prepended_history_reflows_at_the_reading_width(transcript, qapp, source_width):
     chat = transcript

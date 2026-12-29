@@ -115,7 +115,7 @@ def test_queued_stream_keeps_answer_after_finished(window, monkeypatch, qapp, so
     assert actual.replace("\n\n", "\n") == expected.replace("\n\n", "\n")
     if reasoning:
         assert message.body.isVisible()
-        assert not message.activity.has_reasoning()
+        assert message.activity.has_reasoning()
         assert reasoning not in message.copy_text()
         assert message.activity.process_content.isHidden()
         assert not message.activity.summary_toggle.isEnabled()
@@ -380,7 +380,7 @@ def test_batched_edits_commands_and_public_summary_preserve_order(window, monkey
     drain(window)
     feed(window, ToolEvent('b', 'run', {'command': 'git diff'}, ToolPhase.END, Result('diff')))
     batch, = activity.timeline.batches
-    assert batch.button.text() == '正在执行 4 项操作'
+    assert batch.button.text() == '已完成 3 项操作，正在执行 1 项操作'
     assert batch.button.leading_symbol == 'tool_edit'
     assert not any(r.isVisible() for r in batch.records)
     assert not batch.thoughts[0].isVisible()
@@ -461,12 +461,14 @@ def test_live_process_details_are_explicitly_expandable(window, monkeypatch):
     feed(window, ToolEvent('team', 'TeamCreate', {'name': 'review'}, ToolPhase.START))
     activity = reply.activity
     record = activity.records['team']
-    assert not activity.has_reasoning()
+    assert activity.has_reasoning()
     batch, = activity.timeline.batches
     assert record.isHidden()
+    assert batch.thoughts and batch.thoughts[0].isHidden()
     assert batch.button.text().startswith('正在') and '操作详情' not in batch.button.text()
     batch.button.click()
     assert activity.process_content.isVisible()
+    assert batch.thoughts[0].isVisible()
     assert not record.toggle.isChecked() and record.details.isHidden()
     assert activity.phase_label.isHidden()
     assert batch.button.isVisible()
@@ -688,11 +690,18 @@ def test_thinking_streams_into_activity_then_collapses(window, monkeypatch):
     drain(window)
 
     activity = window.transcript.activity()
-    assert not activity.has_reasoning() and not activity._thought_rows
-    assert activity.phase_label.text() == '正在思考'
-    assert activity.phase_label.isVisible() and activity.phase_label._shimmer
+    assert activity.has_reasoning() and len(activity._thought_rows) == 1
+    batch, = activity.timeline.batches
+    thought, = batch.thoughts
+    assert batch.button.isHidden()
+    assert thought.isHidden()
+    assert thought._suppress_initial
+    assert activity.phase_label.isVisible() and activity.phase_label.text() == '正在思考'
+    assert activity.phase_label._shimmer
     window.messages.put(ModelEvent(Event(text='正文开始。')))
     drain(window)
+    assert thought.completed
+    assert batch.button.isHidden() and thought.isHidden()
     assert activity.phase_label.isHidden()
     assert window.transcript.current.body.isVisible()
 
@@ -722,22 +731,16 @@ def test_reasoning_is_reset_on_stream_retry(window, monkeypatch):
     window.messages.put(("event", Event(thinking="第一遍思考")))
     drain(window)
     activity = window.transcript.activity()
-    assert not activity.has_reasoning()
-    window.transcript.reasoning("第一遍公开摘要")
-    drain(window)
-    assert activity.has_reasoning() and activity._reasoning == "第一遍公开摘要"
+    assert activity.has_reasoning() and activity._reasoning == "第一遍思考"
 
-    # 流式重试：Agent 发 reset_text，界面要一并清掉重放前的摘要，否则会显示两份
+    # 流式重试：Agent 发 reset_text，界面要一并清掉重放前的思考，否则会显示两份
     window.messages.put(("event", Event(reset_text=True)))
     drain(window)
     assert not activity.has_reasoning()
 
     window.messages.put(("event", Event(thinking="第二遍思考")))
     drain(window)
-    assert not activity._reasoning
-    window.transcript.reasoning("第二遍公开摘要")
-    drain(window)
-    assert activity._reasoning == "第二遍公开摘要"
+    assert activity._reasoning == "第二遍思考"
 
 
 # ── 过程区：叙述段落与工具胶囊按发生顺序交错 ──────────────────
@@ -954,8 +957,8 @@ def test_long_pre_tool_prose_preserves_full_text_on_history_restore(window):
     assert '执行完成' in row.body.toPlainText()
 
 
-def test_hydrating_blocked_cold_history_preserves_incomplete_outcome(window):
-    """展开冷历史里「未完成」回合的过程区后，状态抬头必须继续保持「未完成」。"""
+def test_hydrating_blocked_cold_history_preserves_completed_label(window):
+    """展开冷历史里 blocked 回合的过程区后，状态抬头继续显示「已完成」。"""
     from codepulse.conversation import Conversation
     from codepulse.llm import ToolResultBlock, ToolUseBlock
     from codepulse.sessions import save_session
@@ -981,12 +984,12 @@ def test_hydrating_blocked_cold_history_preserves_incomplete_outcome(window):
     first_assistant = next(m for m in window.transcript.messages if m.role == 'assistant')
     assert first_assistant.activity is not None
     assert first_assistant.activity._deferred_stream is not None
-    assert first_assistant.activity._outcome == '未完成'
+    assert first_assistant.activity._outcome == '已完成'
 
     first_assistant.activity.ensure_history_details()
     QApplication.processEvents()
-    assert first_assistant.activity._outcome == '未完成'
-    assert first_assistant.activity.summary_toggle.text().startswith('未完成')
+    assert first_assistant.activity._outcome == '已完成'
+    assert first_assistant.activity.summary_toggle.text() == '已完成' or first_assistant.activity.summary_toggle.text().startswith('用时 ')
 
 
 def test_quiet_tools_keep_final_prose_visible_in_body(window, monkeypatch):
@@ -1138,7 +1141,9 @@ def test_evaluation_prompt_shows_opening_thoughts_and_master_toggle_keeps_answer
     assert activity.process_content.isHidden()
     assert activity._collapsed_opening is None or activity._collapsed_opening.isHidden()
     assert activity.isHidden()
-    assert row.body.isVisible() and final_answer in row.body.toPlainText()
+    # Layout may split long prose visually. The original answer must stay intact.
+    assert row.body.isVisible() and row.plain_text() == final_answer
+    rendered = row.body.toPlainText()
 
     activity.summary_toggle.click()
     QApplication.processEvents()
@@ -1149,7 +1154,7 @@ def test_evaluation_prompt_shows_opening_thoughts_and_master_toggle_keeps_answer
         QApplication.processEvents()
     assert activity._deferred_stream is None
     assert activity.timeline is not None and activity.timeline.intro is None
-    assert not activity.has_reasoning() and not activity._thought_rows
+    assert activity.has_reasoning() and len(activity._thought_rows) == 4
     widgets = [activity.tools.itemAt(i).widget() for i in range(activity.tools.count())]
     batch_buttons = {b.button for b in activity.timeline.batches}
     kinds = [
@@ -1160,19 +1165,23 @@ def test_evaluation_prompt_shows_opening_thoughts_and_master_toggle_keeps_answer
         else 'item'
         for w in widgets
     ]
-    assert kinds[0] == 'run'
-    assert activity._runs[0]['text'] == real_opening
-    # Without raw thinking blocks breaking up silent rounds, all 3 reads stay in 1 outer batch
-    # with 1 collapsible explore sub-group inside it.
-    assert kinds.count('thought') == 0 and kinds.count('batch') == 1 and kinds.count('sub') == 1
-    assert row.body.isVisible() and final_answer in row.body.toPlainText()
+    assert 'run' in kinds and activity._runs[0]['text'] == real_opening
+    # Round-1 opening thinking stays hidden so the timeline starts directly with opening prose;
+    # subsequent reads and interleaved thoughts stay grouped inside the tool batch.
+    assert kinds.count('thought') == 4 and kinds.count('batch') == 2
+    first_batch, tool_batch = activity.timeline.batches
+    assert first_batch.button.isHidden() and first_batch.thoughts[0].isHidden()
+    assert first_batch.thoughts[0]._suppress_initial
+    assert tool_batch.button.isVisible() and all(t.isHidden() for t in tool_batch.thoughts)
+    assert row.body.isVisible() and row.body.toPlainText() == rendered
+    assert row.plain_text() == final_answer
 
     activity.summary_toggle.click()
     QApplication.processEvents()
     assert activity.process_content.isHidden() and row.body.isVisible()
     assert activity._collapsed_opening is None or activity._collapsed_opening.isHidden()
     assert activity.isHidden()
-    assert final_answer in row.body.toPlainText()
+    assert row.body.toPlainText() == rendered and row.plain_text() == final_answer
 
 
 def test_collapsed_opening_stays_visible_without_completed_execution(window, monkeypatch):
@@ -1215,8 +1224,8 @@ def test_collapsed_opening_stays_visible_without_completed_execution(window, mon
     assert act3._collapsed_opening is None or act3._collapsed_opening.isHidden()
     assert act3.isHidden()
 
-    # Case 4: blocked ('未完成') turn that executed tools AND produced a final answer body
-    # also hides the opening sentence when collapsed.
+    # Case 4: blocked turn that executed tools AND produced a final answer body
+    # renders neutral elapsed time ('用时 1m 21s') and hides the opening sentence when collapsed.
     start_turn(window, monkeypatch, prompt)
     window.busy = True
     row4 = window.transcript.current
@@ -1229,7 +1238,7 @@ def test_collapsed_opening_stays_visible_without_completed_execution(window, mon
     row4.activity.finish(blocked=True, task_outcome='blocked', elapsed_seconds=81)
     window.busy = False
     QApplication.processEvents()
-    assert row4.activity.summary_toggle.text() == '未完成，用时 1m 21s'
+    assert row4.activity.summary_toggle.text() == '用时 1m 21s'
     assert row4.activity.process_content.isHidden()
     assert row4.activity._collapsed_opening is None or row4.activity._collapsed_opening.isHidden()
     assert row4.activity.isHidden()
@@ -1325,7 +1334,7 @@ def test_live_streaming_suppresses_flicker_from_thinking_ticks_and_queued_tools(
             act.tick()
     assert changed_count == 0
     assert width_count == 0
-    assert act.layout().contentsMargins().bottom() == 14
+    assert act.layout().contentsMargins().bottom() == 4
 
     # 2. Queued tool followed immediately by tool_stream_progress must NOT flash '正在思考'.
     opening = '我会先实际查看项目结构，再给出评估。'
@@ -1333,7 +1342,7 @@ def test_live_streaming_suppresses_flicker_from_thinking_ticks_and_queued_tools(
     window.messages.put(ModelEvent(Event(text_done=True)))
     drain(window)
     assert act.phase_label.isHidden()
-    assert act.layout().contentsMargins().bottom() == 14
+    assert act.layout().contentsMargins().bottom() == 4
 
     window.messages.put(ModelEvent(Event(tool=ToolEvent('f1', 'find', {}, ToolPhase.REQUESTED))))
     window.messages.put(ModelEvent(Event(stream_output_tokens=48, stream_elapsed_ms=500.0, ttft_ms=100.0)))
@@ -1341,7 +1350,7 @@ def test_live_streaming_suppresses_flicker_from_thinking_ticks_and_queued_tools(
     # Before FrameBatcher flushes f1, phase_label must stay hidden (no 16ms '正在思考' flash).
     assert act.phase_label.isHidden()
     drain(window)
-    batch, = act.timeline.batches
+    batch = act.timeline.batches[-1]
     assert batch.button.text() == '正在执行 1 项操作' and batch.button._shimmer
     assert act.phase_label.isHidden()
 
@@ -1371,7 +1380,7 @@ def test_live_streaming_suppresses_flicker_from_thinking_ticks_and_queued_tools(
         act.started -= 1.1
         act.tick()
         drain(window)
-        assert act.layout().contentsMargins().bottom() == 14
+        assert act.layout().contentsMargins().bottom() == 4
     assert width_count == 0
     window.messages.put(ModelEvent(Event(done=True, outcome='answered', stop_reason='end_turn')))
     window.messages.put(Finished())
@@ -1400,16 +1409,22 @@ def test_codex_style_live_streaming_flow_and_stop(window, monkeypatch):
     assert act.phase_label.isHidden()
     assert row.body.isVisible() and opening in row.body.toPlainText()
 
-    # 3. Post-prose thinking: "正在思考" appears cleanly beneath the opening prose.
+    # 3. Post-prose thinking: opening seals cleanly and the inline thought row appears directly beneath it.
     window.messages.put(ModelEvent(Event(text_done=True)))
     window.messages.put(ModelEvent(Event(thinking='先看仓库结构。')))
     drain(window)
-    assert act.header.isHidden()
-    assert act.phase_label.isVisible() and act.phase_label.text() == '正在思考' and act.phase_label._shimmer
-
-    # 4. Command #1 starts: opening seals seamlessly, batch shimmers, "正在思考" hides.
-    feed(window, ToolEvent('c1', 'run', {'command': 'git status'}, ToolPhase.START))
     batch, = act.timeline.batches
+    assert act.header.isHidden()
+    assert act.phase_label.isHidden()
+    assert act._runs and act._runs[0]['text'] == opening
+    assert batch.button.isHidden()
+    assert batch.thoughts and batch.thoughts[0].isVisible()
+    assert batch.thoughts[0].toggle.preview == '先看仓库结构。'
+    assert act.tools.indexOf(act._runs[0]['browser']) < act.tools.indexOf(batch.thoughts[0])
+
+    # 4. Command #1 starts: batch updates in-place to running shimmer.
+    feed(window, ToolEvent('c1', 'run', {'command': 'git status'}, ToolPhase.START))
+    assert act.timeline.batches == [batch]
     assert act.header.isHidden()
     assert act.phase_label.isHidden()
     assert act._runs and act._runs[0]['text'] == opening
@@ -1440,7 +1455,7 @@ def test_codex_style_live_streaming_flow_and_stop(window, monkeypatch):
 
     # 7. Command #2 runs and finishes: batch updates in-place with same y position.
     feed(window, ToolEvent('c2', 'run', {'command': 'pytest -q'}, ToolPhase.START))
-    assert batch.button.isVisible() and batch.button.text() == '正在执行 2 项操作' and batch.button._shimmer
+    assert batch.button.isVisible() and batch.button.text() == '已完成 1 项操作，正在执行 1 项操作' and batch.button._shimmer
     assert batch.button.mapTo(act, batch.button.rect().topLeft()).y() == y_batch_settled
     assert act.phase_label.isHidden()
     feed(window, ToolEvent('c2', 'run', {'command': 'pytest -q'}, ToolPhase.END, Result('ok')))
@@ -1525,6 +1540,7 @@ def test_opening_text_with_immediate_text_done_clears_thinking_before_tools(wind
     row = window.transcript.current
     act = row.activity
     opening = '我会先核查这几个测试空间目录的位置和配置状态，确认范围后再清理。'
+    QApplication.processEvents()
 
     assert act.phase_label.isVisible() and act.phase_label.text() == '正在思考'
     window.messages.put(ModelEvent(Event(thinking='先确认目录归属。')))
@@ -1537,7 +1553,10 @@ def test_opening_text_with_immediate_text_done_clears_thinking_before_tools(wind
     assert act.phase_label.isHidden()
     assert act._runs and act._runs[0]['text'] == opening
     assert act._runs[0]['browser'].isVisible()
-    batch, = act.timeline.batches
+    thought_batch, batch = act.timeline.batches
+    assert thought_batch.thoughts and not thought_batch.records
+    assert thought_batch.button.isHidden() and thought_batch.thoughts[0].isHidden()
+    assert thought_batch.thoughts[0]._suppress_initial
     assert batch.button.isVisible() and batch.button.text() == '正在执行 1 项操作' and batch.button._shimmer
     assert act.tools.indexOf(act._runs[0]['browser']) < act.tools.indexOf(batch.button)
 
@@ -1548,6 +1567,300 @@ def test_opening_text_with_immediate_text_done_clears_thinking_before_tools(wind
     assert not act.running and '已完成核查。' in row.body.toPlainText()
 
 
+def test_expanded_batch_inline_streaming_thoughts_and_mono_command_rows(window, monkeypatch):
+    """Outer batch stays collapsed; expanding shows chronological timed thoughts and mono command rows."""
+    import json
+    from codepulse.desktop.chat import desktop_activity_records as records_mod
+
+    clock = [2000.0]
+    monkeypatch.setattr(records_mod.time, 'monotonic', lambda: clock[0])
+
+    start_turn(window, monkeypatch, '写一个鹈鹕骑自行车的 SVG 动画 HTML')
+    window.busy = True
+    row = window.transcript.current
+    act = row.activity
+
+    # Round 1 thinking (~1.2s)
+    first_thought_text = (
+        'The user wants an HTML file with an SVG 2D animation of a pelican riding a bicycle. '
+        'This should be clean and self-contained.'
+    )
+    window.messages.put(ModelEvent(Event(iteration=1)))
+    window.messages.put(ModelEvent(Event(thinking=first_thought_text)))
+    drain(window)
+    clock[0] += 1.2
+
+    # Round 1 command exiting with exit code 2
+    cmd_str = 'ls -la /d/tianshu/ 2>/dev/null | head -30; ls /d/tianshu/*.html 2>/dev/null'
+    feed(window, ToolEvent('cmd-1', 'run', {'command': cmd_str}, ToolPhase.START))
+    feed(
+        window,
+        ToolEvent(
+            'cmd-1',
+            'run',
+            {'command': cmd_str},
+            ToolPhase.END,
+            Result(json.dumps({'stdout': '', 'stderr': '', 'exit_code': 2}), True, 'nonzero_exit'),
+        ),
+    )
+
+    # Round 2 live thinking ticking to 14s with latest line "Crank:"
+    window.messages.put(ModelEvent(Event(iteration=2)))
+    window.messages.put(ModelEvent(Event(thinking='Let us design the SVG layers.\nWheels: two circles.\nCrank:')))
+    drain(window)
+    clock[0] += 14.0
+
+    batch, = act.timeline.batches
+    assert batch.button.isVisible() and batch.button.text() == '正在思考' and batch.button._shimmer
+    assert not batch.button.expanded
+    assert all(t.isHidden() for t in batch.thoughts)
+    assert all(r.isHidden() for r in batch.records)
+
+    # Expand outer batch -> exact chronological rows: thought 1 -> run exit 2 -> live thought 2.
+    batch.button.click()
+    QApplication.processEvents()
+    t1, t2 = batch.thoughts
+    cmd_rec = act.records['cmd-1']
+    assert t1.isVisible() and cmd_rec.isVisible() and t2.isVisible()
+    assert act.tools.indexOf(t1) < act.tools.indexOf(cmd_rec) < act.tools.indexOf(t2)
+
+    # Row 1: completed thought with frozen duration and opening preview
+    assert t1.completed and t1.browser is None
+    assert t1.toggle.inline_thought_style is True
+    assert t1.toggle.text() == '思考了 1秒'
+    assert t1.toggle.preview.startswith('The user wants an HTML file with an SVG 2D animation')
+
+    # Row 2: command with exit code 2 and monospace arguments
+    assert cmd_rec.toggle.verb == '已运行 · 退出码 2'
+    assert cmd_rec.toggle._mono_arguments is True
+    assert cmd_rec.toggle.arguments == cmd_str
+
+    # Row 3: actively streaming thought with ticking duration and latest-line preview
+    assert not t2.completed and t2.browser is None
+    assert t2.toggle.text() == '思考中... 14秒'
+    assert t2.toggle.preview == 'Crank:'
+
+    # Live delta updates single-line preview without emitting layout churn
+    changed_events = []
+    act.changed.connect(lambda: changed_events.append(True))
+    window.messages.put(ModelEvent(Event(thinking=' center at (200, 310)')))
+    drain(window)
+    assert t2.toggle.preview == 'Crank: center at (200, 310)'
+    assert changed_events == []
+
+    # Clicking a thought opens its full scrollable markdown
+    t1.toggle.click()
+    QApplication.processEvents()
+    assert t1.browser is not None and t1.browser.isVisible()
+    assert 'pelican riding a bicycle' in t1.browser.toPlainText()
+
+    # Final answer settles Round 2 thought with frozen 14s duration and opening preview
+    window.messages.put(ModelEvent(Event(text='已生成动画页面。', done=True, outcome='answered', stop_reason='end_turn')))
+    window.messages.put(Finished())
+    drain(window)
+    assert t2.completed
+    assert t2.toggle.text() == '思考了 14秒'
+    assert t2.toggle.preview.startswith('Let us design the SVG layers.')
 
 
+@pytest.mark.parametrize('font_size', [14, 16, 18])
+def test_timeline_outer_and_inner_typography_matches_body_font_size(window, monkeypatch, font_size):
+    """Outer batch header, inner explore sub-group, tool rows, thought rows and phase bar all match body size."""
+    from dataclasses import replace as dc_replace
 
+    window._apply_settings(
+        dc_replace(window.preferences, chat_font_size=font_size),
+        changed_fields={'chat_font_size'},
+    )
+    QApplication.processEvents()
+
+    start_turn(window, monkeypatch, '核查文件并运行测试')
+    window.busy = True
+    row = window.transcript.current
+    act = row.activity
+
+    window.messages.put(ModelEvent(Event(thinking='先核对关键模块。')))
+    drain(window)
+    feed(window, ToolEvent('r1', 'read', {'path': 'a.py'}, ToolPhase.END, Result('x = 1')))
+    feed(window, ToolEvent('r2', 'read', {'path': 'b.py'}, ToolPhase.END, Result('y = 2')))
+    feed(window, ToolEvent('c1', 'run', {'command': 'pytest -q'}, ToolPhase.END, Result('{"exit_code": 0}')))
+
+    batch, = act.timeline.batches
+    sub, = batch.explore_groups.values()
+    thought, = batch.thoughts
+    read_rec = act.records['r1']
+    run_rec = act.records['c1']
+
+    assert row.body.font().pixelSize() == font_size
+    assert batch.button.label_font.pixelSize() == font_size
+    assert sub.button.label_font.pixelSize() == font_size
+    assert thought.toggle.label_font.pixelSize() == font_size
+    assert read_rec.toggle.verb_font.pixelSize() == font_size
+    assert read_rec.toggle._regular_argument_font.pixelSize() == font_size
+    assert run_rec.toggle.verb_font.pixelSize() == font_size
+    assert act.phase_label.font().pixelSize() == font_size
+    assert act.summary_toggle.font().pixelSize() == font_size
+
+    window.messages.put(Finished())
+    drain(window)
+
+
+def test_thinking_duration_persists_through_session_codec_and_history_restore(window):
+    """Saved ThinkingBlock.duration_ms restores as '思考了 N秒'; legacy blocks without duration show '已思考'."""
+    from codepulse.conversation import Conversation
+    from codepulse.llm import ThinkingBlock, ToolResultBlock, ToolUseBlock
+    from codepulse.sessions import load_session, save_session
+
+    conv = Conversation()
+    conv.add_user('帮我跑一下脚本')
+    conv.add_assistant(
+        '',
+        thinking_blocks=[ThinkingBlock('第一轮思考，检查脚本入口。', duration_ms=1350.0)],
+        tool_uses=[ToolUseBlock('run-1', 'run', {'command': 'python check.py'})],
+    )
+    conv.add_tool_results([ToolResultBlock('run-1', '{"stdout":"","exit_code":2}', False)])
+    conv.add_assistant(
+        '已完成检查。',
+        thinking_blocks=[ThinkingBlock('第二轮旧历史思考，没有保存耗时。')],
+    )
+
+    sid = 'thinking-duration-roundtrip'
+    save_session(str(window.project), sid, conv, title=sid)
+    _, loaded = load_session(str(window.project), sid)
+    assert loaded.history[1].thinking_blocks[0].duration_ms == 1350.0
+    assert loaded.history[3].thinking_blocks[0].duration_ms is None
+
+    window.show_thinking = True
+    window.new_chat()
+    window._open_session_by_id(sid)
+    QApplication.processEvents()
+
+    row = window.transcript.messages[-1]
+    act = row.activity
+    act.summary_toggle.click()
+    deadline = time.monotonic() + 3
+    while act._deferred_stream is not None and time.monotonic() < deadline:
+        QTest.qWait(10)
+        QApplication.processEvents()
+
+    batch, = act.timeline.batches
+    batch.button.click()
+    QApplication.processEvents()
+    t1, t2 = batch.thoughts
+    assert t1.toggle.text() == '思考了 1秒'
+    assert t1.toggle.preview.startswith('第一轮思考')
+    assert t2.toggle.text() == '已思考'
+    assert t2.toggle.preview.startswith('第二轮旧历史思考')
+    assert act.records['run-1'].toggle.verb == '已运行 · 退出码 2'
+    assert act.records['run-1'].toggle._mono_arguments is True
+
+
+def test_closed_batch_stops_shimmer_immediately_even_with_pending_record(window, monkeypatch):
+    """Commentary/compaction closing an earlier batch must stop its shimmer and suppress '正在思考'."""
+    start_turn(window, monkeypatch, '核查项目')
+    window.busy = True
+    act = window.transcript.activity()
+
+    feed(window, ToolEvent('r1-err', 'read', {'path': 'missing.py'}, ToolPhase.END, Result('not found', True, 'execution_error')))
+    feed(window, ToolEvent('r1-orphan', 'search', {'pattern': 'foo'}, ToolPhase.REQUESTED))
+    b1, = act.timeline.batches
+    assert b1.button.text() == '正在执行 1 项操作，1 项未确认成功'
+    assert b1.button._shimmer
+
+    # Commentary followed by the next batch seals b1 via _seal_before_tool() -> commentary(),
+    # stopping b1's shimmer even though r1-orphan never received END and _thinking_mode was False.
+    window.messages.put(ModelEvent(Event(text='项目规模比预想大，继续核查。')))
+    drain(window)
+    feed(window, ToolEvent('r2-run', 'run', {'command': 'pytest -q'}, ToolPhase.START))
+    b2 = act.timeline.batches[1]
+    assert b1.closed
+    assert not b1.button._shimmer
+    assert b2.button.text() == '正在执行 1 项操作' and b2.button._shimmer
+
+    # Even a new uncompleted thought inside closed b1 cannot resurrect '正在思考' shimmer on b1.
+    from codepulse.desktop.chat.desktop_activity_records import ActivityThought
+    stray_thought = ActivityThought(act.process_content)
+    stray_thought.set_streaming(True)
+    b1.add_thought(stray_thought)
+    assert not b1.button._shimmer
+    assert b1.button.text() != '正在思考'
+
+    # Compaction closing an active batch with a pending record also stops its shimmer immediately.
+    act.timeline.add_compaction('自动', '10,000 → 3,000')
+    assert b2.closed
+    assert not b2.button._shimmer
+
+    window.messages.put(Finished())
+    drain(window)
+
+
+def test_sealed_runs_stay_visible_after_chat_font_size_change_and_expand(qapp):
+    """Changing chat_font_size or expanding a sealed run must not leave blocks at lineCount() == 0."""
+    from dataclasses import replace
+
+    from codepulse.preferences import Preferences
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    typography.load_bundled_fonts()
+    prefs = Preferences(chat_font_size=16, ui_font_size=14)
+    row = desktop_chat.ChatMessage('assistant', '', appearance=prefs)
+    row.resize(800, 600)
+    row.set_width(700)
+    row.show()
+    try:
+        panel = row.add_activity(started=0.0)
+        panel._history_expanded = True
+        panel.process_content.show()
+        panel.show()
+
+        row._append_markdown('已完成检查，**重点**看 `start.bat` 并继续排查。', done=True)
+        row.seal_before_tool()
+        panel.seal_run(
+            '这是一段较长的过程说明文字。' * 10,
+            preview_limit=panel._runs_visible_length + 20,
+        )
+        qapp.processEvents()
+
+        def assert_runs_painted():
+            from codepulse.desktop.theme import desktop_theme as theme
+
+            is_dark = theme.is_dark()
+            for run in panel._runs:
+                browser = run['browser']
+                doc = browser.document()
+                block = doc.firstBlock()
+                while block.isValid():
+                    if block.text().strip():
+                        assert block.layout().lineCount() > 0, (
+                            f'sealed run lost layout lines: {block.text()!r}'
+                        )
+                    block = block.next()
+                bold = doc.find('重点')
+                if not bold.isNull():
+                    assert bold.charFormat().fontWeight() == 400
+                img = browser.viewport().grab().toImage()
+                ink_px = sum(
+                    1
+                    for y in range(0, img.height(), 2)
+                    for x in range(0, img.width(), 2)
+                    if img.pixelColor(x, y).alpha() > 10
+                    and (
+                        img.pixelColor(x, y).lightness() > 55
+                        if is_dark
+                        else img.pixelColor(x, y).lightness() < 200
+                    )
+                )
+                assert ink_px > 0, f'sealed run painted blank: {browser.toPlainText()!r}'
+
+        assert_runs_painted()
+        panel._expand_run(panel._runs[1])
+        qapp.processEvents()
+        assert_runs_painted()
+
+        for size in (14, 15, 18, 13, 16):
+            row.apply_appearance(replace(prefs, chat_font_size=size), {'chat_font_size'})
+            qapp.processEvents()
+            assert_runs_painted()
+    finally:
+        row.close()
+        row.deleteLater()

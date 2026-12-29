@@ -20,6 +20,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QSignalBlocker, Signal, Slot
 from PySide6.QtGui import QTextCursor
 
+from codepulse.desktop.chat.desktop_document_attachments import snapshot_files
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse import sessions
@@ -254,7 +255,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._loader = LatestSessionLoader()
         self._navigation_timer = QTimer(self._session_load_bridge)
         self._navigation_timer.setSingleShot(True)
-        self._navigation_timer.setInterval(16)
+        # Coalesce bursts before dispatching to the worker, without spending a
+        # full frame waiting on each individual sidebar click.
+        self._navigation_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._navigation_timer.setInterval(5)
         self._navigation_timer.timeout.connect(self._open_queued_selection)
         self._pending_selection = None
         self._staged_restore = None
@@ -264,6 +268,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self._render_timer.timeout.connect(self._advance_staged_restore)
         self._earlier_restore = None
         self._earlier_timer = QTimer(self._session_load_bridge)
+        self._earlier_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._earlier_timer.setSingleShot(True)
         self._earlier_timer.timeout.connect(self._advance_earlier_restore)
         self._tail_restore = None
@@ -362,7 +367,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         self.session_states[key] = SessionState(
             key, version, controller.runtime, self._history_start,
             w.transcript.verticalScrollBar().value(), w.transcript.follow_bottom,
-            w.input.toPlainText(), dict(w._attached_files), dict(w._attached_images),
+            w.input.toPlainText(), snapshot_files(w._attached_files), dict(w._attached_images),
             (w.total_input_tokens, w.total_output_tokens, w.cache_read_tokens, w.cache_write_tokens),
             {name: getattr(w, name) for name in _TURN_WINDOW_FLAGS if hasattr(w, name)},
             {name: getattr(w, name) for name in _SKILL_WINDOW_ATTRS if hasattr(w, name)},
@@ -384,7 +389,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 active_run = runs.find(*candidate_key) if runs is not None else None
                 if not self.session_states[candidate_key].pending_messages and active_run is None:
                     evicted = self.session_states.pop(candidate_key)
-                    if evicted.draft or evicted.files or evicted.images:
+                    if evicted.draft or evicted.files or evicted.images or getattr(evicted.files, "pending", None):
                         self._evicted_drafts[candidate_key] = ComposerDraft(
                             evicted.draft, evicted.files, evicted.images, evicted.cursor)
 
@@ -490,7 +495,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 cursor.setPosition(min(draft.cursor[1], limit))
                 cursor.setPosition(min(draft.cursor[0], limit), QTextCursor.MoveMode.KeepAnchor)
                 w.input.setTextCursor(cursor)
-            w._attached_files = dict(draft.files)
+            w._attached_files = snapshot_files(draft.files)
+            w._document_imports.resumed()
             w._attached_images = dict(draft.images)
         if state is not None:
             (w.total_input_tokens, w.total_output_tokens,
@@ -501,42 +507,63 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             else:
                 self._hydrate_archived_telemetry()
             w._refresh_attachments()
-            if valid and rebuilt:
-                for index, process, tools, full in state.expanded_rows:
-                    if index >= len(w.transcript.messages):
-                        continue
-                    row = w.transcript.messages[index]
-                    if full:
-                        row.expand_body()
-                    if row.activity is not None:
-                        if process and row.activity.process_content.isHidden():
-                            row.activity._history_expanded = True
-                            row.activity.set_activities_expanded(True)
-                        for key in tools:
-                            if key in row.activity.records:
-                                row.activity.records[key].toggle.setChecked(True)
-                for index, group, thoughts, batches in state.activity_disclosures:
-                    if index >= len(w.transcript.messages):
-                        continue
-                    activity = w.transcript.messages[index].activity
-                    if activity is None:
-                        continue
-                    if activity._history_expanded != group:
-                        activity._toggle_history()
-                    if batches is not None and activity.timeline:
-                        activity.timeline.restore_expanded(batches)
-                    for i, thought in enumerate(activity._thought_rows.values()):
-                        thought.toggle.setChecked(i in thoughts)
-            if layout:
-                w._layout_stage()
-                self._restore_cached_scroll(state)
+            if (valid and rebuilt) or layout:
+                transcript = w.transcript
+                updates_enabled = transcript.updatesEnabled() if hasattr(transcript, "updatesEnabled") else False
+                if updates_enabled:
+                    transcript.setUpdatesEnabled(False)
+                try:
+                    if valid and rebuilt:
+                        transcript._restore_depth += 1
+                        try:
+                            for index, process, tools, full in state.expanded_rows:
+                                if index >= len(transcript.messages):
+                                    continue
+                                row = transcript.messages[index]
+                                if full:
+                                    row.expand_body()
+                                if row.activity is not None:
+                                    if process and row.activity.process_content.isHidden():
+                                        row.activity._history_expanded = True
+                                        row.activity.set_activities_expanded(True)
+                                    for key in tools:
+                                        if key in row.activity.records:
+                                            row.activity.records[key].toggle.setChecked(True)
+                            for index, group, thoughts, batches in state.activity_disclosures:
+                                if index >= len(transcript.messages):
+                                    continue
+                                activity = transcript.messages[index].activity
+                                if activity is None:
+                                    continue
+                                if activity._history_expanded != group:
+                                    activity._toggle_history()
+                                if batches is not None and activity.timeline:
+                                    activity.timeline.restore_expanded(batches)
+                                for i, thought in enumerate(activity._thought_rows.values()):
+                                    thought.toggle.setChecked(i in thoughts)
+                        finally:
+                            transcript._restore_depth -= 1
+                    if layout:
+                        w._layout_stage()
+                    rows = getattr(transcript, "rows", None)
+                    if rows is not None:
+                        rows.invalidate()
+                        rows.activate()
+                    sync_size = getattr(transcript, "_sync_content_size", None)
+                    if callable(sync_size):
+                        sync_size()
+                    if layout:
+                        self._restore_cached_scroll(state)
+                finally:
+                    if updates_enabled:
+                        transcript.setUpdatesEnabled(True)
         else:
             # 首次打开该会话（含侧栏分阶段恢复 cached=prepared）：必须清空上一会话
             # 遗留在共用输入框里的草稿文本与图片/文件附件，避免串台。
             if draft is None:
                 with QSignalBlocker(w.input):
                     w.input.clear()
-                w._attached_files.clear()
+                w._attached_files = {}
                 w._attached_images.clear()
             w._popped_image_keys.clear()
             (w.total_input_tokens, w.total_output_tokens,
@@ -713,7 +740,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         if cached is None and key[1] is not None and key not in self.session_states:
             # A first visit has no draft; do not carry another chat's files or text.
             w.input.clear()
-            w._attached_files.clear()
+            w._attached_files = {}
             w._attached_images.clear()
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = _archived_usage(w, conversation)
@@ -1119,7 +1146,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             w.total_input_tokens += event.input_tokens
         if getattr(event, "output_tokens", 0):
             w.total_output_tokens += event.output_tokens
-        if getattr(event, "usage_purpose", "") == "reply_review":
+        if getattr(event, "usage_purpose", "") in {"reply_review", "reply_calibration", "decision_check"}:
             # Keep billable usage, but preserve the main model's last request
             # and speed data exactly as archive replay does.
             telemetry.model_ms += max(0.0, event.elapsed_ms)
@@ -1183,11 +1210,12 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             telemetry.reset_active_step()
             if hasattr(w, "_refresh_speed_meter"):
                 w._refresh_speed_meter()
-            w.transcript.current.stream.discard_unsealed_text()
+            dropped = w.transcript.current.stream.discard_unsealed_text()
             w.transcript.current.body.hide()
             activity = w.transcript.activity()
             if activity is not None:
-                activity.reset_reasoning()
+                if dropped is None:
+                    activity.reset_reasoning()
                 activity.begin_waiting()
                 w._stage("正在重新连接模型")
         is_cancel_text = bool(
@@ -1232,21 +1260,10 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 activity.note_tool_stream_progress()
             if getattr(w, "_turn_stage", "") != "正在生成工具参数":
                 w._stage("正在生成工具参数")
-        # Keep raw thinking in Conversation and token telemetry only; never inject
-        # raw chain-of-thought rows into the desktop process timeline.
+        # Stream live reasoning into the outer batch's chronological timeline
+        # (compact 1-line live preview inside the expandable batch when enabled).
         if thinking_delta and w.show_thinking:
-            activity = w.transcript.activity()
-            if activity is not None:
-                if activity._is_live_timeline():
-                    activity.note_thinking_activity()
-                elif (activity.running
-                      and not activity._answer_started
-                      and not activity._waiting_tools
-                      and not (activity.timeline and activity.timeline.batches)
-                      and not activity._runs
-                      and activity.phase_label.retry is None):
-                    activity._thinking_active = True
-                    activity.phase_label.start('思考中…')
+            w.transcript.reasoning(thinking_delta)
             if getattr(w, "_turn_stage", "") != "正在思考":
                 w._stage("正在思考")
         if text_delta:
@@ -1294,7 +1311,7 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                     from codepulse.desktop.chat.desktop_clarification import clarification_prompt_from_tool_args
                     prompt_text = clarification_prompt_from_tool_args(event.tool.arguments)
                     if prompt_text:
-                        w.transcript.current.set_clarification_prompt(prompt_text, created_at=time.time())
+                        w.transcript.current.set_clarification_prompt(prompt_text)
             overview = getattr(w, "overview_store", None)
             if overview is not None:
                 overview.on_tool_event(event.tool)
@@ -1412,7 +1429,6 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
         w.send_controls.setCurrentWidget(w.send_button)
         w._input_changed()
         status = ("请求失败" if w._last_error else "已停止" if w._stopped else
-                  "任务未完成，请查看回复中的原因" if w._turn_outcome == 'blocked' else
                   "任务部分完成，请核对验收结果" if w._turn_outcome == 'partial' else "")
         w._set_status(status or w._usage_text(), timeout_ms=4000 if status else 0)
         self.schedule_turn_end_refresh()
@@ -1467,6 +1483,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
                 seg.stream.flush()
                 seg.reveal_artifacts()
                 seg._refresh_footer()
+            if hasattr(w.transcript, '_sync_row_gaps'):
+                w.transcript._sync_row_gaps()
         else:
             activity = w.transcript.activity()
             if activity is not None:
@@ -1527,8 +1545,8 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             return False  # Let load_session report the invalid ID normally.
         from codepulse.mutations import win_long_path
         try:
-            timeline = win_long_path(archive.with_name("requests.jsonl"))
-            if timeline.is_file() and timeline.stat().st_size >= 256 * 1024:
+            from codepulse.session_telemetry import requests_file_stamp
+            if sum(size for _, _, size in requests_file_stamp(archive.parent) or ()) >= 256 * 1024:
                 return True
             if win_long_path(archive).stat().st_size >= SYNC_LOAD_BYTES:
                 return True
@@ -1562,6 +1580,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             # 点开的就是当前会话：只收掉状态栏提示。不再盖访问时间戳——
             # 「最近」按轮次结束时间排，点击不改变列表顺序。
             w._set_status("")
+            runs = getattr(w, "session_runs", None)
+            if runs is not None and hasattr(runs, "acknowledge_finished") and runs.acknowledge_finished(project, session_id):
+                rail = getattr(w, "left_rail", None)
+                if rail is not None:
+                    rail._refresh_badges(force=True)
             if on_opened is not None:
                 on_opened()
             return True

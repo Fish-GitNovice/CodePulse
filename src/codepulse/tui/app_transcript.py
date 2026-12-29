@@ -140,7 +140,11 @@ class _TuiTranscriptMixin:
 
     def commit_reply(self, *, animate: bool = True) -> None:
         if self.cur_reply:
-            self.query_one("#log", Transcript).commit_reply(self.cur_reply, animate=animate)
+            frame = self.FRAMES[self.frame_index % len(self.FRAMES)]
+            meta = stream_meta(self.turn_iteration)
+            self.query_one("#log", Transcript).commit_reply(
+                self.cur_reply, animate=animate, frame=frame, meta=meta,
+            )
             self.cur_reply = ""
 
     def show_tool(self, tool: ToolEvent) -> None:
@@ -228,10 +232,14 @@ class _TuiTranscriptMixin:
         self._tool_outcomes[tool.tool_id] = tool
         self._finished_tool_widgets[tool.tool_id] = (widget, detail)
         recovered = recovered_tool_failures(self._tool_outcomes.values())
+        log = self.query_one('#log', Transcript)
         for key, widgets in self._finished_tool_widgets.items():
+            visible = key not in recovered
             for item in widgets:
                 if item is not None:
-                    item.display = key not in recovered
+                    item.display = visible
+                    if not visible:
+                        log.discard_animation(item.content)
         self.current_tools.pop(tool.tool_id, None)
         # 工具结果会撑大上下文：重算占用，状态栏的 ctx 百分比跟着走。
         self._update_context_meter()
@@ -305,7 +313,9 @@ class _TuiTranscriptMixin:
         if self._turn_edits:
             self.query_one("#log", Transcript).write(turn_change_block(self._turn_edits))
             self._turn_edits = []
-        self.query_one("#log", Transcript).end_stream()
+        frame = self.FRAMES[self.frame_index % len(self.FRAMES)]
+        meta = stream_meta(self.turn_iteration)
+        self.query_one("#log", Transcript).end_stream(frame=frame, meta=meta)
         self._save_session()  # 每轮结束自动落盘，会话历史列表因此总是最新
         if self.provider is not None:
             self._update_context_meter()

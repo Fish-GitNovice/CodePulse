@@ -549,8 +549,8 @@ def test_edit_preview_uses_thicker_shared_overlay_without_a_bottom_scrollbar(rec
         for _ in range(4):
             QApplication.processEvents()
         assert vertical.maximum() > 0
-        assert vertical.handle_rect().width() == 7
-        assert vertical.width() == 12
+        assert vertical.handle_rect().width() == 9 > RevealScrollBar.HANDLE_WIDTH
+        assert vertical.width() == 14
         assert vertical.geometry().right() == code.viewport().geometry().right()
         assert vertical.geometry().bottom() == code.viewport().geometry().bottom()
         assert code.viewport().geometry().bottom() == code.height() - 1

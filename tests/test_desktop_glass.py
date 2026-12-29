@@ -103,8 +103,8 @@ def test_quota_failure_keeps_output_and_process_after_reopening(window, qapp, tm
     assert row.activity._outcome == '请求失败'
     assert '额度不足' in row.failure_card.details.text()
     assert row.failure_card.details.isVisible()
-    assert row.failure_card.progress_label.isVisible()
-    assert '已完成 1 次操作' in row.failure_card.progress_label.text()
+    assert not hasattr(row.failure_card, 'progress_label')
+    assert '已完成 1 次操作' in row.failure_card.progress_prefix
     assert row.activity.summary_toggle.always_show_chevron
     if partial:
         row.activity.summary_toggle.click()
@@ -131,8 +131,8 @@ def test_quota_failure_keeps_output_and_process_after_reopening(window, qapp, tm
         assert restored.failure_card.isVisible()
         assert '额度不足' in restored.failure_card.details.text()
         assert restored.failure_card.details.isVisible()
-        assert restored.failure_card.progress_label.isVisible()
-        assert '已完成 1 次操作' in restored.failure_card.progress_label.text()
+        assert not hasattr(restored.failure_card, 'progress_label')
+        assert '已完成 1 次操作' in restored.failure_card.progress_prefix
         assert 'Free quota' not in restored.copy_text()
         if partial:
             restored.activity.summary_toggle.click()
@@ -1555,7 +1555,7 @@ def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appe
         min_margin=desktop_glass.COMPOSER_SIDE_MARGIN,
     )
     widths = []
-    for size in [(1045, 625), (1280, 820), (1706, 1020), (1920, 1080), (2560, 1440)]:
+    for size in [(960, 625), (1045, 625), (1280, 820), (1706, 1020), (1920, 1080), (2560, 1440)]:
         window.resize(*size)
         QApplication.processEvents()
         window._layout_stage()
@@ -1574,10 +1574,10 @@ def test_composer_preserves_reference_gaps_and_caps_on_wide_screens(window, appe
     assert widths[-3:] == [desktop_glass.COMPOSER_WIDTH]*3
 
 
-def test_empty_session_keeps_the_old_composer_width_and_centering(window):
+def test_empty_session_matches_reading_width_and_centering(window):
     """空会话（欢迎页）输入卡宽度与对话态对齐并保持居中。"""
     from dataclasses import replace
-    assert desktop_glass.COMPOSER_EMPTY_WIDTH == desktop_glass.COMPOSER_WIDTH == 810
+    assert desktop_glass.COMPOSER_EMPTY_WIDTH == desktop_glass.COMPOSER_WIDTH == 738
     assert window._apply_settings(replace(window.preferences, theme="light"), changed_fields={"theme"})
     assert window.showing_chat is False
     window.resize(1636, 960)
@@ -1707,13 +1707,12 @@ def test_opening_the_workspace_narrows_the_composer_but_keeps_it_centered(window
             expected = min(cap, lane - 2 * gutter)
             assert window.compose_group.width() == expected
             widths[(sidebar, opened)] = (window.compose_group.width(), lane)
-    # 车道够宽时，面板展开必须看得见地收窄；挤到触底后两者都等于 车道-2*gutter。
+    # 车道够宽时，收起与展开分别按各自封顶居中；挤到触底后两者都等于 车道-2*gutter。
     closed_width, closed_lane = widths[(True, False)]
     open_width, open_lane = widths[(True, True)]
     if closed_lane - 2 * single_gutter >= desktop_glass.COMPOSER_WIDTH:
         assert closed_width == desktop_glass.COMPOSER_WIDTH
         assert open_width == min(desktop_glass.COMPOSER_PANEL_WIDTH, open_lane - 2 * compact_gutter)
-        assert open_width < closed_width, "面板展开后卡片必须比收起时窄"
     window.file_workspace.set_open(False)
 
 
@@ -2183,9 +2182,10 @@ def test_inline_code_paints_subtle_pills_with_accent_emphasis_in_both_themes(win
         image = row.body.viewport().grab().toImage()
         scale = image.devicePixelRatio()
         background = image.pixelColor(1, 1)
+        pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
         for begin, end in row.body._inline_codes:
             for rect in row.body._inline_code_span_rects(
-                begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+                begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
             ):
                 sample = image.pixelColor(round((rect.left()+2)*scale),
                                           round((rect.top()+2)*scale))
@@ -2218,8 +2218,9 @@ def test_inline_code_link_uses_tinted_pill_and_contains_descenders(window):
         image = row.body.viewport().grab().toImage()
         scale = image.devicePixelRatio()
         background = image.pixelColor(1, 1)
+        pad_x, pad_y = row.body.INLINE_PILL_PROSE_PAD
         rects = row.body._inline_code_span_rects(
-            begin, end, pad_x=5.0, pad_y=2.3, uniform_height=True, clamp_tight=True
+            begin, end, pad_x=pad_x, pad_y=pad_y, uniform_height=True, clamp_tight=True
         )
         assert rects
         pill = rects[0]
@@ -2283,7 +2284,8 @@ def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
             # hinting / 字距跟正文一致，见 test_emphasis_keeps_body_family_spacing_and_raster_settings）。
             assert fmt.fontHintingPreference() == QFont.HintingPreference.PreferFullHinting
     assert any("加粗中文" in text and fmt.fontWeight() == 700 for text, fmt in fragments)
-    assert any("inline code" in text and fmt.fontFixedPitch() for text, fmt in fragments)
+    # The final glyph may have a separate format to leave space before 。.
+    assert "inline code" in "".join(text for text, fmt in fragments if fmt.fontFixedPitch())
 
 
 @pytest.mark.parametrize("photo_size,target_size", [((120, 180), (320, 180)), ((240, 120), (160, 160)),
@@ -2503,10 +2505,10 @@ def test_first_prompt_sets_a_short_heading_after_assigning_the_session_id(window
     monkeypatch.setattr(desktop_glass.threading, "Thread", IdleThread)
     prompt = "调整权限规则与界面行为，保留现有功能并核对所有交互细节"
     window._begin_turn(prompt)
+    QApplication.processEvents()
     assert window.session_id
-    assert window.chat_title.text() != "新会话"
-    assert len(window.chat_title.text()) <= 23
-    assert window.chat_title.toolTip() == prompt
+    assert window.chat_title.text() == prompt
+    assert window.chat_title.toolTip() == ""
     heading = window.chat_title.text()
     window.busy = False
     window._begin_turn("再补充一个问题")
@@ -2563,11 +2565,12 @@ def test_session_title_drag_selects_and_menu_copies(window):
 
 def test_truncated_session_title_menu_copies_full_heading(window):
     window._set_chat_mode(True)
-    prompt = "调整权限规则与界面行为，保留现有功能并核对所有交互细节"
+    prompt = "调整权限规则与界面行为，保留现有功能并核对所有交互细节，" * 4 + "并逐项验证窄屏与宽屏顶栏省略表现"
     window._set_chat_title(prompt)
     QApplication.processEvents()
     title = window.chat_title
     assert title.text() != prompt and title.toolTip() == prompt
+    assert len(title.text()) > 25
 
     menu = _title_context_menu(title)
     assert isinstance(menu, TextContextPopup)
@@ -2595,6 +2598,35 @@ def test_truncated_session_title_menu_copies_full_heading(window):
     assert [row.title for row in menu.rows] == ["复制", "复制完整标题", "全选"]
     menu.rows[1].click()
     assert QApplication.clipboard().text() == prompt
+
+
+def test_session_title_elides_with_header_width_and_expands_back(window):
+    window._set_chat_mode(True)
+    window.resize(1280, 820)
+    QApplication.processEvents()
+    mixed_prompt = "我要开发一个单文件 HTML（`index.html`），包含完整交互与暗色主题切换"
+    window._set_chat_title(mixed_prompt)
+    QApplication.processEvents()
+    title = window.chat_title
+    assert title.text() == mixed_prompt
+    assert title.toolTip() == ""
+
+    long_prompt = "调整权限规则与界面行为，" * 8 + "确保窄屏省略且宽屏自动展开"
+    window._set_chat_title(long_prompt)
+    window.resize(940, 640)
+    QApplication.processEvents()
+    narrow_shown = title.text()
+    assert narrow_shown.endswith("…")
+    assert title.toolTip() == long_prompt
+    assert title.width() <= window.conversation_header.width()
+    assert window.theme_toggle.geometry().right() <= window.topbar.rect().right()
+
+    window.resize(1600, 820)
+    QApplication.processEvents()
+    wide_shown = title.text()
+    assert len(wide_shown) > len(narrow_shown)
+    assert title.width() <= window.conversation_header.width()
+    assert title.toolTip() == (long_prompt if wide_shown != long_prompt else "")
 
 
 def test_clicking_input_clears_title_selection(window):
@@ -2713,16 +2745,16 @@ def test_messages_are_right_and_left_with_regular_sans_font(window):
     assert found["回复第一段"] & Qt.AlignmentFlag.AlignLeft
     assert found["回复第二段"] & Qt.AlignmentFlag.AlignLeft
     style = window.transcript.current.body.textCursor().charFormat()
-    assert style.font().families()[:2] == [typography.FONT_FAMILY, typography.LATIN_FONT_FAMILY]
+    assert style.font().families()[:2] == [typography.LATIN_FONT_FAMILY, typography.FONT_FAMILY]
     assert style.font().weight() == typography.font_weight()
     assert style.font().pixelSize() == window.preferences.chat_font_size
     assert style.font().hintingPreference() == QFont.HintingPreference.PreferFullHinting
     assert style.foreground().color().name() == typography.LIGHT_INK
     assert style.foreground().color().alpha() == 255
     assert window.input.font().pixelSize() == window.preferences.chat_font_size
-    if sys.platform == "win32" and typography.FONT_FAMILY in QFontDatabase.families():
+    if sys.platform == "win32" and typography.LATIN_FONT_FAMILY in QFontDatabase.families():
         resolved = QFontInfo(style.font())
-        assert resolved.family() == typography.FONT_FAMILY
+        assert resolved.family() == typography.LATIN_FONT_FAMILY
     assert window.transcript.current.body.document().begin().blockFormat().lineHeight() == typography.chat_line_height(window.preferences.chat_font_size)
     assert window.navigation_sidebar.geometry().top() == window.window_bar.height()
 
@@ -2733,10 +2765,17 @@ def test_default_chat_uses_rounded_digits_and_preserves_other_font_choices():
     assert typography.LATIN_FONT_FAMILY == typography.FONT_STACK[0]
     assert typography.FONT_FAMILY == typography.FONT_STACK[1]
     assert preferences.CHAT_FONT_CHOICES[0] == typography.FONT_FAMILY
-    assert typography.font_families(typography.FONT_FAMILY)[:2] == [typography.FONT_FAMILY, typography.LATIN_FONT_FAMILY]
-    assert typography.font_weight() == 500   # 随包圆体正文使用原生 Medium。
+    assert typography.font_families(typography.FONT_FAMILY)[:2] == [typography.LATIN_FONT_FAMILY, typography.FONT_FAMILY]
+    assert typography.font_families(typography.BUNDLED_FAMILY)[:2] == [typography.BUNDLED_FAMILY, typography.LATIN_FONT_FAMILY]
+    assert typography.font_weight() == 400
+    assert typography.font_weight(typography.BUNDLED_FAMILY) == 500
     for name in preferences.CHAT_FONT_CHOICES[1:]:
-        assert typography.font_families(name)[:2] == [typography.LATIN_FONT_FAMILY, name], f"{name} 没有紧随英文主字族"
+        if name == typography.BUNDLED_FAMILY:
+            assert typography.font_families(name)[:2] == [typography.BUNDLED_FAMILY, typography.LATIN_FONT_FAMILY]
+        elif name == typography.LATIN_FONT_FAMILY:
+            assert typography.font_families(name)[:2] == [typography.LATIN_FONT_FAMILY, typography.FONT_FAMILY]
+        else:
+            assert typography.font_families(name)[:2] == [typography.LATIN_FONT_FAMILY, name], f"{name} 没有紧随英文主字族"
         assert typography.FONT_STACK[-1] in typography.font_families(name), "回退链尾部丢了"
 
 
@@ -3453,8 +3492,7 @@ def test_permission_arrow_rotates_with_popup_and_reverses_on_close(window):
 
 @pytest.mark.parametrize("index,mode,write,command", [
     (0, "default", "ask", "ask"),
-    (1, "acceptEdits", "allow", "ask"),
-    (2, "bypassPermissions", "allow", "allow"),
+    (1, "bypassPermissions", "allow", "allow"),
 ])
 def test_permission_selector_controls_worker_decisions(window, monkeypatch, index, mode, write, command):
     from codepulse.permission import PermissionEngine
@@ -3472,14 +3510,11 @@ def test_permission_selector_controls_worker_decisions(window, monkeypatch, inde
     monkeypatch.setattr(desktop_loop, "Agent", InspectingAgent)
     monkeypatch.setattr(desktop_loop, "new_provider", lambda _cfg: object())
     monkeypatch.setattr(desktop_loop, "PermissionEngine", lambda cwd, **kwargs: PermissionEngine(cwd, user_dir=window.project/"test-home", **kwargs))
-    assert window.permission_menu.count() == 3
+    assert window.permission_menu.count() == 2
     window.permission_menu.showPopup()
     QApplication.processEvents()
-    if mode == "acceptEdits":
-        window.permission_menu.popup.edit_switch.setChecked(True)
-        window.permission_menu._dismiss_popup()
-    elif mode == "bypassPermissions":
-        window.permission_menu.popup.switch.setChecked(True)
+    window.permission_menu.popup.switch.setChecked(bool(index))
+    if index:
         confirmation = window.permission_menu.confirmation_dialog
         confirmation.acknowledgement.setChecked(True)
         confirmation.allow_button.click()
@@ -4360,23 +4395,28 @@ def test_the_reference_chrome_draws_no_window_traffic_lights(window):
     控件带着交通灯那三个颜色"，复制粘贴回来也会被抓到。
     视觉效果另用离线探针核对过（侧栏顶部 80px 内三色像素均为 0）。
     """
+    from dataclasses import replace
     from PySide6.QtWidgets import QPushButton, QWidget
     from codepulse.desktop.theme import desktop_theme as theme
 
-    window.apply_theme(theme.DARK)
-    QApplication.processEvents()
-    assert window.reference_chrome.active
+    orig_theme = window.preferences.theme
+    window._apply_settings(replace(window.preferences, theme=theme.DARK))
+    try:
+        QApplication.processEvents()
+        assert window.reference_chrome.active
 
-    side = window.navigation_sidebar
-    lights = ("#ff6058", "#ffca2f", "#2bc93b", "#ff5f57", "#febc2e", "#28c840")
-    painted = [(w.objectName(), w.styleSheet()[:60])
-               for w in side.findChildren(QWidget)
-               if any(c in w.styleSheet().lower() for c in lights)]
-    assert not painted, f"侧栏里又有交通灯控件：{painted}"
+        side = window.navigation_sidebar
+        lights = ("#ff6058", "#ffca2f", "#2bc93b", "#ff5f57", "#febc2e", "#28c840")
+        painted = [(w.objectName(), w.styleSheet()[:60])
+                   for w in side.findChildren(QWidget)
+                   if any(c in w.styleSheet().lower() for c in lights)]
+        assert not painted, f"侧栏里又有交通灯控件：{painted}"
 
-    named = [w for w in side.findChildren(QWidget)
-             if w.accessibleName() in {"关闭", "最小化", "最大化 / 还原"}]
-    assert not named, f"侧栏里又出现窗口控制按钮：{[w.accessibleName() for w in named]}"
+        named = [w for w in side.findChildren(QWidget)
+                 if w.accessibleName() in {"关闭", "最小化", "最大化 / 还原"}]
+        assert not named, f"侧栏里又出现窗口控制按钮：{[w.accessibleName() for w in named]}"
+    finally:
+        window._apply_settings(replace(window.preferences, theme=orig_theme))
 
     assert not [b for b in side.findChildren(QPushButton)
                 if b.size().width() == 12 and b.size().height() == 12], "侧栏里又出现 12x12 的圆点"
@@ -4439,6 +4479,12 @@ def test_composer_and_controls_follow_the_theme(window):
 
     from codepulse.desktop.theme import desktop_theme as theme
 
+    # The fixture stops the slow poll. Drain the independent startup
+    # settings-file debounce too, before applying deliberately unsaved colors.
+    coordinator = window._appearance_controller
+    if coordinator._debounce.isActive():
+        coordinator._debounce.stop()
+        coordinator.refresh()
     for mode in (theme.DARK, theme.LIGHT, theme.DARK):
         window.apply_theme(mode)
         QApplication.processEvents()
@@ -4896,16 +4942,20 @@ def test_the_dark_chrome_drops_the_service_card(window):
 
     模型与用量的展示改由 composer 的上下文圆环承担（悬停弹一行气泡）。
     """
+    from dataclasses import replace
     from codepulse.desktop.theme import desktop_theme as theme
 
-    window.apply_theme(theme.DARK)
-    QApplication.processEvents()
-    reference = window.reference_chrome
-    assert reference.active
-    assert not hasattr(reference, "service"), "侧栏服务卡又被加回来了"
-    assert not hasattr(reference, "service_name")
-    assert not hasattr(reference, "service_usage")
-    window.apply_theme(theme.LIGHT)
+    orig_theme = window.preferences.theme
+    window._apply_settings(replace(window.preferences, theme=theme.DARK))
+    try:
+        QApplication.processEvents()
+        reference = window.reference_chrome
+        assert reference.active
+        assert not hasattr(reference, "service"), "侧栏服务卡又被加回来了"
+        assert not hasattr(reference, "service_name")
+        assert not hasattr(reference, "service_usage")
+    finally:
+        window._apply_settings(replace(window.preferences, theme=orig_theme))
 
 
 def test_the_dark_chrome_drops_the_service_card(window):
@@ -4913,16 +4963,20 @@ def test_the_dark_chrome_drops_the_service_card(window):
 
     模型与用量的展示改由 composer 的上下文圆环承担（悬停弹一行气泡）。
     """
+    from dataclasses import replace
     from codepulse.desktop.theme import desktop_theme as theme
 
-    window.apply_theme(theme.DARK)
-    QApplication.processEvents()
-    reference = window.reference_chrome
-    assert reference.active
-    assert not hasattr(reference, "service"), "侧栏服务卡又被加回来了"
-    assert not hasattr(reference, "service_name")
-    assert not hasattr(reference, "service_usage")
-    window.apply_theme(theme.LIGHT)
+    orig_theme = window.preferences.theme
+    window._apply_settings(replace(window.preferences, theme=theme.DARK))
+    try:
+        QApplication.processEvents()
+        reference = window.reference_chrome
+        assert reference.active
+        assert not hasattr(reference, "service"), "侧栏服务卡又被加回来了"
+        assert not hasattr(reference, "service_name")
+        assert not hasattr(reference, "service_usage")
+    finally:
+        window._apply_settings(replace(window.preferences, theme=orig_theme))
 
 
 def test_composer_is_strictly_horizontally_centered(window, qapp):

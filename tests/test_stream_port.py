@@ -387,6 +387,8 @@ def test_quota_failure_preserves_unflushed_answer_and_keeps_error_separate(rows,
     ('APITimeoutError', 'Request timed out', '请求超时，请稍后重试。'),
     ('network', '连接中断', '网络连接失败，请检查网络后重试。'),
     ('ResponseIncompleteError', 'truncated', '回复未完整生成，请重试或继续。'),
+    ('ResponseIncompleteError', '响应不完整：length。工具调用参数（write）达到单轮输出上限被截断。',
+     '工具调用参数被截断，本次操作未执行。请分步重试。'),
     ('request_error', "OpenAI API 错误：Error code: 400 - {'error': {'code': 'invalid_parameter_error', 'message': 'The content field is a required field.'}}",
      '请求参数或消息格式被模型拒绝，请检查输入内容或切换模型。'),
     ('request_error', '保存会话失败：磁盘不可写', '保存会话失败：磁盘不可写'),
@@ -601,3 +603,97 @@ def test_slow_text_block_does_not_starve_thinking_channel_on_first_frame(rows, m
     row.stream.flush(animate=True)
     assert row.body.toPlainText()
     assert row.activity is not None and row.activity._thought_rows
+
+
+def test_live_list_and_inline_links_render_before_turn_end(rows, app, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from PySide6.QtCore import QThreadPool
+
+    target = tmp_path / 'atelier.html'
+    target.write_text('<h1>ok</h1>', encoding='utf-8')
+    row = rows()
+    row.artifact_root = tmp_path
+    row.set_generating(True)
+
+    source = (
+        '需要直说的问题\n\n'
+        '1. **工程收口很混乱，这是最大的扣分项。**\n'
+        '   - 根目录混着 `atelier.html` 文件。\n'
+        '2. **文档与现实存在版本漂移。**\n'
+    )
+    row._append_markdown(source, done=False, live=True)
+    QThreadPool.globalInstance().waitForDone(3000)
+    QTest.qWait(80)
+    settle(app)
+
+    plain = row.body.toPlainText()
+    assert '**' not in plain, plain
+    assert '`' not in plain, plain
+    assert row.body._inline_codes, '行内代码胶囊应在流式期就已绘出'
+
+    blocks = []
+    block = row.body.document().firstBlock()
+    found_bold = False
+    found_link = False
+    while block.isValid():
+        blocks.append((block.text(), block.textList() is not None))
+        it = block.begin()
+        while not it.atEnd():
+            frag = it.fragment()
+            if frag.isValid():
+                fmt = frag.charFormat()
+                if '工程收口' in frag.text() and fmt.fontWeight() >= 600:
+                    found_bold = True
+                if 'atelier.html' in frag.text() and fmt.isAnchor():
+                    found_link = True
+                    assert fmt.anchorHref().startswith('file:///')
+            it += 1
+        block = block.next()
+    assert any(is_list and '工程收口' in text for text, is_list in blocks), blocks
+    assert any(is_list and 'atelier.html' in text for text, is_list in blocks), blocks
+    assert found_bold, '列表内的加粗应在流式期生效'
+    assert found_link, '相对路径文件链接应在流式期探测完成后立刻变为可点锚点'
+
+    # 结束时不应对已标注过的链接重复整篇重扫，也不应重解析已一致的活尾。
+    annotate = Mock(wraps=row._annotate_links)
+    monkeypatch.setattr(row, '_annotate_links', annotate)
+    parses = row._markdown_stream.parses
+    live_blocks = list(blocks)
+    row._append_markdown('', done=True, live=False)
+    row.set_generating(False)
+    settle(app)
+    assert row._markdown_stream.parses == parses
+    assert annotate.call_count == 0, '流式期已补标的链接在结束时不应再次整篇重标'
+
+    done_blocks = []
+    block = row.body.document().firstBlock()
+    while block.isValid():
+        done_blocks.append((block.text(), block.textList() is not None))
+        block = block.next()
+    assert done_blocks == live_blocks
+
+
+def test_live_table_renders_before_turn_end(rows, app):
+    from PySide6.QtGui import QTextTable
+
+    row = rows()
+    row.set_generating(True)
+    row._append_markdown('| 项 | 状态 |\n| --- | --- |\n| 渲染 | 实时 |\n', done=False, live=True)
+    settle(app)
+    tables = [f for f in row.body.document().rootFrame().childFrames() if isinstance(f, QTextTable)]
+    assert len(tables) == 1
+    assert '实时' in row.body.toPlainText()
+
+
+def test_live_markdown_throttle_flushes_on_timer(rows, app):
+    row = rows()
+    row.set_generating(True)
+    row._append_markdown('1. **标题**\n   - 初始内容', done=False, live=True)
+    assert row._markdown_stream._live_rich_tail
+    # 立即追加同一行文本会命中节流，并启动单次收口定时器。
+    row._append_markdown('补充尾巴', done=False, live=True)
+    assert row._markdown_stream._live_rich_deferred
+    QTest.qWait(90)
+    settle(app)
+    assert not row._markdown_stream._live_rich_deferred
+    assert '补充尾巴' in row.body.toPlainText()

@@ -222,12 +222,13 @@ def test_mid_turn_network_failure_keeps_timeline_change_summary_and_diagnostics(
     card = row.failure_card
     assert card.isVisible()
     assert card.details.text() == '网络连接失败，已自动重试 5 次。'
-    assert card.progress_label.isVisible()
-    assert '已完成 2 次操作' in card.progress_label.text()
-    assert '修改了 1 个文件' in card.progress_label.text()
+    assert not hasattr(card, 'progress_label')
+    assert '已完成 2 次操作' in card.progress_prefix
+    assert '修改了 1 个文件' in card.progress_prefix
     assert window.retry_notice.isVisible()
     assert window.retry_notice.retry_button.text() == '从中断处继续'
-    assert '已完成 2 次操作' in window.retry_notice.subtitle_label.text()
+    assert window.retry_notice.subtitle_label.isHidden()
+    assert window.retry_notice.subtitle_label.text() == ''
     assert 'NetworkError' in card.diagnostics
     assert 'connection reset by peer' in card.diagnostics
 
@@ -249,9 +250,12 @@ def test_mid_turn_network_failure_keeps_timeline_change_summary_and_diagnostics(
     assert restored.activity.isVisible() and restored.activity.process_content.isVisible()
     assert restored.summary_card is not None and restored.summary_card.isVisible()
     assert restored.failure_card.details.text() == '网络连接失败，已自动重试 5 次。'
-    assert '已完成 2 次操作' in restored.failure_card.progress_label.text()
+    assert not hasattr(restored.failure_card, 'progress_label')
+    assert '已完成 2 次操作' in restored.failure_card.progress_prefix
     assert window.retry_notice.isVisible()
     assert window.retry_notice.retry_button.text() == '从中断处继续'
+    assert window.retry_notice.subtitle_label.isHidden()
+    assert window.retry_notice.subtitle_label.text() == ''
 
 
 def test_zero_progress_failure_stays_compact_without_progress_line(window, qapp):
@@ -266,7 +270,8 @@ def test_zero_progress_failure_stays_compact_without_progress_line(window, qapp)
     assert not activity.isVisible()
     assert row.summary_card is None
     assert row.failure_card.isVisible()
-    assert row.failure_card.progress_label.isHidden()
+    assert not hasattr(row.failure_card, 'progress_label')
+    assert not row.failure_card.progress_prefix
     assert window.retry_notice.isVisible()
     assert window.retry_notice.subtitle_label.isHidden()
     assert window.retry_notice.retry_button.text() == '继续尝试'
@@ -388,8 +393,8 @@ def test_truncated_pending_write_does_not_fabricate_edited_file_and_resume_prese
     assert activity.records['t-write'].failed is True
     assert activity._completed_edited_files() == []
     assert row.summary_card is None
-    assert '修改了' not in row.failure_card.progress_label.text()
-    assert '已完成 2 次操作' in row.failure_card.progress_label.text()
+    assert '修改了' not in row.failure_card.progress_prefix
+    assert '已完成 2 次操作' in row.failure_card.progress_prefix
 
     # 2. Clicking「从中断处继续」keeps `row` (and its completed find/run steps) in transcript,
     # clears the failure card, opens a continuation segment under `turn_head=row`, and sets truncation guidance.
@@ -511,6 +516,94 @@ async def test_runner_stream_emits_not_applied_for_pending_tools_when_truncation
     assert not (tmp_path / 'a.html').exists()
 
 
+@pytest.mark.asyncio
+async def test_runner_stream_closes_orphan_requested_tools_on_stream_end(tmp_path):
+    """StreamEnd 后没有匹配 ToolCallComplete 的 REQUESTED 调用必须补发 not_applied 终态。"""
+    from codepulse.agent import Agent, AgentOptions, ToolPhase
+    from codepulse.conversation import Conversation
+    from codepulse.llm import Request, StreamEnd, TextDelta, ToolCallComplete, ToolCallStart
+    from codepulse.tool import new_default_registry
+
+    (tmp_path / 'a.txt').write_text('hello', encoding='utf-8')
+
+    class _OrphanToolProvider:
+        name = 'fake'
+        model = 'test-model'
+        capabilities = frozenset()
+        _max_output_tokens = 8192
+        _context_window = 65536
+
+        def __init__(self):
+            self.calls = 0
+
+        async def stream(self, req: Request):
+            self.calls += 1
+            if self.calls == 1:
+                yield ToolCallStart(tool_id='orphan-1', tool_name='read')
+                yield ToolCallStart(tool_id='real-1', tool_name='read')
+                yield ToolCallComplete(tool_id='real-1', tool_name='read', arguments={'path': 'a.txt'})
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('done')
+                yield StreamEnd(stop_reason='end_turn')
+
+    agent = Agent(_OrphanToolProvider(), new_default_registry(tmp_path), options=AgentOptions(cwd=str(tmp_path)))
+    conv = Conversation()
+    conv.add_user('读 a.txt')
+
+    end_events = {}
+    async for ev in agent.run(conv):
+        if ev.tool is not None and ev.tool.phase == ToolPhase.END:
+            end_events[ev.tool.tool_id] = ev.tool
+
+    assert 'orphan-1' in end_events
+    assert end_events['orphan-1'].execution_status == 'not_applied'
+    assert end_events['orphan-1'].result is not None and end_events['orphan-1'].result.is_error
+    assert 'real-1' in end_events
+    assert end_events['real-1'].result is not None and not end_events['real-1'].result.is_error
+
+
+@pytest.mark.asyncio
+async def test_runner_stream_closes_pending_tools_on_prompt_too_long_retry(tmp_path):
+    """PromptTooLongError 触发压缩重试前，已发出的 REQUESTED 工具必须先收到 not_applied 终态。"""
+    from codepulse.agent import Agent, AgentOptions, ToolPhase
+    from codepulse.conversation import Conversation
+    from codepulse.llm import Request, StreamEnd, TextDelta, ToolCallStart
+    from codepulse.llm.errors import PromptTooLongError
+    from codepulse.tool import new_default_registry
+
+    class _PromptTooLongProvider:
+        name = 'fake'
+        model = 'test-model'
+        capabilities = frozenset()
+        _max_output_tokens = 8192
+        _context_window = 65536
+
+        def __init__(self):
+            self.calls = 0
+
+        async def stream(self, req: Request):
+            self.calls += 1
+            if self.calls == 1:
+                yield ToolCallStart(tool_id='call-ptl-1', tool_name='read')
+                raise PromptTooLongError('too long')
+            yield TextDelta('summary')
+            yield StreamEnd(stop_reason='end_turn')
+
+    agent = Agent(_PromptTooLongProvider(), new_default_registry(tmp_path), options=AgentOptions(cwd=str(tmp_path)))
+    conv = Conversation()
+    conv.add_user('长对话')
+
+    end_events = {}
+    async for ev in agent.run(conv):
+        if ev.tool is not None and ev.tool.phase == ToolPhase.END:
+            end_events[ev.tool.tool_id] = ev.tool
+
+    assert 'call-ptl-1' in end_events
+    assert end_events['call-ptl-1'].execution_status == 'not_applied'
+    assert end_events['call-ptl-1'].result is not None and end_events['call-ptl-1'].result.is_error
+
+
 def test_repeated_failure_on_continuation_segment_preserves_original_turn_head(window, qapp, monkeypatch):
     """续跑段本身再次失败且未完成新工具时：移除空失败续段，但仍挂回原始 turn_head 继续，不丢失首段已完成步骤。"""
     import time
@@ -584,6 +677,182 @@ def test_retry_notice_buttons_stay_compact_under_window_stylesheet(window, qapp)
     finally:
         window.apply_theme(original_theme)
         qapp.processEvents()
+
+
+def test_retry_continuation_keeps_timeline_continuity_marker_and_flush_spacing(window, qapp, monkeypatch):
+    """断网重试续跑：保留原任务节奏、显示「已从中断处继续」标识、与前段操作行无缝衔接，收尾折叠不留多余开场白。"""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.llm import ToolUseBlock
+    from codepulse.tool import Result
+
+    prompt = '评价项目结构与核心代码，每 20 秒同步进度。'
+    window._set_chat_mode(True)
+    window._start_message('user', prompt)
+    window.conversation.add_user(prompt)
+    window.conversation.add_assistant('我先查看项目结构。', tool_uses=[
+        ToolUseBlock('t1', 'find', {'pattern': '*'}),
+        ToolUseBlock('t2', 'read', {'path': 'README.md'}),
+    ])
+    window.conversation.add_tool_result('t1', 'ok')
+    window.conversation.add_tool_result('t2', 'ok')
+    window.conversation.add_assistant('', turn_status='failed', turn_error='网络连接失败')
+
+    head = window._start_message('assistant')
+    window.transcript.start_activity(time.monotonic(), prompt=prompt)
+    head_act = head.activity
+    head.append('我先查看项目结构。')
+    head_act.tool_event(ToolEvent('t1', 'find', {'pattern': '*'}, ToolPhase.START))
+    head_act.tool_event(ToolEvent('t1', 'find', {'pattern': '*'}, ToolPhase.END, Result('ok', False)))
+    head_act.tool_event(ToolEvent('t2', 'read', {'path': 'README.md'}, ToolPhase.START))
+    head_act.tool_event(ToolEvent('t2', 'read', {'path': 'README.md'}, ToolPhase.END, Result('ok', False)))
+    head.stream.finish('error', {'code': 'NetworkError', 'message': '网络连接失败'})
+    head_act.finish(error='网络连接失败', elapsed_seconds=30)
+    head_act.timeline.updates.last_visible = 123.0
+    head_act.timeline.updates._last_finding = '已确认目录结构'
+    qapp.processEvents()
+
+    monkeypatch.setattr(window.session_runs, 'start', lambda *_a, **_kw: None)
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+
+    cont = window.transcript.current
+    assert cont is not head and cont.turn_head is head
+    cont_act = cont.activity
+    assert cont_act is not None and cont_act.timeline is not None
+    assert cont_act.timeline.updates.interval == 20
+    assert cont_act.timeline.updates.last_visible == 123.0
+    assert cont_act.timeline.updates._last_finding == '已确认目录结构'
+    assert [m.text() for m in cont_act.timeline.resume_markers] == ['已从中断处继续']
+    assert cont_act.timeline.resume_markers[0].isVisible()
+    assert head_act._seamless_tail is True
+    assert cont._row_top_gap == 2
+
+    cont_act.tool_event(ToolEvent('t3', 'run', {'command': 'pytest -q'}, ToolPhase.START))
+    cont_act.tool_event(ToolEvent('t3', 'run', {'command': 'pytest -q'}, ToolPhase.END, Result('passed', False)))
+    cont.append('项目结构清晰，核心测试已通过。')
+    window.messages.put(events.Finished())
+    window._drain()
+    qapp.processEvents()
+
+    # 收尾后折叠态：无用户插话间隔的纯重试续跑应与单段回合一致，收起开场白且保持标题到正文的紧凑间距。
+    assert head_act.process_content.isHidden() and cont_act.process_content.isHidden()
+    assert head_act._collapsed_opening is None or head_act._collapsed_opening.isHidden()
+    assert cont._row_top_gap == 6
+
+    # 展开态：前段操作行 → 2px →「已从中断处继续」→ 后段操作行无缝衔接。
+    head_act.summary_toggle.click()
+    qapp.processEvents()
+    assert head_act.process_content.isVisible() and cont_act.process_content.isVisible()
+    assert head_act._seamless_tail is True
+    assert cont._row_top_gap == 2
+    b1 = head_act.timeline.batches[0].button
+    marker = cont_act.timeline.resume_markers[0]
+    b1_bottom = b1.mapTo(window.transcript.viewport(), b1.rect().bottomLeft()).y() + 1
+    marker_top = marker.mapTo(window.transcript.viewport(), marker.rect().topLeft()).y()
+    assert marker_top - b1_bottom == 2
+
+
+def test_retry_after_reopening_failed_session_creates_timeline_and_marker(window, qapp, monkeypatch):
+    """重开已失败会话后点「从中断处继续」：即使旧段无 presentation 也应创建 TurnTimeline 并标明中断续跑。"""
+    from codepulse.llm import ToolUseBlock
+
+    conv = Conversation()
+    conv.add_user('检查 README.md 并总结')
+    conv.add_assistant('我先读取文件。', tool_uses=[ToolUseBlock('t1', 'read', {'path': 'README.md'})])
+    conv.add_tool_result('t1', 'hello')
+    conv.add_assistant(ERROR_NOTICE, turn_status='failed', turn_error='网络连接失败')
+    save_session(str(window.project), 'retry-reopen-timeline', conv)
+    window._open_session_by_id('retry-reopen-timeline')
+    pump(window, lambda: bool(window.transcript.messages)
+         and hasattr(window.transcript.messages[-1], 'failure_card'))
+
+    head = window.transcript.messages[-1]
+    assert head.activity.presentation is None
+    monkeypatch.setattr(window.session_runs, 'start', lambda *_a, **_kw: None)
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+
+    cont = window.transcript.current
+    assert cont is not head and cont.turn_head is head
+    assert cont.activity is not None and cont.activity.timeline is not None
+    assert cont.activity._history_prompt == '检查 README.md 并总结'
+    assert [m.text() for m in cont.activity.timeline.resume_markers] == ['已从中断处继续']
+    assert cont._row_top_gap == 2
+
+
+def test_double_retry_collapses_empty_middle_segment_without_extra_gap(window, qapp, monkeypatch):
+    """连续两次断网重试收尾后：中间纯过程续段在折叠态下不叠加额外垂直间距，展开态三段均保持 2px 无缝衔接。"""
+    import time
+    from codepulse.agent import ToolEvent, ToolPhase
+    from codepulse.llm import ToolUseBlock
+    from codepulse.tool import Result
+
+    prompt = '连续两次断网测试'
+    window._set_chat_mode(True)
+    window._start_message('user', prompt)
+    window.conversation.add_user(prompt)
+    window.conversation.add_assistant('开始排查。', tool_uses=[ToolUseBlock('t1', 'find', {'pattern': '*'})])
+    window.conversation.add_tool_result('t1', 'ok')
+    window.conversation.add_assistant('', turn_status='failed', turn_error='网络连接失败')
+
+    head = window._start_message('assistant')
+    window.transcript.start_activity(time.monotonic(), prompt=prompt)
+    head.append('开始排查。')
+    head.activity.tool_event(ToolEvent('t1', 'find', {'pattern': '*'}, ToolPhase.START))
+    head.activity.tool_event(ToolEvent('t1', 'find', {'pattern': '*'}, ToolPhase.END, Result('ok', False)))
+    head.stream.finish('error', {'code': 'NetworkError', 'message': '网络连接失败'})
+    head.activity.finish(error='网络连接失败', elapsed_seconds=10)
+    qapp.processEvents()
+
+    monkeypatch.setattr(window.session_runs, 'start', lambda *_a, **_kw: None)
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+    cont1 = window.transcript.current
+    cont1.activity.tool_event(ToolEvent('t2', 'read', {'path': 'README.md'}, ToolPhase.START))
+    cont1.activity.tool_event(ToolEvent('t2', 'read', {'path': 'README.md'}, ToolPhase.END, Result('ok', False)))
+    window.conversation.add_assistant('', tool_uses=[ToolUseBlock('t2', 'read', {'path': 'README.md'})])
+    window.conversation.add_tool_result('t2', 'ok')
+    window.conversation.add_assistant('', turn_status='failed', turn_error='网络连接失败')
+    cont1.stream.finish('error', {'code': 'NetworkError', 'message': '网络连接失败'})
+    window._last_error = '网络连接失败'
+    window.messages.put(events.Finished())
+    window._drain()
+    qapp.processEvents()
+    assert not window.busy
+    assert window.retry_notice.isVisible()
+
+    window.retry_notice.retry_button.click()
+    qapp.processEvents()
+    cont2 = window.transcript.current
+    assert cont2 is not cont1 and cont2.turn_head is head
+    assert head.activity.phase_label.isHidden()
+    assert cont1.activity.phase_label.isHidden()
+    assert cont1.activity._outcome == '已完成'
+    cont2.activity.tool_event(ToolEvent('t3', 'run', {'command': 'pytest -q'}, ToolPhase.START))
+    cont2.activity.tool_event(ToolEvent('t3', 'run', {'command': 'pytest -q'}, ToolPhase.END, Result('passed', False)))
+    cont2.append('已全部完成。')
+    window._last_error = ''
+    window.messages.put(events.Finished())
+    window._drain()
+    qapp.processEvents()
+
+    assert head.activity.process_content.isHidden()
+    assert cont1.activity.process_content.isHidden()
+    assert cont2.activity.process_content.isHidden()
+    assert cont1._row_top_gap == 0
+    assert cont2._row_top_gap == 6
+
+    head.activity.summary_toggle.click()
+    qapp.processEvents()
+    assert head.activity._seamless_tail is True
+    assert cont1.activity._seamless_tail is True
+    assert cont1._row_top_gap == 2
+    assert cont2._row_top_gap == 2
+    assert [m.text() for m in cont1.activity.timeline.resume_markers] == ['已从中断处继续']
+    assert [m.text() for m in cont2.activity.timeline.resume_markers] == ['已从中断处继续']
+
+
 
 
 

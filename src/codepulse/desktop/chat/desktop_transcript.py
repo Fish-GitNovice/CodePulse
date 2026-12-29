@@ -486,8 +486,8 @@ class ChatTranscript(QScrollArea):
         self._appearance_slice_timer.setInterval(0)
         self._appearance_slice_timer.timeout.connect(self._run_appearance_slice)
         self.rows = QVBoxLayout(self.content)
-        self.rows.setContentsMargins(0, 40, 0, 10)
-        self.rows.setSpacing(14)
+        self.rows.setContentsMargins(0, self.TOP_MARGIN, 0, self.BOTTOM_MARGIN)
+        self.rows.setSpacing(0)
         self.rows.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.rows.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self._earlier_count = 0
@@ -544,9 +544,145 @@ class ChatTranscript(QScrollArea):
         else:
             self.content.update(0, scroll_y + max(0, vp_h - glow_h), vp_w, glow_h)
 
+    ROW_SPACING = 14
+    TOP_MARGIN = 40
+    # 滚到底部时给末条消息（含流式未显示页脚的末行）留出足够呼吸感，
+    # 同时完整避开输入卡上缘 18px 柔光区与 28px 底部淡出带。
+    BOTTOM_MARGIN = 32
+
     def _apply_layout(self):
-        self.rows.setContentsMargins(0, 40, 0, 10)
-        self.rows.setSpacing(14)
+        self.rows.setContentsMargins(0, self.TOP_MARGIN, 0, self.BOTTOM_MARGIN)
+        self.rows.setSpacing(0)
+        self._sync_row_gaps()
+
+    @staticmethod
+    def _ends_with_open_activity(message) -> bool:
+        act = getattr(message, 'activity', None)
+        if act is None or act.process_content.isHidden():
+            return False
+        if (
+            getattr(message, 'summary_card', None) is not None
+            or hasattr(message, 'failure_card')
+            or (getattr(message, 'clarification_prompt', None) is not None and not message.clarification_prompt.isHidden())
+            or (getattr(message, 'artifacts', None) is not None and not message.artifacts.isHidden())
+            or not message.footer_slot.isHidden()
+        ):
+            return False
+        if message._body is not None and not message._body.isHidden():
+            return False
+        if message.is_dehydrated and message._dehydrated_body_visible:
+            return False
+        return True
+
+    @staticmethod
+    def _ends_with_collapsed_header(message) -> bool:
+        act = getattr(message, 'activity', None)
+        if act is None or not act.process_content.isHidden() or act.header.isHidden():
+            return False
+        if act._collapsed_opening is not None and not act._collapsed_opening.isHidden():
+            return False
+        if (
+            getattr(message, 'summary_card', None) is not None
+            or hasattr(message, 'failure_card')
+            or (getattr(message, 'clarification_prompt', None) is not None and not message.clarification_prompt.isHidden())
+            or (getattr(message, 'artifacts', None) is not None and not message.artifacts.isHidden())
+            or not message.footer_slot.isHidden()
+        ):
+            return False
+        if message._body is not None and not message._body.isHidden():
+            return False
+        if message.is_dehydrated and message._dehydrated_body_visible:
+            return False
+        return True
+
+    @staticmethod
+    def _is_visually_empty_continuation(message) -> bool:
+        if message.role != 'assistant' or message.turn_head is None:
+            return False
+        act = getattr(message, 'activity', None)
+        if act is not None and (
+            not act.header.isHidden()
+            or not act.process_content.isHidden()
+            or not act.phase_label.isHidden()
+            or (act._collapsed_opening is not None and not act._collapsed_opening.isHidden())
+        ):
+            return False
+        if (
+            getattr(message, 'summary_card', None) is not None
+            or hasattr(message, 'failure_card')
+            or (getattr(message, 'clarification_prompt', None) is not None and not message.clarification_prompt.isHidden())
+            or (getattr(message, 'artifacts', None) is not None and not message.artifacts.isHidden())
+            or not message.footer_slot.isHidden()
+        ):
+            return False
+        if message._body is not None and not message._body.isHidden():
+            return False
+        if message.is_dehydrated and message._dehydrated_body_visible:
+            return False
+        return True
+
+    def _sync_row_gaps(self) -> bool:
+        """Keep 14px between independent rows while keeping seamless retry continuations flush."""
+        changed = False
+        prev = None
+        for msg in self.messages:
+            if not isValid(msg) or (
+                msg.isHidden() and msg.testAttribute(Qt.WidgetAttribute.WA_WState_ExplicitShowHide)
+            ):
+                act = getattr(msg, 'activity', None) if isValid(msg) else None
+                if act is not None and getattr(act, '_seamless_tail', False):
+                    act._seamless_tail = False
+                    act._sync_bottom_margin()
+                    changed = True
+                continue
+            if self._is_visually_empty_continuation(msg):
+                act = getattr(msg, 'activity', None)
+                if act is not None and getattr(act, '_seamless_tail', False):
+                    act._seamless_tail = False
+                    act._sync_bottom_margin()
+                    changed = True
+                if getattr(msg, '_row_top_gap', None) != 0:
+                    msg._row_top_gap = 0
+                    margins = msg.row_layout.contentsMargins()
+                    if (margins.left(), margins.top(), margins.right(), margins.bottom()) != (0, 0, 0, 0):
+                        msg.row_layout.setContentsMargins(0, 0, 0, 0)
+                    changed = True
+                continue
+            gap = 0
+            seamless_prev = False
+            if prev is not None:
+                same_turn = (
+                    msg.role == 'assistant'
+                    and prev.role == 'assistant'
+                    and msg.turn_head is not None
+                    and (prev.turn_head or prev) is msg.turn_head
+                )
+                if same_turn and self._ends_with_open_activity(prev) and msg.activity is not None and not msg.activity.process_content.isHidden():
+                    gap = 2
+                    seamless_prev = True
+                elif same_turn and self._ends_with_collapsed_header(prev) and (msg.activity is None or msg.activity.process_content.isHidden()):
+                    gap = 6
+                else:
+                    gap = self.ROW_SPACING
+            prev_act = getattr(prev, 'activity', None) if prev is not None else None
+            if prev_act is not None and getattr(prev_act, '_seamless_tail', False) != seamless_prev:
+                prev_act._seamless_tail = seamless_prev
+                prev_act._sync_bottom_margin()
+                changed = True
+            if getattr(msg, '_row_top_gap', None) != gap:
+                msg._row_top_gap = gap
+                margins = msg.row_layout.contentsMargins()
+                if (margins.left(), margins.top(), margins.right(), margins.bottom()) != (0, gap, 0, 0):
+                    msg.row_layout.setContentsMargins(0, gap, 0, 0)
+                changed = True
+            prev = msg
+        if prev is not None:
+            prev_act = getattr(prev, 'activity', None)
+            if prev_act is not None and getattr(prev_act, '_seamless_tail', False):
+                prev_act._seamless_tail = False
+                prev_act._sync_bottom_margin()
+                changed = True
+        return changed
 
     def _scroll_changed(self, value):
         if self._restore_depth:
@@ -589,7 +725,7 @@ class ChatTranscript(QScrollArea):
         bar = self.verticalScrollBar()
         if (self._restore_depth or not self.isVisible() or not self._earlier_count
                 or self._earlier_scheduled or self.follow_bottom and bar.maximum() > 0
-                or bar.value() > max(600, self.viewport().height())):
+                or bar.value() > max(600, 2 * self.viewport().height())):
             return
         self._earlier_scheduled = True
         QTimer.singleShot(0, self, self._request_earlier_history)
@@ -645,7 +781,22 @@ class ChatTranscript(QScrollArea):
         clean_key = (signature, scale)
         if not smooth and self._appearance_slice_queue is None and self._appearance_clean_key == clean_key:
             return
+        visible = list(self._visible_messages())
+        pending = [
+            message for message in visible
+            if smooth or not (
+                getattr(message, '_synced_appearance_key', None) == clean_key
+                and getattr(message, '_appearance_signature', None) == signature
+            )
+        ]
+        if not pending:
+            if not smooth and self._appearance_slice_queue is None and len(visible) >= len(self.messages):
+                self._appearance_clean_key = clean_key
+            return
+        following = self.follow_bottom
+        anchor = None if following else self._reading_anchor()
         self._syncing_appearance = True
+        self._restore_depth += 1
         try:
             scaling = scaling_controller()
             # 进行中的一轮里，当前流式消息往往是最长的那条：逐条重贴照旧同步会
@@ -653,21 +804,28 @@ class ChatTranscript(QScrollArea):
             # `yield_ms`）。主题切换期间（调用方传 smooth）逐条之间也 tick 一下
             # 切片阀——那把阀是整条重贴链（窗口 → 消息）共用的 8ms 节拍。
             yield_ms = 4 if smooth else None
-            seen = 0
-            for message in self._visible_messages():
-                seen += 1
-                if (not smooth
-                        and getattr(message, '_synced_appearance_key', None) == clean_key
-                        and getattr(message, '_appearance_signature', None) == signature):
-                    continue
+            changed = False
+            for message in pending:
                 if self._apply_message_appearance(
                         message, self.appearance, None, scale=scale, scaling=scaling,
                         signature=signature, full=True, yield_ms=yield_ms):
+                    self._commit_row_geometry(message)
+                    changed = True
                     if slicer is not None:
                         slicer.tick()
-            if not smooth and self._appearance_slice_queue is None and seen >= len(self.messages):
+            if changed:
+                self.rows.invalidate()
+                self.rows.activate()
+                self._sync_content_size()
+                if following:
+                    self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+                else:
+                    self._restore_reading_anchor(anchor)
+                self.follow_bottom = following
+            if not smooth and self._appearance_slice_queue is None and len(visible) >= len(self.messages):
                 self._appearance_clean_key = clean_key
         finally:
+            self._restore_depth -= 1
             self._syncing_appearance = False
 
     def _visible_messages(self):
@@ -915,7 +1073,12 @@ class ChatTranscript(QScrollArea):
                 self._cancel_deferred_relayout()
                 self._unfreeze_all_live_rows()
                 targets = self.messages if reflow_all or changed is None else changed
-            any_row_changed = False
+            gaps_changed = pass_index == 0 and self._sync_row_gaps()
+            check_settle = pass_index == 0 and passes > 1
+            before_min = self.rows.minimumSize() if check_settle else None
+            before_content = self.content.size() if check_settle else None
+            before_heights = tuple(m.height() for m in targets) if check_settle else ()
+            any_row_changed = gaps_changed
             rows_was_enabled = len(targets) > 1 and self.rows.isEnabled()
             if rows_was_enabled:
                 self.rows.setEnabled(False)
@@ -948,17 +1111,10 @@ class ChatTranscript(QScrollArea):
                 # 于是跳过全量重排，离屏行永远停在旧宽度。
                 self._laid_out_width = available
             force = False
-            height_only = (changed is not None and len(changed) == 0
-                           and not reflow_all and self._laid_out_width == available)
-            if not height_only and (any_row_changed or not transient or not self._laid_out_width):
+            if any_row_changed or not transient or not self._laid_out_width:
                 self.rows.invalidate()
                 self.rows.activate()
-            minimum = self.rows.minimumSize()
-            target_size = QSize(max(self.viewport().width(), minimum.width()),
-                                max(self.viewport().height(), minimum.height()))
-            if self.content.size() != target_size:
-                self.content.resize(target_size)
-                self.rows.activate()
+            self._sync_content_size()
             # `self.rows.activate()` 刚给每一行落了新宽度，只会给子行投递异步
             # LayoutRequest；拖动帧随后会同步 `repaint()`，必须当场激活右对齐
             # 用户行的 `row_layout`，气泡才不会停在旧的偏右坐标被视口裁掉。
@@ -968,17 +1124,33 @@ class ChatTranscript(QScrollArea):
                 for message in row_targets:
                     if message.role == "user" and message.row_layout.isEnabled():
                         message.row_layout.activate()
-            if pass_index == 0 and passes > 1 and max(150, self.viewport().width()) == available:
-                break
+            if check_settle:
+                after_width = max(150, self.viewport().width())
+                after_heights = tuple(m.height() for m in targets)
+                if (after_width == available
+                        and after_heights == before_heights
+                        and self.rows.minimumSize() == before_min
+                        and self.content.size() == before_content):
+                    break
+
+    def _sync_content_size(self) -> None:
+        minimum = self.rows.minimumSize()
+        target_size = QSize(max(self.viewport().width(), minimum.width()),
+                            max(self.viewport().height(), minimum.height()))
+        if self.content.size() != target_size:
+            self.content.resize(target_size)
+            self.rows.activate()
 
     def _freeze_live_row(self, message):
         if getattr(message, '_live_frozen', False):
             return
         height = message.height() if message.height() > 0 else message.sizeHint().height()
         column = message.column
+        message._frozen_col_min_w = column.minimumWidth()
         if column.minimumWidth() > 0:
             column.setMinimumWidth(0)
         bubble = message.user_bubble
+        message._frozen_bubble_min_w = bubble.minimumWidth() if bubble is not None else 0
         if bubble is not None and bubble.minimumWidth() > 0:
             bubble.setMinimumWidth(0)
         message.row_layout.setEnabled(False)
@@ -1017,6 +1189,7 @@ class ChatTranscript(QScrollArea):
         browser._owner_message_ref = None
         browser._cards_sig_cache = None
         browser._paint_cache = None
+        browser._prefix_layer = None
         browser.setMinimumHeight(0)
         browser.setMaximumHeight(16777215)
         browser.setParent(None)
@@ -1033,7 +1206,8 @@ class ChatTranscript(QScrollArea):
         }
 
     def _unfreeze_live_row(self, message):
-        if getattr(message, "is_dehydrated", False):
+        was_dehydrated = bool(getattr(message, "is_dehydrated", False))
+        if was_dehydrated:
             message.ensure_hydrated(self._acquire_browser)
             if self.appearance is not None:
                 sig = message_appearance_signature(self.appearance)
@@ -1059,10 +1233,23 @@ class ChatTranscript(QScrollArea):
         message._live_frozen = False
         message.setMinimumHeight(0)
         message.setMaximumHeight(16777215)
-        if message.user_bubble is not None:
-            message.user_bubble.layout().setEnabled(True)
+        col_min_w = getattr(message, '_frozen_col_min_w', None)
+        if col_min_w is not None:
+            delattr(message, '_frozen_col_min_w')
+            if col_min_w > 0 and message.column.maximumWidth() >= col_min_w:
+                message.column.setMinimumWidth(col_min_w)
+        bubble = message.user_bubble
+        bubble_min_w = getattr(message, '_frozen_bubble_min_w', None)
+        if bubble_min_w is not None:
+            delattr(message, '_frozen_bubble_min_w')
+            if bubble is not None and bubble_min_w > 0 and bubble.maximumWidth() >= bubble_min_w:
+                bubble.setMinimumWidth(bubble_min_w)
+        if bubble is not None:
+            bubble.layout().setEnabled(True)
         message.column_layout.setEnabled(True)
         message.row_layout.setEnabled(True)
+        if was_dehydrated and message.column.minimumWidth() == 0 and message._available_width > 0:
+            message.set_width(self._laid_out_width or message._available_width)
 
     def _unfreeze_all_live_rows(self):
         self._freeze_keep_window = None
@@ -1149,6 +1336,7 @@ class ChatTranscript(QScrollArea):
                         self._freeze_scroll_hydrated = True
                 if needs_relayout:
                     self.rows.activate()
+                    self._sync_content_size()
                     if following:
                         self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                     else:
@@ -1227,6 +1415,7 @@ class ChatTranscript(QScrollArea):
                             self._unfreeze_live_row(message)
             if needs_relayout:
                 self.rows.activate()
+                self._sync_content_size()
                 if following:
                     self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                 else:
@@ -1276,10 +1465,12 @@ class ChatTranscript(QScrollArea):
                         if msg_updates:
                             message.setUpdatesEnabled(True)
                 self.rows.activate()
+                self._sync_content_size()
                 if following:
                     self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                 else:
                     self._restore_reading_anchor(anchor)
+                    self._reading_position = None
                 self.follow_bottom = following
             finally:
                 if scaling is not None:
@@ -1450,6 +1641,7 @@ class ChatTranscript(QScrollArea):
                 self.setUpdatesEnabled(False)
             self._restore_depth += 1
             try:
+                self._sync_row_gaps()
                 rows_was_enabled = len(batch) > 1 and self.rows.isEnabled()
                 if rows_was_enabled:
                     self.rows.setEnabled(False)
@@ -1499,9 +1691,12 @@ class ChatTranscript(QScrollArea):
             anchor = None if following else self._reading_anchor()
         else:
             self._reading_position = None
-        updates = self.updatesEnabled()
+        # 拖动只改几何，分隔条会在本批布局完成后统一绘制。逐帧开关
+        # setUpdatesEnabled 会遍历整棵消息树，包括已经冻结的离屏行。
+        drag_frame = self._live_resize and not explicit_anchor and changed == ()
+        suspend_updates = not drag_frame and self.updatesEnabled()
         self._scroll_timer.stop()
-        if updates:
+        if suspend_updates:
             self.setUpdatesEnabled(False)
         self._restore_depth += 1
         resizable = self.widgetResizable()
@@ -1557,7 +1752,7 @@ class ChatTranscript(QScrollArea):
                     self.setWidgetResizable(True)
                 self._restore_depth -= 1
                 self._update_edge_fade()
-                if updates:
+                if suspend_updates:
                     self.setUpdatesEnabled(True)
 
     @contextmanager
@@ -1619,8 +1814,12 @@ class ChatTranscript(QScrollArea):
                                 est_h = message._estimate_dehydrated_height(target_width)
                                 message._dehydrated_height = est_h
                                 message._available_width = target_width
+                                message._frozen_col_min_w = message.column.minimumWidth()
                                 if message.column.minimumWidth() > 0:
                                     message.column.setMinimumWidth(0)
+                                message._frozen_bubble_min_w = (
+                                    message.user_bubble.minimumWidth() if message.user_bubble is not None else 0
+                                )
                                 if message.user_bubble is not None and message.user_bubble.minimumWidth() > 0:
                                     message.user_bubble.setMinimumWidth(0)
                                 message.row_layout.setEnabled(False)
@@ -1636,9 +1835,18 @@ class ChatTranscript(QScrollArea):
                                 message.ensure_hydrated(self._acquire_browser)
                                 if appearance is not None and getattr(message, "_appearance_signature", None) != sig:
                                     self._apply_message_appearance(message, appearance, None, signature=sig, full=True)
-                    # 先按当前档位落一遍字号与样式，再让行参与下面这次同步布局（只刷新活行，
-                    # 避免对 180+ 冻结/离屏包装再遍历整棵子树，并保持事件过滤器挂起到脱水完成）。
-                    if scaling is not None:
+                    # The viewport probe scaled and measured the rows in this
+                    # same slice. A scaling hold also sets busy, so busy alone
+                    # cannot tell us whether a second pass is needed.
+                    prepared_width = self._prepared_laid_out_width
+                    self._prepared_laid_out_width = None
+                    prepared = (
+                        not preserve_scroll
+                        and prepared_width == target_width == self._laid_out_width
+                        and all(m._available_width == target_width and not m.isHidden()
+                                for m in self.messages)
+                    )
+                    if scaling is not None and not prepared:
                         for message in self.messages:
                             if not getattr(message, "is_dehydrated", False):
                                 scaling.refresh_subtree(message, fonts=True)
@@ -1649,17 +1857,7 @@ class ChatTranscript(QScrollArea):
                     # Showing the vertical scrollbar can reduce the available
                     # width. Reflow once more at that final viewport width unless
                     # _iter_prepare_history already laid out this exact page width.
-                    prepared_width = getattr(self, "_prepared_laid_out_width", None)
-                    self._prepared_laid_out_width = None
-                    target_width = max(150, self.viewport().width())
-                    already_laid_out = (
-                        not preserve_scroll
-                        and prepared_width == target_width
-                        and self._laid_out_width == target_width
-                        and (not scaling or not scaling.busy)
-                        and all(m._available_width == target_width for m in self.messages)
-                    )
-                    if not already_laid_out:
+                    if not prepared or prepared_width != max(150, self.viewport().width()):
                         self._relayout_rows(force=True)
                     if preserve_scroll:
                         bar.setValue(max(0, old_value + bar.maximum() - old_maximum))
@@ -1736,7 +1934,7 @@ class ChatTranscript(QScrollArea):
         try:
             message = ChatMessage(role, heading, self.content,
                                   appearance=self.appearance,
-                                  browser_factory=self._acquire_browser,
+                                  browser_factory=self._acquire_browser if self._browser_pool else None,
                                   defer_body=defer_body, **metadata)
             if stage is not None:
                 message.hide()
@@ -1780,13 +1978,9 @@ class ChatTranscript(QScrollArea):
                     message.apply_appearance(self.appearance)
                 message.append(text)
                 return message
-            self.messages.append(message)
-            self.current = message
-            self.rows.addWidget(message)
-            message.changed.connect(self._schedule_scroll)
-            # 外观先落、正文后写：`apply_appearance` 的完整档会遍历整份文档重新上色
-            # （`_recolor_text`），放在 `append` 之后等于把刚排好的富文本再扫一遍。
-            # 先落外观还有一个好处——正文从一开始就按用户字号排版，不用事后重排。
+            # 外观先落、宽度再落、正文后写：`apply_appearance` 的完整档会遍历整份文档
+            # 重新上色（`_recolor_text`），先落外观再设宽度并写入正文，避免先按默认宽
+            # 排版进布局再重排一遍。
             if self.appearance is not None:
                 message.apply_appearance(self.appearance)
         finally:
@@ -1795,9 +1989,14 @@ class ChatTranscript(QScrollArea):
         if self.appearance is None or self._restore_depth > 0:
             self._appearance_clean_key = None
         self._freeze_keep_window = None
-        message.append(text)
         if not message.defer_width:
             message.set_width(max(150, self.viewport().width()))
+        message.append(text)
+        self.messages.append(message)
+        self.current = message
+        self.rows.addWidget(message)
+        self._sync_row_gaps()
+        message.changed.connect(self._schedule_scroll)
         if role == 'user':
             self.follow_bottom = True
         self._schedule_scroll()
@@ -1831,16 +2030,24 @@ class ChatTranscript(QScrollArea):
 
     def start_message_before(self, anchor, role, text="", **kwargs):
         """把新行插在 `anchor` 之前——本轮回复要落在还没读到的补充之上。"""
-        row = self.start_message(role, text, **kwargs)
-        if anchor not in self.messages:
-            return row
-        self.messages.remove(row)
-        self.messages.insert(self.messages.index(anchor), row)
-        self.rows.removeWidget(row)
-        self.rows.insertWidget(self.rows.indexOf(anchor), row)
-        self.current = row
-        row.show()
-        self._schedule_scroll()
+        updates = self.updatesEnabled()
+        if updates:
+            self.setUpdatesEnabled(False)
+        try:
+            row = self.start_message(role, text, **kwargs)
+            if anchor not in self.messages:
+                return row
+            self.messages.remove(row)
+            self.messages.insert(self.messages.index(anchor), row)
+            self.rows.removeWidget(row)
+            self.rows.insertWidget(self.rows.indexOf(anchor), row)
+            self.current = row
+            row.show()
+            self._sync_row_gaps()
+            self._schedule_scroll()
+        finally:
+            if updates:
+                self.setUpdatesEnabled(True)
         if self._restore_depth == 0:
             self.turnPreviewChanged.emit()
         return row
@@ -1863,6 +2070,7 @@ class ChatTranscript(QScrollArea):
         message.deleteLater()
         if self.current is message:
             self.current = self.messages[-1] if self.messages else None
+        self._sync_row_gaps()
         self._freeze_keep_window = None
         self._schedule_scroll()
         if message.role == 'user':
@@ -1902,7 +2110,7 @@ class ChatTranscript(QScrollArea):
                 (previous_sig is None and full and not row_style_current)
                 or (
                     previous_sig is not None
-                    and (previous_sig[0] != signature[0] or previous_sig[-1] != signature[-1])
+                    and (previous_sig[0] != signature[0] or previous_sig[-2:] != signature[-2:])
                 )
             )
             if theme_changed:
@@ -1948,6 +2156,7 @@ class ChatTranscript(QScrollArea):
             if changed:
                 self.rows.invalidate()
                 self.rows.activate()
+                self._sync_content_size()
                 if following:
                     self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                 else:
@@ -1985,6 +2194,7 @@ class ChatTranscript(QScrollArea):
             if processed:
                 self.rows.invalidate()
                 self.rows.activate()
+                self._sync_content_size()
                 if following:
                     self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
                 else:
@@ -2126,16 +2336,45 @@ class ChatTranscript(QScrollArea):
     def start_activity(self, started, *, continuation=False, prompt=None):
         self.current.stream.feed(self.current.stream.adapter.start(started))
         activity = self.current.add_activity(started)
-        if prompt is not None:
-            activity.begin_task(prompt)
-        elif self.current.turn_head is not None:
-            head = self.current.turn_head.activity
-            if head is not None and head.presentation is not None:
-                activity.begin_task("")
-                activity.presentation = head.presentation
         if continuation or self.current.turn_head is not None:
+            head_msg = self.current.turn_head
+            head = head_msg.activity if head_msg is not None else None
+            head_prompt = (
+                head._history_prompt if (head is not None and head._history_prompt)
+                else (prompt if prompt is not None else '')
+            )
+            should_use_timeline = bool(
+                head is not None and (
+                    head.presentation is not None
+                    or head.timeline is not None
+                    or bool(head._history_prompt)
+                    or prompt is not None
+                )
+            )
+            if should_use_timeline:
+                activity.begin_task(head_prompt)
+                if head.presentation is not None:
+                    activity.presentation = head.presentation
+                else:
+                    head.presentation = activity.presentation
+                if head_msg is not None:
+                    prior_timelines = [
+                        seg.activity.timeline
+                        for seg in (head_msg, *head_msg.turn_segments)
+                        if seg is not self.current
+                        and seg.activity is not None
+                        and seg.activity.timeline is not None
+                    ]
+                    for prior_tl in reversed(prior_timelines):
+                        if prior_tl.updates.last_visible is not None:
+                            activity.timeline.updates.last_visible = prior_tl.updates.last_visible
+                            activity.timeline.updates._last_finding = prior_tl.updates._last_finding
+                            break
             activity.suppress_header = True
             activity._refresh_summary(not activity.process_content.isHidden())
+        elif prompt is not None:
+            activity.begin_task(prompt)
+        self._sync_row_gaps()
         self._schedule_scroll()
         self._emit_turn_preview()
 
@@ -2203,6 +2442,9 @@ class ChatTranscript(QScrollArea):
         """Insert only the new older rows; retain the current page and reader."""
         bar = self.verticalScrollBar()
         value, maximum, following = bar.value(), bar.maximum(), self.follow_bottom
+        anchor = None if following else self._reading_anchor()
+        prepared = (getattr(prefix, 'prepared_width', None) == max(150, self.viewport().width())
+                    and prefix.appearance == self.appearance)
         # 每条行的 `setParent` 要 ~30ms，几乎全在重挂载引发的逐控件
         # Polish/StyleChange 上（一页 40 条 ≈ 1.2s）。字号缩放控制器与全局
         # tooltip/app 过滤器在此期间挂起，收尾再统一同步。
@@ -2235,8 +2477,11 @@ class ChatTranscript(QScrollArea):
                 message.hide()
                 message.deleteLater()
             del self.messages[:replace_leading]
+            former_first = self.messages[0] if self.messages else None
+            old_gap = former_first._row_top_gap if former_first is not None else 0
             incoming = list(prefix.messages)
             for index, message in enumerate(incoming):
+                message.defer_width = False
                 if message.parentWidget() is not self.content:
                     prefix.rows.removeWidget(message)
                     for signal, old, new in (
@@ -2259,6 +2504,7 @@ class ChatTranscript(QScrollArea):
             self.messages[:0] = incoming
             if self.current not in self.messages:
                 self.current = self.messages[-1] if self.messages else None
+            self._sync_row_gaps()
             prefix.messages.clear()
             prefix.current = None
             if rows_was_enabled:
@@ -2268,8 +2514,24 @@ class ChatTranscript(QScrollArea):
             # keep valid height hints, and this runs while the reader is still
             # scrolling upward — re-invalidating hundreds of them here is what
             # made paging cost grow with history length.
-            self._relayout_rows(changed=incoming, adopt_width=True)
-            bar.setValue(bar.maximum() if following else value + bar.maximum() - maximum)
+            # Only the outer margin can change on the first retained row.
+            # Keep its measured document width and any frozen content intact.
+            if former_first is not None and former_first._row_top_gap != old_gap:
+                if getattr(former_first, "_live_frozen", False):
+                    delta = former_first._row_top_gap - old_gap
+                    former_first.setFixedHeight(max(1, former_first.height() + delta))
+                else:
+                    former_first.row_layout.activate()
+                    former_first.updateGeometry()
+            self._relayout_rows(changed=incoming, adopt_width=not prepared)
+            # The first retained row gains an internal gap. The total height
+            # delta includes that gap, while the row's own origin does not.
+            if following:
+                bar.setValue(bar.maximum())
+            elif anchor is not None and isValid(anchor[0]) and anchor[0].isVisible():
+                self._restore_reading_anchor(anchor)
+            else:
+                bar.setValue(value + bar.maximum() - maximum)
             self.follow_bottom = following
         finally:
             if rows_was_enabled:
@@ -2281,7 +2543,7 @@ class ChatTranscript(QScrollArea):
                 host_window.resume_app_filter()
             tooltip_mod.resume_tooltip_filter()
             if scaling is not None:
-                scaling.release(self.content)
+                scaling.release(None if prepared else self.content)
             self.setUpdatesEnabled(True)
         self._sync_visible_appearance()
         self._update_edge_fade()
@@ -2328,20 +2590,36 @@ class ChatTranscript(QScrollArea):
         self._scroll_to_message_now(message)
 
     def _scroll_to_message_now(self, message) -> None:
+        inset = 10
         self._unfreeze_live_row(message)
         if self._laid_out_width and message._available_width != self._laid_out_width:
             message.set_width(self._laid_out_width)
             self._commit_row_geometry(message)
         self.rows.activate()
+        self._sync_content_size()
         self._restore_depth += 1
         try:
             top = message.mapTo(self.content, QPoint(0, 0)).y()
             bar = self.verticalScrollBar()
-            bar.setValue(max(0, min(bar.maximum(), top - 10)))
+            bar.setValue(max(0, min(bar.maximum(), top - inset)))
         finally:
             self._restore_depth -= 1
         self.follow_bottom = False
         self._sync_viewport_freeze(_allow_defer=False)
+        self._restore_depth += 1
+        try:
+            self.rows.activate()
+            self._sync_content_size()
+            settled_top = message.mapTo(self.content, QPoint(0, 0)).y()
+            bar = self.verticalScrollBar()
+            target_val = max(0, min(bar.maximum(), settled_top - inset))
+            if bar.value() != target_val:
+                bar.setValue(target_val)
+            # Remember the requested row even when the current page clamps
+            # its offset. A real scroll clears this anchor in _scroll_changed.
+            self._reading_position = weakref.ref(message), None, inset
+        finally:
+            self._restore_depth -= 1
         self._sync_visible_appearance()
         self._update_edge_fade()
 

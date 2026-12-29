@@ -1,7 +1,6 @@
 """Native chat rows with inline elapsed time and observable tool activity."""
 from __future__ import annotations
 
-import html
 import math
 import re
 import time
@@ -11,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import (
-    QColor, QFontMetrics, QTextBlockFormat, QTextCharFormat,
+    QColor, QFont, QTextBlockFormat, QTextCharFormat,
     QTextCursor, QTextFormat, QTextOption,
 )
 from PySide6.QtWidgets import (
@@ -55,7 +54,7 @@ from codepulse.desktop.chat.desktop_chat_code import (
     CODE_COLORS as CODE_COLORS,
     CODE_KEYWORDS as CODE_KEYWORDS,
     CODE_TOKEN_RE as CODE_TOKEN_RE,
-    CodeCardMixin, chat_font,
+    CodeCardMixin, chat_font, original_prose_text,
 )
 from codepulse.desktop.chat.desktop_chat_navigator import (
     NAV_CARD_WIDTH as NAV_CARD_WIDTH,
@@ -143,6 +142,97 @@ from codepulse.desktop.chat.desktop_activity import (
 
 
 
+class _ClarificationTextView(ChatTextBrowser):
+    """Zero-margin selectable view for ask_user prompts and quoted reply context."""
+
+    def __init__(self, parent=None, *, backdrop: str = "canvas", suppress_context_menu: bool = False):
+        super().__init__(parent)
+        self._plain_text = ""
+        self._rendered_text = None
+        self._bottom_pad = 0
+        self.marker_backdrop = backdrop
+        self.suppress_context_menu = suppress_context_menu
+        self.setProperty("codepulseAbsoluteTypography", True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setOpenExternalLinks(False)
+        self.setOpenLinks(False)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
+        self.setMinimumWidth(0)
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(16777215)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.viewport().setAutoFillBackground(False)
+        self.document().setDocumentMargin(0)
+
+    def text(self) -> str:
+        return self._plain_text
+
+    def set_content(
+        self,
+        text: str,
+        *,
+        font: QFont,
+        color: str,
+        line_height: int,
+        bottom_pad: int = 0,
+    ) -> None:
+        self._plain_text = text or ""
+        self._bottom_pad = bottom_pad
+        self.setFont(font)
+        sheet = (
+            f"font-family:{typography.font_css(font.families())};"
+            f" font-weight:{typography.css_font_weight(font.weight())};"
+            f" font-size:{font.pixelSize()}px; color:{color};"
+            " background:transparent; border:none; padding:0px;"
+        )
+        if self.styleSheet() != sheet:
+            self.setStyleSheet(sheet)
+        doc = self.document()
+        block_fmt = QTextBlockFormat()
+        block_fmt.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        block_fmt.setLineHeight(line_height, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
+        body_fmt = QTextCharFormat()
+        body_fmt.setFont(font)
+        body_fmt.setForeground(typography.text_brush(QColor(color)))
+        if self._rendered_text == self._plain_text and not doc.isEmpty():
+            cursor = QTextCursor(doc)
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.mergeCharFormat(body_fmt)
+            cursor.mergeBlockFormat(block_fmt)
+        else:
+            self.clear()
+            if self._plain_text:
+                cursor = self.textCursor()
+                cursor.setBlockFormat(block_fmt)
+                cursor.insertText(self._plain_text, body_fmt)
+            self._rendered_text = self._plain_text
+        doc.setDocumentMargin(0)
+        if self._plain_text and doc.firstBlock().isValid() and doc.firstBlock().layout().lineCount() == 0:
+            tw = doc.textWidth()
+            doc.setTextWidth(-1)
+            if tw > 0:
+                doc.setTextWidth(tw)
+        self._paint_cache = None
+        self.fit_height()
+        self.viewport().update()
+
+    def set_wrap_width(self, width: int) -> None:
+        target = max(1, int(width))
+        if self.lineWrapMode() != QTextBrowser.LineWrapMode.FixedPixelWidth:
+            self.setLineWrapMode(QTextBrowser.LineWrapMode.FixedPixelWidth)
+        if self.lineWrapColumnOrWidth() != target:
+            self.setLineWrapColumnOrWidth(target)
+        self.fit_height()
+
+    def fit_height(self) -> None:
+        height = max(18, math.ceil(self.document().size().height()) + self._bottom_pad)
+        if height != self.height():
+            self.setFixedHeight(height)
+
+
 class ChatMessage(CodeCardMixin, QWidget):
     changed = Signal()
     editRequested = Signal(object)
@@ -181,6 +271,14 @@ class ChatMessage(CodeCardMixin, QWidget):
             clarification_reply=clarification_reply,
             defer_body=defer_body,
         )
+        if appearance is not None and not defer_body:
+            # A new row has no document, tools or attachments to restyle.
+            # Construct those widgets at the requested size the first time.
+            self.font_size = appearance.chat_font_size
+            self.font_family = appearance.chat_font_family
+            self._show_elapsed = appearance.show_elapsed
+            self.stream_animation = getattr(appearance, 'stream_animation', True)
+            self._appearance_signature = self._row_style_signature
         self._build_message_shell(role=role, browser_factory=browser_factory, defer_body=defer_body, with_recall=with_recall)
 
     def _init_message_state(
@@ -250,11 +348,11 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.activity = None
         self.turn_head = None
         self.turn_segments = []
+        self._row_top_gap = 0
         self.suppress_footer = bool(suppress_footer)
         self.clarification_reply = bool(clarification_reply)
         self.clarification_prompt = None
         self._clarification_prompt_text = ""
-        self._clarification_prompt_clock = ""
         self.clarification_quote = None
         self._clarification_quote_text = ""
         self.summary_card = None
@@ -306,13 +404,13 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.row_layout = row
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
-        self.column = QWidget()
+        self.column = QWidget(self)
         self.column_layout = QVBoxLayout(self.column)
         margins = (0, 0, 0, 0) if role == "user" else (8, 10, 8, 8)
         self.column_layout.setContentsMargins(*margins)
         self.column_layout.setSpacing(6)
         self.column_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.user_bubble = UserBubble() if role == "user" else None
+        self.user_bubble = UserBubble(self.column) if role == "user" else None
         if defer_body:
             if self.user_bubble is not None:
                 bubble_layout = QVBoxLayout(self.user_bubble)
@@ -320,7 +418,8 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.column_layout.addWidget(self.user_bubble, 0, Qt.AlignmentFlag.AlignRight)
             self.column.hide()
         else:
-            browser = browser_factory() if callable(browser_factory) else ChatTextBrowser()
+            browser = (browser_factory() if callable(browser_factory)
+                       else ChatTextBrowser(self.user_bubble or self.column))
             self._configure_body_browser(browser)
             if self.user_bubble is not None:
                 bubble_layout = QVBoxLayout(self.user_bubble)
@@ -340,15 +439,15 @@ class ChatMessage(CodeCardMixin, QWidget):
 
     def _build_footer(self, *, role: str, with_recall: bool) -> None:
         """构建消息行底部时间戳与复制/撤回/编辑按钮栏。"""
-        self.footer_slot = QWidget()
+        self.footer_slot = QWidget(self.column)
         typography.set_ui_height(self.footer_slot, 28)
         slot = QVBoxLayout(self.footer_slot)
         slot.setContentsMargins(0, 0, 0, 0)
-        self.footer = QWidget()
+        self.footer = QWidget(self.footer_slot)
         footer = QHBoxLayout(self.footer)
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(4)
-        self.time_label = QLabel(self.clock)
+        self.time_label = QLabel(self.clock, self.footer)
         self.time_label.setTextFormat(Qt.TextFormat.PlainText)
         self.time_label.setFont(ui.ui_font(12))
         policy = self.time_label.sizePolicy()
@@ -365,7 +464,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         if role == "user":
             footer.addWidget(self.time_label)
             footer.addSpacing(2)
-        self.copy_button = MessageAction("copy")
+        self.copy_button = MessageAction("copy", self.footer)
         self.copy_button.clicked.connect(self._copy)
         footer.addWidget(self.copy_button)
         self.recall_button = None
@@ -374,13 +473,11 @@ class ChatMessage(CodeCardMixin, QWidget):
             # 撤回/编辑都常驻页脚（时间 → 复制 → 撤回 → 编辑）：↩ 整条撤回该轮，
             # 铅笔才是改回草稿的编辑。用户消息的右键菜单已关掉，这是唯一入口。
             if with_recall:
-                self.recall_button = MessageAction("recall")
+                self.recall_button = MessageAction("recall", self.footer)
                 self.recall_button.clicked.connect(lambda: self.recallRequested.emit(self))
-                self.recall_button.setParent(self.footer)
                 footer.addWidget(self.recall_button)
-            self.edit_button = MessageAction("edit")
+            self.edit_button = MessageAction("edit", self.footer)
             self.edit_button.clicked.connect(lambda: self.editRequested.emit(self))
-            self.edit_button.setParent(self.footer)
             footer.addWidget(self.edit_button)
         # 未读取的执行中补充：模型读到之前还能整条撤回。
         self.withdraw_button = None
@@ -407,7 +504,7 @@ class ChatMessage(CodeCardMixin, QWidget):
     def plain_text(self) -> str:
         if self._body is None:
             return self._dehydrated_plain
-        return self._body.toPlainText()
+        return original_prose_text(self._body)
 
     def _has_body_text(self) -> bool:
         if self._body is None:
@@ -510,7 +607,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         if browser is None:
             return False
         self._dehydrated_height = max(1, self.height())
-        self._dehydrated_plain = browser.toPlainText()
+        self._dehydrated_plain = original_prose_text(browser)
         self._dehydrated_md_text = self._md_text
         self._dehydrated_body_visible = not browser.isHidden()
         self._dehydrated = True
@@ -558,6 +655,14 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._pad_code_key = None
         self._framed_blocks_cache = None
         self._link_cache.clear()
+        self._cancel_live_markdown_timer()
+        self._cancel_live_link_poll()
+        deferred_tokens = getattr(self, '_deferred_relative_tokens', None)
+        if deferred_tokens is not None:
+            deferred_tokens.clear()
+        unannotated_tokens = getattr(self, '_unannotated_relative_tokens', None)
+        if unannotated_tokens is not None:
+            unannotated_tokens.clear()
         self._plain_labels = None
         self._markdown_stream = None
         self._md_start = None
@@ -793,74 +898,45 @@ class ChatMessage(CodeCardMixin, QWidget):
             self.set_width(self._available_width)
         self.changed.emit()
 
-    @staticmethod
-    def _short_clock(created_at=None, *, fallback: str = "") -> str:
-        moment = _timestamp_moment(created_at) if created_at is not None else None
-        if moment is not None:
-            return f"{moment:%H:%M}"
-        match = re.search(r"\b(?:[01]\d|2[0-3]):[0-5]\d\b", fallback or "")
-        return match.group() if match else ""
-
     def _style_clarification_prompt(self) -> None:
-        label = self.clarification_prompt
-        if label is None:
+        view = self.clarification_prompt
+        if view is None:
             return
-        font = self._body_font()
-        label.setFont(font)
-        muted = theme.token_color("muted").name()
-        faint = theme.token_color("faint").name()
-        clock_px = max(11, self.font_size - 2)
-        line_h = typography.chat_line_height(self.font_size)
-        body_html = html.escape(self._clarification_prompt_text).replace("\n", "<br>")
-        clock_html = (
-            f'&nbsp;&nbsp;<span style="color:{faint}; font-size:{clock_px}px;">'
-            f'{html.escape(self._clarification_prompt_clock)}</span>'
-            if self._clarification_prompt_clock
-            else ""
-        )
-        label.setText(
-            f'<div style="line-height:{line_h}px; color:{muted};">{body_html}{clock_html}</div>'
-        )
-        theme.style_widget(
-            label,
-            "QLabel#clarificationPrompt { color:@muted; background:transparent; border:none;"
-            f" font-family:{typography.font_css(self.font_family)};"
-            f" font-weight:{typography.font_weight(self.font_family)};"
-            f" font-size:{self.font_size}px; padding:4px 0 2px 0; }}",
+        view.set_content(
+            self._clarification_prompt_text,
+            font=self._body_font(),
+            color=theme.token_color("muted").name(),
+            line_height=typography.chat_line_height(self.font_size),
+            bottom_pad=2,
         )
 
     def _mount_clarification_prompt(self) -> None:
         if self.role != "assistant" or not self._clarification_prompt_text:
             return
         if self.clarification_prompt is None:
-            label = QLabel(self.column)
-            label.setObjectName("clarificationPrompt")
-            label.setProperty("codepulseAbsoluteTypography", True)
-            label.setWordWrap(True)
-            label.setTextFormat(Qt.TextFormat.RichText)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
-            self.clarification_prompt = label
-            self.column_layout.insertWidget(self._tail_slot(), label)
+            view = _ClarificationTextView(self.column, backdrop="canvas", suppress_context_menu=False)
+            view.setObjectName("clarificationPrompt")
+            view._owner_message_ref = weakref.ref(self)
+            view.document().documentLayout().documentSizeChanged.connect(view.fit_height)
+            self.clarification_prompt = view
+            self.column_layout.insertWidget(self._tail_slot(), view)
         self._style_clarification_prompt()
+        body_wrap = self.body.lineWrapColumnOrWidth() if self._body is not None else 0
+        if body_wrap > 0:
+            self.clarification_prompt.set_wrap_width(body_wrap)
         self.clarification_prompt.show()
 
-    def set_clarification_prompt(self, text: str, *, created_at=None) -> None:
+    def set_clarification_prompt(self, text: str) -> None:
         """Render the assistant's structured ``ask_user`` question below process/body."""
         if self.role != "assistant":
             return
         cleaned = (text or "").strip()
         if not cleaned:
             self._clarification_prompt_text = ""
-            self._clarification_prompt_clock = ""
             if self.clarification_prompt is not None:
                 self.clarification_prompt.hide()
             return
         self._clarification_prompt_text = cleaned
-        self._clarification_prompt_clock = self._short_clock(
-            created_at,
-            fallback="" if self.clock == "--:--" else self.clock,
-        )
         if self.is_dehydrated:
             return
         self._mount_clarification_prompt()
@@ -869,39 +945,37 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.changed.emit()
 
     def _style_clarification_quote(self) -> None:
-        label = self.clarification_quote
-        if label is None:
+        view = self.clarification_quote
+        if view is None:
             return
-        label.setFont(self._body_font())
-        label.setText(self._clarification_quote_text)
-        theme.style_widget(
-            label,
-            "QLabel#clarificationQuote { color:@muted; background:transparent; border:none;"
-            f" font-family:{typography.font_css(self.font_family)};"
-            f" font-weight:{typography.font_weight(self.font_family)};"
-            f" font-size:{self.font_size}px; padding:0 0 2px 0; }}",
+        view.set_content(
+            self._clarification_quote_text,
+            font=self._body_font(),
+            color=theme.token_color("muted").name(),
+            line_height=typography.chat_line_height(self.font_size),
+            bottom_pad=0,
         )
 
     def _mount_clarification_quote(self) -> None:
         if self.role != "user" or self.user_bubble is None or not self._clarification_quote_text:
             return
         if self.clarification_quote is None:
-            label = QLabel(self.user_bubble)
-            label.setObjectName("clarificationQuote")
-            label.setProperty("codepulseAbsoluteTypography", True)
-            label.setWordWrap(True)
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-            self.clarification_quote = label
+            view = _ClarificationTextView(self.user_bubble, backdrop="user_bg", suppress_context_menu=True)
+            view.setObjectName("clarificationQuote")
+            view._owner_message_ref = weakref.ref(self)
+            view.document().documentLayout().documentSizeChanged.connect(view.fit_height)
+            self.clarification_quote = view
             bubble_layout = self.user_bubble.layout()
-            bubble_layout.setSpacing(4)
+            bubble_layout.setSpacing(8)
             body_idx = bubble_layout.indexOf(self._body) if self._body is not None else -1
             if body_idx >= 0:
-                bubble_layout.insertWidget(body_idx, label)
+                bubble_layout.insertWidget(body_idx, view)
             else:
-                bubble_layout.addWidget(label)
+                bubble_layout.addWidget(view)
         self._style_clarification_quote()
+        body_wrap = self.body.lineWrapColumnOrWidth() if self._body is not None else 0
+        if body_wrap > 0:
+            self.clarification_quote.set_wrap_width(body_wrap)
         self.clarification_quote.show()
 
     def set_clarification_quote(self, text: str) -> None:
@@ -1010,6 +1084,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         browsers = [self.body]
         if self.activity is not None:
             browsers += [run["browser"] for run in self.activity._runs]
+            if self.activity._collapsed_opening is not None:
+                browsers.append(self.activity._collapsed_opening)
         for browser in browsers:
             document = browser.document()
             replacements = []
@@ -1093,7 +1169,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self.stream_animation = getattr(preferences, 'stream_animation', True)
         full = (fields is None or bool(fields & {"theme", "wallpaper_effects_enabled"})
                 or previous_signature is None or previous_signature[0] != signature[0]
-                or previous_signature[-1] != signature[-1])
+                or previous_signature[-2:] != signature[-2:])
         fonts = fields is None or bool(fields & {"chat_font_size", "chat_font_family"})
         if full:
             # 整套 QSS 挂在**行**上，而不是上提到内容区。
@@ -1144,8 +1220,10 @@ class ChatMessage(CodeCardMixin, QWidget):
             self._normalize_text_fonts(0, self.body.document().characterCount()-1)
             self.body.document().setIndentWidth(typography.list_indent_width(self.font_size))
             if self._md_start is not None:
-                self._format_markdown_blocks(self.body.document(), 0, self.body.document().characterCount()-1)
-                self._style_markdown(0, self.body.document().characterCount()-1)
+                end_pos = self.body.document().characterCount()-1
+                self._format_markdown_blocks(self.body.document(), 0, end_pos)
+                self._apply_inline_code_margins(self.body.document(), 0, end_pos)
+                self._style_markdown(0, end_pos)
             else:
                 cursor.select(QTextCursor.SelectionType.Document)
                 line = QTextBlockFormat()
@@ -1165,10 +1243,15 @@ class ChatMessage(CodeCardMixin, QWidget):
                     browser.setFont(self._body_font())
                     self.activity._style_run(browser)
                     document = browser.document()
-                    self._normalize_text_fonts(0, document.characterCount()-1, document=document)
-                    self._format_markdown_blocks(document, 0, document.characterCount()-1)
+                    doc_end = document.characterCount()-1
+                    self._normalize_text_fonts(0, doc_end, document=document)
+                    self._format_markdown_blocks(document, 0, doc_end)
+                    self._apply_inline_code_margins(document, 0, doc_end)
                     regular_process_text(document)
                     self.activity._fit_run(run)
+                self.activity._style_summary_toggle()
+                self.activity._style_collapsed_opening()
+                self.activity._sync_bottom_margin()
             self._style_clarification_prompt()
             self._style_clarification_quote()
         if self._available_width:
@@ -1177,9 +1260,9 @@ class ChatMessage(CodeCardMixin, QWidget):
 
     def _has_own_copyable_text(self):
         if self._full_body_text is not None:
-            text = (plain_response_labels(self._full_body_text)
-                    if self.role == 'assistant' else self._full_body_text)
-            return bool(text)
+            # Preview text is kept intact for copy. Do not format the entire
+            # hidden message on each footer visibility check.
+            return bool(self._full_body_text)
         if self.activity is not None and self.activity.has_sealed_text():
             return True
         if self.is_dehydrated:
@@ -1243,8 +1326,14 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.activity.ensure_history_details()
             full_text = self._full_body_text
             self.reset_body()
-            self.append(full_text)
-            self.stream.finish()
+            # Publish the completed document once, without first importing
+            # and laying out the same content as an unfinished delta.
+            with self._render_batch():
+                if self.role == 'assistant' and not self.literal:
+                    self.stream.feed(self.stream.adapter.delta('text', full_text))
+                else:
+                    self.append(full_text)
+                self.stream.finish()
             self._full_body_text = full_text
             if self.body_expand_button is not None:
                 self.body_expand_button.hide()
@@ -1356,8 +1445,11 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.reveal_artifacts()
             self._refresh_footer()
             if not generating:
+                if self._body is not None:
+                    self._body._prefix_layer = None
                 # 生成中根框架的底部内边距是“留住了就不再收回”的，收尾时必须按
                 # 最终内容再算一次，否则代码块收尾的那几帧会让卡片超出浏览器。
+                self._cancel_live_markdown_timer()
                 flush_links = getattr(self, '_flush_deferred_links', None)
                 if callable(flush_links):
                     flush_links()
@@ -1510,6 +1602,8 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._sync_failure_progress()
         self._refresh_footer()
         transcript = getattr(self, 'artifact_transcript', None)
+        if transcript is not None and not transcript._restore_depth and hasattr(transcript, '_sync_row_gaps'):
+            transcript._sync_row_gaps()
         if transcript is not None and hasattr(transcript, 'notify_failure_state'):
             transcript.notify_failure_state(reset_dismissed=True)
 
@@ -1523,6 +1617,8 @@ class ChatMessage(CodeCardMixin, QWidget):
             delattr(self, 'failure_card')
         self._refresh_footer()
         transcript = getattr(self, 'artifact_transcript', None)
+        if transcript is not None and not transcript._restore_depth and hasattr(transcript, '_sync_row_gaps'):
+            transcript._sync_row_gaps()
         if transcript is not None and hasattr(transcript, 'notify_failure_state'):
             transcript.notify_failure_state()
         self.changed.emit()
@@ -1537,8 +1633,10 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._apply_width(available)
 
     def _apply_width(self, available):
-        if not self.row_layout.contentsMargins().isNull():
-            self.row_layout.setContentsMargins(0, 0, 0, 0)
+        top_gap = int(getattr(self, '_row_top_gap', 0) or 0)
+        margins = self.row_layout.contentsMargins()
+        if (margins.left(), margins.top(), margins.right(), margins.bottom()) != (0, top_gap, 0, 0):
+            self.row_layout.setContentsMargins(0, top_gap, 0, 0)
         # The row spans the composer; the content column only takes what it
         # needs. Keep long user bubbles narrower while retaining right alignment.
         available = max(1, available)
@@ -1560,11 +1658,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             if (self.clarification_quote is not None
                     and not self.clarification_quote.isHidden()
                     and self._clarification_quote_text):
-                qfm = QFontMetrics(self.clarification_quote.font())
-                quote_natural_w = max(
-                    (qfm.horizontalAdvance(line) for line in self._clarification_quote_text.splitlines()),
-                    default=0,
-                ) + 4
+                quote_natural_w = natural_text_width(self.clarification_quote)
                 natural_w = max(natural_w, quote_natural_w)
             width = limit if self._generating else max(40, natural_w + padding)
             other_column_min = 0
@@ -1628,13 +1722,18 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.body._last_reflow_width = None
         if self.body.lineWrapColumnOrWidth() != wrap_width:
             self.body.setLineWrapColumnOrWidth(wrap_width)
+        if self.clarification_quote is not None and not self.clarification_quote.isHidden():
+            self.clarification_quote.set_wrap_width(wrap_width)
         # 折行后按实际最长行收紧用户气泡，避免行尾容不下下一个字/词而留下额外右侧留白。
         if (self.role == "user" and self.user_bubble is not None
                 and not self._generating and not doc.isEmpty()
                 and natural_w > wrap_width):
             fitted_wrap = max(1, min(wrap_width, math.ceil(doc.idealWidth())))
-            if quote_natural_w:
-                fitted_wrap = max(fitted_wrap, min(wrap_width, quote_natural_w))
+            if self.clarification_quote is not None and not self.clarification_quote.isHidden():
+                fitted_wrap = max(
+                    fitted_wrap,
+                    min(wrap_width, math.ceil(self.clarification_quote.document().idealWidth())),
+                )
             if fitted_wrap < wrap_width:
                 fitted_bubble = min(bubble_width, max(40, file_strip_min, fitted_wrap + padding))
                 if fitted_bubble < bubble_width:
@@ -1642,7 +1741,11 @@ class ChatMessage(CodeCardMixin, QWidget):
                     wrap_width = max(1, bubble_width - padding)
                     if self.body.lineWrapColumnOrWidth() != wrap_width:
                         self.body.setLineWrapColumnOrWidth(wrap_width)
+                    if self.clarification_quote is not None and not self.clarification_quote.isHidden():
+                        self.clarification_quote.set_wrap_width(wrap_width)
                     width = min(effective_limit, max(bubble_width, other_column_min))
+        if self.clarification_prompt is not None and not self.clarification_prompt.isHidden():
+            self.clarification_prompt.set_wrap_width(wrap_width)
         if not live_resize and self.body._last_reflow_width != wrap_width:
             self.body._last_reflow_width = wrap_width
             reflow_tables(doc, wrap_width, self.body.font())
@@ -1668,8 +1771,7 @@ class ChatMessage(CodeCardMixin, QWidget):
                 if (self.user_bubble.minimumWidth(), self.user_bubble.maximumWidth()) != (target_bubble, target_bubble):
                     self.user_bubble.setFixedWidth(target_bubble)
                 if self.clarification_quote is not None and not self.clarification_quote.isHidden():
-                    if self.clarification_quote.width() != wrap_width or self.clarification_quote.maximumWidth() != wrap_width:
-                        self.clarification_quote.setFixedWidth(wrap_width)
+                    self.clarification_quote.set_wrap_width(wrap_width)
             if self.image_strip is not None:
                 self._reflow_images(max(1, width - column_margins.left() - column_margins.right()))
             if self.file_strip is not None and self.file_cards:
@@ -1797,7 +1899,7 @@ class ChatMessage(CodeCardMixin, QWidget):
             if has_files:
                 self.body.setVisible(has_text)
                 self.file_strip.layout().setContentsMargins(0, 7, 0, 4 if has_text else 7)
-        pad = 2 if (self.user_bubble is not None and not getattr(self.body, '_code_cards', ())) else 4
+        pad = 4
         height = max(20, math.ceil(self.body.document().size().height()) + pad)
         if height != self.body.height():
             self.body.setFixedHeight(height)
@@ -1811,7 +1913,9 @@ class ChatMessage(CodeCardMixin, QWidget):
         transcript = self.parentWidget()
         while transcript is not None and not isinstance(transcript, ChatTranscript):
             transcript = transcript.parentWidget()
-        if transcript is None or transcript._restore_depth:
+        # A staged prefix shares the visible transcript's parent but has no
+        # place in its layout until prepend_history publishes it.
+        if transcript is None or transcript._restore_depth or (self.defer_width and self.isHidden()):
             yield
             return
         following = transcript.follow_bottom
@@ -1947,11 +2051,11 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._refresh_footer()
         self.changed.emit()
 
-    def _render_text(self, text, *, done=False, live=False):
+    def _render_text(self, text, *, done=False, live=False, force_live_rich=False):
         if self.activity is not None and text:
             self.activity.response_started()
         with self._render_batch():
-            self._append_markdown(text, done=done, live=live)
+            self._append_markdown(text, done=done, live=live, force_live_rich=force_live_rich)
         self.body.show()
 
     def reset_body(self, *, keep_stream=False):
@@ -1960,6 +2064,14 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._full_body_text = None
         self._pending_seal_text = None
         self._md_text = ""
+        self._cancel_live_markdown_timer()
+        self._cancel_live_link_poll()
+        deferred_tokens = getattr(self, '_deferred_relative_tokens', None)
+        if deferred_tokens is not None:
+            deferred_tokens.clear()
+        unannotated_tokens = getattr(self, '_unannotated_relative_tokens', None)
+        if unannotated_tokens is not None:
+            unannotated_tokens.clear()
         self._plain_labels = None
         # 文档内容已换，任何按位置记住的扫描结果都失效了。
         self._code_ranges_scan.clear()
@@ -2008,6 +2120,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         if self._md_text:
             self._sealed_md_sources.append(self._md_text)
         self._md_text = ""
+        self._cancel_live_markdown_timer()
         self._plain_labels = None
         self._inline_scan = None
         self._md_start = None
@@ -2042,7 +2155,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         style.setFontFixedPitch(code)
         return style
 
-    def seal_before_tool(self):
+    def seal_before_tool(self, *, at=None):
         if self._body is None and self._dehydrated:
             if not (self._dehydrated_plain or self._dehydrated_md_text).strip():
                 return
@@ -2058,11 +2171,11 @@ class ChatMessage(CodeCardMixin, QWidget):
             from codepulse.history_window import ASSISTANT_PREVIEW_CHARS
             if len(pending_full) > ASSISTANT_PREVIEW_CHARS:
                 panel = self.add_activity()
-                panel.seal_run(pending_full, preview_limit=panel._runs_visible_length + ASSISTANT_PREVIEW_CHARS)
+                panel.seal_run(pending_full, preview_limit=panel._runs_visible_length + ASSISTANT_PREVIEW_CHARS, at=at)
             else:
-                self.add_activity().seal_run(text, document=document)
+                self.add_activity().seal_run(text, document=document, at=at)
         else:
-            self.add_activity().seal_run(text, document=document)
+            self.add_activity().seal_run(text, document=document, at=at)
         self.reset_body(keep_stream=True)
         self.body.hide()
 
@@ -2240,6 +2353,9 @@ class ChatMessage(CodeCardMixin, QWidget):
             self.artifacts.add_path(path, note, snapshot=snapshot, summary=summary, root=self.artifact_root)
 
     def _capture_turn_summary_snapshot(self, card, files):
+        from codepulse.desktop.workspace.desktop_workspace_data import read_change_text
+
+        card.turn_unreadable = set()
         host = self.window()
         history = getattr(host, "file_history", None)
         snapshots = list(getattr(history, "snapshots", ())) if history is not None else []
@@ -2268,13 +2384,14 @@ class ChatMessage(CodeCardMixin, QWidget):
                 target = root / raw
             if rel_key in after:
                 continue
-            if target.is_file():
-                try:
-                    after[rel_key] = target.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    after[rel_key] = ""
-            else:
-                after[rel_key] = ""
+            try:
+                if not target.is_relative_to(root) or target.resolve() != target:
+                    raise ValueError("路径超出工作区")
+                after[rel_key] = read_change_text(target)
+            except FileNotFoundError:
+                after[rel_key] = None
+            except (OSError, ValueError):
+                card.turn_unreadable.add(rel_key)
         card.turn_after = after
 
     def _emit_undo_card(self, card):

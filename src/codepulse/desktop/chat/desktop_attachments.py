@@ -21,6 +21,7 @@ from codepulse.mutations import win_long_path
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_ui import HoverTrackMixin, mark_hover_passthrough
+from codepulse.font_catalog import UI_FONT_STACK_CSS
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 MAX_IMAGES = 4
@@ -820,21 +821,18 @@ class _FileMetaSubtitle(QWidget):
         super().__init__(parent)
         self._text = text
         self._pending = pending
-        self.setFixedHeight(14)
+        self.setFixedHeight(typography.ui_px(14))
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
     def sizeHint(self) -> QSize:
         font = self._meta_font()
-        width = int(QFontMetricsF(font).horizontalAdvance(self._text)) + 4
-        return QSize(max(24, min(FILE_CARD_MAX_NAME_W, width)), 14)
+        width = int(QFontMetricsF(font).horizontalAdvance(self._text)) + typography.ui_px(4)
+        return QSize(max(typography.ui_px(24), min(typography.ui_px(FILE_CARD_MAX_NAME_W), width)), typography.ui_px(14))
 
     @staticmethod
     def _meta_font() -> QFont:
-        font = QFont()
-        font.setFamilies(["Google Sans", "Segoe UI", "Microsoft YaHei UI"])
-        font.setPixelSize(11)
+        font = typography.control_font(11)
         font.setWeight(QFont.Weight.Normal)
-        font.setStyleStrategy(typography.TEXT_STRATEGY)
         return font
 
     def paintEvent(self, event):
@@ -922,7 +920,7 @@ class FileAttachmentCard(HoverTrackMixin, QWidget):
         self._hovered = False
         self.setObjectName("fileAttachmentChip")
         self.setProperty("lightIsland", False)
-        self.setFixedHeight(FILE_CARD_HEIGHT)
+        self.setFixedHeight(typography.ui_px(FILE_CARD_HEIGHT))
         if fixed_width is not None:
             self.setFixedWidth(fixed_width)
             self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -939,34 +937,32 @@ class FileAttachmentCard(HoverTrackMixin, QWidget):
         meta_text = f"{tag} · 读取中…" if pending else (f"{tag} · {size_text}" if size_text else tag)
 
         row = QHBoxLayout(self)
-        right_margin = 6 if removable else 11
-        row.setContentsMargins(8, 4, right_margin, 4)
-        row.setSpacing(8)
+        right_margin = typography.ui_px(6 if removable else 11)
+        row.setContentsMargins(typography.ui_px(8), typography.ui_px(4), right_margin, typography.ui_px(4))
+        row.setSpacing(typography.ui_px(8))
 
         self.badge = _FileTypeBadge(kind, accent_dark, accent_light, pending=pending, parent=self)
         row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(1)
+        text_col.setSpacing(typography.ui_px(1))
 
-        name_font = QFont()
-        name_font.setFamilies(["Google Sans", "Segoe UI", "Microsoft YaHei UI"])
-        name_font.setPixelSize(12)
+        name_font = typography.control_font(12)
         name_font.setWeight(QFont.Weight.Medium)
-        name_font.setStyleStrategy(typography.TEXT_STRATEGY)
         fm = QFontMetricsF(name_font)
         if fixed_width is not None:
-            chrome_w = 8 + 24 + 8 + right_margin + (28 if removable else 0)
-            max_name_w = max(72, fixed_width - chrome_w)
+            chrome_w = (typography.ui_px(8) + self.badge.width() + typography.ui_px(8)
+                        + right_margin + (typography.ui_px(28) if removable else 0))
+            max_name_w = max(typography.ui_px(72), fixed_width - chrome_w)
         else:
-            max_name_w = FILE_CARD_MAX_NAME_W
+            max_name_w = typography.ui_px(FILE_CARD_MAX_NAME_W)
         elided = fm.elidedText(self._path.name, Qt.TextElideMode.ElideMiddle, max_name_w)
 
         self.name_label = QLabel(elided, self)
         self.name_label.setObjectName("fileAttachmentName")
         self.name_label.setFont(name_font)
-        self.name_label.setFixedHeight(18)
+        self.name_label.setFixedHeight(typography.ui_px(18))
         self.name_label.setContentsMargins(0, 0, 0, 0)
         self.name_label.setToolTip(str(self._path))
         self.refresh_theme()
@@ -986,13 +982,17 @@ class FileAttachmentCard(HoverTrackMixin, QWidget):
     def sizeHint(self) -> QSize:
         hint = super().sizeHint()
         width = self._fixed_width if self._fixed_width is not None else hint.width()
-        return QSize(width, FILE_CARD_HEIGHT)
+        return QSize(width, typography.ui_px(FILE_CARD_HEIGHT))
 
     def refresh_theme(self) -> None:
+        name_px = typography.ui_px(12)
+        name_font = typography.control_font(12)
+        name_font.setWeight(QFont.Weight.Medium)
+        self.name_label.setFont(name_font)
         theme.style_widget(
             self.name_label,
             'QLabel { color: @ink; background: transparent; border: none; padding: 0; margin: 0;'
-            ' font-family: "Google Sans", "Segoe UI", "Microsoft YaHei UI"; font-size: 12px; font-weight: 500; }',
+            f' font-family: {UI_FONT_STACK_CSS}; font-size: {name_px}px; font-weight: 500; }}',
         )
         self.update()
         if hasattr(self, "meta_label"):
@@ -1159,15 +1159,15 @@ class SentFileChip(HoverTrackMixin, QWidget):
         self.badge = _MiniFileBadge(kind, grad_top, grad_bottom, parent=self)
         row.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        name_font = typography.control_font(12.5)
+        name_font = typography.control_font(13)
         name_font.setWeight(QFont.Weight.Normal)
         fm = QFontMetricsF(name_font)
-        elided = fm.elidedText(self._path.name, Qt.TextElideMode.ElideMiddle, SENT_CHIP_MAX_NAME_W)
+        elided = fm.elidedText(self._path.name, Qt.TextElideMode.ElideMiddle, typography.ui_px(SENT_CHIP_MAX_NAME_W))
 
         self.name_label = QLabel(elided, self)
         self.name_label.setObjectName("sentFileChipName")
         self.name_label.setFont(name_font)
-        self.name_label.setFixedHeight(20)
+        self.name_label.setFixedHeight(typography.ui_px(20))
         self.name_label.setContentsMargins(0, 0, 0, 0)
         self.name_label.setToolTip(tip)
         self.refresh_theme()
@@ -1176,14 +1176,18 @@ class SentFileChip(HoverTrackMixin, QWidget):
 
     def sizeHint(self) -> QSize:
         hint = super().sizeHint()
-        return QSize(hint.width(), SENT_CHIP_HEIGHT)
+        return QSize(hint.width(), typography.ui_px(SENT_CHIP_HEIGHT))
 
     def refresh_theme(self) -> None:
         family_css = typography.font_css(typography.UI_FONT_STACK)
+        chip_px = typography.ui_px(13)
+        name_font = typography.control_font(13)
+        name_font.setWeight(QFont.Weight.Normal)
+        self.name_label.setFont(name_font)
         theme.style_widget(
             self.name_label,
             f'QLabel {{ color: @ink; background: transparent; border: none; padding: 0; margin: 0;'
-            f' font-family: {family_css}; font-size: 13px; font-weight: 400; }}',
+            f' font-family: {family_css}; font-size: {chip_px}px; font-weight: 400; }}',
         )
         self.update()
         if hasattr(self, "badge"):

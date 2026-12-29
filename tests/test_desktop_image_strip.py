@@ -412,6 +412,7 @@ def test_saved_session_with_mcp_image_replays_into_strip(qapp, monkeypatch, tmp_
     fake_win = SimpleNamespace(
         transcript=view,
         conversation=loaded,
+        show_thinking=True,
         skills_registry=SimpleNamespace(is_read_only=lambda _name: False),
         _last_stats_key=None,
         _finish_turn=lambda *a, **k: None,

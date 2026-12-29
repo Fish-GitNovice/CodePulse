@@ -63,7 +63,7 @@ def failure_text(error):
         if contains('思考过程耗尽了单轮输出上限', 'thinking_exhausted'):
             return '思考耗尽单轮输出上限，未生成可续接内容。'
         if contains('工具调用参数') and contains('单轮输出上限', '被截断'):
-            return '工具输出超出单轮上限被截断，未完成内容未落盘。'
+            return '工具调用参数被截断，本次操作未执行。请分步重试。'
         if contains('已经是可用上限', '单轮输出上限'):
             return '输出超出单轮上限，已无法继续扩容；请分步完成。'
         return '回复未完整生成，请重试或继续。'
@@ -485,7 +485,7 @@ class TurnFailureCard(QFrame):
         self._copy_text = ''
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 0, 2)
-        layout.setSpacing(2)
+        layout.setSpacing(0)
         line = QHBoxLayout()
         self._message_line = line
         line.setSpacing(4)
@@ -493,25 +493,17 @@ class TurnFailureCard(QFrame):
         self.details = QLabel(self)
         self.details.setObjectName('turnFailureTitle')
         self.details.setFont(ui.ui_font(14, 400, tracking=0))
-        self.progress_label = QLabel(self)
-        self.progress_label.setObjectName('turnFailureProgress')
-        self.progress_label.setFont(ui.ui_font(12, 400, tracking=0))
-        for label in (self.details, self.progress_label):
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.progress_label.setWordWrap(True)
+        self.details.setTextFormat(Qt.TextFormat.PlainText)
+        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         line.addWidget(self.details)
         line.addStretch(1)
-        self.progress_label.hide()
-        layout.addWidget(self.progress_label)
         self.sync_theme()
 
     def sync_theme(self):
         theme.style_widget(
             self,
             'QFrame#turnFailure, QFrame#turnFailure QLabel { background:transparent; border:0; }'
-            'QLabel#turnFailureTitle { color:@danger; font-size:14px; font-weight:400; }'
-            'QLabel#turnFailureProgress { color:@muted; font-size:12px; }',
+            'QLabel#turnFailureTitle { color:@danger; font-size:14px; font-weight:400; }',
         )
 
     def _fit_message(self):
@@ -561,8 +553,6 @@ class TurnFailureCard(QFrame):
             return
         self._progress_prefix = prefix
         self._has_progress = flag
-        self.progress_label.setText(prefix)
-        self.progress_label.setVisible(bool(prefix))
         self.update()
         self.changed.emit()
 
@@ -635,6 +625,7 @@ class PhaseBar(ThinkingLabel):
     def __init__(self, text='', parent=None):
         super().__init__(text, parent)
         self._phase_started = time.monotonic()
+        self._wait_started = None
         self.elapsed_origin = None
         self.show_elapsed = True
         self.phase = 'idle'
@@ -642,12 +633,18 @@ class PhaseBar(ThinkingLabel):
 
     def set_retry(self, retry):
         self.retry = retry
+        self._wait_started = time.monotonic()
         ThinkingLabel.start(self, self._retry_text())
 
     def _retry_text(self):
         retry = self.retry
         if retry.retry_at is None:
-            return f'正在重新连接 · {retry.attempt}/{retry.limit}'
+            text = f'正在重新连接 · {retry.attempt}/{retry.limit}'
+            if self.show_elapsed and self._wait_started is not None:
+                seconds = int(time.monotonic() - self._wait_started)
+                if seconds >= 10:
+                    text += f' · {seconds}s'
+            return text
         remaining = max(0, math.ceil(retry.retry_at - time.monotonic()))
         wait = f'{remaining}s 后重试' if remaining else '等待重新连接'
         return f'{retry.reason} · {wait} · {retry.attempt}/{retry.limit}'
@@ -661,13 +658,21 @@ class PhaseBar(ThinkingLabel):
 
     def start(self, text):
         self.retry = None
+        self._wait_started = None
         super().start(text)
+
+    def start_wait(self, text, since):
+        self.start(text)
+        self._wait_started = since
 
     def show_status(self, text):
         self.retry = None
+        self._wait_started = None
         super().show_status(text)
 
     def elapsed_text(self):
+        if self._wait_started is not None:
+            return span_text(time.monotonic() - self._wait_started)
         origin = self.elapsed_origin if self.elapsed_origin is not None else self._phase_started
         # 这里量的是**当前这一段**（等待响应 / 思考 / 执行工具）走了多久，
         # 不是整轮总耗时；整轮的总数在上面那行「已处理 X分Y秒」里。

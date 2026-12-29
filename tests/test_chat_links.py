@@ -48,16 +48,34 @@ def build(source, *, streamed=False, role='assistant', root=None):
 
 
 def fragments(row, needle):
-    """文档里所有包含 ``needle`` 的片段及其字符格式。"""
+    """文档里所有包含 ``needle`` 的片段及其字符格式（合并仅边界让位不同的同一行内芯片/链接）。"""
     found = []
     block = row.body.document().firstBlock()
     while block.isValid():
+        merged = []
         iterator = block.begin()
         while not iterator.atEnd():
             fragment = iterator.fragment()
-            if fragment.isValid() and needle in fragment.text():
-                found.append((fragment.text(), fragment.charFormat()))
+            if fragment.isValid():
+                fmt = fragment.charFormat()
+                sig = (
+                    fmt.fontFixedPitch(),
+                    fmt.isAnchor(),
+                    fmt.anchorHref(),
+                    fmt.foreground().color().rgba(),
+                    fmt.font().pixelSize(),
+                )
+                pos = fragment.position()
+                length = fragment.length()
+                if merged and merged[-1][0] + merged[-1][1] == pos and merged[-1][2] == sig:
+                    p0, pl, s, txt, f0 = merged[-1]
+                    merged[-1] = (p0, pl + length, s, txt + fragment.text(), f0)
+                else:
+                    merged.append((pos, length, sig, fragment.text(), fmt))
             iterator += 1
+        for _, _, _, text, fmt in merged:
+            if needle in text:
+                found.append((text, fmt))
         block = block.next()
     return found
 
@@ -163,14 +181,11 @@ def _text_point(row, needle):
     cursor = QTextCursor(document)
     block = document.firstBlock()
     while block.isValid():
-        iterator = block.begin()
-        while not iterator.atEnd():
-            fragment = iterator.fragment()
-            if fragment.isValid() and needle in fragment.text():
-                cursor.setPosition(fragment.position() + fragment.text().index(needle))
-                rect = row.body.cursorRect(cursor)
-                return QPointF(rect.left() + 4, rect.center().y())
-            iterator += 1
+        text = block.text()
+        if needle in text:
+            cursor.setPosition(block.position() + text.index(needle))
+            rect = row.body.cursorRect(cursor)
+            return QPointF(rect.left() + 4, rect.center().y())
         block = block.next()
     raise AssertionError(f'正文里找不到 {needle}')
 
@@ -267,7 +282,7 @@ def test_inline_code_chip_sits_one_notch_below_the_prose_size():
     try:
         body = row.font_size
         chip_size = round(body * typography.INLINE_CODE_SCALE)
-        assert chip_size <= body
+        assert chip_size < body
 
         def pixel_size(needle, *, chip=None):
             for text, fmt in fragments(row, needle):
@@ -448,8 +463,13 @@ def test_double_clicking_a_link_still_selects_its_text(tmp_path):
     row = build('报告已经生成：workBuddy链路实测闭环报告.md 1 份。\n', root=tmp_path)
     try:
         start, stop = _anchor_span(row)
+        point = _point_inside(row, start + 3)
         QTest.mouseDClick(row.body.viewport(), Qt.MouseButton.LeftButton,
-                          Qt.KeyboardModifier.NoModifier, _point_inside(row, start + 3))
+                          Qt.KeyboardModifier.NoModifier, point)
+        # QTest 的双击停在第二次按下，补齐释放，避免后续窗口误判为持续拖动。
+        QTest.mouseRelease(row.body.viewport(), Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier, point)
+        assert not (QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
         _settle(row)
         cursor = row.body.textCursor()
         assert cursor.hasSelection(), '双击取词不能失效'

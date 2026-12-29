@@ -429,9 +429,8 @@ def test_preferences_restore_model_and_permission(window):
     )
     window._restore_preferences()
     assert window.provider_index == 1
-    # An explicit in-session selection is distinct from an untrusted project setting.
-    assert window.permission_mode == "acceptEdits"
-    assert window.permission_menu.currentData() == "acceptEdits"
+    assert window.permission_mode == "default"
+    assert window.permission_menu.currentData() == "default"
     assert window.max_iterations == 200
     assert window.enabled_tools == {"read", "run"}
     assert window.show_usage is False

@@ -7,8 +7,7 @@
   输入卡宽度，左右边缘与输入卡对齐，下沿离输入卡上沿 `CARD_GAP`。
 - 因为它不占 `compose_layout` 的空间，对话区不会被它挤动，输入框也不会上下跳；
   每次 `_layout_stage()` 都会调 `relayout()` 重新贴一次输入卡上沿。
-- 它**不隐藏、不改高、不改样式**输入框：输入框仍是那个 `LiquidPanel`
-  输入卡，自由说明就写在里面（`submit()` 从 `window.input` 取文本）。
+- 自由说明在选项行内独立编辑，主输入卡保持原有的高度、样式和草稿。
 - 高度按内容量，但绝不超过输入卡上方的可用空间：放不下时卡片内部滚动，
   而不是去压输入框。
 """
@@ -18,7 +17,7 @@ import math
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
-    QColor, QFontMetrics, QFontMetricsF, QGuiApplication, QImage, QKeyEvent, QKeySequence,
+    QColor, QFontMetricsF, QGuiApplication, QImage, QKeyEvent, QKeySequence,
     QPainter, QPalette, QPen, QShortcut, QTextCursor,
 )
 from PySide6.QtWidgets import (
@@ -155,7 +154,8 @@ def _format_single_reply(question, *, choice_index: int | None = None,
 
 def format_clarification_reply(question: Clarification, *, choice_index: int | None = None,
                                details: str = '', skipped: bool = False,
-                               answers: list[tuple[int | None, str]] | None = None) -> tuple[str, str]:
+                               answers: list[tuple[int | None, str]] | None = None,
+                               skipped_indices: frozenset[int] = frozenset()) -> tuple[str, str]:
     """Return ``(visible_reply, model_context)`` for single or batched clarification responses.
 
     The chat bubble shows only what the user actually chose or typed—without
@@ -176,6 +176,11 @@ def format_clarification_reply(question: Clarification, *, choice_index: int | N
         visible_lines = []
         context_lines = ['[追问回复]']
         for idx, (item, (sub_choice, sub_details)) in enumerate(zip(items, answers), 1):
+            if idx - 1 in skipped_indices:
+                visible_lines.append(f'{idx}. {SKIP_REPLY_TEXT}')
+                context_lines.append(f'问题 {idx}：' + ' '.join(str(item.question).split()))
+                context_lines.append('操作：仅跳过此问题，按推荐默认值继续。')
+                continue
             sub_visible, sub_ctx = _format_single_reply(item, choice_index=sub_choice, details=sub_details)
             if sub_visible:
                 visible_lines.append(f'{idx}. {sub_visible}')
@@ -216,7 +221,7 @@ QLabel#clarificationPager { color:@muted; font-size:11px; font-weight:500; }
 QLabel#clarificationHint { color:@faint; font-size:11px; }
 QLabel#clarificationQuestion { color:@ink; font-size:14px; font-weight:500; }
 QPlainTextEdit#clarificationOtherInput { color:@ink; background:transparent;
-    border:none; padding:0; font-size:13px; }
+    border:none; padding:0; font-size:13px; font-weight:400; }
 QPushButton#clarificationSkip { color:@muted; background:transparent;
     border:1px solid @line; border-radius:7px; padding:0 11px 2px 11px; min-height:26px; font-size:12px; font-weight:500; }
 QPushButton#clarificationSkip:hover { color:@ink; background:@hover; border-color:@line_strong; }
@@ -282,8 +287,8 @@ def chain_position(conversation):
     追问次数由 `tool/ask_user.py` 的 `MAX_QUESTION_CHAIN` 卡着，界面不能永远写
     `1/1`——用户看到"还会再问一个"和看到"最后一个"的反应不一样。
     """
-    from codepulse.tool.ask_user import MAX_QUESTION_CHAIN, asked_in_chain
-    asked = len(asked_in_chain(conversation.history))
+    from codepulse.tool.ask_user import MAX_QUESTION_CHAIN, asked_rounds_in_chain
+    asked = asked_rounds_in_chain(conversation.history)
     return max(1, min(asked, MAX_QUESTION_CHAIN)), MAX_QUESTION_CHAIN
 
 
@@ -558,9 +563,7 @@ class _InlinePromptEdit(PromptEdit):
     returnPressed = Signal()
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setMinimumHeight(0)
-        self.setMaximumHeight(16777215)
+        super().__init__(parent, auto_height=False)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -570,25 +573,6 @@ class _InlinePromptEdit(PromptEdit):
 
     def _set_app_filter(self, active: bool):
         return
-
-    def target_height(self):
-        return self.height()
-
-    def _update_height(self):
-        self._sync_content_inset()
-
-    def _sync_content_inset(self) -> None:
-        available = self.viewport().height() + self._content_inset
-        if available <= 0:
-            return
-        content = self._content_height(available + 1)
-        inset = max(0, (available - content) // 2 - ui_px(1))
-        if inset == self._content_inset:
-            return
-        self._content_inset = inset
-        self.setViewportMargins(0, inset, 0, 0)
-        if self.hasFocus():
-            self.ensureCursorVisible()
 
     def text(self) -> str:
         return self.toPlainText()
@@ -606,7 +590,7 @@ class _InlinePromptEdit(PromptEdit):
 
     def setCursorPosition(self, pos: int) -> None:
         cursor = self.textCursor()
-        cursor.setPosition(max(0, min(int(pos), len(self.toPlainText()))))
+        cursor.setPosition(max(0, min(int(pos), self.document().characterCount() - 1)))
         self.setTextCursor(cursor)
 
     def hasSelectedText(self) -> bool:
@@ -619,6 +603,41 @@ class _InlinePromptEdit(PromptEdit):
                 self.insertPlainText(clean)
             return
         super().insertFromMimeData(source)
+
+    def _sync_placeholder(self):
+        # Suppress Qt's built-in placeholder paint so paintEvent can leave a clean
+        # gap after the 1.5x/2x CaretLayer bar without shifting documentMargin().
+        QPlainTextEdit.setPlaceholderText(self, '')
+        self.viewport().update()
+
+    def placeholderText(self) -> str:
+        if self._is_composing or not self.document().isEmpty():
+            return ''
+        return self._idle_placeholder
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        placeholder = self.placeholderText()
+        if not placeholder:
+            return
+        vp = self.viewport()
+        margin = float(self.document().documentMargin())
+        left = margin + float(ui_px(1))
+        painter = QPainter(vp)
+        if not painter.isActive():
+            return
+        try:
+            painter.setFont(self.font())
+            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+            # Use the option row's centre, independent of the empty document's
+            # (often Latin-only) line height and CJK fallback font metrics.
+            draw_text_centred(
+                painter,
+                QRectF(left, -float(vp.y()), max(1.0, vp.width() - left - margin), float(self.height())),
+                placeholder,
+            )
+        finally:
+            painter.end()
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -692,15 +711,14 @@ class ClarificationOptionButton(_HoverButton):
     def _layout_inline_editor(self):
         if self._inline_editor is None:
             return
-        # Offset left by documentMargin (4px) so placeholder/text aligns with option labels
-        # while giving the 1px CaretLayer clean breathing space before the first glyph.
-        left = ui_px(12) + ui_px(14) + ui_px(10) - ui_px(4)
+        # Qt's document margin is already in logical pixels.
+        left = ui_px(12) + ui_px(14) + ui_px(10) - round(self._inline_editor.document().documentMargin())
         right = ui_px(12)
         self._inline_editor.setGeometry(
             int(left),
             0,
-            max(40, int(self.width() - left - right)),
-            max(18, self.height()),
+            max(1, int(self.width() - left - right)),
+            self.height(),
         )
 
     def resizeEvent(self, event):
@@ -716,20 +734,23 @@ class ClarificationOptionButton(_HoverButton):
         return max(ui_px(42), math.ceil(pw_phys / dpr) + ui_px(8))
 
     def _text_width(self, total_width: int) -> int:
-        # Left pad (12) + radio (14) + gap (10) + right pad (12) + optional tag pill reserve.
-        return max(40, total_width - ui_px(48) - self._tag_reserve())
+        # Match paintEvent(): left pad (12) + radio (14) + gap (10) + right pad (12) + optional tag pill reserve.
+        text_left = ui_px(12) + ui_px(14) + ui_px(10)
+        return max(20, int(total_width - text_left - ui_px(12) - self._tag_reserve()))
 
     def hasHeightForWidth(self):
         return True
 
     def heightForWidth(self, width: int) -> int:
-        metrics = QFontMetrics(ui_font(13, 500))
+        # Measure with the heavier checked weight (500) using QFontMetricsF to match paintEvent
+        # so selecting an option never changes row height or clips wrapped lines.
+        metrics = QFontMetricsF(ui_font(13, 500))
         rect = metrics.boundingRect(
-            0, 0, self._text_width(width), 1000,
+            QRectF(0.0, 0.0, float(self._text_width(width)), 1000.0),
             Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
             self._display_label,
         )
-        return max(ui_px(30), rect.height() + ui_px(10))
+        return max(ui_px(30), math.ceil(rect.height()) + ui_px(10))
 
     def sizeHint(self):
         if self._sized_by_layout and self.width() > 40:
@@ -759,7 +780,7 @@ class ClarificationOptionButton(_HoverButton):
             fill = 'sheet_alt'
             border = 'line'
         elif hovered:
-            fill = 'hover'
+            fill = 'sheet_alt'
             border = 'focus' if focused else None
         elif focused:
             fill = None
@@ -778,7 +799,9 @@ class ClarificationOptionButton(_HoverButton):
             rx = ui_px(12)
             ry = (self.height() - ring) / 2.0
             ring_rect = QRectF(rx, ry, ring, ring)
-            active_ring = checked or editor_focused
+            # A focused note can supplement another selected option. Focus
+            # belongs to the outline, only the checked button gets a dot.
+            active_ring = checked
             ring_color = theme.token_color('ink' if active_ring else ('muted' if hovered else 'faint'))
             pen = QPen(ring_color, 1.45 if active_ring else 1.25)
             painter.setPen(pen)
@@ -866,6 +889,13 @@ class ClarificationCard(QWidget):
         self.conversation = window.conversation
         self.identity = window.session_controller.identity
         self.message = window.conversation.history[-1]
+        self._skipped = set()
+        draft = getattr(self.conversation, '_clarification_draft', None)
+        if draft and draft[0] is self.message and draft[1] == question:
+            self.current_index, answers, skipped = draft[2:]
+            self._answers = [dict(answer) for answer in answers]
+            self._skipped.update(skipped)
+        self.conversation._clarification_draft = None
         self._submitted = False
         self._disposed = False
         self._progress = 0.0
@@ -902,7 +932,7 @@ class ClarificationCard(QWidget):
         header.setSpacing(ui_px(4))
         self.question_label = QLabel('', self.content)
         self.question_label.setObjectName('clarificationQuestion')
-        self.question_label.setFont(ui_font(14, 600))
+        self.question_label.setFont(ui_font(14, 500))
         self.question_label.setTextFormat(Qt.TextFormat.PlainText)
         self.question_label.setWordWrap(True)
         self.question_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
@@ -959,13 +989,15 @@ class ClarificationCard(QWidget):
         actions.addWidget(self.skip_button)
         self.submit_button = QPushButton('提交', self.content)
         self.submit_button.setObjectName('clarificationSubmit')
-        self.submit_button.setFont(ui_font(12, 600))
+        self.submit_button.setFont(ui_font(12, 500))
         self.submit_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.submit_button.setEnabled(False)
         self.submit_button.clicked.connect(self._on_primary_clicked)
         actions.addWidget(self.submit_button)
         layout.addLayout(actions)
-        self._populate_question(0)
+        if len(self._items) > 1:
+            self.skip_button.setText('跳过本题')
+        self._populate_question(self.current_index)
         self._refresh_theme_palette()
         # 内容多时卡片内部滚动；宽度由 `relayout()` 跟着输入框走。
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -986,6 +1018,7 @@ class ClarificationCard(QWidget):
     def _refresh_theme_palette(self):
         palette = self.other_input.palette()
         palette.setColor(QPalette.ColorRole.PlaceholderText, theme.token_color('faint'))
+        palette.setColor(QPalette.ColorRole.Text, theme.token_color('ink'))
         self.other_input.setPalette(palette)
         self.body.update()
 
@@ -1052,12 +1085,14 @@ class ClarificationCard(QWidget):
     def _sync_current_answer(self):
         selected = self.options.checkedId()
         choice = selected if selected in range(len(self.option_buttons)) or selected == -2 else None
-        self._answers[self.current_index] = {
-            'choice': choice,
-            'details': self.other_input.text(),
-        }
+        answer = {'choice': choice, 'details': self.other_input.text()}
+        if answer != self._answers[self.current_index]:
+            self._skipped.discard(self.current_index)
+        self._answers[self.current_index] = answer
 
     def _is_answered(self, index: int) -> bool:
+        if index in self._skipped:
+            return True
         entry = self._answers[index]
         choice = entry['choice']
         details = entry['details'].strip()
@@ -1108,7 +1143,7 @@ class ClarificationCard(QWidget):
         body_margins = self.body.layout().contentsMargins()
         frame_h = 2 * self.body.frameWidth() + body_margins.left() + body_margins.right()
         frame_v = 2 * self.body.frameWidth() + body_margins.top() + body_margins.bottom()
-        available = max(ui_px(96), anchor.y() - CARD_GAP)
+        available = max(ui_px(96), anchor.y() - ui_px(CARD_GAP))
         # 先量"不出现滚动条"的那种宽度；放不下才把竖向滚动条的宽度也让出来
         # （宽度一变问题行就多折几行，所以顺序只能是这样，反过来会来回抖）。
         inner = max(40, width - frame_h)
@@ -1154,7 +1189,7 @@ class ClarificationCard(QWidget):
         if self._disposed:
             return
         shown = max(0, round(self._height * self._progress))
-        gap = round(CARD_GAP * self._progress)
+        gap = round(ui_px(CARD_GAP) * self._progress)
         if self.body.width() != self._width:
             self.body.setFixedWidth(self._width)
         if self.body.height() != shown:
@@ -1189,6 +1224,8 @@ class ClarificationCard(QWidget):
     def dispose(self):
         if self._disposed:
             return
+        if not self._submitted:
+            self._save_draft()
         self._disposed = True
         self.animation.stop()
         self.hide()
@@ -1196,15 +1233,16 @@ class ClarificationCard(QWidget):
 
     @property
     def answer_field(self):
-        """自由说明的落点：直接内嵌在提问卡第四个选项下方。"""
+        """自由说明和补充说明共用选项末行的输入框。"""
         return self.other_input
 
-    def _sync_other_inline(self):
-        active = self.other.isChecked() or bool(self.other_input.text().strip())
-        if active != self.other_input.isVisible():
-            if not active and self.other_input.hasFocus():
-                target = self.options.checkedButton() or self
-                target.setFocus(Qt.FocusReason.OtherFocusReason)
+    def _sync_other_inline(self, *, focus_requested=False):
+        if focus_requested and self.options.checkedId() < 0:
+            self.other.setChecked(True)
+        # Deleting the last character of a note must not remove the editor
+        # under the user's cursor while they are still typing.
+        active = self.other.isChecked() or bool(self.other_input.text().strip()) or self.other_input.hasFocus()
+        if active == self.other_input.isHidden():
             self.other_input.setVisible(active)
         if active:
             self.other._layout_inline_editor()
@@ -1218,15 +1256,12 @@ class ClarificationCard(QWidget):
             if event.key() == Qt.Key.Key_Right:
                 self.go_next()
                 return True
-        if watched is self.other_input and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+        if (watched is self.other_input and not self._disposed and not self._restoring
+                and event.type() in (QEvent.Type.FocusIn, QEvent.Type.FocusOut)):
             if event.type() == QEvent.Type.FocusIn:
                 if self.options.checkedId() < 0:
                     self.other.setChecked(True)
-                if self.options.checkedId() == -2:
-                    self.hint.setText(QUESTION_FREE_TEXT_HINT)
-                    self.hint.show()
-                    self.relayout()
-            self.other.update()
+            self._sync_other_inline()
         return super().eventFilter(watched, event)
 
     def _on_other_text_changed(self, text=None):
@@ -1257,13 +1292,10 @@ class ClarificationCard(QWidget):
 
     def details_focus(self):
         """点「其他 / 自由说明」后直接在该行内聚焦输入。"""
-        self.hint.setText(QUESTION_FREE_TEXT_HINT)
-        self.hint.show()
-        self.relayout()
-        self._sync_other_inline()
+        self._sync_other_inline(focus_requested=True)
         field = self.answer_field
         field.setFocus(Qt.FocusReason.OtherFocusReason)
-        field.setCursorPosition(len(field.text()))
+        field.moveCursor(QTextCursor.MoveOperation.End)
 
     def update_submit(self, *_):
         if self._disposed:
@@ -1276,15 +1308,24 @@ class ClarificationCard(QWidget):
         if all_done:
             self.submit_button.setText('提交')
             self.submit_button.setEnabled(True)
-        elif total > 1 and self.current_index < total - 1:
-            self.submit_button.setText('下一步')
+        elif total > 1 and (self.current_index < total - 1 or self._is_answered(self.current_index)):
+            self.submit_button.setText('下一步' if self.current_index < total - 1 else '返回未答题')
             self.submit_button.setEnabled(self._is_answered(self.current_index))
         else:
             self.submit_button.setText('提交')
             self.submit_button.setEnabled(False)
-        # 选了具体选项后，页脚回到"选择一项"的说法；只有"其他"才提示在卡片内输入。
-        if self.options.checkedId() != -2:
-            self.hint.setText(QUESTION_HINT)
+        hint = QUESTION_HINT
+        if self.current_index in self._skipped:
+            hint = '本题已跳过，重新作答可更改'
+        elif self.other.isChecked():
+            hint = QUESTION_FREE_TEXT_HINT if total == 1 or all_done else '输入后按 Enter 继续'
+        elif self.options.checkedId() >= 0 and self.other_input.text().strip():
+            hint = '补充说明会随所选项一起提交'
+        if self.hint.text() != hint:
+            self.hint.setText(hint)
+            self.hint.setVisible(bool(hint))
+            if not self._restoring:
+                self.relayout()
 
     def keyPressEvent(self, event):
         index = event.key() - Qt.Key.Key_1
@@ -1322,33 +1363,44 @@ class ClarificationCard(QWidget):
                 return QRectF(float(pos.x()), float(pos.y()), 1.0, float(max(16, self.other.height())))
         return self.other_input.inputMethodQuery(query)
 
+    def _prepare_typing(self):
+        """已有具体选择时直接打字是补充说明，只有点选「其他」才替换选择。"""
+        if self.options.checkedId() < 0:
+            self.other.setChecked(True)
+        self.other._layout_inline_editor()
+        field = self.answer_field
+        field.show()
+        field.setFocus(Qt.FocusReason.OtherFocusReason)
+        return field
+
     def inputMethodEvent(self, event):
         if not (event.preeditString() or event.commitString() or event.replacementLength() > 0):
             super().inputMethodEvent(event)
             return
-        self.other.setChecked(True)
-        self._sync_other_inline()
-        field = self.answer_field
+        field = self._prepare_typing()
         QApplication.sendEvent(field, event)
-        if not field.hasFocus():
-            field.setFocus(Qt.FocusReason.OtherFocusReason)
         if (method := QGuiApplication.inputMethod()) is not None:
             method.update(Qt.InputMethodQuery.ImCursorRectangle | Qt.InputMethodQuery.ImEnabled)
 
     def forward_typing(self, event):
-        """卡片拿到焦点时，直接打字就自动切到「其他 / 自由说明」并落在卡片内输入框。"""
+        """卡片拿到焦点时，直接打字进入行内编辑。"""
         text = event.text()
         blocked = (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
                    | Qt.KeyboardModifier.MetaModifier)
         if not text or not text.strip() or event.modifiers() & blocked:
             return False
-        self.other.setChecked(True)
-        self._sync_other_inline()
-        field = self.answer_field
-        field.setFocus(Qt.FocusReason.OtherFocusReason)
+        field = self._prepare_typing()
         QApplication.sendEvent(field, QKeyEvent(event.type(), event.key(), event.modifiers(), text))
         event.accept()
         return True
+
+    def _save_draft(self):
+        if not self.conversation.history or self.conversation.history[-1] is not self.message:
+            return
+        self._sync_current_answer()
+        self.conversation._clarification_draft = (
+            self.message, self.question, self.current_index,
+            tuple(dict(item) for item in self._answers), frozenset(self._skipped))
 
     def dismiss(self):
         w = self.owner
@@ -1388,10 +1440,22 @@ class ClarificationCard(QWidget):
             show_question(w)
 
     def skip(self):
-        w = self.owner
         if not self._can_submit():
             return
+        if len(self._items) > 1:
+            self._sync_current_answer()
+            # Revisiting a skipped page must not still show a selected answer.
+            self._skipped.add(self.current_index)
+            self._answers[self.current_index] = {'choice': None, 'details': ''}
+            self._populate_question(self.current_index)
+            self._on_primary_clicked()
+            return
         reply, context = format_clarification_reply(self.question, skipped=True)
+        self._send_reply(reply, context)
+
+    def _send_reply(self, reply, context):
+        w = self.owner
+        self._save_draft()
         self._submitted = True
         self.submit_button.setEnabled(False)
         self.skip_button.setEnabled(False)
@@ -1399,6 +1463,7 @@ class ClarificationCard(QWidget):
         if result in (False, None):
             self._restore_after_failed_submit()
             return
+        self.conversation._clarification_draft = None
         try:
             self.answer_field.clear()
         except RuntimeError:
@@ -1407,7 +1472,6 @@ class ClarificationCard(QWidget):
             close_question(w)
 
     def submit(self):
-        w = self.owner
         if not self._can_submit():
             return
         self._sync_current_answer()
@@ -1421,7 +1485,8 @@ class ClarificationCard(QWidget):
                 )
                 for entry in self._answers
             ]
-            reply, context = format_clarification_reply(self.question, answers=pairs)
+            reply, context = format_clarification_reply(
+                self.question, answers=pairs, skipped_indices=frozenset(self._skipped))
         else:
             selected = self.options.checkedId()
             details = self.answer_field.text().strip()
@@ -1430,16 +1495,4 @@ class ClarificationCard(QWidget):
                 choice_index=selected if selected >= 0 else None,
                 details=details,
             )
-        self._submitted = True
-        self.submit_button.setEnabled(False)
-        self.skip_button.setEnabled(False)
-        result = w._submit(reply, extra_context=context)
-        if result in (False, None):
-            self._restore_after_failed_submit()
-            return
-        try:
-            self.answer_field.clear()
-        except RuntimeError:
-            pass
-        if not self._disposed:
-            close_question(w)
+        self._send_reply(reply, context)

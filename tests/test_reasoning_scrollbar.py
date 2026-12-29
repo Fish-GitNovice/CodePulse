@@ -57,7 +57,7 @@ def test_reasoning_arrows_drag_and_wheel_use_native_scrolling(thought):
     assert bar.isVisible() and bar.value() == 0
     up = bar.control_rect(QStyle.SubControl.SC_ScrollBarSubLine)
     down = bar.control_rect(QStyle.SubControl.SC_ScrollBarAddLine)
-    assert up.height() == down.height() == 14
+    assert up.height() == down.height() == ReasoningScrollBar.ARROW_EXTENT
     assert up.bottom() < bar.handle_rect().top()
     assert down.top() > bar.handle_rect().bottom()
     bar.setValue(bar.maximum() // 2)

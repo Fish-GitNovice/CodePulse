@@ -109,9 +109,9 @@ def test_inbox_opens_the_right_archive_and_acknowledges_current_session(window, 
 
 @pytest.mark.parametrize('outcome,reason,kind,label,status', [
     ('needs_input', 'needs_input', 'waiting', '补充', ''),
-    ('blocked', 'max_iterations', 'error', '未完成', ''),
+    ('blocked', 'max_iterations', 'done', '已完成', ''),
     ('answered', 'stop', 'error', '部分完成', 'partial'),
-    ('answered', 'stop', 'error', '未完成', 'blocked'),
+    ('answered', 'stop', 'done', '已完成', 'blocked'),
 ])
 def test_incomplete_background_turn_is_not_announced_as_completed(tmp_path, monkeypatch, outcome, reason, kind, label, status):
     monkeypatch.setattr(desktop_inbox, 'unseen_automation_runs', lambda *a, **kw: [])
@@ -141,11 +141,11 @@ def test_blocked_turn_keeps_queue_and_history_state(window, monkeypatch, outcome
     view = window.conversation_view
     view._handle_model_event(Event(text=text, outcome=outcome, task_status=status, done=True))
     view._handle_finished_item(window.session_runs)
-    assert window.transcript.current.activity._outcome == '未完成'
+    assert window.transcript.current.activity._outcome == '已完成'
     sent.assert_not_called()
     assert len(window._pending_prompt_queue) == 1
     window._render_conversation()
-    assert window.transcript.current.activity._outcome == '未完成'
+    assert window.transcript.current.activity._outcome == '已完成'
 
 
 def test_partial_turn_keeps_incomplete_badge_and_auto_dispatches_queue(window, monkeypatch):

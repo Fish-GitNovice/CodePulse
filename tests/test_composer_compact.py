@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 
 from codepulse.desktop.theme.desktop_scaling import apply_font_size
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.workspace.desktop_workspace import CHAT_MIN_WIDTH
 from codepulse.config import ProviderConfig
 from test_desktop_model_picker import app, client, settle  # noqa: F401
@@ -44,8 +45,9 @@ def test_narrow_toolbar_uses_icons_and_restores_labels(client, mode, size, plan)
     for _ in range(3):
         settle(client)
         assert client.permission_menu.compact and client.provider_menu.compact
-        assert client.permission_menu.width() == 32
-        assert client.provider_menu.width() == 32
+        expected_compact = ui_px(32)
+        assert client.permission_menu.width() == expected_compact
+        assert client.provider_menu.width() == expected_compact
         previous_right = -1
         for control in controls:
             bounds = control.geometry()
@@ -69,8 +71,8 @@ def test_narrow_toolbar_uses_icons_and_restores_labels(client, mode, size, plan)
         # 宽列恢复后工具条应展开回带文字的标签；900 的输入卡在 24 号字下
         # 也放得下（实测约需 767px），不再按字号放宽。
         assert not client.permission_menu.compact and not client.provider_menu.compact
-        assert client.permission_menu.width() > 32
-        assert client.provider_menu.width() > 32
+        assert client.permission_menu.width() > ui_px(32)
+        assert client.provider_menu.width() > ui_px(32)
         narrow_chat(client)
         assert client.composer.height() == composer_height
     assert choices == (client.permission_menu.currentData(), client.provider_menu.currentData(),

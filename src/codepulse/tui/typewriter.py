@@ -8,7 +8,7 @@ import unicodedata
 from rich.text import Text
 
 from ..terminal_text import strip_terminal_escapes
-from .view import DIM, assistant_block, thinking_block
+from .view import DIM, FAINT, assistant_block, thinking_block
 
 
 FRAME_INTERVAL = 1 / 30
@@ -172,35 +172,44 @@ class TypingText(TypingReply):
             self.burst_seconds = 1.0
             self.append(content.plain)
 
+    def finish(self) -> None:
+        super().finish()
+        if self.thinking:
+            self._cached_body = thinking_block(self.text)
+            self._cached_text_vis = self.visible
+        self._cached_key = None
+        self._cached_renderable = None
+
     def __rich_console__(self, console, options):
         key = (self.visible, self.cursor, self.finished)
         if self._cached_key == key and self._cached_renderable is not None:
             yield self._cached_renderable
             return
         if self.thinking:
-            if (self._cached_body is None or self.visible < self._cached_text_vis
+            if self.finished:
+                self._cached_body = thinking_block(self.text)
+                self._cached_text_vis = self.visible
+            elif (self._cached_body is None or self.visible < self._cached_text_vis
                     or self._cached_text_vis == 0 or not self.text[:self._cached_text_vis].strip()):
                 self._cached_body = thinking_block(self.text[:self.visible])
                 self._cached_text_vis = self.visible
             elif self.visible > self._cached_text_vis:
                 delta = self.text[self._cached_text_vis:self.visible]
-                if not delta.strip() or delta.endswith(("\r", "\n", " ", "\t")):
+                prev_char = self.text[self._cached_text_vis - 1]
+                if not delta.strip() or delta.endswith(("\r", "\n", " ", "\t")) or prev_char in ("\r", "\n", " ", "\t"):
                     self._cached_body = thinking_block(self.text[:self.visible])
                 else:
                     body_text = self._cached_body
                     if body_text.plain.endswith("\n"):
                         body_text = body_text[:-1]
                     indented = strip_terminal_escapes(delta).replace("\n", "\n  ")
-                    if indented.startswith("\n"):
-                        body_text.append(indented + "\n", style=DIM)
-                    else:
-                        body_text.append(indented + "\n", style=DIM)
+                    body_text.append(indented + "\n", style=FAINT)
                     self._cached_body = body_text
                 self._cached_text_vis = self.visible
             body = self._cached_body.copy()
             if not self.finished:
-                body = body[:-1] if body.plain.endswith("\n") else Text("  ※ 思考过程\n  ", style=DIM)
-                body.append("▍" if self.cursor else " ", style=DIM)
+                body = body[:-1] if body.plain.endswith("\n") else Text("  ※ 思考过程\n  ", style=FAINT)
+                body.append("▍" if self.cursor else " ", style=FAINT)
                 body.append("\n")
         else:
             body = self.content[:self.visible]

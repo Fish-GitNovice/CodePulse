@@ -433,7 +433,7 @@ class ModelReasoningSelector(GlassSelector):
         suffix = ceil(metrics.horizontalAdvance(suffix_text)) + self.SUFFIX_GAP if suffix_text else 0
         return QSize(
             min(
-                320,
+                ui_px(320),
                 max(
                     78,
                     ceil(metrics.horizontalAdvance(self.text()))

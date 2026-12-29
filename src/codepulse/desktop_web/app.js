@@ -84,17 +84,20 @@ function highlightCode(raw, lang = "") {
 }
 
 function renderMarkdown(raw) {
-  const src = String(raw ?? "");
+  const src = String(raw ?? "").replace(/\r\n?/g, "\n");
   const blocks = [];
-  let text = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_m, lang, code) => {
+  const stashBlock = (markup) => {
     const idx = blocks.length;
-    blocks.push(
+    blocks.push(markup);
+    return `\u0000BLOCK_${idx}\u0000`;
+  };
+  let text = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_m, lang, code) =>
+    stashBlock(
       `<div class="code-block"><div class="code-block-head"><span>${escapeHtml(lang || "text")}</span>` +
       `<button class="btn-ghost copy-snippet" type="button">复制</button></div>` +
       `<pre><code>${highlightCode(code, lang)}</code></pre></div>`
-    );
-    return `\u0000BLOCK_${idx}\u0000`;
-  });
+    )
+  );
 
   // Tables (simple GFM pipe tables)
   const lines = text.split("\n");
@@ -113,9 +116,7 @@ function renderMarkdown(raw) {
       i--;
       const thead = `<tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr>`;
       const tbody = rows.map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`).join("");
-      const idx = blocks.length;
-      blocks.push(`<table><thead>${thead}</thead><tbody>${tbody}</tbody></table>`);
-      out.push(`\u0000BLOCK_${idx}\u0000`);
+      out.push(stashBlock(`<table><thead>${thead}</thead><tbody>${tbody}</tbody></table>`));
       continue;
     }
     out.push(line);
@@ -125,15 +126,17 @@ function renderMarkdown(raw) {
   html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  html = html.replace(/^&gt; (.+)$/gm, "<blockquote>$1</blockquote>");
-  html = html.replace(/^---$/gm, "<hr/>");
-  html = html.replace(/^### (.+)$/gm, "<h3>$1</h3>");
-  html = html.replace(/^## (.+)$/gm, "<h2>$1</h2>");
-  html = html.replace(/^# (.+)$/gm, "<h1>$1</h1>");
-  html = html.replace(/^(?:[-*] .+(?:\n|$))+/gm, (m) => `<ul>${m.trim().split("\n").map((li) => `<li>${li.replace(/^[-*] /, "")}</li>`).join("")}</ul>`);
+  html = html.replace(/^&gt; (.+)$/gm, (_m, body) => stashBlock(`<blockquote>${body}</blockquote>`));
+  html = html.replace(/^---$/gm, () => stashBlock("<hr/>"));
+  html = html.replace(/^### (.+)$/gm, (_m, body) => stashBlock(`<h3>${body}</h3>`));
+  html = html.replace(/^## (.+)$/gm, (_m, body) => stashBlock(`<h2>${body}</h2>`));
+  html = html.replace(/^# (.+)$/gm, (_m, body) => stashBlock(`<h1>${body}</h1>`));
+  html = html.replace(/^(?:[-*] .+(?:\n|$))+/gm, (m) =>
+    stashBlock(`<ul>${m.trim().split("\n").map((li) => `<li>${li.replace(/^[-*] /, "")}</li>`).join("")}</ul>`)
+  );
   html = html.replace(/\n{2,}/g, "</p><p>");
   html = `<p>${html.replace(/\n/g, "<br/>")}</p>`;
-  html = html.replace(/\u0000BLOCK_(\d+)\u0000/g, (_m, i) => `</p>${blocks[Number(i)]}<p>`);
+  html = html.replace(/(?:<br\/>)*\u0000BLOCK_(\d+)\u0000(?:<br\/>)*/g, (_m, i) => `</p>${blocks[Number(i)]}<p>`);
   html = html.replace(/<p>\s*<\/p>/g, "");
   return html;
 }
@@ -429,6 +432,8 @@ class TurnActivity {
     this.notes = new Map();
     this.failures = 0;
     this.stage = "";
+    this._hasStage = false;
+    this._finished = false;
     this.dirty = false;
   }
 
@@ -457,12 +462,16 @@ class TurnActivity {
   }
 
   setStage(text) {
-    if (this.stage === text) return;
+    if (this.stage === text && (!text || !this._finished)) return;
+    if (text) {
+      this._hasStage = true;
+      this._finished = false;
+    }
     this.stage = text;
     this.dirty = true;
   }
 
-  note(label, text, key = label + "\n" + text) {
+  note(label, text, key = label + "\n" + text, { markdown = false } = {}) {
     if (!text || this.notes.get(key)?.text === text) return;
     this.mount();
     let row = this.notes.get(key);
@@ -471,17 +480,23 @@ class TurnActivity {
       card.className = "tool-card";
       const title = document.createElement("summary");
       title.textContent = label;
-      const pre = document.createElement("pre");
+      const body = document.createElement(markdown ? "div" : "pre");
+      if (markdown) body.className = "note-markdown msg-assistant";
       card.appendChild(title);
-      card.appendChild(pre);
+      card.appendChild(body);
       this.log.appendChild(card);
       this.log.hidden = false;
       this.logTitle.textContent = "过程记录 · " + (this.notes.size + 1) + " 条";
-      row = { pre };
+      row = { pre: body, body, markdown };
       this.notes.set(key, row);
     }
     row.text = text;
-    row.pre.textContent = text;
+    if (row.markdown) {
+      row.body.innerHTML = renderMarkdown(text);
+      bindCopyButtons(row.body);
+    } else {
+      row.body.textContent = text;
+    }
     this.dirty = true;
   }
 
@@ -547,7 +562,13 @@ class TurnActivity {
     for (const [id, tool] of this.tools) {
       if (!terminalLabels[tool.status]) this.update({ tool_id: id, status: reason === "cancelled" ? reason : "interrupted" });
     }
-    this.setStage(reason === "cancelled" ? "已停止本轮生成。" : reason === "offline" ? "连接已断开，执行结果待同步。" : "");
+    const nextStage = reason === "cancelled" ? "已停止本轮生成。" : reason === "offline" ? "连接已断开，执行结果待同步。" : "";
+    if (!this._finished) {
+      this._finished = true;
+      this.dirty = true;
+    }
+    if (nextStage) this._hasStage = true;
+    this.stage = nextStage;
     this.flush();
   }
 
@@ -555,10 +576,26 @@ class TurnActivity {
     if (!this.dirty) return false;
     this.mount();
     this.dirty = false;
-    this.line.hidden = !this.stage;
+    if (!this._hasStage && !this.stage) {
+      this.line.hidden = true;
+      this.line.classList.remove("is-empty", "is-collapsed");
+    } else if (this.stage) {
+      this.line.hidden = false;
+      this.line.classList.remove("is-empty", "is-collapsed");
+    } else if (!this._finished) {
+      this.line.hidden = false;
+      this.line.classList.add("is-empty");
+      this.line.classList.remove("is-collapsed");
+    } else {
+      this.line.hidden = false;
+      this.line.classList.remove("is-empty");
+      this.line.classList.add("is-collapsed");
+    }
     if (this.line.textContent !== this.stage) this.line.textContent = this.stage;
     this.details.hidden = !this.tools.size && !this.notes.size;
-    this.root.hidden = this.line.hidden && this.details.hidden;
+    const rootCollapsed = !this.stage && this.details.hidden && this._hasStage && this._finished;
+    this.root.hidden = !this._hasStage && !this.stage && this.details.hidden;
+    this.root.classList.toggle("is-collapsed", rootCollapsed);
     const label = "操作详情" + (this.tools.size ? " · " + this.tools.size + " 项" : "") +
       (this.failures ? " · " + this.failures + " 项未确认成功" : "");
     if (this.summary.textContent !== label) this.summary.textContent = label;
@@ -598,6 +635,7 @@ function expirePermissionCard(permissionId, reason = "expired") {
     const actions = card.querySelector(".perm-actions");
     if (actions && actions.querySelector("button")) {
       delete actions.dataset.submitting;
+      card.classList.add("is-resolved");
       actions.innerHTML = `<span class="mono-muted">${escapeHtml(label)}</span>`;
     }
   }
@@ -608,6 +646,7 @@ function expireAllPendingPermissionCards(label = "回合已结束") {
     const actions = card.querySelector(".perm-actions");
     if (actions && actions.querySelector("button")) {
       delete actions.dataset.submitting;
+      card.classList.add("is-resolved");
       actions.innerHTML = `<span class="mono-muted">${escapeHtml(label)}</span>`;
     }
   }
@@ -658,6 +697,7 @@ function appendPermissionCard(req) {
         });
         if (res && res.ok === true) {
           delete actions.dataset.submitting;
+          card.classList.add("is-resolved");
           const decision = "已选择：" + (labels[opt] || opt);
           actions.innerHTML = `<span class="mono-muted">${escapeHtml(decision)}</span>`;
           if (activity && activity === state.turn?.activity) {
@@ -667,6 +707,7 @@ function appendPermissionCard(req) {
           }
         } else if (res && res.reason === "not_found_or_expired") {
           delete actions.dataset.submitting;
+          card.classList.add("is-resolved");
           actions.innerHTML = `<span class="mono-muted">审批已失效</span>`;
         } else {
           delete actions.dataset.submitting;
@@ -776,7 +817,7 @@ function createStreamContext(sessionId, ctrl) {
     dirtyText: false,
     sealText() {
       if (!ctx.assistantText) return;
-      ctx.activity.note("阶段说明", ctx.assistantText);
+      ctx.activity.note("阶段说明", ctx.assistantText, undefined, { markdown: true });
       ctx.assistantEl?.remove();
       ctx.assistantText = "";
       ctx.assistantEl = null;
@@ -798,9 +839,32 @@ function createStreamContext(sessionId, ctrl) {
       if (changed && !ctx.dirtyText) scrollTranscript();
       if (ctx.dirtyText) {
         ctx.dirtyText = false;
+        const savedScrolls = [];
+        if (ctx.assistantEl) {
+          const prevPres = ctx.assistantEl.querySelectorAll(".code-block pre");
+          for (let i = 0; i < prevPres.length; i++) {
+            const pre = prevPres[i];
+            if (pre.scrollLeft || pre.scrollTop) {
+              savedScrolls.push({ idx: i, text: pre.textContent, left: pre.scrollLeft, top: pre.scrollTop });
+            }
+          }
+        }
         if (!ctx.assistantEl) ctx.assistantEl = createAssistantMsg();
-        ctx.assistantEl.innerHTML = renderMarkdown(ctx.assistantText);
-        bindCopyButtons(ctx.assistantEl);
+        const rendered = renderMarkdown(ctx.assistantText);
+        if (ctx.assistantEl.innerHTML !== rendered) {
+          ctx.assistantEl.innerHTML = rendered;
+          if (savedScrolls.length) {
+            const nextPres = ctx.assistantEl.querySelectorAll(".code-block pre");
+            for (const s of savedScrolls) {
+              const nextPre = nextPres[s.idx];
+              if (nextPre && nextPre.textContent === s.text) {
+                nextPre.scrollLeft = s.left;
+                nextPre.scrollTop = s.top;
+              }
+            }
+          }
+          bindCopyButtons(ctx.assistantEl);
+        }
         scrollTranscript();
       }
     },
@@ -923,7 +987,7 @@ function handleAgentStreamFrame(evName, payload, evId, ctx) {
       }
     }
   }
-  if (payload.commentary) ctx.activity.note("阶段说明", payload.commentary);
+  if (payload.commentary) ctx.activity.note("阶段说明", payload.commentary, undefined, { markdown: true });
   if (payload.retry?.phase === "scheduled" || payload.notice_kind === "retry") {
     ctx.activity.setStage("连接波动，正在重试。");
   }
@@ -959,7 +1023,7 @@ function handleAgentStreamFrame(evName, payload, evId, ctx) {
     const lines = payload.plan.steps.map((s) => `${icons[s.status] || "○"} ${s.title}`).join("\n");
     ctx.activity.note("任务计划", lines, "plan");
   }
-  if (payload.usage && payload.usage_purpose !== "reply_review") {
+  if (payload.usage && !["reply_review", "reply_calibration", "decision_check"].includes(payload.usage_purpose)) {
     state.contextUsage = payload.usage;
   }
   if (payload.text) {
@@ -1110,7 +1174,10 @@ async function openSession(sessionId, opts = {}) {
       activity.finish();
       // Missing receipts must be inspectable even on a truncated first page.
       for (const [id, tool] of activity.tools) {
-        if (tool.status === "interrupted") activity.renderRow(id);
+        if (tool.status === "interrupted") {
+          activity.renderRow(id);
+          activity.changed.delete(id);
+        }
       }
     };
     for (const m of msgs) {
@@ -1124,7 +1191,7 @@ async function openSession(sessionId, opts = {}) {
       if (m.role === "assistant" && texts) {
         if (m.turn_status === "repair_retry" ||
             blocks.some(b => b.type === "tool_use" && b.name !== "ask_user")) {
-          activity.note("阶段说明", texts);
+          activity.note("阶段说明", texts, undefined, { markdown: true });
         } else {
           activity.flush();
           const el = createAssistantMsg();

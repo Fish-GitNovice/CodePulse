@@ -33,7 +33,7 @@ def _field_group(parent, title: str, control: QWidget, *, note: str = "") -> tup
     header.setContentsMargins(0, 0, 0, 0)
     header.setSpacing(ui_px(6))
     title_label = QLabel(title, group)
-    title_label.setFont(ui_font(13, 600))
+    title_label.setFont(ui_font(13, 500))
     theme.style_widget(title_label, "color:@ink_soft; font-size:13px; font-weight:500; background:transparent;")
     header.addWidget(title_label)
     header.addStretch(1)
@@ -251,7 +251,14 @@ class ConnectorEditorDialog:
         def fail(message: str):
             error.setText(message)
             error.show()
-            # 说明从隐藏变可见会多出一行：不收一次尺寸，字会被底边裁掉。
+            layout = dialog.layout()
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
+                width = dialog.width() or layout.sizeHint().width()
+                if layout.hasHeightForWidth() and width > 0:
+                    dialog.resize(width, max(layout.minimumSize().height(), layout.totalHeightForWidth(width)))
+                    return
             dialog.adjustSize()
 
         def submit():

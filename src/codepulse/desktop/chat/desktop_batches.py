@@ -2,17 +2,25 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 import re
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QFont, QFontMetrics
-from PySide6.QtWidgets import QLabel, QSizePolicy
+from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtGui import QFont, QFontMetrics, QPainter
+from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 
-from codepulse.desktop.chat.desktop_activity_records import ActivityDisclosure
+from codepulse.desktop.chat.desktop_activity_items import _row_optical_center_y, _row_optical_metrics
+from codepulse.desktop.chat.desktop_activity_records import (
+    ActivityDisclosure,
+    ActivityThought,
+    ToolRecord,
+)
+from codepulse.desktop.chat.desktop_chat_code import chat_font
 from codepulse.desktop.desktop_tools import tool_display, tool_icon
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.turn_presentation import opening
+from codepulse.work_updates import WorkUpdates
 
 
 _FILES = re.compile(r'(?<![\w.-])([\w-]{1,45}\.(?:py|js|jsx|tsx?|vue|go|rs|java|md|css|html|json|ya?ml|txt|csv|sql))\b', re.I)
@@ -71,19 +79,16 @@ def _is_explore(record):
 
 def _explore_caption(records):
     groups = defaultdict(set)
-    pending = set()
     for r in records:
         name = getattr(r, 'activity_name', r.name)
         verb, unit, icon = _TYPES.get(name) or (tool_display(name)[0], '次', tool_icon(name))
         target = r.arguments.get('path') or r.arguments.get('file_path')
-        key = (verb, unit, icon)
-        if r.state in _PENDING:
-            pending.add(key)
+        prefix = '等待授权' if r.state == 'waiting' else '正在' if r.state in _PENDING else '已'
+        key = (verb, unit, icon, prefix)
         groups[key].add(str(target) if target and unit in {'个文件', '张图像'} else r.tool_id)
     parts = []
     for key, targets in groups.items():
-        verb, unit, _ = key
-        prefix = '正在' if key in pending else '已'
+        verb, unit, _, prefix = key
         parts.append(f'{prefix}{verb} {len(targets)} {unit}')
     if len(parts) > 4:
         parts = parts[:3] + [f'另有 {len(parts) - 3} 类操作']
@@ -91,12 +96,10 @@ def _explore_caption(records):
 
 
 def _caption(records, *, force_running=False):
-    ok_or_pending = 0
-    problems = 0
-    any_pending = bool(force_running)
+    completed = running = waiting = problems = 0
     icons = []
     all_images = bool(records) and all(_is_image(r) for r in records)
-    image_targets = set()
+    image_targets = defaultdict(set)
     for r in records:
         name = getattr(r, 'activity_name', r.name)
         _, _, icon = _TYPES.get(name) or (tool_display(name)[0], '次', tool_icon(name))
@@ -105,46 +108,87 @@ def _caption(records, *, force_running=False):
         if not active and (r.failed or r.state != 'end' or not r.result):
             problems += 1
             continue
-        if name == 'run' and not r._resolved_retry and r.exit_code:
+        if not active and name == 'run' and not r._resolved_retry and r.exit_code:
             problems += 1
             continue
-        if active:
-            any_pending = True
-        ok_or_pending += 1
+        if r.state == 'waiting':
+            waiting += 1
+        elif active:
+            running += 1
+        else:
+            completed += 1
         if all_images:
             target = r.arguments.get('path') or r.arguments.get('file_path')
-            image_targets.add(str(target) if target else r.tool_id)
+            image_targets['running' if active else 'completed'].add(str(target) if target else r.tool_id)
         icons.append(icon)
-    if not ok_or_pending:
+    if not icons:
         return tool_icon(records[0].name), f'{problems} 项未确认成功'
     if all_images:
-        count = len(image_targets) or ok_or_pending
-        text = f'正在查看 {count} 张图像' if any_pending else f'已查看 {count} 张图像'
-        if problems:
-            text += f'，{problems} 项未确认成功'
-        return 'image', text
-    if 'tool_edit' in icons:
+        icon = 'image'
+    elif 'tool_edit' in icons:
         icon = 'tool_edit'
     elif any(i in {'terminal', 'command_line'} for i in icons):
         icon = 'command_line'
     else:
         icon = icons[0]
-    text = f'正在执行 {ok_or_pending} 项操作' if any_pending else f'已完成 {ok_or_pending} 项操作'
+    parts = []
+    if completed:
+        parts.append(f"已查看 {len(image_targets['completed'])} 张图像" if all_images else f'已完成 {completed} 项操作')
+    if running:
+        parts.append(f"正在查看 {len(image_targets['running'])} 张图像" if all_images else f'正在执行 {running} 项操作')
+    elif force_running and not waiting:
+        parts.append('正在准备下一项操作')
+    if waiting:
+        parts.append(f'{waiting} 项等待授权')
     if problems:
-        text += f'，{problems} 项未确认成功'
-    return icon, text
+        parts.append(f'{problems} 项未确认成功')
+    return icon, '，'.join(parts)
 
 
 class BatchDisclosure(ActivityDisclosure):
     """Fit the clickable area to the icon, sentence and hover chevron."""
-    def __init__(self, parent):
+
+    def __init__(self, parent, *, compact: bool = False):
         super().__init__(parent)
+        self._compact = bool(compact)
+        self._typography_key = None
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(32)
         self.setProperty('batchDisclosure', True)
-        self.label_font.setWeight(QFont.Weight.Normal)
-        self.label_font.setPixelSize(14)
         self._lock_label_font = True
+        self.refresh_typography()
+
+    def refresh_typography(self):
+        from codepulse.desktop.chat.desktop_chat import ChatMessage
+        owner = self.parentWidget()
+        while owner is not None and not isinstance(owner, ChatMessage):
+            owner = owner.parentWidget()
+        family = owner.font_family if owner is not None else None
+        base_size = owner.font_size if owner is not None else typography.ui_px(typography.BODY_SIZE)
+        size = max(12, base_size)
+        typo_key = (family, size, self._compact)
+        if typo_key == self._typography_key:
+            return
+        self._typography_key = typo_key
+        font = chat_font(size, family=family)
+        font.setWeight(QFont.Weight.Normal)
+        font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
+        self.label_font = font
+        self.setFont(font)
+        theme.style_widget(
+            self,
+            "QPushButton { background:transparent; border:0; padding:0; color:@muted; text-align:left;"
+            f" font-family:{typography.font_css(family)}; font-size:{size}px; font-weight:400; }}",
+        )
+        self.ensurePolished()
+        self.label_font = font
+        self.setFont(font)
+        pad = 4
+        line_h = math.ceil(_row_optical_metrics(font)[0])
+        target_h = max(24, QFontMetrics(font).height() + pad, line_h + pad)
+        if self.height() != target_h:
+            self.setFixedHeight(target_h)
+        self.updateGeometry()
+        self.update()
 
     def sizeHint(self):
         width = QFontMetrics(self.label_font).horizontalAdvance(self.text())
@@ -162,8 +206,7 @@ class ExploreSubGroup:
         self.batch = batch
         self.head_id = head_id
         self.records = []
-        self.button = BatchDisclosure(batch.panel.process_content)
-        self.button.setFixedHeight(28)
+        self.button = BatchDisclosure(batch.panel.process_content, compact=True)
         self.button.leading_symbol = 'search'
         self.button.toggled.connect(self.toggle)
         self.button.hide()
@@ -207,26 +250,36 @@ class ExploreSubGroup:
 class OperationBatch:
     """One summary row followed by real, individually inspectable events."""
 
-    def __init__(self, panel):
+    def __init__(self, panel, *, suppress_opening_thoughts: bool = False):
         self.panel = panel
         self.records = []
         self.thoughts = []
+        self.commentaries = []
+        self._commentary_buttons = {}
+        self.items = []
         self.explore_groups = {}
         self._record_group = {}
         self.closed = False
         self._thinking_mode = False
+        self._suppress_opening_thoughts = bool(suppress_opening_thoughts)
         self.images = None
         self.button = BatchDisclosure(panel.process_content)
+        self.button.hide()
         self.button.setChecked(bool(getattr(panel.window(), 'expand_activity_details', False)))
         self.button.toggled.connect(self.toggle)
         panel.tools.addWidget(self.button, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def _visible_records(self):
+        visible = [r for r in self.records if not r._quiet_activity]
+        non_ask = [r for r in visible if not (r.name == 'ask_user' and not r.failed)]
+        return non_ask if non_ask else visible
 
     def can_show_thinking(self) -> bool:
         if self.closed or not self.panel.running or self.panel._finished:
             return False
         if self.panel._has_queued_tools():
             return False
-        visible = [r for r in self.records if not r._quiet_activity]
+        visible = self._visible_records()
         return bool(visible) and not any(r.state in _PENDING for r in visible)
 
     def set_thinking_mode(self, active: bool) -> bool:
@@ -239,6 +292,7 @@ class OperationBatch:
 
     def add(self, record):
         self.records.append(record)
+        self.items.append(record)
         record.in_batch = True
         record.in_sub_group = False
         # Group-hide collapsed children before adding to layout so a new tool
@@ -247,12 +301,39 @@ class OperationBatch:
         record._render_title()
         self.panel.tools.addWidget(record)
 
+    def add_thought(self, thought):
+        self.thoughts.append(thought)
+        self.items.append(thought)
+        thought.set_in_batch(True)
+        self.panel.tools.addWidget(thought)
+        hide_opening = self._suppress_opening_thoughts and not self._visible_records()
+        thought._suppress_initial = hide_opening
+        thought.setVisible(self.button.expanded and not hide_opening)
+        self.refresh()
+
+    def remove_thought(self, thought):
+        if thought in self.thoughts:
+            self.thoughts.remove(thought)
+        if thought in self.items:
+            self.items.remove(thought)
+        self.refresh()
+
+    def apply_layout(self):
+        self.button.refresh_typography()
+        for group in self.explore_groups.values():
+            group.button.refresh_typography()
+
     def _sync_explore_groups(self):
         runs = []
         current = []
-        for r in self.records:
-            if _is_explore(r):
-                current.append(r)
+        for item in self.items:
+            if not isinstance(item, ToolRecord):
+                if len(current) >= 2:
+                    runs.append(current)
+                current = []
+                continue
+            if _is_explore(item):
+                current.append(item)
             else:
                 if len(current) >= 2:
                     runs.append(current)
@@ -294,6 +375,10 @@ class OperationBatch:
             group.sync_visibility()
 
     def show_record(self, record):
+        if record.name == 'ask_user' and not record.failed and record not in self._visible_records():
+            record.in_sub_group = False
+            record.set_grouped(True, revealed=False)
+            return
         group = self._record_group.get(record.tool_id)
         if group is not None:
             record.in_sub_group = True
@@ -318,7 +403,39 @@ class OperationBatch:
         self._sync_explore_groups()
         for record in self.records:
             self.show_record(record)
-        visible = [r for r in self.records if not r._quiet_activity]
+        visible = self._visible_records()
+        quiet = bool(self.panel.timeline and self.panel.timeline.updates.quiet)
+        show_commentary = self.button.expanded or (not visible and not quiet)
+        for browser in self.commentaries:
+            browser.setVisible(show_commentary)
+            btn = self._commentary_buttons.get(browser)
+            if btn is not None:
+                btn.setVisible(show_commentary and btn.property('expandedRun') is not True)
+        # A batch containing only thinking rows (no tools) needs no redundant outer
+        # "思考了 N秒 ⌄" wrapper; surface non-opening inline thought rows directly,
+        # and keep the very first thinking row before any opening prose/tools hidden.
+        thought_only = bool(self.thoughts and not visible)
+        if thought_only:
+            if self._thinking_mode:
+                self._thinking_mode = False
+            self.button.hide()
+            self.button.set_shimmer(False)
+            suppress = self._suppress_opening_thoughts
+            for thought in self.thoughts:
+                thought._suppress_initial = suppress
+                if suppress:
+                    if not thought.isHidden():
+                        thought.setVisible(False)
+                else:
+                    if thought.isHidden():
+                        thought.setVisible(True)
+                    thought._sync_label()
+            return
+        for thought in self.thoughts:
+            if getattr(thought, '_suppress_initial', False):
+                thought._suppress_initial = False
+            if thought.isHidden() == self.button.expanded:
+                thought.setVisible(self.button.expanded)
         queued_active = (not self.closed) and self.panel._has_queued_active_tools()
         is_running = bool(
             visible
@@ -326,21 +443,31 @@ class OperationBatch:
             and self.panel.running
             and not self.panel._finished
         )
+        has_active_thought = bool(
+            not self.closed
+            and self.thoughts
+            and any(not t.completed for t in self.thoughts)
+            and self.panel.running
+            and not self.panel._finished
+        )
         if self._thinking_mode and not self.can_show_thinking():
             self._thinking_mode = False
-        show = bool(visible or self.thoughts)
+        show = bool(visible)
         vis_changed = self.button.isHidden() == show
         if vis_changed:
             self.button.setVisible(show)
         if not show:
             self.button.set_shimmer(False)
             return
-        if self._thinking_mode:
+        if is_running:
+            icon, text = _caption(visible, force_running=queued_active)
+            shimmer = not self.closed
+        elif self._thinking_mode or has_active_thought:
             icon, text = None, '正在思考'
-            shimmer = True
+            shimmer = not self.closed
         else:
-            icon, text = _caption(visible, force_running=queued_active) if visible else ('brain', '思考摘要')
-            shimmer = is_running
+            icon, text = _caption(visible, force_running=False)
+            shimmer = False
         changed = self.button.leading_symbol != icon or self.button.text() != text
         shimmer_changed = self.button._shimmer != shimmer
         self.button.leading_symbol = icon
@@ -354,11 +481,74 @@ class OperationBatch:
         acc_name = verb + text
         if self.button.accessibleName() != acc_name:
             self.button.setAccessibleName(acc_name)
-        acc_desc = f'{len(visible)} 项操作，{len(self.thoughts)} 条公开摘要'
+        acc_desc = f'{len(visible)} 项操作，{len(self.thoughts)} 段思考'
         if self.button.accessibleDescription() != acc_desc:
             self.button.setAccessibleDescription(acc_desc)
         if changed or vis_changed or shimmer_changed:
             self.button.update()
+
+
+class _ResumeNote(QWidget):
+    """Quiet, non-interactive timeline divider marking resumption after interruption."""
+
+    TEXT_LEFT = 24
+
+    def __init__(self, text: str, parent=None, *, icon: str = 'refresh'):
+        super().__init__(parent)
+        self._text = str(text or '')
+        self._icon = icon
+        self._typography_key = None
+        self.label_font = QFont()
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName(self._text)
+        self.setToolTip(self._text)
+        self.refresh_typography()
+
+    def text(self) -> str:
+        return self._text
+
+    def refresh_typography(self):
+        from codepulse.desktop.chat.desktop_chat import ChatMessage
+        owner = self.parentWidget()
+        while owner is not None and not isinstance(owner, ChatMessage):
+            owner = owner.parentWidget()
+        family = owner.font_family if owner is not None else None
+        base_size = owner.font_size if owner is not None else typography.ui_px(typography.BODY_SIZE)
+        size = max(12, base_size)
+        typo_key = (family, size)
+        if typo_key == self._typography_key:
+            return
+        self._typography_key = typo_key
+        font = chat_font(size, family=family)
+        font.setWeight(QFont.Weight.Normal)
+        font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100.)
+        self.label_font = font
+        self.setFont(font)
+        pad = 4
+        line_h = math.ceil(_row_optical_metrics(font)[0])
+        target_h = max(24, QFontMetrics(font).height() + pad, line_h + pad)
+        if self.height() != target_h:
+            self.setFixedHeight(target_h)
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self):
+        width = QFontMetrics(self.label_font).horizontalAdvance(self._text)
+        return QSize(width + self.TEXT_LEFT + 6, self.height())
+
+    def paintEvent(self, event):
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            color = theme.token_color('faint' if not theme.is_dark() else 'activity_ink')
+            center_y = _row_optical_center_y(self.label_font, self.height())
+            if self._icon:
+                from codepulse.desktop.workspace.desktop_workspace import paint_icon
+                paint_icon(painter, self._icon, color.name(), QRectF(1.5, center_y - 7.5, 15, 15))
+            painter.setFont(self.label_font)
+            painter.setPen(color)
+            text_w = QFontMetrics(self.label_font).horizontalAdvance(self._text)
+            typography.draw_text_centred(painter, QRectF(self.TEXT_LEFT, 0, text_w + 2, self.height()).toRect(), self._text)
 
 
 class TurnTimeline:
@@ -367,9 +557,12 @@ class TurnTimeline:
     def __init__(self, panel, prompt, *, archived=False):
         self.panel = panel
         self.archived = archived
+        self.updates = WorkUpdates(prompt)
         self.batches = []
         self.by_id = {}
+        self.by_thought = {}
         self.compactions = []
+        self.resume_markers = []
         self.standalone_thoughts = []
         self.intro = None
 
@@ -380,9 +573,32 @@ class TurnTimeline:
             theme.style_widget(self.intro, f'color:@ink; background:transparent; font-weight:400; '
                                f'font-family:{typography.font_css(font.families())}; font-size:{font.pixelSize()}px;')
 
+    def apply_layout(self):
+        self.style_intro()
+        for batch in self.batches:
+            batch.apply_layout()
+        for button, _detail in self.compactions:
+            button.refresh_typography()
+        for marker in self.resume_markers:
+            marker.refresh_typography()
+
+    def add_resume_marker(self, text: str = '已从中断处继续'):
+        if self.batches:
+            prev = self.batches[-1]
+            prev.closed = True
+            prev.refresh()
+        marker = _ResumeNote(text, self.panel.process_content)
+        self.panel.tools.addWidget(marker, 0, Qt.AlignmentFlag.AlignLeft)
+        self.resume_markers.append(marker)
+        self.panel._refresh_summary(not self.panel.process_content.isHidden())
+        self.panel.changed.emit()
+        return marker
+
     def add_compaction(self, trigger, summary):
         if self.batches:
-            self.batches[-1].closed = True
+            prev = self.batches[-1]
+            prev.closed = True
+            prev.refresh()
         button = BatchDisclosure(self.panel.process_content)
         button.leading_symbol = 'compact_context'
         button.setText(f'上下文已{trigger}压缩')
@@ -413,6 +629,7 @@ class TurnTimeline:
             batch = self._current()
             if batch.records and _is_image(batch.records[-1]) != _is_image(record):
                 batch.closed = True
+                batch.refresh()
                 batch = self._current()
             self.by_id[record.tool_id] = batch
             batch.add(record)
@@ -436,46 +653,53 @@ class TurnTimeline:
             self.batches[-1].closed = True
 
     def add_thought(self, thought):
-        current = self.batches[-1] if self.batches and not self.batches[-1].closed else None
-        # Keep mid-batch summaries inside the active batch while tools are running;
-        # place round-level thinking directly on the timeline in chronological order.
-        if current is not None and any(r.state in _PENDING for r in current.records):
-            current.thoughts.append(thought)
-            thought.in_batch = True
-            thought.toggle.leading_symbol = 'brain'
-            thought.layout().setContentsMargins(0, 3, 0, 3)
-            self.panel.tools.addWidget(thought)
-            thought.setVisible(current.button.expanded)
-            current.refresh()
-            return
-        # Suppress the very first thinking block before any opening prose or tool
-        # batch so the timeline opens directly with the model's real opening text.
-        if current is None and not self.batches and not self.panel._runs:
-            thought._suppress_initial = True
-            thought.in_batch = False
-            thought.hide()
-            return
-        if current is not None and current.records:
-            current.closed = True
-        thought._suppress_initial = False
-        thought.in_batch = False
-        self.standalone_thoughts.append(thought)
-        self.panel.tools.addWidget(thought)
-        thought.setVisible(True)
+        # Keep every thought chronologically inside the active outer batch so the
+        # outer row stays compact and opening it streams thoughts + tools in order.
+        # Mark the very first batch before any opening prose/tools/compactions so
+        # its standalone opening thought stays hidden unless tools later join it.
+        is_opening = not self.batches and not self.panel._runs and not self.compactions
+        batch = self._current()
+        if is_opening:
+            batch._suppress_opening_thoughts = True
+        thought._suppress_initial = bool(batch._suppress_opening_thoughts and not batch._visible_records())
+        self.by_thought[thought] = batch
+        batch.add_thought(thought)
+
+    def refresh_thought(self, thought):
+        batch = self.by_thought.get(thought)
+        if batch is not None:
+            batch.refresh()
+
+    def remove_thought(self, thought):
+        batch = self.by_thought.pop(thought, None)
+        if thought in self.standalone_thoughts:
+            self.standalone_thoughts.remove(thought)
+        if batch is not None:
+            batch.remove_thought(thought)
 
     def expanded_ids(self):
-        return tuple(batch.records[0].tool_id for batch in self.batches
-                     if batch.records and batch.button.expanded)
+        keys = []
+        for idx, batch in enumerate(self.batches):
+            if not batch.button.expanded:
+                continue
+            if batch.records:
+                keys.append(batch.records[0].tool_id)
+            elif batch.thoughts:
+                keys.append(f'thought-batch:{idx}')
+        return tuple(keys)
 
     def restore_expanded(self, keys):
-        for batch in self.batches:
-            if batch.records:
-                batch.button.setChecked(batch.records[0].tool_id in keys)
+        for idx, batch in enumerate(self.batches):
+            key = batch.records[0].tool_id if batch.records else (f'thought-batch:{idx}' if batch.thoughts else None)
+            if key is not None:
+                batch.button.setChecked(key in keys)
 
     def clear_thoughts(self):
         self.standalone_thoughts.clear()
+        self.by_thought.clear()
         for batch in self.batches:
             if batch.thoughts:
+                batch.items = [item for item in batch.items if not isinstance(item, ActivityThought)]
                 batch.thoughts.clear()
                 batch.refresh()
 
@@ -489,10 +713,30 @@ class TurnTimeline:
                 handled = True
         return handled
 
-    def commentary(self):
-        if self.batches:
-            self.batches[-1].closed = True
-            self.batches[-1].set_thinking_mode(False)
+    def commentary(self, browser, text, *, at=None, truncated=False, button=None):
+        prev = self.batches[-1] if self.batches else None
+        # Keep unresolved calls, compaction boundaries and long previews independent,
+        # unless the user explicitly asked for the final result only.
+        can_fold = (prev is not None and not prev.closed and prev._visible_records()
+                    and not any(r.state in _PENDING for r in prev.records)
+                    and not truncated and (not self.archived or at is not None))
+        force = (not self.updates.quiet) and (truncated or not can_fold)
+        if not self.updates.observe(text, at=at, force=force):
+            if prev is None or prev.closed:
+                # A result-only request can fold the opening as well. Its
+                # disclosure must precede the prose it reveals.
+                prev = self._current()
+                self.panel.tools.insertWidget(self.panel.tools.indexOf(browser), prev.button, 0, Qt.AlignmentFlag.AlignLeft)
+            prev.commentaries.append(browser)
+            if button is not None:
+                prev._commentary_buttons[browser] = button
+                button.setVisible(prev.button.expanded and button.property('expandedRun') is not True)
+            prev.items.append(browser)
+            browser.setVisible(prev.button.expanded)
+            return
+        if prev is not None:
+            prev.closed = True
+            prev.refresh()
         elif self.intro:
             self.intro.hide()
 
@@ -500,8 +744,19 @@ class TurnTimeline:
         batch = self.by_id.pop(record.tool_id, None)
         if batch:
             batch.records.remove(record)
+            if record in batch.items:
+                batch.items.remove(record)
             batch.refresh()
 
     def has_content(self):
-        return bool(self.compactions or self.standalone_thoughts or (self.intro and not self.intro.isHidden())
-                    or any(not b.button.isHidden() for b in self.batches))
+        return bool(
+            self.compactions
+            or self.resume_markers
+            or self.standalone_thoughts
+            or (self.intro and not self.intro.isHidden())
+            or any(
+                not b.button.isHidden()
+                or any(not getattr(t, '_suppress_initial', False) for t in b.thoughts)
+                for b in self.batches
+            )
+        )

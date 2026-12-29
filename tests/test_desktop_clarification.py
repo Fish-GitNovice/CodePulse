@@ -333,6 +333,70 @@ def test_free_text_option_puts_the_caret_straight_into_the_card_input(window, mo
     assert card.hint.text() != QUESTION_FREE_TEXT_HINT
 
 
+def test_editing_a_note_keeps_exactly_one_selected_radio_and_submits_both(window, monkeypatch):
+    from PySide6.QtGui import QInputMethodEvent
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme.desktop_typography import ui_px
+
+    card = suspend(window, monkeypatch)
+    settle(card)
+    choice = card.option_buttons[2]
+    choice.click()
+    choice.setFocus()
+    event = QInputMethodEvent('', [])
+    event.setCommitString('兼容旧系统')
+    QApplication.sendEvent(choice, event)
+    QApplication.processEvents()
+    editor = card.other_input
+    assert editor.hasFocus() and editor.text() == '兼容旧系统'
+    assert card.options.checkedId() == 2 and not card.other.isChecked()
+    assert '补充说明' in card.hint.text()
+
+    # Verify the dots as painted, not only the logical QButtonGroup selection.
+    def dot_color(row):
+        image = row.grab().toImage()
+        ratio = image.devicePixelRatio()
+        return image.pixelColor(round((ui_px(12) + ui_px(14) / 2) * ratio), image.height() // 2)
+
+    assert dot_color(choice) == theme.token_color('ink')
+    assert dot_color(card.other) != theme.token_color('ink')
+    editor.clear()
+    QApplication.processEvents()
+    assert editor.hasFocus() and card.options.checkedId() == 2
+    QTest.keyClicks(editor, 'Windows')
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    assert window._clarification_card is None
+    submitted = window.conversation.history[-1]
+    assert '桌面应用' in submitted.content and 'Windows' in submitted.content
+    assert 'GUI' in submitted.attachment_context and '兼容旧系统' not in submitted.attachment_context
+    finish(window)
+
+
+def test_inline_editor_stays_within_row_when_font_scale_changes(window, monkeypatch):
+    from codepulse.desktop.theme import desktop_scaling, desktop_typography
+
+    card = suspend(window, monkeypatch)
+    settle(card)
+    card.other.click()
+    editor = card.other_input
+    original = desktop_typography.ui_px(desktop_typography.BODY_SIZE)
+    try:
+        for size in (original, 18, original):
+            desktop_scaling.apply_font_size(window, size)
+            card.relayout()
+            for text in ('', '希望支持 Windows 和 macOS', '桌面应用' * 100):
+                editor.setText(text)
+                QTest.qWait(20)
+                assert editor.geometry().top() == 0
+                assert editor.height() == card.other.height()
+                cursor = editor.cursorRect().translated(editor.viewport().pos())
+                assert 0 < cursor.top() and cursor.bottom() < card.other.height() - 1
+                assert abs(cursor.center().y() - card.other.rect().center().y()) <= 2
+                assert card.submit_button.isEnabled() == bool(text)
+    finally:
+        desktop_scaling.apply_font_size(window, original)
+
+
 def test_heading_shows_where_this_question_sits_in_the_chain(window, monkeypatch):
     """单题追问直接以问题作抬头、不显示多余前缀和翻页控件，链式上限仍由 chain_position 追踪。"""
     from codepulse.desktop.chat.desktop_clarification import chain_position
@@ -501,6 +565,18 @@ def test_multi_question_card_switches_back_and_forth_and_submits_all_answers(win
     assert card.next_button.isVisible() and card.next_button.isEnabled()
     assert card.question_label.text() == '用哪套语言方案？'
 
+    # Jumping over an unanswered item must leave a working route back to it.
+    card.next_button.click()
+    card.other.click()
+    card.other_input.setText('临时答案')
+    assert card.submit_button.isEnabled() and card.submit_button.text() == '返回未答题'
+    card.submit_button.click()
+    assert card.current_index == 0 and not card.hint.isVisible()
+    card.next_button.click()
+    assert card.other_input.text() == '临时答案' and card.hint.isVisible()
+    card.other_input.clear()
+    card.prev_button.click()
+
     # 选完第 1 题后主按钮变为「下一步」，点击直达第 2 题。
     card.option_buttons[0].click()
     assert card.submit_button.text() == '下一步'
@@ -607,48 +683,55 @@ def test_recommended_pill_is_symmetric_and_aligned_with_option_text(qapp, dpr):
 
 def test_inline_other_input_caret_matches_prompt_edit_style_and_position(window, monkeypatch):
     """自由说明行内输入框复用了 PromptEdit 的 CaretLayer 光标样式与占位间距。"""
+    from dataclasses import replace
     from PySide6.QtGui import QColor, QImage, QPainter
 
-    window.apply_theme('dark')
-    card = suspend(window, monkeypatch)
-    settle(card)
-    card.other.click()
-    QApplication.processEvents()
-    editor = card.other_input
-    editor.setFocus()
-    editor._sync_content_inset()
-    editor._measure_placeholder_ink()
-    editor._restart_caret()
-    QApplication.processEvents()
+    orig_theme = window.preferences.theme
+    window._apply_settings(replace(window.preferences, theme='dark'))
+    try:
+        card = suspend(window, monkeypatch)
+        settle(card)
+        card.other.click()
+        QApplication.processEvents()
+        editor = card.other_input
+        editor.setFocus()
+        editor._sync_content_inset()
+        editor._measure_placeholder_ink()
+        editor._restart_caret()
+        QApplication.processEvents()
 
-    assert editor.CARET_WIDTH == window.input.CARET_WIDTH
-    assert editor.document().documentMargin() == window.input.document().documentMargin()
-    dpr = max(1.0, editor.devicePixelRatioF() or 1.0)
-    image = QImage(round(editor.width() * dpr), round(editor.height() * dpr),
-                   QImage.Format.Format_ARGB32_Premultiplied)
-    image.setDevicePixelRatio(dpr)
-    image.fill(QColor('#1b1b1c'))
-    with QPainter(image) as painter:
-        editor.render(painter, QPoint(0, 0))
+        assert editor.CARET_WIDTH == window.input.CARET_WIDTH
+        assert editor.document().documentMargin() == window.input.document().documentMargin()
+        dpr = max(1.0, editor.devicePixelRatioF() or 1.0)
+        image = QImage(round(editor.width() * dpr), round(editor.height() * dpr),
+                       QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(dpr)
+        image.fill(QColor('#1b1b1c'))
+        with QPainter(image) as painter:
+            editor.render(painter, QPoint(0, 0))
 
-    caret_xs = sorted({x for y in range(image.height()) for x in range(round(12 * dpr))
-                       if image.pixelColor(x, y).red() > 200})
-    caret_ys = [y for y in range(image.height())
-                if any(image.pixelColor(x, y).red() > 200 for x in caret_xs)]
-    text_xs = [x for y in range(image.height()) for x in range(max(caret_xs) + 1, round(24 * dpr))
-               if image.pixelColor(x, y).red() > 70]
-    stroke_xs = [x for y in range(image.height()) for x in range(max(caret_xs) + 1, round(24 * dpr))
-                 if image.pixelColor(x, y).red() > 90]
-    text_ys = [y for y in range(image.height())
-               if any(image.pixelColor(x, y).red() > 70 for x in range(max(caret_xs) + 1, round(40 * dpr)))]
+        caret_xs = sorted({x for y in range(image.height()) for x in range(round(12 * dpr))
+                           if image.pixelColor(x, y).red() > 200})
+        caret_ys = [y for y in range(image.height())
+                    if any(image.pixelColor(x, y).red() > 200 for x in caret_xs)]
+        text_xs = [x for y in range(image.height()) for x in range(max(caret_xs) + 1, round(24 * dpr))
+                   if image.pixelColor(x, y).red() > 70]
+        stroke_xs = [x for y in range(image.height()) for x in range(max(caret_xs) + 1, round(24 * dpr))
+                     if image.pixelColor(x, y).red() > 90]
+        text_ys = [y for y in range(image.height())
+                   if any(image.pixelColor(x, y).red() > 70 for x in range(max(caret_xs) + 1, round(40 * dpr)))]
 
-    # 光标条右侧不贴字，且与主笔画之间保留清晰间距，同时围绕文字垂直中线对称伸展。
-    assert min(text_xs) > max(caret_xs)
-    assert min(stroke_xs) - max(caret_xs) >= 2
-    caret_mid = (caret_ys[0] + caret_ys[-1] + 1) / 2.0
-    text_mid = (text_ys[0] + text_ys[-1] + 1) / 2.0
-    assert abs(caret_mid - text_mid) <= 1.5 * dpr
-    assert caret_ys[0] < text_ys[0] and caret_ys[-1] > text_ys[-1]
+        # 光标条右侧不贴字，且与主笔画之间保留清晰间距，同时围绕文字垂直中线对称伸展。
+        assert min(text_xs) > max(caret_xs)
+        assert min(stroke_xs) - max(caret_xs) >= 2
+        caret_mid = (caret_ys[0] + caret_ys[-1] + 1) / 2.0
+        text_mid = (text_ys[0] + text_ys[-1] + 1) / 2.0
+        assert abs(caret_mid - text_mid) <= 1.5 * dpr
+        assert abs(text_mid - card.other.height() * dpr / 2) <= 1.5 * dpr
+        assert caret_ys[0] > 0 and caret_ys[-1] < card.other.height() * dpr - 1
+        assert caret_ys[0] < text_ys[0] and caret_ys[-1] > text_ys[-1]
+    finally:
+        window._apply_settings(replace(window.preferences, theme=orig_theme))
 
 
 def test_multi_question_page_switch_paints_settled_geometry_without_flicker(window, qapp):
@@ -928,7 +1011,7 @@ def test_ask_user_keeps_opening_prompt_and_reply_quote_visible_live_and_restored
     assert first_assistant.clarification_prompt is not None and first_assistant.clarification_prompt.isVisible()
     assert '1. 要清理哪些测试空间？' in first_assistant._clarification_prompt_text
     assert '2. 怎么处理这些测试空间？' in first_assistant._clarification_prompt_text
-    assert first_assistant._clarification_prompt_clock
+    assert first_assistant.clarification_prompt.toPlainText() == first_assistant._clarification_prompt_text
 
     card = window._clarification_card
     settle(card)
@@ -973,8 +1056,40 @@ def test_ask_user_keeps_opening_prompt_and_reply_quote_visible_live_and_restored
     first_assistant.activity.summary_toggle.click()
     QApplication.processEvents()
     assert first_assistant.activity.process_content.isVisible()
+    assert first_assistant.activity.timeline.batches[0].button.text() == '已完成 1 项操作'
     assert first_assistant.clarification_prompt.isVisible()
     assert reply_user.clarification_quote.isVisible()
+    first_assistant.activity.summary_toggle.click()
+    QApplication.processEvents()
+
+    # Switching light -> dark keeps collapsed opening laid out & bright, and aligns clarification views at 0px margin.
+    window.apply_theme('light')
+    QApplication.processEvents()
+    window.apply_theme('dark')
+    QApplication.processEvents()
+    collapsed = first_assistant.activity._collapsed_opening
+    assert collapsed is not None and collapsed.isVisible()
+    first_block = collapsed.document().firstBlock()
+    assert first_block.layout().lineCount() >= 1
+    first_frag = first_block.begin().fragment()
+    assert first_frag.isValid() and first_frag.charFormat().foreground().color().lightness() > 180
+    pm = collapsed._cached_browser_pixmap()
+    assert pm is not None
+    pm_img = pm.toImage()
+    assert any(
+        pm_img.pixelColor(x, y).alpha() > 20 and pm_img.pixelColor(x, y).lightness() > 180
+        for y in range(pm_img.height()) for x in range(pm_img.width())
+    )
+    assert first_assistant.clarification_prompt.document().documentMargin() == 0
+    assert reply_user.clarification_quote.document().documentMargin() == 0
+    assert (
+        first_assistant.clarification_prompt.mapTo(first_assistant.column, QPoint(0, 0)).x()
+        == collapsed.mapTo(first_assistant.column, QPoint(0, 0)).x()
+    )
+    assert (
+        reply_user.clarification_quote.mapTo(reply_user.user_bubble, QPoint(0, 0)).x()
+        == reply_user.body.mapTo(reply_user.user_bubble, QPoint(0, 0)).x()
+    )
 
     # Save & reopen restores opening, muted question prompt, and quoted user reply bubble.
     sid = 'clarification-full-flow-restore'
@@ -993,6 +1108,54 @@ def test_ask_user_keeps_opening_prompt_and_reply_quote_visible_live_and_restored
     assert restored_reply.clarification_quote is not None and restored_reply.clarification_quote.isVisible()
     assert '1. 要清理哪些测试空间？' in restored_reply.clarification_quote.text()
     assert '2. 怎么处理这些测试空间？' in restored_reply.clarification_quote.text()
+
+
+def test_inline_confirmation_prose_opens_clarification_card_and_resumes(window, monkeypatch):
+    """模型在清单末尾仅用正文写「请回复确认：是 A，还是 B？确认后我会立刻处理。」时也应弹卡片等待确认。"""
+    prose = (
+        '核对完成，共找到 11 条测试会话。目前还没有删任何文件，删除属于不可逆操作。\n\n'
+        '请回复确认：是直接永久删除，还是移入回收站（可恢复，更稳妥）？确认后我会立刻处理。'
+    )
+    monkeypatch.setattr(window, '_run_turn', lambda: None)
+    window._begin_turn('帮我把这些测试会话都删了')
+    provider = Provider([[TextDelta(prose), StreamEnd()]])
+    agent = Agent(
+        provider,
+        new_default_registry(window.project),
+        cwd=str(window.project),
+        permission_engine=PermissionEngine(window.project, user_dir=window.project / 'user'),
+    )
+
+    async def collect():
+        return [event async for event in agent.run(window.conversation)]
+
+    events = asyncio.run(collect())
+    assert events[-1].outcome == 'needs_input'
+    for event in events:
+        window.messages.put(ModelEvent(event))
+    window.messages.put(Finished())
+    window._drain()
+    deadline = time.monotonic() + 3
+    while window.busy and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert not window.busy
+    QApplication.processEvents()
+
+    card = window._clarification_card
+    assert card is not None and card.isVisible()
+    settle(card)
+    assert len(card.option_buttons) == 2
+    assert '直接永久删除' in card.option_buttons[0].text()
+    assert '移入回收站（可恢复，更稳妥）' in card.option_buttons[1].text()
+    card.option_buttons[1].click()
+    card.submit_button.click()
+    QApplication.processEvents()
+    assert window._clarification_card is None
+    assert window.busy
+    reply_user = [m for m in window.transcript.messages if m.role == 'user'][-1]
+    assert reply_user.clarification_quote is not None and reply_user.clarification_quote.isVisible()
+    assert '移入回收站' in reply_user.body.toPlainText()
+    finish(window)
 
 
 

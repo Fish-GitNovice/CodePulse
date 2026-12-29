@@ -218,10 +218,16 @@ def test_turn_summary_card_undo_and_diff_target_specific_turn(window, monkeypatc
 
     # 查看第 1 轮卡片的 diff，必须比对 v0 -> v1，而不是 v1 -> v2
     captured_diffs = []
-    from codepulse.desktop.workspace import desktop_diff
-    monkeypatch.setattr(desktop_diff, "show_turn_diff", lambda _w, _t, rows: captured_diffs.append(rows))
+    monkeypatch.setattr(
+        window.file_workspace,
+        "show_turn_changes",
+        lambda rows, title="": captured_diffs.append((title, rows)),
+    )
     card1.diff_button.click()
-    assert captured_diffs and captured_diffs[-1] == [("app.py", "v0\n", "v1\n")]
+    assert captured_diffs
+    rows = captured_diffs[-1][1]
+    assert len(rows) == 1 and rows[0][0] == "app.py"
+    assert "-v0" in rows[0][3] and "+v1" in rows[0][3] and "v2" not in rows[0][3]
 
     # 点击第 1 轮卡片的“撤销”，必须传 checkpoint 0 而非最新的 1
     rewinds = []

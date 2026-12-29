@@ -19,6 +19,7 @@ from types import MethodType, SimpleNamespace
 
 from PySide6.QtCore import QSignalBlocker, QTimer
 
+from codepulse.desktop.chat.desktop_document_attachments import snapshot_files
 from codepulse.agent.contracts import ToolPhase
 from codepulse.desktop import desktop_events as events
 from codepulse.desktop.shell.desktop_loop import TurnRunner
@@ -307,6 +308,7 @@ class SessionRun:
     needs_input: bool = False
     blocked: bool = False
     partial: bool = False
+    background_stage: str = ""
     finalized_status: tuple[str, bool, str] | None = None
     model_selection: tuple[str, str] = ("", "")
     lease: SessionLease | None = None
@@ -411,6 +413,8 @@ class DesktopRuns:
     def __init__(self, window):
         self.window = window
         self.runs = {}
+        # Store only navigation metadata, never the transcript or a live controller.
+        self.recent_completed = deque(maxlen=12)
         self.replay = deque()
         self._pending_session_refresh = False
 
@@ -514,6 +518,7 @@ class DesktopRuns:
         if run.running and not force:
             return False
         self.runs.pop(key, None)
+        self.forget_completed(project, session_id)
         self._release_lease(run)
         controller = run.controller
         if run.running:
@@ -713,15 +718,27 @@ class DesktopRuns:
         from codepulse.session.hooks import HookBinding
 
         w = self.window
+
+        def reject(reason):
+            # Dropping the pending claim tells the sender to retain its draft.
+            w.busy = False
+            w._pending_prompt = None
+            if getattr(w, "transcript", None) is not None:
+                w.transcript.set_busy(False)
+            if hasattr(w, "_set_status"):
+                w._set_status(reason, timeout_ms=4500)
+            if hasattr(w, "_input_changed"):
+                w._input_changed()
+
         if not getattr(w, "providers", None):
-            return None
+            return reject("请先配置模型服务")
         if w.session_id is None:
             w.session_id = w.context_runtime.session_id
         key = session_key(w.project, w.session_id)
         existing = self.runs.get(key)
         if existing is not None and getattr(existing, "running", False) and not getattr(existing, "released", False):
             logging.getLogger(__name__).warning("refusing re-entrant start_gate for active session %s", key)
-            return None
+            return reject("当前会话已在运行，请稍后重试")
         lease = None
         if getattr(w, "session_id", None):
             try:
@@ -731,15 +748,7 @@ class DesktopRuns:
                     str(getattr(w.session_controller, "turn_id", "") or f"gate-{time.monotonic_ns()}"),
                 )
             except SessionLeaseBusy as exc:
-                w.busy = False
-                w._pending_prompt = None
-                if hasattr(w, "transcript") and w.transcript is not None:
-                    w.transcript.set_busy(False)
-                if hasattr(w, "_set_status"):
-                    w._set_status(str(exc), timeout_ms=4500)
-                if hasattr(w, "_input_changed"):
-                    w._input_changed()
-                return None
+                return reject(str(exc))
         writer = w.session_controller.ensure_writer()
         wait_for_writer = writer.local_write_busy()
         if not wait_for_writer and hook_events:
@@ -874,11 +883,7 @@ class DesktopRuns:
             and hasattr(host, "_enqueue_persist")
             and hasattr(host, "prompt_history")
         ):
-            host.prompt_history, changed = prompt_history.append_memory(host.prompt_history, prompt)
-            if getattr(host, "input", None) is not None:
-                host.input.history = host.prompt_history
-            if changed:
-                host._enqueue_persist(prompt_history.save, controller.project / ".codepulse", list(host.prompt_history))
+            prompt_history.record_input(host, controller.project, prompt)
         elif host is not None and hasattr(host, "_enqueue_persist"):
             host._enqueue_persist(prompt_history.append, controller.project / ".codepulse", prompt)
         else:
@@ -983,6 +988,7 @@ class DesktopRuns:
         run.page = view.session_cache.pages.pop(key, None) or run.page
         run.state = view.session_states.get(key)
         run.fields = {name: getattr(w, name) for name in SESSION_FIELDS if hasattr(w, name)}
+        run.background_stage = run.fields.get("_turn_stage", "")
         writer = getattr(run.controller, "writer", None)
         if writer is not None and getattr(writer, "model", ""):
             run.model_selection = (str(writer.model), str(getattr(writer, "provider", "") or ""))
@@ -1228,6 +1234,22 @@ class DesktopRuns:
             run.was_cancelled = True
         elif isinstance(item, events.ModelEvent):
             ev = item.event
+            tool = getattr(ev, "tool", None)
+            if tool is not None:
+                from codepulse.tool_catalog import tool_activity_title, shorten_display_path
+
+                if tool.phase == ToolPhase.END:
+                    run.background_stage = "正在处理工具结果"
+                else:
+                    args = tool.arguments if isinstance(tool.arguments, dict) else {}
+                    path = args.get("path") or args.get("file_path")
+                    target = shorten_display_path(path, keep_parts=3) if isinstance(path, str) else args.get("description")
+                    title = tool_activity_title(tool.name, tool.phase.value)
+                    run.background_stage = f"{title} {str(target)[:100]}" if target else title
+            elif getattr(ev, "text", ""):
+                run.background_stage = "正在生成回复"
+            elif getattr(ev, "thinking", ""):
+                run.background_stage = "正在思考"
             if getattr(ev, "err", None):
                 run.had_error = True
             if getattr(ev, "stop_reason", None) == "cancelled":
@@ -1250,6 +1272,8 @@ class DesktopRuns:
             run.waiting = False
             if getattr(run, "finished_at", None) is None:
                 run.finished_at = time.monotonic()
+            if not (run.had_error or run.was_cancelled or run.needs_input or run.partial or run.blocked):
+                self._record_completed(run)
             self._schedule_persist_finished_usage(run)
             # 「最近」按轮次结束时间排：后台会话跑完这一刻盖时间戳，随后的刷新
             # 把它的行搬到最前——谁先跑完谁置顶，与前台会话同一套规则。
@@ -1269,7 +1293,7 @@ class DesktopRuns:
             elif run.was_cancelled:
                 self.window._set_status(f"会话已停止：{run.title}", timeout_ms=3500)
             elif run.blocked:
-                self.window._set_status(f"会话任务未完成：{run.title}", timeout_ms=5000)
+                self.window._set_status(f"会话任务受阻：{run.title}", timeout_ms=5000)
             elif run.partial:
                 self.window._set_status(f"会话任务部分完成：{run.title}", timeout_ms=5000)
             elif run.needs_input:
@@ -1407,7 +1431,10 @@ class DesktopRuns:
                     tail.set_generating(True)
                     tail._refresh_footer()
                 started = getattr(w, "_turn_started", None) or time.monotonic()
-                w.transcript.start_activity(started, prompt=run.title or "")
+                if tail.activity is None:
+                    w.transcript.start_activity(started, prompt=run.title or "")
+                elif not tail.activity.running:
+                    tail.activity.resume_from_input(started)
         w._sync_pending_messages()
         state = run.state
         if state is not None:
@@ -1418,7 +1445,8 @@ class DesktopRuns:
                 cursor.setPosition(min(state.cursor[1], limit))
                 cursor.setPosition(min(state.cursor[0], limit), cursor.MoveMode.KeepAnchor)
                 w.input.setTextCursor(cursor)
-            w._attached_files, w._attached_images = dict(state.files), dict(state.images)
+            w._attached_files, w._attached_images = snapshot_files(state.files), dict(state.images)
+            w._document_imports.resumed()
             (w.total_input_tokens, w.total_output_tokens,
              w.cache_read_tokens, w.cache_write_tokens) = state.usage
             w.last_input_tokens = state.last_input
@@ -1429,7 +1457,7 @@ class DesktopRuns:
         else:
             with QSignalBlocker(w.input):
                 w.input.clear()
-            w._attached_files.clear()
+            w._attached_files = {}
             w._attached_images.clear()
             w._popped_image_keys.clear()
             from codepulse.desktop.chat.desktop_conversations import _archived_last_input, _archived_usage
@@ -1457,6 +1485,8 @@ class DesktopRuns:
             overview.on_session_changed()
         if page is not None:
             view._restore_cached_scroll(page)
+        elif state is not None and (not run.running or not state.follow_bottom):
+            view._restore_cached_scroll(state)
         w._turn_finished = getattr(run, "finished_at", None)
         pending_items = list(self._filter_pending_after_history_render(run) if page is None else run.pending)
         pending_items = [
@@ -1479,9 +1509,70 @@ class DesktopRuns:
                 w._drain()
         return True
 
+    def forget_completed(self, project, session_id) -> None:
+        if not session_id:
+            return
+        target = session_key(project, session_id) if project is not None else (None, session_id)
+        self.recent_completed = deque(
+            (item for item in self.recent_completed
+             if (session_key(item[0], item[1]) if item[0] is not None else (None, item[1])) != target),
+            maxlen=self.recent_completed.maxlen,
+        )
+
+    def acknowledge_finished(self, project, session_id) -> bool:
+        """Clear an already-finished run record once its session is opened from disk/cache."""
+        if not session_id or project is None:
+            return False
+        key = session_key(project, session_id)
+        run = self.runs.get(key)
+        if run is None or getattr(run, "running", False):
+            return False
+        self.runs.pop(key, None)
+        self._release_lease(run)
+        if not getattr(run, "released", False):
+            self._persist_finished_usage(run)
+            controller = getattr(run, "controller", None)
+            if controller is not None and controller is not getattr(self.window, "session_controller", None):
+                controller.close()
+            page = getattr(run, "page", None)
+            if page is not None:
+                page.transcript.deleteLater()
+                run.page = None
+            pending = getattr(run, "pending", None)
+            if pending is not None:
+                pending.clear()
+            run._pending_bytes = 0
+        return True
+
+    def _record_completed(self, run):
+        ctrl = run.controller
+        if not ctrl.session_id:
+            return
+        self.forget_completed(ctrl.project, ctrl.session_id)
+        self.recent_completed.appendleft((ctrl.project, ctrl.session_id, run.title, time.time()))
+
+    def stop_run(self, run):
+        """Only stop the exact turn selected before the confirmation dialog."""
+        if not run.running or run.released or not any(r is run for r in self.runs.values()):
+            return False
+        if run is self.current():
+            self.window.stop()
+        else:
+            run.runner.cancel()
+            for item in run.pending:
+                if isinstance(item, (events.PermissionNeeded, events.PreviewRequested)):
+                    item.reject()
+            cancel_session_subagents(self.window, run.controller.project, run.controller.session_id)
+        return True
+
     def finished(self):
         run = self.current()
         if run is not None:
+            # A detached turn is already counted when Finished is routed, before replay.
+            if run.running and run.finalized_status and run.gate is None:
+                outcome, stopped, error = run.finalized_status
+                if not stopped and not error and outcome not in {"needs_input", "blocked", "partial"}:
+                    self._record_completed(run)
             self._release_lease(run)
             self.runs.pop(session_key(run.controller.project, run.controller.session_id), None)
 
@@ -1540,7 +1631,7 @@ class DesktopRuns:
                 )
                 total_in += int(getattr(ev, "input_tokens", 0) or 0)
                 total_out += int(getattr(ev, "output_tokens", 0) or 0)
-                if has_input and getattr(ev, "usage_purpose", "") != "reply_review":
+                if has_input and getattr(ev, "usage_purpose", "") not in {"reply_review", "reply_calibration", "decision_check"}:
                     step_cr = max(0, int(getattr(ev, "cache_read", 0) or 0))
                     step_cw = max(0, int(getattr(ev, "cache_write", 0) or 0))
                     step_in = max(0, int(getattr(ev, "input_tokens", 0) or 0))

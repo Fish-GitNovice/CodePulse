@@ -44,7 +44,8 @@ def test_streaming_only_invalidates_the_changed_row_and_preserves_reading_positi
         current.stream.flush()
         qapp.processEvents()
     assert invalidate.call_count == 0
-    assert current.body.toPlainText().count(text) == 4
+    rendered_tail = current.body.toPlainText()
+    assert rendered_tail.replace('\n', '').count(text) == 4
     assert anchor[0].mapTo(view.viewport(), anchor[0].rect().topLeft()).y() == before
     assert not view.follow_bottom
     assert_body_fits(current)
@@ -87,8 +88,8 @@ def test_tool_burst_yields_to_other_controls_and_finishes_in_order(window, qapp,
 
 @pytest.mark.parametrize('delta', [55, 120])
 def test_sidebar_move_reflows_history_at_the_final_reading_width_once(window, qapp, monkeypatch, delta):
-    # 窗口收窄到阅读列不再触顶 810px 的区间，使侧栏增宽确实压缩阅读宽度，验证仅触发一次重排。
-    window.resize(1100, 820)
+    # 窗口收窄到阅读列不再触顶的区间，使 delta=55 与 120 都确实压缩阅读宽度，验证仅触发一次重排。
+    window.resize(1000, 820)
     settle(qapp)
     view, current = populate(window, qapp)
     row = view.messages[2]

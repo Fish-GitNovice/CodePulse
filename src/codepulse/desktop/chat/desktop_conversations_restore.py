@@ -243,6 +243,11 @@ class _ConversationRestoreMixin:
             w.conversation = conv
             w._turn_outcome = next((display_outcome(m) for m in reversed(conv.history) if m.role == 'assistant'), '')
             w._adopt_session(session_id)
+            runs = getattr(w, "session_runs", None)
+            if runs is not None and hasattr(runs, "acknowledge_finished") and runs.acknowledge_finished(project, session_id):
+                rail = getattr(w, "left_rail", None)
+                if rail is not None:
+                    rail._refresh_badges(force=True)
             self._view_metadata = metadata
             w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
             w.tool_count = 0
@@ -304,6 +309,11 @@ class _ConversationRestoreMixin:
                 self._activate_page(conv, session_key(project, session_id), cached)
                 w.conversation = conv
                 w._adopt_session(session_id, synced=True)
+                runs = getattr(w, "session_runs", None)
+                if runs is not None and hasattr(runs, "acknowledge_finished") and runs.acknowledge_finished(project, session_id):
+                    rail = getattr(w, "left_rail", None)
+                    if rail is not None:
+                        rail._refresh_badges(force=True)
                 self._view_metadata = metadata
                 w.live_provider = w.live_summary_provider = w.live_registry = w.live_permission = None
                 w.tool_count = 0
@@ -537,18 +547,31 @@ class _ConversationRestoreMixin:
         self._earlier_restore = {
             'target': w.transcript, 'conversation': w.conversation, 'start': start,
             'page': page, 'leading': leading,
-            'iterator': self._iter_build_conversation(start, transcript=page,
-                         conversation=w.conversation, end_index=end),
+            'iterator': self._prepare_earlier_page(page, start, end, w.conversation),
         }
-        # 翻页不弹任何提示：往上翻本身就是"还要更早"，进度态只会挡住正文。
-        # 分片构建仍然照旧（每片 6 ms），读者看到的是行陆续出现。
+        # 离屏分片构建和测量，最后整页插入，保持当前阅读位置。
         self._earlier_timer.start(0)
+
+    def _prepare_earlier_page(self, page, start, end, conversation):
+        """Measure the hidden prefix in slices, never the already visible rows."""
+        yield from self._iter_build_conversation(
+            start, transcript=page, conversation=conversation, end_index=end,
+        )
+        scaling = scaling_controller()
+        width = max(150, self.window.transcript.viewport().width())
+        for message in page.messages:
+            if scaling is not None:
+                scaling.refresh_subtree(message, fonts=True)
+            message.set_width(width)
+            yield
+        page.prepared_width = width
 
     def _cancel_earlier_restore(self):
         self._earlier_timer.stop()
         job, self._earlier_restore = self._earlier_restore, None
         if job is not None:
-            job['iterator'].close()
+            if job['iterator'] is not None:
+                job['iterator'].close()
             job['page'].deleteLater()
 
     def _advance_earlier_restore(self):
@@ -565,8 +588,7 @@ class _ConversationRestoreMixin:
         if getattr(w, '_theme_reveal', None) is not None:
             self._earlier_timer.start(32)
             return
-        # 读者正在滚（滚轮缓动/拖滚动条）或手指按着拖画布时让路：一页消息
-        # 每条 ~20ms，插在这几帧里就是"滑到顶部卡一下"。松手后 8ms 立刻续上。
+        # 滚轮缓动、拖动滚动条或按住画布时优先响应输入。
         transcript = getattr(w, 'transcript', None)
         scrolling = transcript is not None and getattr(transcript, 'is_scrolling', None)
         if callable(scrolling) and scrolling():
@@ -575,15 +597,10 @@ class _ConversationRestoreMixin:
         if QApplication.mouseButtons() != Qt.MouseButton.NoButton:
             self._earlier_timer.start(48)
             return
-        deadline = time.perf_counter() + .006
-        try:
-            while time.perf_counter() < deadline:
-                next(job['iterator'])
-        except StopIteration:
+        if job['iterator'] is None:
+            # Commit in a fresh event-loop turn. Don't add an entire layout
+            # pass to the last measurement slice or interrupt a new gesture.
             page = job['page']
-            # Do not relayout the temporary staged page first:
-            # prepend_history inserts rows already parented to target.content
-            # and runs _relayout_rows(changed=incoming, adopt_width=True) once.
             self._earlier_restore = None
             self._history_start = job['start']
             w.transcript.set_earlier_count(
@@ -593,6 +610,17 @@ class _ConversationRestoreMixin:
             )
             w.transcript.prepend_history(page, replace_leading=job['leading'])
             return
+        deadline = time.perf_counter() + .006
+        try:
+            # Match the initial restore and suspend global filters only
+            # within this slice. The iterator scales each new row once.
+            with _dc()._sliced_restore_guards(w):
+                while time.perf_counter() < deadline:
+                    next(job['iterator'])
+        except StopIteration:
+            job['iterator'] = None
+            self._earlier_timer.start(1)
+            return
         except (AttributeError, TypeError):
             self._cancel_earlier_restore()
             raise
@@ -600,7 +628,9 @@ class _ConversationRestoreMixin:
             self._cancel_earlier_restore()
             logging.getLogger(__name__).exception('历史消息加载失败')
             return
-        self._earlier_timer.start(8)
+        # Yield between slices, but don't add a timer delay for every row.
+        # The next slice still checks for a wheel gesture, drag or theme change.
+        self._earlier_timer.start(0)
 
     def jump_to_history_index(self, history_index: int) -> bool:
         """Load any unloaded prefix up to *history_index* and scroll to that turn."""
@@ -736,14 +766,42 @@ class _ConversationRestoreMixin:
 
     def _size_initial_page(self, page):
         """Measure hidden history in the final chat lane, not the welcome layout."""
+        from codepulse.desktop.desktop_glass_build import (
+            COMPOSER_BOTTOM_MARGIN,
+            COMPOSER_COMPACT_SIDE_MARGIN,
+            COMPOSER_SIDE_MARGIN,
+            composer_gutter,
+        )
+
         w = self.window
-        width = max(1, w.stage.width())
-        height = max(1, w.stage.height() - w.compose_layout.sizeHint().height() - 12)
-        page.setGeometry(0, 0, width, height)
-        lane = w.compose_group.geometry()
+        lane = max(1, w.stage.width())
+        overview_ctrl = getattr(w, "overview_controller", None)
+        docked_overview = bool(overview_ctrl is not None and overview_ctrl.is_docked_visible())
+        file_workspace = getattr(w, "file_workspace", None)
+        right_panel_open = bool(
+            (file_workspace is not None and file_workspace.isVisible()) or docked_overview
+        )
         vbar = page.verticalScrollBar()
-        scrollbar = 0 if getattr(vbar, "_overlay", False) else vbar.sizeHint().width()
-        page.set_reading_inset(lane.left(), width - lane.left() - lane.width() - scrollbar)
+        bar_extent = vbar.overlay_extent() if hasattr(vbar, "overlay_extent") else vbar.sizeHint().width()
+        # Match _layout_stage(): when overview is docked, the scrollbar floats on
+        # chat_panel's right edge instead of reserving width inside stage/page.
+        scrollbar_slot = 0 if (docked_overview or getattr(vbar, "_overlay", False)) else vbar.sizeHint().width()
+        cap_fn = getattr(w, "_composer_cap", None)
+        compose_h = w.compose_layout.sizeHint().height()
+        height = max(1, w.stage.height() - compose_h - COMPOSER_BOTTOM_MARGIN)
+        page.setGeometry(0, 0, lane, height)
+        if callable(cap_fn):
+            gutter = composer_gutter(
+                bar_extent,
+                scroll_gap=page.SCROLL_GAP,
+                min_margin=COMPOSER_COMPACT_SIDE_MARGIN if right_panel_open else COMPOSER_SIDE_MARGIN,
+            )
+            chat_width = min(cap_fn(), max(1, lane - round(2 * gutter)))
+            left = max(0, round((lane - chat_width) / 2))
+            page.set_reading_inset(left, max(0, lane - left - chat_width - scrollbar_slot))
+            return
+        geom = w.compose_group.geometry()
+        page.set_reading_inset(max(0, geom.left()), max(0, lane - geom.left() - geom.width() - scrollbar_slot))
 
     @staticmethod
     def _turn_start(history, start):
@@ -801,6 +859,11 @@ class _ConversationRestoreMixin:
             if not fill_viewport or start == 0:
                 return start
             scaling = scaling_controller()
+            # Only a fully hydrated and scaled page can reuse the probe at
+            # commit. Hydrating a deferred body adds widgets during layout.
+            reusable = (scaling is None or scaling.busy) and all(
+                not message.is_dehydrated for message in transcript.messages
+            )
             if scaling is not None and scaling.busy:
                 scaling.refresh_subtree(transcript.content, fonts=True)
             self._size_initial_page(transcript)
@@ -809,7 +872,7 @@ class _ConversationRestoreMixin:
                     message.show()
             transcript._relayout_rows(force=True)
             if transcript.rows.minimumSize().height() > transcript.viewport().height():
-                transcript._prepared_laid_out_width = transcript._laid_out_width
+                transcript._prepared_laid_out_width = transcript._laid_out_width if reusable else None
                 return start
             transcript._prepared_laid_out_width = None
             # Complete the first batch without overshooting it. A turn with
@@ -964,12 +1027,20 @@ class _ConversationRestoreMixin:
                                                             historical=True, supersede=False,
                                                             continuation=True, turn_head=turn_head, defer_body=defer_row)
                         act = assistant_row.add_activity()
+                        act._history_prompt = current_user_prompt
                         act.suppress_header = True
                     assistant_row.stream.begin_history()
                     assistant_body_parts = []
                     assistant_visible_chars = 0
-                # Raw thinking blocks remain in Conversation for provider replay only;
-                # keep the desktop process timeline focused on public progress and tool batches.
+                if w.show_thinking:
+                    for tb in message.thinking_blocks:
+                        if tb.thinking:
+                            duration_s = (
+                                float(tb.duration_ms) / 1000.0
+                                if tb.duration_ms is not None and tb.duration_ms > 0
+                                else None
+                            )
+                            assistant_row.stream.thinking(tb.thinking, duration_s=duration_s, close=True)
                 # Tool boundaries seal public progress into the timeline;
                 # the final response remains in the independent answer body.
                 is_repair_retry = (
@@ -1010,8 +1081,8 @@ class _ConversationRestoreMixin:
             )
             if has_sealing_tool and assistant_body_parts:
                 full_body = "".join(assistant_body_parts)
-                if assistant_visible_chars < len(full_body):
-                    assistant_row.stream.record_full_sealed_text(full_body)
+                assistant_row.stream.record_full_sealed_text(
+                    full_body if assistant_visible_chars < len(full_body) else '', at=message.created_at)
             for call in message.tool_uses:
                 arguments = call.input if isinstance(call.input, dict) else {}
                 transcript.tool_event(ToolEvent(call.tool_use_id, call.name, arguments, ToolPhase.REQUESTED))
@@ -1070,7 +1141,7 @@ class _ConversationRestoreMixin:
                     prompt_text = clarification_prompt_from_tool_args(arguments)
                     owner = getattr(activity, '_stream_owner', None) or assistant_row
                     if prompt_text and owner is not None:
-                        owner.set_clarification_prompt(prompt_text, created_at=message.created_at or turn_ended)
+                        owner.set_clarification_prompt(prompt_text)
                 yield index
             yield index
         finish_turn()

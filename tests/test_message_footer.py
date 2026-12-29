@@ -458,8 +458,8 @@ def test_restored_history_retains_clock_and_first_aggregated_assistant_timestamp
             settle_layout(qapp)
             assert assistant.activity.summary_toggle.isVisible()
             assert assistant.activity.activities_toggle.isHidden()
-            assert not assistant.activity.has_reasoning()
-            assert assistant.activity.process_content.isHidden()
+            assert assistant.activity.has_reasoning()
+            assert assistant.activity.process_content.isVisible()
             assert '历史思考过程' not in assistant.copy_text()
             assert bounds(assistant.activity.header, assistant).bottom() < bounds(assistant.body, assistant).top()
     finally:
