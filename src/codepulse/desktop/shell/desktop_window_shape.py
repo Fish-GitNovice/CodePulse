@@ -7,6 +7,7 @@ from codepulse.desktop.theme.desktop_window_geometry import (
     MAIN_PANEL_MARGIN as MAIN_PANEL_MARGIN,
     MAIN_PANEL_RADIUS as MAIN_PANEL_RADIUS,
     WINDOW_BORDER_THICKNESS as WINDOW_BORDER_THICKNESS,
+    WINDOW_FRAME_LOGICAL_THICKNESS as WINDOW_FRAME_LOGICAL_THICKNESS,
     WINDOW_RADIUS as WINDOW_RADIUS,
     _align_hole_to_frame as _align_hole_to_frame,
     _outside_corners as _outside_corners,
@@ -21,4 +22,5 @@ from codepulse.desktop.theme.desktop_window_geometry import (
     snap_device_rect as snap_device_rect,
     snap_inside_frame as snap_inside_frame,
     window_edge_path as window_edge_path,
+    window_frame_thickness as window_frame_thickness,
 )

@@ -8,8 +8,11 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QListWidgetItem, QVBoxLayout
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QPushButton, QVBoxLayout,
+)
 
 from codepulse import sessions
 from codepulse.conversation import Conversation
@@ -17,8 +20,10 @@ from codepulse.desktop.chat.desktop_chat import ChatLineEdit
 from codepulse.desktop.chat.desktop_session_cache import session_key
 from codepulse.desktop.shell.desktop_navigation import PINNED_ROLE, RUNNING_ROLE, TIP_ROLE, is_empty_task
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import control_font, ui_px
-from codepulse.sessions import delete_session, export_session, list_sessions, rename_session
+from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
+from codepulse.desktop.theme.desktop_ui import font_css, navigation_font
+from codepulse.glass.dialog import GlassDialog, ModalScrim
+from codepulse.sessions import TITLE_MAX_CHARS, delete_session, export_session, list_sessions, rename_session
 
 _LOG = logging.getLogger(__name__)
 SESSION_PROJECT_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -46,6 +51,193 @@ def _dc_list_sessions(cwd: str, *args, **kwargs):
 def _sidebar_signature(meta):
     return (meta.title, meta.updated_at, meta.message_count, meta.model,
             meta.provider, meta.preview, meta.explicitly_created)
+
+
+class RenameSessionDialog(GlassDialog):
+    """「重命名会话」居中模态弹窗，与当前黑曜石深色 / 极简浅色主题及新版弹窗保持统一。"""
+
+    corner_radius = 16
+    native_border = False
+
+    def __init__(self, parent, current: str):
+        super().__init__(parent, acrylic=False)
+        self.setObjectName("renameSessionDialog")
+        self.setWindowTitle("重命名会话")
+        self.setModal(True)
+        self._scrim = None
+        self._initial_focused = False
+        self.finished.connect(self._release_scrim)
+
+        QShortcut(QKeySequence("Esc"), self, activated=self.reject)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+        self.title_label = QLabel("重命名会话", self)
+        self.title_label.setObjectName("renameSessionTitle")
+        self.title_label.setFont(navigation_font(15, 700))
+        head.addWidget(self.title_label, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self.close_button = QPushButton(self)
+        self.close_button.setObjectName("renameSessionClose")
+        self.close_button.setAccessibleName("关闭")
+        self.close_button.setToolTip("关闭 · Esc")
+        self.close_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.close_button.setAutoDefault(False)
+        self.close_button.setFixedSize(ui_px(26), ui_px(26))
+        self.close_button.setIconSize(QSize(14, 14))
+        self.close_button.clicked.connect(self.reject)
+        head.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        outer.addLayout(head)
+
+        outer.addSpacing(14)
+
+        self.title_input = ChatLineEdit(current, self)
+        self.title_input.setObjectName("renameSessionInput")
+        self.title_input.setFont(navigation_font(13.5, 400))
+        self.title_input.setPlaceholderText("输入会话名称")
+        self.title_input.setMaxLength(TITLE_MAX_CHARS)
+        set_ui_height(self.title_input, 38)
+        self.title_input.textChanged.connect(self._sync_submit_state)
+        self.title_input.returnPressed.connect(self._submit)
+        outer.addWidget(self.title_input)
+
+        outer.addSpacing(18)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(8)
+        footer.addStretch(1)
+
+        self.cancel_button = QPushButton("取消", self)
+        self.cancel_button.setObjectName("renameSessionCancel")
+        self.cancel_button.setFont(navigation_font(13, 500))
+        self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_button.setAutoDefault(False)
+        set_ui_height(self.cancel_button, 32)
+        self.cancel_button.clicked.connect(self.reject)
+        footer.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.save_button = QPushButton("保存", self)
+        self.save_button.setObjectName("renameSessionSave")
+        self.save_button.setFont(navigation_font(13, 500))
+        self.save_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_button.setAutoDefault(True)
+        self.save_button.setDefault(True)
+        set_ui_height(self.save_button, 32)
+        self.save_button.clicked.connect(self._submit)
+        footer.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        outer.addLayout(footer)
+
+        self.apply_palette()
+        self._sync_submit_state()
+        self.set_responsive_width(400, scale_ui_px=True, min_floor=280)
+
+    def _sync_submit_state(self, _text: str = "") -> None:
+        self.save_button.setEnabled(bool(self.title_input.text().strip()))
+
+    def _submit(self) -> None:
+        if not self.title_input.text().strip():
+            self.title_input.setFocus()
+            return
+        self.accept()
+
+    def apply_palette(self) -> None:
+        from codepulse.desktop.workspace.desktop_workspace import icon
+
+        dark = theme.is_dark()
+        ink = theme.token("ink")
+        ink_soft = theme.token("ink_soft")
+        muted = theme.token("muted")
+        border = theme.token("border")
+        border_strong = theme.token("border_strong")
+        hover = theme.token("hover")
+        selected = theme.token("selected")
+        text_selection = theme.token("text_selection")
+        text_selection_ink = theme.token("text_selection_ink")
+        ui_font_css = font_css()
+
+        field_bg = "#0c0d11" if dark else "#f7f7f8"
+        field_border = "#282b36" if dark else "#dcdce0"
+        field_hover = "#363b4a" if dark else "#c9c9cf"
+        field_focus = "#555c72" if dark else "#8a8a93"
+        submit_bg = "#f4f4f5" if dark else "#18181b"
+        submit_hover = "#ffffff" if dark else "#27272a"
+        submit_pressed = "#e4e4e7" if dark else "#09090b"
+        submit_fg = "#0b0d12" if dark else "#ffffff"
+        submit_disabled_bg = "#1e2028" if dark else "#e5e5e7"
+        submit_disabled_fg = "#565b69" if dark else "#9ca3af"
+
+        theme.apply_stylesheet(
+            self.title_label,
+            f"QLabel {{ background:transparent; border:none; color:{ink};"
+            f" font-family:{ui_font_css}; font-size:15px; font-weight:700; }}",
+        )
+        theme.apply_stylesheet(
+            self.close_button,
+            f"QPushButton {{ background:transparent; border:0; border-radius:8px; padding:0; }}"
+            f"QPushButton:hover {{ background:{hover}; }}",
+        )
+        theme.apply_stylesheet(
+            self.title_input,
+            f"QLineEdit {{ background:{field_bg}; color:{ink}; border:1px solid {field_border};"
+            f" border-radius:10px; padding:0 12px; font-family:{ui_font_css}; font-size:13.5px; font-weight:400;"
+            f" selection-background-color:{text_selection}; selection-color:{text_selection_ink}; }}"
+            f"QLineEdit:hover {{ border:1px solid {field_hover}; }}"
+            f"QLineEdit:focus {{ border:1px solid {field_focus}; }}",
+        )
+        pal = self.title_input.palette()
+        pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(muted))
+        self.title_input.setPalette(pal)
+        theme.apply_stylesheet(
+            self.cancel_button,
+            f"QPushButton {{ background:transparent; color:{ink_soft}; border:1px solid {border};"
+            f" border-radius:9px; padding:0 16px 2px 16px;"
+            f" font-family:{ui_font_css}; font-size:13px; font-weight:500; }}"
+            f"QPushButton:hover {{ background:{hover}; color:{ink}; border-color:{border_strong}; }}"
+            f"QPushButton:pressed {{ background:{selected}; color:{ink}; }}",
+        )
+        theme.apply_stylesheet(
+            self.save_button,
+            f"QPushButton {{ background:{submit_bg}; color:{submit_fg}; border:0;"
+            f" border-radius:9px; padding:0 18px 2px 18px;"
+            f" font-family:{ui_font_css}; font-size:13px; font-weight:500; }}"
+            f"QPushButton:hover {{ background:{submit_hover}; }}"
+            f"QPushButton:pressed {{ background:{submit_pressed}; }}"
+            f"QPushButton:disabled {{ background:{submit_disabled_bg}; color:{submit_disabled_fg}; }}",
+        )
+        self.close_button.setIcon(icon("close", muted, self.devicePixelRatioF(), size=14))
+
+    def _release_scrim(self, *_) -> None:
+        if self._scrim is not None:
+            self._scrim.release()
+            self._scrim = None
+
+    def showEvent(self, event) -> None:
+        if self._scrim is None:
+            host = self.parentWidget().window() if self.parentWidget() is not None else None
+            self._scrim = ModalScrim.attach(host)
+        super().showEvent(event)
+        if not self._initial_focused:
+            self._initial_focused = True
+            QTimer.singleShot(0, self.title_input, lambda: (self.title_input.setFocus(), self.title_input.selectAll()))
+
+    def hideEvent(self, event) -> None:
+        self._release_scrim()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._release_scrim()
+        super().closeEvent(event)
+
+    def done(self, result: int) -> None:
+        self._release_scrim()
+        super().done(result)
 
 
 class _ConversationSessionsMixin:
@@ -519,34 +711,11 @@ class _ConversationSessionsMixin:
 
     def _ask_session_title(self, current):
         w = self.window
-        dialog = self.dialog_factory(w)
-        dialog.corner_radius = 12
-        dialog.setWindowTitle("重命名会话")
-        dialog.setModal(True)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
-        title_lbl = self.label_factory("重命名会话", font_size=15)
-        theme.style_widget(title_lbl, "color:@ink; font-size:15px; font-weight:700; background:transparent;")
-        layout.addWidget(title_lbl)
-        field = ChatLineEdit(current)
-        field.setFont(control_font(14))
-        field.setFixedHeight(ui_px(34))
-        theme.style_widget(field, "QLineEdit { background: rgba(255,255,255,75); border: 1px solid @border_strong; border-radius: 8px; padding: 0 10px; color: @ink; selection-background-color: @text_selection; selection-color:@text_selection_ink; }")
-        field.returnPressed.connect(dialog.accept)
-        layout.addWidget(field)
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        actions.addStretch()
-        actions.addWidget(self.button_factory("取消", dialog.reject))
-        actions.addWidget(self.button_factory("保存", dialog.accept, "newChat"))
-        layout.addLayout(actions)
-        if hasattr(dialog, "set_responsive_width"):
-            dialog.set_responsive_width(340, scale_ui_px=True, min_floor=240)
-        else:
-            dialog.setFixedWidth(340)
-        QTimer.singleShot(0, field, lambda: (field.setFocus(), field.selectAll()))
-        return field.text() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        dialog = RenameSessionDialog(w, current)
+        try:
+            return dialog.title_input.text() if dialog.exec() == QDialog.DialogCode.Accepted else None
+        finally:
+            dialog.deleteLater()
 
     def _rename_session(self, item):
         w = self.window

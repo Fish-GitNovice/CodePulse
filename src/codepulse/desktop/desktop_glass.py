@@ -201,6 +201,9 @@ class SilverDesktopApp(
     _plugins_page = None
     _usage_page = None
     _theme_reveal = None
+    _pending_theme_switch = None
+    _pending_theme_drain_animate = None
+    _pending_theme_drain_scheduled = False
     _wallpaper_motion = None
     _compose_relayout = None
     _approvals = None

@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import sys
 import threading
-from typing import Literal, Any
+from typing import Literal, Any, Sequence
 from .plugin_approval import PluginApproval
 from urllib.parse import urlsplit
 
@@ -34,6 +34,26 @@ from .provider_catalog import (
     resolve_provider,
 )
 from .reasoning import REASONING_LEVELS
+
+
+def select_provider(providers: Sequence[ProviderConfig], requested: str) -> ProviderConfig:
+    """Resolve a connection name first. A model alias must be unambiguous."""
+    if not providers:
+        raise ValueError("尚未配置任何模型提供商（providers 为空）")
+    needle = (requested or "").strip()
+    if not needle:
+        return providers[0]
+    for attr in ("name", "model"):
+        matches = [p for p in providers if getattr(p, attr) == needle]
+        if not matches:
+            matches = [p for p in providers if getattr(p, attr).casefold() == needle.casefold()]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            names = "、".join(p.name for p in matches)
+            raise ValueError(f"模型选择 {requested!r} 对应多个配置（{names}），请指定唯一提供商名称")
+    available = ", ".join(f"{p.name}({p.model})" for p in providers)
+    raise ValueError(f"未找到模型 {requested!r}；可用配置：{available}")
 
 
 class ConfigError(Exception):

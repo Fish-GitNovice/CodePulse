@@ -180,6 +180,18 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         # 屏幕上就是新旧两个选中态并存。非主题改动不立标记，安静落账。
         theme_control = b._appearance_controls.get("theme")
         if theme_control is not None and theme_control.currentData() not in (None, b._baseline.theme):
+            from codepulse.desktop.theme.desktop_theme_transition import (
+                is_theme_transition_active,
+                queue_theme_switch,
+            )
+
+            selected_theme = theme_control.currentData()
+            if is_theme_transition_active(w):
+                queue_theme_switch(w, selected_theme)
+                with QSignalBlocker(theme_control):
+                    theme_control.setCurrentIndex(theme_control.findData(b._baseline.theme))
+                b._appearance.theme = b._baseline.theme
+                return True
             w._ui_theme_switch_pending = True
         callback = getattr(root, "commit_preferences", None)
         if callable(callback) and callback():

@@ -1342,6 +1342,11 @@ def test_interval_action_keeps_precision_and_expiry_when_form_hidden(task_worksp
         page.open_task(task["id"])
         wait_for(app, lambda: not page.jobs)
         page.edit_task(task["id"])
+        assert page.form.minutes.value() == 1 and page.form.seconds.value() == 35
+        assert page.form.arguments()["seconds"] == 95
+        page.form.seconds.setValue(0)
+        assert page.form.arguments()["seconds"] == 60
+        page.form.seconds.setValue(35)
         page.form.hide()
         page.form.name.setText("只改名")
         page.create_task()

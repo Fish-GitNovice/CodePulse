@@ -192,9 +192,10 @@ class PromptEdit(ChatPlainTextEdit):
     # 留一点余量；真正的上限还受窗口高度 45% 约束，小窗口不会把对话区挤没。
     MAX_VISIBLE_LINES = 12
 
-    def __init__(self, parent=None, *, auto_height=True):
+    def __init__(self, parent=None, *, auto_height=True, center_content=True):
         super().__init__(parent)
         self._auto_height = auto_height
+        self._center_content = center_content
         self._idle_placeholder = ""
         self.send_shortcut = "enter"
         self._is_composing = False
@@ -486,6 +487,15 @@ class PromptEdit(ChatPlainTextEdit):
         return total + int(document.documentMargin() * 2)
 
     def _sync_content_inset(self) -> None:
+        if not self._center_content:
+            if self._content_inset != 0:
+                self._content_inset = 0
+                self.setViewportMargins(0, 0, 0, 0)
+                if self.hasFocus():
+                    self.ensureCursorVisible()
+                    if (method := QGuiApplication.inputMethod()) is not None:
+                        method.update(Qt.InputMethodQuery.ImCursorRectangle)
+            return
         # 视口高度已经扣掉了当前上边距，加回来才是这块区域的总高度。
         available = self.viewport().height() + self._content_inset
         if available <= 0:

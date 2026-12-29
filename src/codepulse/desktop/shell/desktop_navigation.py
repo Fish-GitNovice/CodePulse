@@ -23,6 +23,7 @@ from codepulse.desktop.shell.desktop_project_menu import ProjectActions
 from codepulse.desktop.chat.desktop_session_cache import session_key
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPIN_PERIOD, paint_spinner
 from codepulse.desktop.theme.desktop_ui import navigation_font, ui_font
+from codepulse.desktop.theme.svg_icon import render_svg, wrap_body
 from codepulse.font_catalog import NAVIGATION_FONT_STACK
 from codepulse.glass.chrome import SessionList
 from codepulse.session.projects import ProjectRegistry
@@ -38,6 +39,14 @@ TIP_ROLE = int(Qt.ItemDataRole.UserRole)+3
 RUNNING_ROLE = int(Qt.ItemDataRole.UserRole)+4
 # 分区标题（「空间」「最近」）的文字左缘与上方「新建任务」图标左缘齐平（侧栏内容左缘 + 10）。
 HEADING_TEXT_INSET = 10
+# 42° 斜向图钉（带微透内部填充）：侧栏置顶会话行尾标识，比旧左缘蓝点更精致且与线性图标风格一致。
+_PIN_INDICATOR_SVG = (
+    '<g transform="rotate(42 12 12)">'
+    '<path d="M12 17v5"/>'
+    '<path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"'
+    ' fill="currentColor" fill-opacity=".18"/>'
+    '</g>'
+)
 
 
 class _ProjectState(NamedTuple):
@@ -78,6 +87,7 @@ class ConversationDelegate(QStyledItemDelegate):
     # 60fps 的唤醒在这里纯属浪费。
     SPIN_INTERVAL = 33
     SPIN_SIZE = 12
+    PIN_SIZE = 13
     # 行尾「⋯」圆形操作按钮直径，与空间行 ProjectRow.ACTION_SIZE 保持一致。
     ACTION_SIZE = 22
 
@@ -231,25 +241,23 @@ class ConversationDelegate(QStyledItemDelegate):
         inset = option.widget.property("titleInset") if option.widget is not None else None
         if inset is not None:
             left = QRectF(option.rect).left() + float(inset)
-        heading_aligned = inset is not None
         # 三点操作入口只在悬停时出现；常态与选中态右侧不显示相对时间，标题横向铺满并在右缘柔和渐隐。
         show_menu = hovered
+        show_pin = pinned and not show_running and not show_menu
         payload = index.data(TIP_ROLE)
         if show_running:
             # Reserve room for both the trailing spinner and its hover menu so
             # moving the pointer does not shift or clip the running indicator.
             reserve = 60
-        elif show_menu:
+        elif show_menu or pinned:
+            # 置顶图钉与悬停「⋯」按钮共用行尾同一槽位（中心 area.right() - 17），
+            # 预留一致宽度使悬停置顶行时标题零横向跳动且不与图钉重叠。
             reserve = 36
         else:
             reserve = 11 if compact else 12
         top = area.top() + (0 if compact else typography.ui_px(4))
         title_rect = QRectF(left, top, max(0, area.width() - (left - area.left()) - reserve),
                             area.height() if compact else typography.ui_px(23))
-        # 置顶标记留在标题前；运行标记仅在「最近」列表的行尾绘制，空间子列表不画加载环。默认缩进（36）里
-        # 那块留白够画点；和分区标题齐平的列表标题贴着左缘，点跟着退到 6，免得压字。
-        dot_center = QPointF(area.left() + (6 if heading_aligned else (16 if compact else 5.5)),
-                             title_rect.center().y())
         if show_running:
             # 运行中：行尾一枚 0.8s 一圈的 conic 环（样式见 desktop_spinner）。
             size = self.SPIN_SIZE
@@ -259,11 +267,18 @@ class ConversationDelegate(QStyledItemDelegate):
                           theme.token_color("ink"),
                           (time.monotonic() - self._spin_started)/SPIN_PERIOD % 1.,
                           thickness=1.3)
-        if pinned and not show_running:
-            painter.setBrush(theme.token_color("accent"))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(dot_center, 2.0, 2.0)
-        # Status dots disable the outline; restore the text pen before the title.
+        elif show_pin:
+            pin_size = typography.ui_px(self.PIN_SIZE)
+            dpr = painter.device().devicePixelRatioF() or 1.0
+            pin_color = theme.token("ink_soft" if selected else ("session_meta" if compact else "muted"))
+            pin_pixmap = render_svg(
+                wrap_body(_PIN_INDICATOR_SVG, pin_color, stroke=1.7),
+                dpr=dpr,
+                width=pin_size,
+                height=pin_size,
+            )
+            center = QPointF(area.right() - 17, title_rect.center().y())
+            painter.drawPixmap(QPointF(center.x() - pin_size / 2.0, center.y() - pin_size / 2.0), pin_pixmap)
         painter.setPen(ink)
         title_width = title_rect.width()
         title = index.data() or ""

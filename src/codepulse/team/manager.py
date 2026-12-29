@@ -7,6 +7,7 @@ import shutil
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -67,6 +68,7 @@ class Team:
     backend: str = "in-process"
     created_at: float = field(default_factory=time.time)
     members: dict[str, Member] = field(default_factory=dict)
+    generation: str = field(default_factory=lambda: uuid.uuid4().hex)
 
     def resolve(self, name: str) -> Member:
         member = self.members.get(name) or next((m for m in self.members.values() if m.agent_id == name), None)
@@ -75,13 +77,41 @@ class Team:
         return member
 
     def mailbox(self, name: str) -> FileMailbox:
-        return FileMailbox(self.directory, self.resolve(name).agent_id)
+        return FileMailbox(self.directory, self.resolve(name).agent_id, guard=self.lock_current)
 
     def snapshot(self) -> dict:
-        return {"name": self.name, "backend": self.backend, "created_at": self.created_at,
+        return {"name": self.name, "backend": self.backend, "created_at": self.created_at, "generation": self.generation,
                 "members": [asdict(m) for m in self.members.values()]}
 
+    def is_current(self) -> bool:
+        try:
+            data = json.loads((self.directory / "config.json").read_text(encoding="utf-8"))
+            return (data["name"] == self.name and data["created_at"] == self.created_at
+                    and data.get("generation", "") == self.generation)
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def check_current(self) -> None:
+        if not self.is_current():
+            raise ValueError(f"团队 {self.name} 已删除、重建或无法读取，请刷新团队列表")
+
+    @contextmanager
+    def lock_current(self):
+        # The lock must outlive the directory. Check identity before opening
+        # any child path, including mailbox lock files that create parents.
+        with file_lock(self.directory.parent / ".manager.lock"):
+            self.check_current()
+            yield
+
+    def save_progress(self, member: Member) -> None:
+        with self.lock_current():
+            atomic_json(self.directory / "progress" / f"{member.agent_id}.json", asdict(member))
+
     def save(self) -> None:
+        with self.lock_current():
+            self._save_locked()
+
+    def _save_locked(self) -> None:
         with file_lock(self.directory / "config.lock"):
             atomic_json(self.directory / "config.json", self.snapshot())
 
@@ -156,7 +186,8 @@ class TeamManager:
                     data = json.loads(path.read_text(encoding="utf-8"))
                     if sanitize_team_name(data["name"]) != path.parent.name:
                         continue
-                    team = Team(data["name"], path.parent, data["backend"], data["created_at"])
+                    team = Team(data["name"], path.parent, data["backend"], data["created_at"],
+                                generation=data.get("generation", ""))
                     for item in data["members"]:
                         member = Member(**item)
                         # In-process workers cannot survive a parent process restart.
@@ -171,6 +202,11 @@ class TeamManager:
     def get(self, name: str) -> Team | None:
         with self._lock:
             team = self.teams.get(name)
+            if team and not team.is_current():
+                self.teams.pop(name, None)
+                if self.active_team == name:
+                    self.active_team = next(iter(self.teams), "")
+                return None
             if team:
                 self._refresh(team)
             return team
@@ -183,10 +219,7 @@ class TeamManager:
 
     def list(self) -> list[Team]:
         with self._lock:
-            teams = list(self.teams.values())
-            for team in teams:
-                self._refresh(team)
-            return teams
+            return [team for name in list(self.teams) if (team := self.get(name)) is not None]
 
     def set_member(self, team: Team, name: str, member: Member) -> None:
         with self._lock:
@@ -250,7 +283,7 @@ class TeamManager:
             directory = self.root / slug
             team = Team(slug, directory, backend)
             team.members["lead"] = Member("lead", backend_type=backend)
-            team.save()
+            team._save_locked()
         with self._lock:
             self.teams[team.name] = team
             self.active_team = team.name
@@ -271,9 +304,13 @@ class TeamManager:
         try:
             if self.runtime:
                 await self.runtime.stop_team(team)
-            shutil.rmtree(target)
+            # The shared lock lives outside the removable directory.
+            with team.lock_current():
+                detached = self.root / f".deleting-{uuid.uuid4().hex}"
+                target.rename(detached)
+            shutil.rmtree(detached)
         except BaseException:
-            if target.exists():
+            if team.is_current():
                 with self._lock:
                     self.teams[name] = team
             raise
@@ -327,13 +364,15 @@ class TeamManager:
         return [text for team in self.list() for text in self._drain_team(team)]
 
     def tasks(self, team_name: str) -> list[dict]:
-        path = self.require(team_name).directory / "tasks.json"
-        with file_lock(path.with_suffix(".lock")):
+        team = self.require(team_name)
+        path = team.directory / "tasks.json"
+        with team.lock_current():
             return _read_tasks(path)
 
     def update_tasks(self, team_name: str, mutate):
-        path = self.require(team_name).directory / "tasks.json"
-        with file_lock(path.with_suffix(".lock")):
+        team = self.require(team_name)
+        path = team.directory / "tasks.json"
+        with team.lock_current():
             rows = _read_tasks(path)
             result = mutate(rows)
             _validate_tasks(rows)

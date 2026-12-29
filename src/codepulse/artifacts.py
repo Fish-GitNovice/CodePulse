@@ -635,8 +635,8 @@ def snapshot_protected_deliverables(
             candidates[cand] = None
 
     # 3. Pre-existing root-level standalone deliverables in multi-session workspaces.
-    # When any other peer session is concurrently executing in this project, skip blind
-    # root-level rollback so we never overwrite a peer session's live edits (BUG-14c).
+    # An active peer may be producing a new root-level file. Do not treat
+    # those live outputs as pre-existing deliverables (BUG-14c).
     own_leases = 1 if inspect_session_lease(resolved_root, sid) is not None else 0
     other_active_leases = active_project_lease_count(resolved_root) - own_leases
     if has_other_workspace_sessions(resolved_root, sid) and other_active_leases <= 0:
@@ -682,7 +682,7 @@ def snapshot_protected_deliverables(
 
 
 def protect_command_inputs(root: Path, sid: str, command: str, guarded: dict) -> dict[Path, Path]:
-    """Fail closed on explicit writes. Keep immutable originals for opaque commands.
+    """Block known write targets and keep original bytes for opaque commands.
 
     A before/after comparison cannot attribute a file change to a process. In
     particular it never authorizes a write to the working copy on return.
@@ -695,11 +695,20 @@ def protect_command_inputs(root: Path, sid: str, command: str, guarded: dict) ->
     # proof that an arbitrary program is safe or wrote any particular path.
     writing = re.search(
         r"(?i)(?:>{1,2}|\b(?:rm|del|erase|mv|move|cp|copy|tee|remove-item|set-content|out-file|"
-        r"add-content|writefile(?:sync)?|unlink(?:sync)?|unlink|remove|rename|replace|truncate|"
+        r"add-content|writefile(?:sync)?|unlink(?:sync)?|remove|rename|replace|truncate|"
         r"write_text|write_bytes|writealltext|writeallbytes|rmtree)\b|"
         r"\bopen\s*\([^)]*,\s*[\x22'][rwax+]*[wax+])", command,
     )
-    normalized = os.path.normcase(command.replace("\\", "/")).replace("\\", "/")
+    # A read and a write often occur in the same command (copy/export).
+    # Remove only the source operand. A second mention as a destination
+    # must still block the command, and all inputs are still snapshotted.
+    literal = r"""(?:'[^'\r\n]*'|"[^"\r\n]*")"""
+    refs = re.sub(rf"(?i)\bPath\(\s*r?{literal}\s*\)\s*\.read_(?:bytes|text)\s*\(", "(", command)
+    refs = re.sub(
+        rf"(?im)(^|[;&|])\s*(?:cat|type|get-content|cp|copy|copy-item)\s+(?:{literal}|[^\s;&|<>]+)(?=\s|[>|])",
+        r"\1 ", refs,
+    )
+    normalized = os.path.normcase(refs.replace("\\", "/")).replace("\\", "/")
     backups = {}
     folder = get_session_file_path(str(root), sid).parent / "artifacts"
     for path, (_, size, digest, data) in guarded.items():

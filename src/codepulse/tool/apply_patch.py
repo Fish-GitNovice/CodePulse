@@ -285,7 +285,9 @@ def _apply_hunks_to_text(rel_path: str, original_text: str, hunks: tuple[PatchHu
         stop = pos + len(hunk.old_lines)
         inserted = list(hunk.new_lines)
         local_newline = next((e for e in endings[pos:stop] if e), newline)
-        inserted_endings = [local_newline] * len(inserted)
+        # For one-for-one replacements keep each original terminator, even
+        # when the first context line uses a different newline convention.
+        inserted_endings = endings[pos:stop] if len(inserted) == stop - pos else [local_newline] * len(inserted)
         for source, dest in hunk.context:
             inserted[dest] = file_lines[pos + source]
             inserted_endings[dest] = endings[pos + source]

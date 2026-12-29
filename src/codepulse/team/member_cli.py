@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
 
@@ -17,7 +16,6 @@ from ..hook import load_with_pending as load_hooks_with_pending
 from ..subagent import load_catalog_with_pending
 from ..task import Manager
 from ..tool import new_default_registry
-from .mailbox import atomic_json
 from .manager import TeamManager
 from .runtime import TeamRuntime
 
@@ -67,7 +65,6 @@ async def run(args):
     runtime = TeamRuntime(manager, tool)
     agent = runtime._make_agent(team, member)
     conv = runtime._conversation(member)
-    progress = team.directory / "progress" / f"{member.agent_id}.json"
     mailbox = team.mailbox(member.name)
     pending = not bool(conv.messages())
     try:
@@ -87,7 +84,7 @@ async def run(args):
                 await asyncio.sleep(0.5)
                 continue
             member.status = "planning" if member.plan_mode_required else "running"
-            atomic_json(progress, asdict(member))
+            team.save_progress(member)
             events = asyncio.Queue()
             async def record_progress():
                 # 内存里每个事件都更新，落盘节流到 2 秒一次：atomic_json 是
@@ -106,8 +103,8 @@ async def run(args):
                     now = monotonic()
                     if now - last_flush >= 2.0:
                         last_flush = now
-                        atomic_json(progress, asdict(member))
-                atomic_json(progress, asdict(member))
+                        team.save_progress(member)
+                team.save_progress(member)
             recorder = asyncio.create_task(record_progress())
             try:
                 from ..tool import with_cwd
@@ -118,7 +115,7 @@ async def run(args):
                 await recorder
             member.last_message = result
             member.status = "awaiting_approval" if member.plan_mode_required else "idle"
-            atomic_json(progress, asdict(member))
+            team.save_progress(member)
             team.mailbox("lead").send(member.name, result,
                                       type="plan_approval_request" if member.plan_mode_required else "idle_notification",
                                       summary=member.status)
@@ -126,19 +123,20 @@ async def run(args):
     except Exception as exc:
         member.status = "failed"
         member.last_message = str(exc)
-        team.mailbox("lead").send(member.name, str(exc), type="idle_notification", summary="failed")
+        if team.is_current():
+            team.mailbox("lead").send(member.name, str(exc), type="idle_notification", summary="failed")
         raise
     finally:
         try:
             await hook_engine.drain_on_exit()
         finally:
-            if team.directory.exists():
+            if team.is_current():
                 try:
                     if member.status != "failed":
                         member.status = "stopped"
                         team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
-                    atomic_json(progress, asdict(member))
-                except OSError:
+                    team.save_progress(member)
+                except (OSError, ValueError):
                     pass
             for writer in runtime.writers.values():
                 writer.close()

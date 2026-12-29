@@ -244,7 +244,8 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'border': '#23252d',
           # 卡片与按钮外轮廓：对齐用量统计卡边与悬停边。
           'border_strong': '#323642',
-          'window_frame': '#2f3340',
+          # 窗口最外那一圈描边（`WindowBorder`）：纯中性暗灰 #3b3b3b，避免冷蓝偏色并在暗底/壁纸间清晰收边。
+          'window_frame': '#3b3b3b',
           'divider': '#23252d',
           'hairline': '#1f222b',
           'line': '#2e3240',

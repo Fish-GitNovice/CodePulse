@@ -26,7 +26,6 @@ const state = {
   openSeq: 0,
   openAbort: null,
   lockedBy: null,
-  isSending: false,
   reconnectTimer: null,
   reconnectAttempts: 0,
   resyncReloadCount: 0,
@@ -316,7 +315,7 @@ function renderSessionList() {
           state.openAbort?.abort();
           detachLocalStream();
           setRunning(false);
-          state.activeSessionId = "";
+          switchComposer(state.activeProject, "", true);
           state.activeRunId = "";
           state.lastSeq = 0;
           state.lockedBy = null;
@@ -340,7 +339,9 @@ function renderSessionList() {
 
 async function loadSessions() {
   if (!state.activeProject) return;
+  const project = state.activeProject;
   const data = await apiJson(`/api/sessions?project=${encodeURIComponent(state.activeProject)}`);
+  if (state.activeProject !== project) return;
   state.sessions = data.sessions || [];
   renderSessionList();
 }
@@ -358,7 +359,7 @@ async function createNewSession() {
     body: JSON.stringify({ project: state.activeProject }),
   });
   if (myOpenSeq !== state.openSeq) return;
-  state.activeSessionId = data.session_id;
+  switchComposer(state.activeProject, data.session_id);
   $("chatTitle").textContent = "新会话";
   clearTranscript(true);
   await loadSessions();
@@ -1159,7 +1160,7 @@ async function openSession(sessionId, opts = {}) {
     if (state.openAbort === openAbort) state.openAbort = null;
   }
   if (myOpenSeq !== state.openSeq) return;
-  state.activeSessionId = sessionId;
+  switchComposer(state.activeProject, sessionId);
   state.activeRunId = data.active_run_id || "";
   state.lastSeq = Number(data.last_seq || 0);
   state.lockedBy = data.locked_by || null;
@@ -1247,6 +1248,58 @@ async function openSession(sessionId, opts = {}) {
 }
 
 // ---------- Image Attachments ----------
+// Keep draft ownership stable while switching sessions or waiting for a
+// create-session request. Attachments finish against the initiating draft.
+const promptDrafts = new Map();
+let composer = { text: "", images: state.attachments, pending: 0, failed: [] };
+const promptKey = () => JSON.stringify([state.activeProject, state.activeSessionId]);
+
+function displayComposer() {
+  $("promptInput").value = composer.text;
+  state.attachments = composer.images;
+  renderAttachments();
+  const retry = $("restorePrompt");
+  retry.classList.toggle("is-hidden", !composer.failed.length);
+  retry.textContent = "恢复未发送内容 (" + composer.failed.length + ")";
+}
+
+function switchComposer(project, session, discard = false) {
+  if (project === state.activeProject && session === state.activeSessionId && !discard) return;
+  composer.text = $("promptInput").value;
+  if (!discard && (composer.sending || composer.text || composer.images.length || composer.pending || composer.failed.length)) {
+    promptDrafts.set(promptKey(), composer);
+  } else {
+    promptDrafts.delete(promptKey());
+  }
+  state.activeProject = project;
+  state.activeSessionId = session;
+  composer = promptDrafts.get(promptKey()) || { text: "", images: [], pending: 0, failed: [] };
+  promptDrafts.delete(promptKey());
+  displayComposer();
+}
+
+function restoreUnsent(owner, message) {
+  if (owner === composer) owner.text = $("promptInput").value;
+  if (!owner.text && !owner.images.length && !owner.pending) {
+    owner.text = message.text;
+    owner.images = message.images;
+  } else {
+    owner.failed.push(message);
+  }
+  if (owner === composer) displayComposer();
+}
+
+$("restorePrompt").onclick = () => {
+  if (!composer.failed.length) return;
+  if (composer.pending) return showToast("图片正在读取，请稍后恢复");
+  const previous = composer.failed.shift();
+  const text = $("promptInput").value;
+  if (text || composer.images.length) composer.failed.push({ text, images: composer.images });
+  composer.text = previous.text;
+  composer.images = previous.images;
+  displayComposer();
+};
+
 function renderAttachments() {
   const wrap = $("attachmentChips");
   wrap.innerHTML = "";
@@ -1278,11 +1331,18 @@ function addImageFiles(fileList) {
       showToast(`图片 ${file.name || ""} 超过 5 MB 上限，已忽略`);
       continue;
     }
+    const owner = composer;
+    if (owner.images.length + owner.pending >= 6) {
+      showToast("每条消息最多添加 6 张图片");
+      break;
+    }
     const reader = new FileReader();
+    owner.pending++;
+    reader.onloadend = () => { owner.pending--; };
+    reader.onerror = () => { if (owner === composer) showToast("图片读取失败"); };
     reader.onload = () => {
-      if (state.attachments.length >= 6) return;
-      state.attachments.push({ name: file.name || "image.png", media_type: file.type, dataUrl: reader.result });
-      renderAttachments();
+      owner.images.push({ name: file.name || "image.png", media_type: file.type, dataUrl: reader.result });
+      if (owner === composer) renderAttachments();
     };
     reader.readAsDataURL(file);
   }
@@ -1290,8 +1350,14 @@ function addImageFiles(fileList) {
 
 // ---------- Send / SSE ----------
 async function sendPrompt() {
-  if (state.isSending) return;
+  if (composer.sending) return;
   const input = $("promptInput");
+  const owner = composer;
+  if (owner.pending) {
+    showToast("图片正在读取，请稍后发送");
+    return;
+  }
+  const submitted = { text: input.value, images: owner.images };
   const text = input.value.trim();
   const images = state.attachments.map((a) => ({ media_type: a.media_type, data: a.dataUrl }));
   if (!text && !images.length) return;
@@ -1301,7 +1367,7 @@ async function sendPrompt() {
       showToast("运行中插话暂不支持图片附件，请移除附件或等待本轮结束。");
       return;
     }
-    state.isSending = true;
+    owner.sending = submitted;
     const steerSessionId = state.activeSessionId;
     try {
       input.value = "";
@@ -1309,7 +1375,7 @@ async function sendPrompt() {
         method: "POST",
         body: JSON.stringify({ project: state.activeProject, text }),
       });
-      if (steerSessionId === state.activeSessionId) {
+      if (owner === composer && steerSessionId === state.activeSessionId) {
         removeEmptyState();
         const div = document.createElement("div");
         div.className = "msg msg-user";
@@ -1320,33 +1386,47 @@ async function sendPrompt() {
         scrollTranscript();
       }
     } catch (err) {
-      if (!input.value) input.value = text;
+      restoreUnsent(owner, submitted);
       showToast(`插话失败: ${err.message}`);
     } finally {
-      state.isSending = false;
+      if (owner.sending === submitted) owner.sending = null;
     }
     return;
   }
 
-  state.isSending = true;
+  // Freeze the complete request before an asynchronous session allocation.
+  const payload = {
+    project: state.activeProject,
+    prompt: text,
+    images,
+    model: $("modelSelect").value,
+    permission_mode: $("permModeSelect").value,
+    mode: $("planModeToggle").checked ? "plan" : "normal",
+  };
+  owner.sending = submitted;
   let ctrl = null;
   let ctx = null;
   let mySessionId = state.activeSessionId;
   const myOpenSeq = state.openSeq;
-  const savedAttachments = [...state.attachments];
+  // The editor now belongs to the next message, including while the
+  // server is allocating the first session ID.
+  owner.text = "";
+  owner.images = [];
+  displayComposer();
+  let accepted = false;
   try {
     if (!mySessionId) {
       const created = await apiJson("/api/sessions", {
         method: "POST",
         body: JSON.stringify({ project: state.activeProject }),
       });
-      if (myOpenSeq !== state.openSeq) return;
+      if (myOpenSeq !== state.openSeq || owner !== composer) {
+        restoreUnsent(owner, submitted);
+        return;
+      }
       mySessionId = created.session_id;
       state.activeSessionId = mySessionId;
     }
-    input.value = "";
-    state.attachments = [];
-    renderAttachments();
     detachLocalStream();
     state.activeRunId = "";
     state.lastSeq = 0;
@@ -1363,29 +1443,19 @@ async function sendPrompt() {
     const resp = await api(`/api/sessions/${encodeURIComponent(mySessionId)}/messages`, {
       method: "POST",
       signal: ctrl.signal,
-      body: JSON.stringify({
-        project: state.activeProject,
-        prompt: text,
-        images,
-        model: $("modelSelect").value,
-        permission_mode: $("permModeSelect").value,
-        mode: $("planModeToggle").checked ? "plan" : "normal",
-      }),
+      body: JSON.stringify(payload),
     });
+    accepted = true;
     // Release handshake lock before consuming SSE so steering works in the same tab.
-    state.isSending = false;
+    if (owner.sending === submitted) owner.sending = null;
     await consumeAgentSse(resp, ctx);
   } catch (err) {
-    if (err.name === "AbortError") return;
+    if (!accepted) restoreUnsent(owner, submitted);
+    if (err.name === "AbortError" || owner !== composer || myOpenSeq !== state.openSeq) return;
     if (!state.activeRunId && ctx === state.turn) ctx?.activity.finish();
     if (err.status === 409 && err.data?.locked_by) {
       const holder = err.data.locked_by;
       state.lockedBy = holder;
-      if (!input.value) input.value = text;
-      if (!state.attachments.length && savedAttachments.length) {
-        state.attachments = savedAttachments;
-        renderAttachments();
-      }
       showToast(`会话正被 ${holder.client || "其他端"} (PID ${holder.pid || "?"}) 占用`);
       if (mySessionId === state.activeSessionId) {
         appendNoticeLine(`无法发送：该会话正被 ${holder.client || "其他端"} (PID ${holder.pid || "?"}) 占用。`, "err");
@@ -1403,18 +1473,11 @@ async function sendPrompt() {
       return;
     }
     if (mySessionId === state.activeSessionId && (!ctrl || state.abortCtrl === ctrl)) {
-      if (!state.activeRunId) {
-        if (!input.value && text) input.value = text;
-        if (!state.attachments.length && savedAttachments.length) {
-          state.attachments = savedAttachments;
-          renderAttachments();
-        }
-      }
       expireAllPendingPermissionCards("连接中断");
       createAssistantMsg().innerHTML = `<p style="color:var(--danger)">连接中断：${escapeHtml(err.message)}</p>`;
     }
   } finally {
-    state.isSending = false;
+    if (owner.sending === submitted) owner.sending = null;
     if (ctx && state.activeRenderCtx === ctx && ctx.ctrl === ctrl) {
       ctx.flush();
       state.activeRenderCtx = null;
@@ -1422,7 +1485,7 @@ async function sendPrompt() {
     if (ctrl && state.abortCtrl === ctrl) {
       state.abortCtrl = null;
     }
-    if (mySessionId !== state.activeSessionId || (ctx && ctx !== state.turn)) return;
+    if (owner !== composer || mySessionId !== state.activeSessionId || (ctx && ctx !== state.turn)) return;
     if (ctx && ctx.reloadSnapshot) {
       if (state.resyncReloadCount >= 3) {
         setRunning(false);
@@ -1487,6 +1550,7 @@ async function stopTurn() {
 // ---------- Files, Editor & Preview ----------
 async function loadDirectory(rel = "") {
   if (!state.activeProject) return;
+  const request = ++directorySeq;
   state.currentDirRel = rel;
   $("filePathLabel").textContent = rel ? `/${rel}` : "/";
   const tree = $("fileTree");
@@ -1494,6 +1558,7 @@ async function loadDirectory(rel = "") {
     const data = await apiJson(
       `/api/files?project=${encodeURIComponent(state.activeProject)}&rel=${encodeURIComponent(rel)}`
     );
+    if (request !== directorySeq) return;
     tree.innerHTML = "";
     if (rel) {
       const parentRel = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
@@ -1521,67 +1586,176 @@ async function loadDirectory(rel = "") {
       tree.appendChild(row);
     }
   } catch (err) {
+    if (request !== directorySeq) return;
     tree.innerHTML = `<div class="mono-muted" style="padding:10px;color:var(--danger)">${escapeHtml(err.message)}</div>`;
   }
 }
 
 function setCodeDirty(flag) {
   state.codeDirty = flag;
-  const blocked = !state.openCodeFile || state.openCodeFile.binary || state.openCodeFile.truncated || Number(state.openCodeFile.secrets_redacted || 0) > 0;
+  const doc = state.openCodeFile;
   $("codeDirtyDot").classList.toggle("is-hidden", !flag);
-  $("btnSaveCode").disabled = !flag || blocked;
+  $("btnSaveCode").disabled = !flag || !doc?.version || doc.saving || doc.project !== state.activeProject;
+  $("codeConflict").classList.toggle("is-hidden", !doc?.conflict);
+  const comparison = doc?.comparison;
+  $("diskCode").classList.toggle("is-hidden", !comparison);
+  $("compareActions").classList.toggle("is-hidden", !comparison);
+  const diskText = comparison?.text ?? "";
+  if ($("diskCode").value !== diskText) $("diskCode").value = diskText;
+  if (doc?.conflict) {
+    $("conflictNote").textContent = comparison ? "磁盘版本（只读）" : "磁盘文件已变化，草稿已保留";
+    $("btnCompareCode").textContent = comparison ? "收起对照" : "对照磁盘版本";
+    $("btnCompareCode").disabled = doc.saving || doc.comparing;
+    $("btnUseDiskBase").disabled = doc.saving;
+  }
+}
+
+async function compareCurrentCode() {
+  const doc = state.openCodeFile;
+  if (!doc?.conflict || doc.saving || doc.comparing) return;
+  if (doc.comparison) {
+    doc.comparison = null;
+    setCodeDirty(true);
+    return;
+  }
+  doc.comparing = true;
+  setCodeDirty(true);
+  try {
+    const params = new URLSearchParams({ project: doc.project, rel: doc.rel });
+    const data = await apiJson("/api/files/content?" + params);
+    if (state.openCodeFile !== doc || !doc.conflict || data.project !== doc.project || data.rel !== doc.rel) return;
+    if (!data.version) {
+      showToast(data.read_only_reason || "磁盘文件无法完整读取或已脱敏，请在外部核对");
+      return;
+    }
+    doc.comparison = { version: data.version, text: data.content.replace(/\r\n?/g, "\n") };
+  } catch (err) {
+    if (state.openCodeFile === doc) showToast("读取磁盘版本失败，当前草稿已保留");
+  } finally {
+    doc.comparing = false;
+    if (state.openCodeFile === doc) setCodeDirty(codeDrafts.has(doc.key));
+  }
+}
+
+function acknowledgeDiskVersion() {
+  const doc = state.openCodeFile;
+  if (!doc?.comparison || doc.saving) return;
+  // Acknowledge just the version the user inspected. A later save must still
+  // pass the server's version check, even if the disk changed during review.
+  doc.saved = doc.comparison.text;
+  doc.version = doc.comparison.version;
+  doc.comparison = null;
+  doc.conflict = false;
+  recordCodeEdit();
+  showToast(state.codeDirty ? "草稿已保留，点击保存后才会写入磁盘" : "草稿与磁盘内容一致");
+}
+
+// Only retain changed documents. The in-flight save keeps its own reference
+// even if the user switches tabs, opens another file or leaves the project.
+const codeDrafts = new Map();
+const codeKey = (project, rel) => JSON.stringify([project, rel]);
+let fileSeq = 0, directorySeq = 0, previewSeq = 0;
+
+function recordCodeEdit() {
+  const doc = state.openCodeFile;
+  if (!doc?.version || doc.project !== state.activeProject) return;
+  doc.revision++;
+  doc.text = $("codeEditor").value;
+  const dirty = doc.saving || !!doc.conflict || doc.text !== doc.saved;
+  if (dirty) codeDrafts.set(doc.key, doc);
+  else codeDrafts.delete(doc.key);
+  setCodeDirty(dirty);
 }
 
 async function openCodeFile(rel) {
+  const project = state.activeProject;
+  const request = ++fileSeq;
+  const key = codeKey(project, rel);
   try {
-    const data = await apiJson(
-      `/api/files/content?project=${encodeURIComponent(state.activeProject)}&rel=${encodeURIComponent(rel)}`
-    );
-    state.openCodeFile = data;
+    let doc = codeDrafts.get(key);
+    if (doc && doc === state.openCodeFile) {
+      if (doc.saving || !confirm("重新读取磁盘文件会丢弃当前草稿。继续吗？")) {
+        switchWsTab("code");
+        return;
+      }
+      doc = null;
+    }
+    if (!doc) {
+      const current = state.openCodeFile?.key === key ? state.openCodeFile : null;
+      const revision = current?.revision;
+      const data = await apiJson(
+        `/api/files/content?project=${encodeURIComponent(project)}&rel=${encodeURIComponent(rel)}`
+      );
+      if (request !== fileSeq || project !== state.activeProject || data.project !== project) return;
+      if (current && current.revision !== revision) {
+        showToast("读取期间文档已修改，已保留当前编辑");
+        return;
+      }
+      const saved = data.binary ? `[二进制文件 · ${formatBytes(data.size)}]` : data.content.replace(/\r\n?/g, "\n");
+      doc = { ...data, project, key, saved, text: saved, revision: 0, saving: false };
+      codeDrafts.delete(key);
+    }
+    state.openCodeFile = doc;
     $("tabCode").disabled = false;
-    const redactedCount = Number(data.secrets_redacted || 0);
-    const notices = [];
-    if (data.truncated) notices.push("已截断前 512KB");
-    if (redactedCount > 0) notices.push(`已脱敏 ${redactedCount} 处凭据，只读预览`);
-    $("codeFilePath").textContent = data.rel + (notices.length ? `（${notices.join("，")}）` : "");
-    const editor = $("codeEditor");
-    editor.value = data.binary ? `[二进制文件 · ${formatBytes(data.size)}]` : data.content;
-    editor.readOnly = Boolean(data.binary || data.truncated || redactedCount > 0);
-    setCodeDirty(false);
-    const isHtml = data.ext === ".html" || data.ext === ".htm";
-    $("btnSwitchPreview").classList.toggle("is-hidden", !isHtml);
+    const notes = [];
+    if (doc.truncated) notes.push("仅显示前 512 KB，只读");
+    if (doc.secrets_redacted) notes.push(`已脱敏 ${doc.secrets_redacted} 处凭据，只读预览`);
+    if (doc.read_only_reason) notes.push(doc.read_only_reason);
+    $("codeFilePath").textContent = doc.rel + (notes.length ? `（${notes.join("，")}）` : "");
+    $("codeEditor").value = doc.text;
+    $("codeEditor").readOnly = !doc.version;
+    setCodeDirty(codeDrafts.has(key));
+    $("btnSwitchPreview").classList.toggle("is-hidden", ![".html", ".htm"].includes(doc.ext));
     switchWsTab("code");
   } catch (err) {
-    showToast(`打开文件失败: ${err.message}`);
+    if (request === fileSeq) showToast(`打开文件失败: ${err.message}`);
   }
 }
 
 async function saveCurrentCode() {
-  if (!state.openCodeFile || state.openCodeFile.binary || state.openCodeFile.truncated || Number(state.openCodeFile.secrets_redacted || 0) > 0 || !state.codeDirty) return;
+  const doc = state.openCodeFile;
+  if (!doc?.version || doc.saving || !state.codeDirty || doc.project !== state.activeProject) return;
+  const content = doc.text;
+  doc.revision++;
+  doc.saving = true;
+  setCodeDirty(true);
   try {
-    const content = $("codeEditor").value;
-    await apiJson("/api/files/content", {
+    const result = await apiJson("/api/files/content", {
       method: "PUT",
-      body: JSON.stringify({ project: state.activeProject, rel: state.openCodeFile.rel, content }),
+      body: JSON.stringify({ project: doc.project, rel: doc.rel, content, version: doc.version }),
     });
-    state.openCodeFile.content = content;
-    setCodeDirty(false);
-    showToast("已保存");
-    // Auto-reload live preview if web asset changed.
-    if (state.openPreview && [".html", ".htm", ".css", ".js", ".mjs"].includes(state.openCodeFile.ext)) {
-      reloadPreview();
+    doc.saved = content;
+    doc.version = result.version;
+    doc.conflict = false;
+    doc.comparison = null;
+    if (doc.text === doc.saved) codeDrafts.delete(doc.key);
+    if (state.openCodeFile === doc) {
+      showToast(doc.text === doc.saved ? "已保存" : "上一版已保存，当前修改尚未保存");
+      if (state.openPreview && [".html", ".htm", ".css", ".js", ".mjs"].includes(doc.ext)) reloadPreview();
     }
   } catch (err) {
-    showToast(`保存失败: ${err.message}`);
+    if (err.status === 409) doc.conflict = true;
+    if (state.openCodeFile === doc) showToast(`保存失败: ${err.message}`, 6000);
+  } finally {
+    doc.saving = false;
+    if (state.openCodeFile === doc) setCodeDirty(codeDrafts.has(doc.key));
   }
 }
 
+window.addEventListener("beforeunload", (event) => {
+  if (!codeDrafts.size) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
+
 async function openHtmlPreview(rel) {
+  const request = ++previewSeq;
   try {
     const data = await apiJson("/api/preview/start", {
       method: "POST",
       body: JSON.stringify({ project: state.activeProject, rel }),
     });
+    if (request !== previewSeq) return;
     state.openPreview = data;
     $("tabPreview").disabled = false;
     $("previewUrlLabel").textContent = data.direct_url || data.url;
@@ -1846,8 +2020,14 @@ $("projectSelect").onchange = async (e) => {
   state.activeRunId = "";
   state.lastSeq = 0;
   state.lockedBy = null;
-  state.activeProject = e.target.value;
-  state.activeSessionId = "";
+  const project = e.target.value;
+  switchComposer(project, "");
+  state.sessions = [];
+  renderSessionList();
+  $("fileTree").replaceChildren();
+  fileSeq++;
+  directorySeq++;
+  previewSeq++;
   // Reset project-scoped editor, preview, and terminal cleanly.
   state.openCodeFile = null;
   setCodeDirty(false);
@@ -1870,9 +2050,11 @@ $("projectSelect").onchange = async (e) => {
   $("chatTitle").textContent = "新会话";
   try {
     const prov = await apiJson(`/api/providers?project=${encodeURIComponent(state.activeProject)}`);
+    if (project !== state.activeProject) return;
     state.providers = prov.providers || [];
     renderModelSelect();
   } catch (err) {
+    if (project !== state.activeProject) return;
     state.providers = [];
     renderModelSelect();
     showToast(`加载模型列表失败: ${err?.message || err}`);
@@ -1901,8 +2083,10 @@ $("tabPreview").onclick = () => switchWsTab("preview");
 $("tabGit").onclick = () => switchWsTab("git");
 $("tabTerminal").onclick = () => switchWsTab("terminal");
 
-$("codeEditor").oninput = () => setCodeDirty(true);
+$("codeEditor").oninput = recordCodeEdit;
 $("btnSaveCode").onclick = saveCurrentCode;
+$("btnCompareCode").onclick = compareCurrentCode;
+$("btnUseDiskBase").onclick = acknowledgeDiskVersion;
 $("btnSwitchCode").onclick = () => state.openPreview && openCodeFile(state.openPreview.rel);
 $("btnSwitchPreview").onclick = () => state.openCodeFile && openHtmlPreview(state.openCodeFile.rel);
 $("btnCopyCode").onclick = () => {

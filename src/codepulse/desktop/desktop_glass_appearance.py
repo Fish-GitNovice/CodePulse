@@ -417,6 +417,13 @@ class _GlassAppearanceMixin:
             slicer.tick()
         self._rendered_theme = chosen
         self._rendered_overlay_revision = theme.overlay_revision()
+        if self._theme_reveal is None:
+            from codepulse.desktop.theme.desktop_theme_transition import (
+                _schedule_pending_theme_drain,
+                pending_theme_switch,
+            )
+            if pending_theme_switch(self) is not None:
+                _schedule_pending_theme_drain(self, animate=True)
         return chosen
 
     def _on_system_scheme_changed(self, *_):
@@ -448,6 +455,16 @@ class _GlassAppearanceMixin:
             self._rendered_theme = None
         from codepulse.desktop.theme.desktop_theme_transition import complete_theme_reveal
         reveal = self._begin_pending_theme_reveal(appearance.theme)
+        existing_reveal = getattr(self, "_theme_reveal", None)
+        if (
+            reveal is None
+            and existing_reveal is not None
+            and getattr(existing_reveal, "_started", False)
+            and theme.resolve(appearance.theme, app=QApplication.instance()) != theme.current()
+        ):
+            # 外部同步或系统深浅色切换在旧扩散动画进行中改变实际明暗时，先收掉旧遮罩，
+            # 避免旧遮罩继续展示过时的 target_snapshot 并在收尾瞬间硬跳。
+            existing_reveal.finish(drain_pending=False)
         try:
             self.apply_theme(appearance.theme)
             fields = controller.preview_fields

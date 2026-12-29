@@ -2197,6 +2197,7 @@ function loadInitialState() {
     const init = window.__CP_INITIAL_STATE__;
     Object.assign(base, init);
     delete base.defaultModel;
+    delete base.pendingTheme;
     base.comfyui = { ...DEFAULT_STATE.comfyui, ...(init.comfyui || {}) };
     base.wallpaper = { ...DEFAULT_STATE.wallpaper, ...(init.wallpaper || {}) };
     base.projectPolicy = { ...DEFAULT_STATE.projectPolicy, ...(init.projectPolicy || {}) };
@@ -2335,6 +2336,9 @@ function bridgeInvokeJson(method, args, cb) {
 
 let lastResolvedTheme = (window.__CP_INITIAL_STATE__ && window.__CP_INITIAL_STATE__.resolvedTheme) || null;
 let themeSwitchInFlight = false;
+let inFlightThemeTarget = null;
+let pendingThemeTarget = (window.__CP_INITIAL_STATE__ && window.__CP_INITIAL_STATE__.pendingTheme) || null;
+let queuedThemeClick = null;
 
 function currentPrefsPayload() {
   return {
@@ -2439,6 +2443,10 @@ function resetTransientUI() {
     try { activeThemeTransition.skipTransition(); } catch (_) {}
     activeThemeTransition = null;
   }
+  themeSwitchInFlight = false;
+  inFlightThemeTarget = null;
+  pendingThemeTarget = null;
+  queuedThemeClick = null;
   document.documentElement.classList.remove("cp-theme-transitioning");
 }
 
@@ -2463,12 +2471,17 @@ function initQtBridge() {
           const prevResolved = document.documentElement.dataset.theme;
           const prevFont = S.font;
           const prevQuotaEnabled = !!S.quotaEnabled;
+          const hadPendingTheme = pendingThemeTarget;
           const themeOrigin = patch.themeOrigin || null;
           const themeRevealSync = Boolean(patch.themeRevealSync);
           const resolvedTheme = patch.resolvedTheme || null;
+          if (Object.prototype.hasOwnProperty.call(patch, "pendingTheme")) {
+            pendingThemeTarget = patch.pendingTheme || null;
+          }
           delete patch.themeOrigin;
           delete patch.themeRevealSync;
           delete patch.resolvedTheme;
+          delete patch.pendingTheme;
           if (Array.isArray(patch.fontChoices) && patch.fontChoices.length) {
             FONT_CHOICES.length = 0;
             patch.fontChoices.forEach(f => FONT_CHOICES.push(f));
@@ -2534,8 +2547,14 @@ function initQtBridge() {
               if (document.querySelector("#qdBudgetLimit")) closeModal();
             }
           };
+          const finishThemeSync = () => {
+            finishSync();
+            if (hadPendingTheme && nextTheme === hadPendingTheme && !pendingThemeTarget) {
+              showToast("外观主题已更新", "ok");
+            }
+          };
           if (nextTheme !== prevTheme || (resolvedTheme && nextResolved !== prevResolved)) {
-            applyThemeWithReveal(nextTheme, themeOrigin, finishSync, {
+            applyThemeWithReveal(nextTheme, themeOrigin, finishThemeSync, {
               syncHost: themeRevealSync,
               resolvedTheme,
             });
@@ -2543,7 +2562,7 @@ function initQtBridge() {
             if (themeRevealSync && cpBridge && typeof cpBridge.notifyThemeRevealReady === "function") {
               try { cpBridge.notifyThemeRevealReady(); } catch (_) {}
             }
-            finishSync();
+            finishThemeSync();
           }
         } catch (_) {}
       });
@@ -2600,8 +2619,10 @@ function initQtBridge() {
           if (Array.isArray(state.shortcuts)) S.shortcuts = normalizeShortcuts(state.shortcuts);
           if (S.font && !FONT_CHOICES.includes(S.font)) FONT_CHOICES.push(S.font);
           lastResolvedTheme = null;
+          pendingThemeTarget = state.pendingTheme || null;
           applyTheme(state.resolvedTheme);
           delete S.resolvedTheme;
+          delete S.pendingTheme;
           if (S.font !== prevFont) applyFont();
           applyTypographyVars();
           render();
@@ -5277,39 +5298,71 @@ function openComboPopup(btnEl) {
 /* ==========================================================================
    统一交互委托
    ========================================================================== */
-document.addEventListener("click", e => {
-  /* 主题卡（统一由主窗口右上角同心扩散过渡） */
-  const tCard = e.target.closest("[data-theme-v]");
-  if (tCard) {
-    const prev = S.theme;
-    const next = tCard.dataset.themeV;
-    if (next === prev || themeSwitchInFlight) return;
-    if (IS_EMBEDDED && cpBridge) {
-      themeSwitchInFlight = true;
-      const payload = { ...currentPrefsPayload(), theme: next };
-      if (typeof cpBridge.savePreferencesWithAck === "function") {
-        bridgeInvokeJson("savePreferencesWithAck", [JSON.stringify(payload)], res => {
-          themeSwitchInFlight = false;
-          if (res && res.ok === false) {
-            showToast(res.error || "保存偏好设置失败，已还原状态", "fail");
-            return;
-          }
-          if (S.theme !== next) {
-            S.theme = next;
-            applyTheme();
-            renderCategory("appearance");
-          }
-          showToast("外观主题已更新", "ok");
-        });
-      } else {
-        bridgeCall("savePreferences", JSON.stringify(payload));
-        themeSwitchInFlight = false;
-        showToast("外观主题已更新", "ok");
+function submitThemeCardChoice(next) {
+  if (!IS_EMBEDDED || !cpBridge) {
+    if (next === S.theme) return;
+    applyThemeWithReveal(next, { x: innerWidth, y: 0 }, () => renderCategory("appearance"));
+    showToast("外观主题已更新", "ok");
+    return;
+  }
+  const currentEffective = queuedThemeClick || inFlightThemeTarget || pendingThemeTarget || S.theme;
+  if (next === currentEffective) return;
+  if (themeSwitchInFlight) {
+    queuedThemeClick = next;
+    return;
+  }
+  const payload = { ...currentPrefsPayload(), theme: next, themeIntent: true };
+  if (typeof cpBridge.savePreferencesWithAck !== "function") {
+    bridgeCall("savePreferences", JSON.stringify(payload));
+    showToast("外观主题已更新", "ok");
+    return;
+  }
+  themeSwitchInFlight = true;
+  inFlightThemeTarget = next;
+  bridgeInvokeJson("savePreferencesWithAck", [JSON.stringify(payload)], res => {
+    themeSwitchInFlight = false;
+    inFlightThemeTarget = null;
+    const nextQueued = queuedThemeClick;
+    queuedThemeClick = null;
+    if (res && res.ok === false) {
+      if (Object.prototype.hasOwnProperty.call(res, "pendingTheme")) {
+        pendingThemeTarget = res.pendingTheme || null;
+      }
+      showToast(res.error || "保存偏好设置失败，已还原状态", "fail");
+      return;
+    }
+    if (res && Object.prototype.hasOwnProperty.call(res, "pendingTheme")) {
+      pendingThemeTarget = res.pendingTheme || null;
+    }
+    if (res && res.deferred) {
+      if (nextQueued && nextQueued !== (pendingThemeTarget || S.theme)) {
+        submitThemeCardChoice(nextQueued);
       }
       return;
     }
-    applyThemeWithReveal(next, { x: innerWidth, y: 0 }, () => renderCategory("appearance"));
+    if (res && res.cancelledPending) {
+      if (nextQueued && nextQueued !== S.theme) {
+        submitThemeCardChoice(nextQueued);
+      }
+      return;
+    }
+    if (S.theme !== next) {
+      S.theme = next;
+      applyTheme();
+      renderCategory("appearance");
+    }
     showToast("外观主题已更新", "ok");
+    if (nextQueued && nextQueued !== (pendingThemeTarget || S.theme)) {
+      submitThemeCardChoice(nextQueued);
+    }
+  });
+}
+
+document.addEventListener("click", e => {
+  /* 主题卡（统一由主窗口右上角同心扩散过渡；过渡期内合并保留最后一次意图） */
+  const tCard = e.target.closest("[data-theme-v]");
+  if (tCard) {
+    submitThemeCardChoice(tCard.dataset.themeV);
     return;
   }
 

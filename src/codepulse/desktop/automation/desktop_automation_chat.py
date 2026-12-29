@@ -170,9 +170,10 @@ class TaskConversation(QWidget):
         composer.setMinimumWidth(0)
         composer.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         compose = QVBoxLayout(composer)
-        compose.setContentsMargins(16, 12, 14, 9)
+        compose.setContentsMargins(16, 11, 14, 9)
         compose.setSpacing(7)
-        self.input = PromptEdit()
+        # 与主输入卡保持一致：顶部对齐，使首行距上边线与工具栏距下边线等距。
+        self.input = PromptEdit(center_content=False)
         self.input.setObjectName('promptInput')
         self.input.setPlaceholderText('补充任务要求，发送后保存到此任务…')
         self.input.setAccessibleName('补充任务要求')

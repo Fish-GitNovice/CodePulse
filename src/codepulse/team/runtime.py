@@ -15,7 +15,6 @@ from ..task import Status
 from ..tool import new_default_registry, with_cwd
 from ..tool.filter import FilterParams, apply_agent_tool_filter
 from .manager import Member, Team, TeamContext, current_team, sanitize_team_name
-from .mailbox import atomic_json
 from .tools import COLLABORATION_TOOLS, SendMessageTool, TaskCreateTool, TaskGetTool, TaskListTool, TaskUpdateTool
 
 TEAM_PROMPT = """
@@ -471,8 +470,7 @@ class TeamRuntime:
                 await kill_pane(member)
                 member.status = "stopped"
                 member.pane_id = ""
-                from dataclasses import asdict
-                atomic_json(team.directory / "progress" / f"{member.agent_id}.json", asdict(member))
+                team.save_progress(member)
             writer = self.writers.pop(member.agent_id, None)
             if writer:
                 writer.close()
@@ -509,7 +507,11 @@ class TeamRuntime:
                         member.status = "idle"
                         if member.backend_type != "in-process":
                             member.pane_id = ""
-                            (team.directory / "progress" / f"{member.agent_id}.json").unlink(missing_ok=True)
+                            try:
+                                with team.lock_current():
+                                    (team.directory / "progress" / f"{member.agent_id}.json").unlink(missing_ok=True)
+                            except (OSError, ValueError):
+                                _LOG.debug("团队已移除或无法清理成员进度", exc_info=True)
                 try:
                     team.save()
                 except Exception:

@@ -6,7 +6,7 @@ import os
 import re
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -118,9 +118,10 @@ def _mailbox_stat(path: Path) -> tuple[int, int, int] | None:
 
 
 class FileMailbox:
-    def __init__(self, directory: str | Path, recipient: str) -> None:
+    def __init__(self, directory: str | Path, recipient: str, *, guard=nullcontext) -> None:
         if not re.fullmatch(r"[\w-]+", recipient, re.UNICODE):
             raise ValueError("无效的邮箱收件人")
+        self._guard = guard
         self.recipient = recipient
         self.path = Path(directory) / "mailboxes" / f"{recipient}.json"
         self.lock = self.path.with_suffix(".lock")
@@ -138,7 +139,7 @@ class FileMailbox:
 
     def send(self, sender: str, text: str, *, summary: str = "", type: str = "text", payload: dict | None = None) -> MailMessage:
         message = MailMessage(sender, self.recipient, text, summary, type, payload or {})
-        with file_lock(self.lock):
+        with self._guard(), file_lock(self.lock):
             messages = self._read()
             messages.append(message.to_dict())
             atomic_json(self.path, messages)
@@ -149,7 +150,7 @@ class FileMailbox:
         cached_stamp = _EMPTY_MAILBOX_STAMPS.get(self.path)
         if cached_stamp is not None and _mailbox_stat(self.path) == cached_stamp:
             return []
-        with file_lock(self.lock):
+        with self._guard(), file_lock(self.lock):
             try:
                 messages = self._read()
             except (OSError, ValueError):
@@ -179,7 +180,7 @@ class FileMailbox:
         if cached_stamp is not None and _mailbox_stat(self.path) == cached_stamp:
             return []
         excluded = set(exclude_types)
-        with file_lock(self.lock):
+        with self._guard(), file_lock(self.lock):
             messages = self._read()
             unread: list[MailMessage] = []
             still_unread = False

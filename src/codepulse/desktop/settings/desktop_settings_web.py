@@ -617,6 +617,7 @@ class SettingsWebBridge(
         self._reopen_timer.timeout.connect(self.reopenSettled)
         self._pending_external_patch: dict[str, Any] = {}
         self._last_state_json: str | None = None
+        self._last_pref_apply_meta: dict[str, Any] = {}
         self._provider_dialog: QWidget | None = None
 
     def _reject_provider_dialog(self) -> None:
@@ -1464,6 +1465,7 @@ class SettingsWebBridge(
             "autoCheckpoints": bool(prefs.auto_checkpoints_enabled),
             "theme": prefs.theme if prefs.theme in {"light", "dark", "system"} else "dark",
             "resolvedTheme": theme.resolve(prefs.theme, app=QApplication.instance()),
+            "pendingTheme": self._pending_theme_target(),
             "font": prefs.chat_font_family,
             "fontChoices": self._font_choices(),
             "fontSize": max(font_lo, min(font_hi, int(prefs.chat_font_size))),
@@ -1559,6 +1561,11 @@ class SettingsWebBridge(
         except RuntimeError:
             return None
 
+    def _pending_theme_target(self) -> str | None:
+        from codepulse.desktop.theme.desktop_theme_transition import pending_theme_switch
+
+        return pending_theme_switch(self._window)
+
     def _can_sync_reveal(self) -> bool:
         if not self._alive or not self._js_ready:
             return False
@@ -1592,6 +1599,7 @@ class SettingsWebBridge(
         patch: dict[str, Any] = {
             "theme": preferences.theme,
             "resolvedTheme": theme.resolve(preferences.theme, app=QApplication.instance()),
+            "pendingTheme": self._pending_theme_target(),
             "font": preferences.chat_font_family,
             "fontChoices": self._font_choices(),
             "fontSize": max(font_lo, min(font_hi, int(preferences.chat_font_size))),
@@ -1717,6 +1725,7 @@ class SettingsWebBridge(
     # ── JS-Callable Slots ───────────────────────────────────────────────
 
     def _apply_preferences_payload(self, payload_json: str) -> tuple[bool, str]:
+        self._last_pref_apply_meta = {}
         try:
             data = json.loads(payload_json)
             if not isinstance(data, dict):
@@ -1809,8 +1818,31 @@ class SettingsWebBridge(
         elif "wallpaperEffects" in data:
             wallpaper_effects = bool(data["wallpaperEffects"])
 
+        from codepulse.desktop.theme.desktop_theme_transition import (
+            clear_pending_theme_switch,
+            is_theme_transition_active,
+            pending_theme_switch,
+            queue_theme_switch,
+        )
+
         proxy = str(data.get("proxy", cur.proxy_url) or "").strip()[:512]
+        theme_intent = bool(data.get("themeIntent", False))
         theme_changed = new_theme != cur.theme
+        theme_deferred = False
+        cancelled_pending = False
+        effective_theme = new_theme
+
+        if is_theme_transition_active(self._window):
+            if theme_changed:
+                queued = queue_theme_switch(self._window, new_theme)
+                effective_theme = cur.theme
+                theme_changed = False
+                theme_deferred = queued is not None
+            elif theme_intent and pending_theme_switch(self._window) is not None:
+                clear_pending_theme_switch(self._window)
+                cancelled_pending = True
+        elif theme_changed:
+            clear_pending_theme_switch(self._window)
 
         updated = replace(
             cur,
@@ -1821,7 +1853,7 @@ class SettingsWebBridge(
             prevent_sleep_during_turn=bool(data.get("nosleep", cur.prevent_sleep_during_turn)),
             reply_review_enabled=bool(data.get("replyReview", cur.reply_review_enabled)),
             auto_checkpoints_enabled=bool(data.get("autoCheckpoints", cur.auto_checkpoints_enabled)),
-            theme=new_theme,
+            theme=effective_theme,
             chat_font_family=new_font,
             chat_font_size=font_size,
             ui_font_size=ui_size,
@@ -1849,10 +1881,29 @@ class SettingsWebBridge(
             terminal_scrollback=scrollback,
             proxy_url=proxy,
         )
+        other_changed = updated != cur
+        no_proxy_present = "noProxy" in data
+        if (theme_deferred or cancelled_pending) and not other_changed:
+            if no_proxy_present:
+                new_no_proxy = str(data.get("noProxy") or "")
+                if new_no_proxy != self._load_no_proxy():
+                    self._save_no_proxy(new_no_proxy)
+            self._last_pref_apply_meta = {
+                "deferred": theme_deferred,
+                "cancelledPending": cancelled_pending,
+                "pendingTheme": pending_theme_switch(self._window),
+            }
+            return True, ""
+
         # 主题切换始终从主窗口右上角扩散（与顶栏切换按钮同一条视觉路线）。
         ok = self._commit_preferences(updated, theme_changed=theme_changed, theme_origin=None)
-        if ok and "noProxy" in data:
+        if ok and no_proxy_present:
             self._save_no_proxy(str(data.get("noProxy") or ""))
+        self._last_pref_apply_meta = {
+            "deferred": theme_deferred,
+            "cancelledPending": cancelled_pending,
+            "pendingTheme": pending_theme_switch(self._window),
+        }
         return (True, "") if ok else (False, "保存偏好设置失败")
 
     @Slot(str)
@@ -1862,7 +1913,14 @@ class SettingsWebBridge(
     @Slot(str, result=str)
     def savePreferencesWithAck(self, payload_json: str) -> str:
         ok, err = self._apply_preferences_payload(payload_json)
-        return json.dumps({"ok": ok, "error": err}, ensure_ascii=False)
+        meta = dict(getattr(self, "_last_pref_apply_meta", None) or {})
+        return json.dumps({
+            "ok": ok,
+            "error": err,
+            "deferred": bool(meta.get("deferred", False)),
+            "cancelledPending": bool(meta.get("cancelledPending", False)),
+            "pendingTheme": meta.get("pendingTheme", self._pending_theme_target()),
+        }, ensure_ascii=False)
 
     @Slot(str)
     def saveShortcuts(self, shortcuts_json: str) -> None:

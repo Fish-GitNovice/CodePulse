@@ -452,8 +452,8 @@ def test_running_marker_sits_at_recent_row_end_and_absent_from_spaces(qapp, mode
     listing.setProperty('compactConversation', compact)
     listing.setProperty('runningIndicator', recent)
     item = QListWidgetItem('', listing)
-    # A running pinned conversation must show only its running marker.
-    item.setData(navigation.PINNED_ROLE, True)
+    # A running conversation shows its running marker only in the recent list.
+    item.setData(navigation.PINNED_ROLE, False)
     item.setData(navigation.RUNNING_ROLE, True)
     size = QRect(0, 0, 320, navigation.ConversationDelegate.COMPACT_ROW_HEIGHT if compact else 52)
     # 运行标记是一个 12px 的白色 conic 环：整圈是渐变扫过，绝大多数像素都是
@@ -490,7 +490,7 @@ def test_running_marker_sits_at_recent_row_end_and_absent_from_spaces(qapp, mode
                        abs(image.pixelColor(x, y).alpha() - background.alpha())) > 24]
     try:
         image, _ = _paint_row(listing, item, state, size)
-        # 左侧装订线（置顶圆点、标题起点）不该出现运行标记。
+        # 左侧装订线（标题起点之前）不该出现运行标记。
         assert all(not solid_ink(image.pixelColor(x, y))
                    for y in range(image.height()) for x in range(30))
         pixels = scan(image)
@@ -514,6 +514,39 @@ def test_running_marker_sits_at_recent_row_end_and_absent_from_spaces(qapp, mode
         if not hovered:
             stopped, _ = _paint_row(listing, item, state, size)
             assert not scan(stopped)
+    finally:
+        listing.close()
+        theme.set_theme(before)
+
+
+@pytest.mark.parametrize('mode', ['light', 'dark'])
+@pytest.mark.parametrize('compact', [True, False])
+@pytest.mark.parametrize('state', [QStyle.StateFlag.State_None, QStyle.StateFlag.State_Selected])
+def test_pinned_session_draws_trailing_pin_icon_without_left_accent_dot(qapp, mode, compact, state):
+    """置顶会话去掉左侧蓝点，在行尾绘制精致图钉图标，悬停时由三点菜单无跳动接替。"""
+    before = theme.current()
+    theme.set_theme(mode)
+    listing = QListWidget()
+    listing.setProperty('compactConversation', compact)
+    listing.setProperty('titleInset', navigation.HEADING_TEXT_INSET)
+    item = QListWidgetItem('', listing)
+    size = QRect(0, 0, 320, navigation.ConversationDelegate.COMPACT_ROW_HEIGHT if compact else 52)
+    try:
+        item.setData(navigation.PINNED_ROLE, False)
+        unpinned_img, _ = _paint_row(listing, item, state, size)
+        item.setData(navigation.PINNED_ROLE, True)
+        pinned_img, _ = _paint_row(listing, item, state, size)
+
+        # 左侧装订线不再绘制蓝色置顶圆点。
+        assert pinned_img.copy(QRect(0, 0, 40, size.height())) == unpinned_img.copy(QRect(0, 0, 40, size.height()))
+        # 右侧行尾槽位出现图钉图标像素。
+        trailing_box = QRect(size.width() - 34, 0, 32, size.height())
+        assert pinned_img.copy(trailing_box) != unpinned_img.copy(trailing_box)
+        # 悬停态三点菜单干净接替图钉，不叠加双图标。
+        hovered_unpinned, _ = _paint_row(listing, item, QStyle.StateFlag.State_MouseOver, size)
+        item.setData(navigation.PINNED_ROLE, False)
+        hovered_plain, _ = _paint_row(listing, item, QStyle.StateFlag.State_MouseOver, size)
+        assert hovered_unpinned.copy(trailing_box) == hovered_plain.copy(trailing_box)
     finally:
         listing.close()
         theme.set_theme(before)

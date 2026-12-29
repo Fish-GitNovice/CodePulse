@@ -5,6 +5,7 @@ import asyncio
 import base64
 from contextlib import aclosing, asynccontextmanager
 import hmac
+import hashlib
 import json
 import logging
 import mimetypes
@@ -429,6 +430,46 @@ def _parse_image_attachments(raw_images: Any) -> list[ImageBlock]:
         canonical_b64 = base64.b64encode(decoded).decode("ascii")
         blocks.append(ImageBlock(data=canonical_b64, media_type=media_type, name=name))
     return blocks
+
+
+def _file_format(raw: bytes) -> tuple[str, str | None]:
+    """A browser textarea normalizes line separators. Only edit round-trippable files."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return "", "文件编码不是有效的 UTF-8，为避免损坏原文，仅允许只读预览"
+    if "\x00" in text:
+        return "", "文件包含二进制数据，仅允许只读预览"
+    body = text.replace("\r\n", "")
+    styles = [sep for sep, exists in (("\r\n", "\r\n" in text), ("\n", "\n" in body), ("\r", "\r" in body)) if exists]
+    if len(styles) > 1:
+        return "", "文件使用混合换行符，请在保留原始行尾的编辑器中修改"
+    return (styles[0] if styles else "\n"), None
+
+
+def _save_text_version(target: Path, content: str, expected: str | None) -> tuple[bytes, str]:
+    with file_lock(target):
+        path = win_long_path(target)
+        if expected is not None:
+            try:
+                with path.open("rb") as stream:
+                    # A complete draft can grow beyond the initial preview limit.
+                    previous = stream.read(MAX_FILE_WRITE_BYTES + 1)
+            except FileNotFoundError:
+                raise FileExistsError("文件已被移动或删除，请先另存当前修改") from None
+            if len(previous) > MAX_FILE_WRITE_BYTES or hashlib.sha256(previous).hexdigest() != expected:
+                raise FileExistsError("磁盘文件已变化，当前草稿已保留。请先对照磁盘版本")
+            sep, error = _file_format(previous)
+            if error or redact(previous.decode("utf-8-sig"))[1]:
+                raise ValueError(error or "已脱敏的内容为只读")
+            content = content.replace("\r\n", "\n").replace("\r", "\n").replace("\n", sep)
+            if previous.startswith(b"\xef\xbb\xbf"):
+                content = "\ufeff" + content
+        encoded = content.encode("utf-8")
+        if len(encoded) > MAX_FILE_WRITE_BYTES:
+            raise OverflowError("文件超过 2MB 写入上限")
+        atomic_write_bytes(target, encoded)
+        return encoded, hashlib.sha256(encoded).hexdigest()
 
 
 async def _read_json_dict(request: Request) -> tuple[dict[str, Any] | None, Response | None]:
@@ -1804,8 +1845,8 @@ def create_app(state: ServerState) -> Starlette:
         if not io_target.is_file():
             return JSONResponse({"error": "文件不存在"}, status_code=404)
         try:
-            size = io_target.stat().st_size
             with io_target.open("rb") as fh:
+                size = os.fstat(fh.fileno()).st_size
                 raw = fh.read(MAX_FILE_READ_BYTES)
         except OSError as exc:
             return JSONResponse({"error": _safe_error_message("读取文件失败", exc)}, status_code=500)
@@ -1818,8 +1859,12 @@ def create_app(state: ServerState) -> Starlette:
                 "size": size,
                 "ext": target.suffix.lower(),
             })
-        text, redacted_hits = redact(raw.decode("utf-8", errors="replace"))
+        truncated = size > MAX_FILE_READ_BYTES
+        reason = None if truncated else _file_format(raw)[1]
+        text, redacted_hits = redact(raw.decode("utf-8-sig", errors="replace"))
         return JSONResponse({
+            "read_only_reason": reason,
+            "version": None if reason or redacted_hits or truncated else hashlib.sha256(raw).hexdigest(),
             "project": str(project),
             "rel": target.relative_to(project).as_posix(),
             "name": target.name,
@@ -1844,9 +1889,11 @@ def create_app(state: ServerState) -> Starlette:
         content = body.get("content")
         if not isinstance(content, str):
             return JSONResponse({"error": "content 必须是字符串"}, status_code=400)
-        encoded = content.encode("utf-8")
-        if len(encoded) > MAX_FILE_WRITE_BYTES:
-            return JSONResponse({"error": "文件超过 2MB 写入上限"}, status_code=413)
+        # Preserve the existing explicit write API. NEXT always supplies the
+        # revision of the document it actually opened.
+        version = body.get("version")
+        if "version" in body and (not isinstance(version, str) or not re.fullmatch("[0-9a-f]{64}", version)):
+            return JSONResponse({"error": "缺少有效文件版本，请重新打开文件"}, status_code=400)
         try:
             project = state.resolve_project(body.get("project"))
             target = state.resolve_sandbox_path(project, rel)
@@ -1857,13 +1904,20 @@ def create_app(state: ServerState) -> Starlette:
         if target.is_dir():
             return JSONResponse({"error": "目标路径是目录"}, status_code=400)
         try:
-            atomic_write_bytes(target, encoded)
+            encoded, version = await asyncio.to_thread(_save_text_version, target, content, version)
+        except FileExistsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except OverflowError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=413)
         except OSError as exc:
             return JSONResponse({"error": _safe_error_message("保存文件失败", exc)}, status_code=500)
         return JSONResponse({
             "ok": True,
             "rel": target.relative_to(project).as_posix(),
             "size": len(encoded),
+            "version": version,
         })
 
     # ---------- Git Status & Diff ----------
@@ -1914,28 +1968,29 @@ def create_app(state: ServerState) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, FileNotFoundError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        if rel:
-            pathspecs = [rel]
-        else:
-            rc_names, out_names, _err_names = await asyncio.to_thread(
-                _run_git, project, ["-c", "core.quotepath=false", "diff", "--name-only", "HEAD"]
-            )
-            if rc_names != 0:
-                rc_names, out_names, _err_names = await asyncio.to_thread(
-                    _run_git, project, ["-c", "core.quotepath=false", "diff", "--name-only"]
+        # In an unborn repository --cached compares the index to the
+        # empty tree. Also show subsequent unstaged edits to those files.
+        head_rc, _, _ = await asyncio.to_thread(_run_git, project, ["rev-parse", "--verify", "HEAD"])
+        scopes = [["HEAD"]] if not head_rc else [["--cached"], []]
+        chunks = []
+        prefix = ["--literal-pathspecs", "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv"]
+        for scope in scopes:
+            paths = [rel] if rel else []
+            if not rel:
+                rc, names, err = await asyncio.to_thread(
+                    _run_git, project, [*prefix, "--name-only", "-z", *scope],
                 )
-            pathspecs = [
-                name.strip()
-                for name in out_names.splitlines()
-                if name.strip() and not secret_file_name(str(project / name.strip()))
-            ]
-            if not pathspecs:
-                return JSONResponse({"path": rel, "diff": "", "truncated": False, "error": ""})
-        args = ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", *pathspecs]
-        rc, out, err = await asyncio.to_thread(_run_git, project, args)
-        if rc != 0:
-            args_fallback = ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--", *pathspecs]
-            rc, out, err = await asyncio.to_thread(_run_git, project, args_fallback)
+                if rc:
+                    break
+                paths = [name for name in names.split("\0") if name and not secret_file_name(str(project / name))]
+                if not paths:
+                    continue
+            rc, chunk, err = await asyncio.to_thread(_run_git, project, [*prefix, *scope, "--", *paths])
+            if rc:
+                break
+            if chunk:
+                chunks.append(chunk)
+        out = "\n".join(chunks)
         if len(out) > MAX_FILE_READ_BYTES:
             cut = out.rfind("\n", 0, MAX_FILE_READ_BYTES)
             raw_diff = out[:cut] if cut > 0 else out[:MAX_FILE_READ_BYTES]

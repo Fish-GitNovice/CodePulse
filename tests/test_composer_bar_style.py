@@ -380,3 +380,73 @@ def test_send_button_wake_animation_resets_cleanly_on_disable(client):
     assert not send.isEnabled()
     assert send._send_wake_anim is None
     assert send._send_wake_t == 1.0
+
+
+@pytest.mark.parametrize('mode', [theme.DARK, theme.LIGHT])
+def test_composer_placeholder_top_margin_matches_toolbar_bottom_margin(client, mode):
+    """输入卡占位文字距上边线的视觉留白应与底部工具栏距下边线一致，且光标仍居中于文字。"""
+    from theme_actions import choose_theme
+
+    choose_theme(client, mode)
+    client.input.clear()
+    client.input.setFocus()
+    settle(client)
+
+    assert client.input._content_inset == 0
+    assert client.input.viewport().geometry().top() == 0
+
+    # 失焦态量纯占位文字与底部工具栏的墨迹边距，避免原生光标像素干扰文字顶边测量。
+    client.input.clearFocus()
+    settle(client)
+    image = client.composer.grab().toImage()
+    dpr = image.devicePixelRatio()
+
+    bg = image.pixelColor(image.width() // 2, image.height() // 2)
+
+    def ink_y_range(x0: int, x1: int, y0: int, y1: int) -> tuple[int, int]:
+        ys = [
+            y
+            for y in range(max(1, y0), min(image.height() - 1, y1))
+            for x in range(max(1, x0), min(image.width() - 1, x1))
+            if max(
+                abs(image.pixelColor(x, y).red() - bg.red()),
+                abs(image.pixelColor(x, y).green() - bg.green()),
+                abs(image.pixelColor(x, y).blue() - bg.blue()),
+            ) > 20
+        ]
+        assert ys, f'区域 x=[{x0},{x1}] y=[{y0},{y1}] 未检测到可见像素'
+        return min(ys), max(ys)
+
+    inp_bottom = int(round((client.input.geometry().bottom() + 2) * dpr))
+    text_top, text_bottom = ink_y_range(
+        int(round(16 * dpr)), int(round(260 * dpr)), 2, inp_bottom
+    )
+    perm_geom = client.permission_menu.geometry()
+    _perm_top, perm_bottom = ink_y_range(
+        int(round(perm_geom.left() * dpr)),
+        int(round(perm_geom.right() * dpr)),
+        inp_bottom,
+        image.height() - 2,
+    )
+
+    top_gap = text_top
+    bottom_gap = (image.height() - 1) - perm_bottom
+    assert abs(top_gap - bottom_gap) <= round(2 * dpr), (
+        f'{mode} 档顶部留白 {top_gap}px 与底部留白 {bottom_gap}px 不一致'
+    )
+
+    # 聚焦态光标仍垂直居中于占位文字墨迹中线。
+    client.input.setFocus()
+    settle(client)
+    client.input._ensure_placeholder_ink_measured()
+    orig_blinks = client.input.CARET_BLINKS
+    client.input.CARET_BLINKS = False
+    try:
+        rect = client.input._caret_rect()
+    finally:
+        client.input.CARET_BLINKS = orig_blinks
+    assert rect is not None
+    caret_center_px = (client.input.geometry().top() + rect.top() + rect.height() / 2.0) * dpr
+    text_center_px = (text_top + text_bottom + 1) / 2.0
+    assert abs(caret_center_px - text_center_px) <= 1.5 * dpr
+

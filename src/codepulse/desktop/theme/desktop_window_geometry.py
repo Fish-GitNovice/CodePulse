@@ -14,6 +14,16 @@ MAIN_PANEL_RADIUS = 12
 MAIN_PANEL_MARGIN = 8
 ANIMATION_BORDER_COLOR = "#536780"
 WINDOW_BORDER_THICKNESS = 1.0
+# 窗口外框描边厚度（逻辑像素）：按当前设备像素比四舍五入为整数物理像素
+# （100%/125% -> 1px，150%/175%/200% -> 2px），保证高分屏下有稳定存在感且无半像素发虚。
+WINDOW_FRAME_LOGICAL_THICKNESS = 1.0
+
+
+def window_frame_thickness(ratio: float = 1.0,
+                           logical_thickness: float = WINDOW_FRAME_LOGICAL_THICKNESS) -> float:
+    """Return the snapped integer device-pixel thickness for the outer window border."""
+    scale = ratio or 1.0
+    return float(max(1, int(floor(logical_thickness * scale + 0.5))))
 
 
 @lru_cache(maxsize=32)
@@ -92,30 +102,32 @@ def _align_hole_to_frame(hole, bounds: QRectF, frame: QRectF):
 
 
 def paint_window_edge(painter, bounds, radius=WINDOW_RADIUS, color=None,
-                      *, thickness=WINDOW_BORDER_THICKNESS, ratio=None, hole=None) -> None:
+                      *, thickness=None, ratio=None, hole=None) -> None:
     if radius <= 0 or color is None:
         return
     scale = ratio or painter_scale(painter)
+    px = window_frame_thickness(scale) if thickness is None else thickness
     bounds_rect = QRectF(bounds)
     frame = snap_frame(bounds_rect, scale)
     aligned_hole = _align_hole_to_frame(hole, bounds_rect, frame)
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.fillPath(window_edge_path(frame, radius, thickness, scale, aligned_hole), color)
+    painter.fillPath(window_edge_path(frame, radius, px, scale, aligned_hole), color)
     painter.restore()
 
 
 def paint_window_frame(painter, bounds, radius=WINDOW_RADIUS, color=None, *, ratio=None,
-                       thickness=WINDOW_BORDER_THICKNESS, hole=None):
+                       thickness=None, hole=None):
     scale = ratio or painter_scale(painter)
+    px = window_frame_thickness(scale) if thickness is None else thickness
     bounds_rect = QRectF(bounds)
     frame = snap_frame(bounds_rect, scale)
     aligned_hole = _align_hole_to_frame(hole, bounds_rect, frame)
     painter.save()
     painter.setOpacity(1.0)
     clear_window_corners(painter, frame, radius, bleed=0.0, inset=0.5 / scale, hole=aligned_hole)
-    paint_window_edge(painter, frame, radius, color, ratio=scale, thickness=thickness, hole=aligned_hole)
+    paint_window_edge(painter, frame, radius, color, ratio=scale, thickness=px, hole=aligned_hole)
     painter.restore()
 
 

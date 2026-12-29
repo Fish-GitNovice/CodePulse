@@ -287,7 +287,7 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
     from ..agent.headless_runtime import CoreSessionService
     from ..agent.runner import make_hook_subagent_runner
     from ..agent.types import AgentOptions, AgentRuntime, MAX_ITERATIONS
-    from ..config import load_effective
+    from ..config import load_effective, select_provider
     from ..hook import load_with_pending as load_hooks_with_pending
     from ..llm import lazy_reply_review_provider_for, lazy_summary_provider_for, new_provider
     from ..memory.context_trust import prompt_instructions
@@ -302,20 +302,7 @@ def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awa
     providers = load_effective(cwd).providers
     if not providers:
         raise RuntimeError("尚未配置任何模型提供商")
-    if spec.model:
-        needle = spec.model.strip()
-        selected = next(
-            (p for p in providers if p.name == needle or p.model == needle),
-            None,
-        ) or next(
-            (p for p in providers if p.name.casefold() == needle.casefold() or p.model.casefold() == needle.casefold()),
-            None,
-        )
-        if selected is None:
-            available = ", ".join(f"{item.name}({item.model})" for item in providers)
-            raise ValueError(f"未找到模型 {spec.model!r}；可用配置：{available}")
-    else:
-        selected = providers[0]
+    selected = select_provider(providers, spec.model)
 
     pooled_runtime = spec.project_runtime
     evicted_runtimes: list[ProjectRuntime] = []

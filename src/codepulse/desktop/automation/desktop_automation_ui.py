@@ -240,7 +240,9 @@ def format_next_time(task):
 
 def format_recurrence(spec):
     if spec.get('trigger') == 'interval':
-        mins = max(1, spec['seconds'] // 60)
+        mins, secs = divmod(spec['seconds'], 60)
+        if secs:
+            return f'每 {mins} 分 {secs} 秒'
         if mins % 60 == 0 and mins >= 60:
             return f'每 {mins // 60} 小时'
         return f'每 {mins} 分钟'
@@ -1202,6 +1204,18 @@ class TaskForm(QWidget):
         self.minutes.setValue(60)
         self.minutes.setSuffix(' 分钟')
         self.minutes.setAccessibleName('执行间隔')
+        self.seconds = QSpinBox()
+        self.seconds.setRange(0, 59)
+        self.seconds.setSuffix(' 秒')
+        self.seconds.setAccessibleName('执行间隔的附加秒数')
+        interval = QWidget()
+        interval_layout = QHBoxLayout(interval)
+        interval_layout.setContentsMargins(0, 0, 0, 0)
+        interval_layout.addWidget(self.minutes, 3)
+        interval_layout.addWidget(self.seconds, 2)
+        self.minutes.valueChanged.connect(
+            lambda value: self.seconds.setMaximum(0 if value == self.minutes.maximum() else 59)
+        )
 
         self.cron = QLineEdit('0 9 * * *')
         self.cron.setObjectName('taskCronEdit')
@@ -1210,7 +1224,7 @@ class TaskForm(QWidget):
         self.cron.setToolTip('Cron 表达式')
 
         self.timing = QStackedWidget()
-        for widget in (self.when, self.minutes, self.cron):
+        for widget in (self.when, interval, self.cron):
             self.timing.addWidget(widget)
 
         self.expiry = AnimatedComboBox()
@@ -1295,11 +1309,11 @@ class TaskForm(QWidget):
         self.model.currentIndexChanged.connect(self.sync_model)
         self.name.textChanged.connect(self.sync_ready)
         self.prompt.textChanged.connect(self.sync_ready)
-        for control in (self.trigger, self.when, self.minutes, self.cron, self.expiry, self.end_at,
+        for control in (self.trigger, self.when, self.minutes, self.seconds, self.cron, self.expiry, self.end_at,
                         self.kind, self.permission, self.model, self.effort):
             control.setMinimumWidth(0)
             control.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        for spin in (self.when, self.end_at, self.minutes):
+        for spin in (self.when, self.end_at, self.minutes, self.seconds):
             if spin.lineEdit() is not None:
                 spin.lineEdit().setTextMargins(0, 0, 0, 0)
         self.reflow()
@@ -1464,6 +1478,7 @@ class TaskForm(QWidget):
         stamp = QDateTime.currentDateTime().addDays(1)
         stamp.setTime(QTime(9, 0))
         self.when.setDateTime(stamp)
+        self.seconds.setValue(0)
         self.minutes.setValue(60)
         self.cron.setText('0 9 * * *')
         self.expiry.setCurrentIndex(0)
@@ -1499,6 +1514,7 @@ class TaskForm(QWidget):
             self.cron.setText(spec['cron'])
         elif trigger == 'interval':
             self.minutes.setValue(spec['seconds'] // 60)
+            self.seconds.setValue(spec['seconds'] % 60)
         elif trigger == 'date':
             self.when.setDateTime(self.wall_time(spec['run_at'], spec['timezone']))
         if spec.get('end_at'):
@@ -1548,7 +1564,7 @@ class TaskForm(QWidget):
         }
         key = self.trigger.currentData()
         if key == 'interval':
-            values.update(trigger='interval', seconds=self.minutes.value() * 60)
+            values.update(trigger='interval', seconds=self.minutes.value() * 60 + self.seconds.value())
         elif key in {'cron', 'daily', 'weekly'}:
             stamp = self.when.dateTime()
             cron = (self.cron.text().strip() if key == 'cron' else

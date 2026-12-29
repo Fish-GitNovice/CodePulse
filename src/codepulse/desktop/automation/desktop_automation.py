@@ -395,7 +395,7 @@ class AutomationPage(QWidget):
                                    if key in {'provider_name', 'provider_model', 'reasoning_level',
                                               'model_scope', 'model_config_path'}})
             if (arguments['trigger'] == original.get('trigger') == 'interval'
-                    and arguments['seconds'] == original['seconds'] // 60 * 60):
+                    and arguments['seconds'] == original['seconds']):
                 arguments.pop('trigger')
                 arguments.pop('seconds')
             # Avoid rewriting ignored fields, such as seconds or model settings not exposed in the UI.

@@ -971,7 +971,11 @@ class ThemeReveal(QWidget):
         kind = event.type()
         if watched is self._host and kind in {QEvent.Type.Resize, QEvent.Type.Hide,
                                               QEvent.Type.Close}:
-            self.finish()
+            if kind == QEvent.Type.Close:
+                clear_pending_theme_switch(self._host)
+                self.finish(drain_pending=False)
+            else:
+                self.finish(drain_pending=True, animate_pending=False)
             return False
         # 旧帧底下的重绘是白画：过滤器把它们吃掉，Qt 的重绘管理器就不会在每次
         # 切片 yield 里为被遮住的控件整片陪跑（实测一次切换因此省掉 100–200ms
@@ -1024,7 +1028,7 @@ class ThemeReveal(QWidget):
             return True
         return False
 
-    def finish(self):
+    def finish(self, *, drain_pending: bool = True, animate_pending: bool = True):
         if self._finished:
             return
         self._finished = True
@@ -1043,14 +1047,126 @@ class ThemeReveal(QWidget):
         if isValid(self._filter_target):
             self._filter_target.removeEventFilter(self)
         window = self.parentWidget()
+        was_active = False
         if window is not None:
             if getattr(window, '_theme_reveal', None) is self:
                 window._theme_reveal = None
+                was_active = True
         self.animation.stop()
         self.hide()
         self.snapshot = QPixmap()
         self.target_snapshot = QPixmap()
         self.deleteLater()
+        if was_active and drain_pending and window is not None:
+            _schedule_pending_theme_drain(window, animate=animate_pending)
+
+
+_VALID_THEME_MODES = frozenset({theme.LIGHT, theme.DARK, theme.SYSTEM})
+
+
+def is_theme_transition_active(window) -> bool:
+    """主窗是否正处于主题重贴或圆形扩散过渡期。"""
+    if window is None:
+        return False
+    if bool(getattr(window, '_applying_theme', False)):
+        return True
+    reveal = getattr(window, '_theme_reveal', None)
+    return reveal is not None and isValid(reveal) and not getattr(reveal, '_finished', False)
+
+
+def pending_theme_switch(window) -> str | None:
+    """返回当前挂在宿主窗口上的待切换主题目标（至多 1 个）。"""
+    if window is None:
+        return None
+    target = getattr(window, '_pending_theme_switch', None)
+    return target if target in _VALID_THEME_MODES else None
+
+
+def clear_pending_theme_switch(window) -> None:
+    """清空宿主窗口上的待切换主题队列与排程状态。"""
+    if window is None:
+        return
+    if hasattr(window, '_pending_theme_switch'):
+        window._pending_theme_switch = None
+    if hasattr(window, '_pending_theme_drain_animate'):
+        window._pending_theme_drain_animate = None
+
+
+def queue_theme_switch(window, target: str) -> str | None:
+    """过渡期内合并记录最后一次主题意图；若与当前已提交主题一致则清空排队槽。"""
+    if window is None or target not in _VALID_THEME_MODES:
+        return pending_theme_switch(window)
+    prefs = getattr(window, 'preferences', None)
+    current_mode = getattr(prefs, 'theme', None)
+    if target == current_mode:
+        clear_pending_theme_switch(window)
+        return None
+    window._pending_theme_switch = target
+    return target
+
+
+def _schedule_pending_theme_drain(window, *, animate: bool = True) -> None:
+    if window is None or not isValid(window) or getattr(window, '_closing', False):
+        clear_pending_theme_switch(window)
+        return
+    if pending_theme_switch(window) is None:
+        return
+    prev_animate = getattr(window, '_pending_theme_drain_animate', None)
+    window._pending_theme_drain_animate = (
+        bool(animate) if prev_animate is None else bool(prev_animate and animate)
+    )
+    if getattr(window, '_pending_theme_drain_scheduled', False):
+        return
+    window._pending_theme_drain_scheduled = True
+
+    def _run():
+        if not isValid(window):
+            return
+        window._pending_theme_drain_scheduled = False
+        if is_theme_transition_active(window):
+            return
+        should_animate = bool(getattr(window, '_pending_theme_drain_animate', True))
+        window._pending_theme_drain_animate = None
+        _drain_pending_theme_switch(window, animate=should_animate)
+
+    QTimer.singleShot(0, window, _run)
+
+
+def _drain_pending_theme_switch(window, *, animate: bool = True) -> bool:
+    if window is None or not isValid(window) or getattr(window, '_closing', False):
+        clear_pending_theme_switch(window)
+        return False
+    if is_theme_transition_active(window):
+        return False
+    target = pending_theme_switch(window)
+    clear_pending_theme_switch(window)
+    if target is None:
+        return False
+    prefs = getattr(window, 'preferences', None)
+    apply_settings = getattr(window, '_apply_settings', None)
+    if prefs is None or not callable(apply_settings):
+        return False
+    if getattr(prefs, 'theme', None) == target:
+        return False
+    use_reveal = bool(animate and window.isVisible() and not is_lightweight_mode(window))
+    if use_reveal:
+        window._ui_theme_switch_pending = True
+        window._ui_theme_switch_origin = None
+    try:
+        saved = bool(apply_settings(replace(prefs, theme=target), changed_fields={'theme'}, announce=False))
+    except Exception:
+        window._ui_theme_switch_pending = False
+        window._ui_theme_switch_origin = None
+        raise
+    finally:
+        window._ui_theme_switch_pending = False
+        window._ui_theme_switch_origin = None
+    if saved:
+        builder = getattr(window, '_settings_builder', None)
+        bridge = getattr(builder, '_web_bridge', None) if builder is not None else None
+        if bridge is not None:
+            bridge._last_state_json = None
+    return saved
 
 
 def begin_theme_reveal(window, *, origin=None):
@@ -1143,7 +1259,7 @@ def complete_theme_reveal(window, reveal, *, ok=True):
     if reveal is None:
         return
     if not ok or getattr(window, '_theme_reveal', None) is not reveal:
-        reveal.finish()
+        reveal.finish(drain_pending=False)
         return
     # 重贴期间窗口若重排过，遮罩已经在 `finish()` 里收掉了（它监听 Resize）。
     # 这时别再唤它：`start()` 自己会识别已结束的遮罩。
@@ -1151,8 +1267,9 @@ def complete_theme_reveal(window, reveal, *, ok=True):
 
 
 def toggle_theme(window):
-    if getattr(window, '_theme_reveal', None) is not None:
+    if is_theme_transition_active(window):
         return False
+    clear_pending_theme_switch(window)
     target = theme.LIGHT if theme.is_dark() else theme.DARK
     window._dismiss_topbar_menu()
     if is_lightweight_mode(window):
@@ -1165,13 +1282,13 @@ def toggle_theme(window):
                                        changed_fields={'theme'}, announce=False)
     except Exception:
         if reveal is not None:
-            reveal.finish()
+            reveal.finish(drain_pending=False)
         raise
     finally:
         window._theme_smooth_restyle = False
     if not saved:
         if reveal is not None:
-            reveal.finish()
+            reveal.finish(drain_pending=False)
         return False
     complete_theme_reveal(window, reveal)
     return True

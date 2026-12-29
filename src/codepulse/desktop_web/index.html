@@ -85,6 +85,7 @@
 
       <div class="composer-wrap">
         <div class="composer">
+          <button id="restorePrompt" type="button" class="btn-ghost is-hidden">恢复未发送内容</button>
           <div id="attachmentChips" class="attachment-chips is-hidden"></div>
           <textarea
             id="promptInput"
@@ -156,7 +157,16 @@
               <button id="btnCopyCode" class="btn-ghost" type="button">复制</button>
             </div>
           </div>
-          <textarea id="codeEditor" class="code-editor" spellcheck="false"></textarea>
+          <div id="codeConflict" class="code-toolbar is-hidden">
+            <span id="conflictNote" role="status"></span>
+            <button id="btnCompareCode" class="btn-ghost" type="button">对照磁盘版本</button>
+          </div>
+          <textarea id="diskCode" class="code-editor is-hidden" aria-label="磁盘版本，只读" readonly spellcheck="false"></textarea>
+          <div id="compareActions" class="code-toolbar is-hidden">
+            <span>下方为可编辑草稿，核对后再保存</span>
+            <button id="btnUseDiskBase" class="btn-ghost" type="button">已核对，保留草稿</button>
+          </div>
+          <textarea id="codeEditor" aria-label="文件编辑区" class="code-editor" spellcheck="false"></textarea>
         </div>
 
         <!-- Native Chromium Live Preview -->

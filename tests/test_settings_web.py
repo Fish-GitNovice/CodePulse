@@ -2415,3 +2415,184 @@ def test_html_provider_edit_keeps_key_input_blank_and_guards_toggle_and_bullets(
     _run_js(view, "closeModal(); true;")
     dialog.reject()
     QApplication.processEvents()
+
+
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_web_settings_mid_reveal_theme_click_defers_and_chains_without_snap(window):
+    """扩散动画尚未结束时点击另一主题卡，不应打断或硬跳，应在播完后无缝衔接新扩散，且不阻塞其他设置项保存。"""
+    from dataclasses import replace
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme.desktop_theme_transition import (
+        ThemeReveal,
+        pending_theme_switch,
+    )
+
+    window.resize(960, 600)
+    window.show()
+    window._apply_settings(replace(window.preferences, theme="dark"), changed_fields={"theme"})
+    QApplication.processEvents()
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    view = dialog.web_view
+    bridge = dialog.web_bridge
+    loaded, ready = _wait_web_ready(view)
+    assert loaded is True and ready is True
+    assert window._settings_builder.show_named_category("appearance") is True
+    assert _wait_until(lambda: _run_js(view, "Boolean(document.querySelector('[data-theme-v=\"light\"]'))") is True)
+
+    orig_start_now = ThemeReveal._start_animation_now
+    paused_once = {"done": False}
+
+    def _pause_first_reveal(self):
+        orig_start_now(self)
+        if not paused_once["done"] and not self._finished:
+            paused_once["done"] = True
+            self.animation.pause()
+
+    ThemeReveal._start_animation_now = _pause_first_reveal
+    try:
+        _run_js(view, "document.querySelector('[data-theme-v=\"light\"]').click(); true")
+        assert _wait_until(lambda: paused_once["done"] and window._theme_reveal is not None, timeout_ms=4000)
+        first_reveal = window._theme_reveal
+        assert window.preferences.theme == "light"
+        assert _run_js(view, "document.documentElement.dataset.theme") == "light"
+
+        # 动画暂停在中途时点击深色卡：应进入单槽排队，绝不提前改主窗或 WebView 配色
+        _run_js(view, "document.querySelector('[data-theme-v=\"dark\"]').click(); true")
+        assert _wait_until(lambda: pending_theme_switch(window) == "dark", timeout_ms=3000)
+        assert window._theme_reveal is first_reveal
+        assert window.preferences.theme == "light"
+        assert theme.current() == "light"
+        assert _run_js(view, "document.documentElement.dataset.theme") == "light"
+        assert _run_js(view, "document.querySelector('[data-theme-v=\"light\"]').classList.contains('on')") is True
+
+        # 过渡期间修改非主题配置（如字号），应立即落盘且不冲掉已排队的主题目标
+        non_theme_ack = json.loads(bridge.savePreferencesWithAck(json.dumps({
+            "theme": "light",
+            "fontSize": 16,
+        })))
+        assert non_theme_ack["ok"] is True
+        assert non_theme_ack["deferred"] is False
+        assert non_theme_ack["pendingTheme"] == "dark"
+        assert window.preferences.chat_font_size == 16
+        assert window._theme_reveal is first_reveal
+        assert pending_theme_switch(window) == "dark"
+
+        # 放行第一段扩散收尾：主窗应自动衔接第二段完整扩散切到深色
+        _run_js(view, "window.__CP_LAST_THEME_REVEAL__ = null; true")
+        first_reveal.finish()
+        assert _wait_until(
+            lambda: (
+                window.preferences.theme == "dark"
+                and theme.current() == "dark"
+                and window._theme_reveal is None
+                and _run_js(view, "document.documentElement.dataset.theme") == "dark"
+            ),
+            timeout_ms=6000,
+        )
+        assert pending_theme_switch(window) is None
+        second_meta = json.loads(_run_js(view, "JSON.stringify(window.__CP_LAST_THEME_REVEAL__)"))
+        assert second_meta["nextTheme"] == "dark"
+        assert second_meta["syncHost"] is True
+    finally:
+        ThemeReveal._start_animation_now = orig_start_now
+        if window._theme_reveal is not None:
+            window._theme_reveal.finish(drain_pending=False)
+
+    dialog.reject()
+    QApplication.processEvents()
+
+
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_web_settings_mid_reveal_theme_cancel_and_same_polarity_system_queue(window, monkeypatch):
+    """中途反悔点回当前主题应取消排队；排队目标为同明暗的「跟随系统」时播完后直接切换勾选不重播动画。"""
+    from dataclasses import replace
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme.desktop_theme_transition import (
+        ThemeReveal,
+        pending_theme_switch,
+    )
+
+    orig_resolve = theme.resolve
+    monkeypatch.setattr(
+        theme,
+        "resolve",
+        lambda name, *, app=None: theme.LIGHT if name == theme.SYSTEM else orig_resolve(name, app=app),
+    )
+
+    window.resize(960, 600)
+    window.show()
+    window._apply_settings(replace(window.preferences, theme="dark"), changed_fields={"theme"})
+    QApplication.processEvents()
+    window._open_settings_now()
+    QApplication.processEvents()
+    dialog = window._settings_dialog
+    view = dialog.web_view
+    loaded, ready = _wait_web_ready(view)
+    assert loaded is True and ready is True
+    assert window._settings_builder.show_named_category("appearance") is True
+    assert _wait_until(lambda: _run_js(view, "Boolean(document.querySelector('[data-theme-v=\"system\"]'))") is True)
+
+    orig_start_now = ThemeReveal._start_animation_now
+    pause_state = {"armed": True, "paused": False}
+
+    def _pause_when_armed(self):
+        orig_start_now(self)
+        if pause_state["armed"] and not self._finished:
+            pause_state["armed"] = False
+            pause_state["paused"] = True
+            self.animation.pause()
+
+    ThemeReveal._start_animation_now = _pause_when_armed
+    try:
+        # 1) 点浅色 -> 中途点深色排队 -> 再点回浅色取消排队
+        _run_js(view, "document.querySelector('[data-theme-v=\"light\"]').click(); true")
+        assert _wait_until(lambda: pause_state["paused"] and window._theme_reveal is not None, timeout_ms=4000)
+        reveal1 = window._theme_reveal
+
+        _run_js(view, "document.querySelector('[data-theme-v=\"dark\"]').click(); true")
+        assert _wait_until(lambda: pending_theme_switch(window) == "dark", timeout_ms=3000)
+
+        _run_js(view, "document.querySelector('[data-theme-v=\"light\"]').click(); true")
+        assert _wait_until(lambda: pending_theme_switch(window) is None, timeout_ms=3000)
+
+        reveal1.finish()
+        QApplication.processEvents()
+        loop = QEventLoop()
+        QTimer.singleShot(80, loop.quit)
+        loop.exec()
+        assert window._theme_reveal is None
+        assert window.preferences.theme == "light"
+
+        # 2) 回到深色后：点浅色 -> 中途点「跟随系统」(同为浅色) -> 播完后无多余二段扩散，勾选平滑落到跟随系统
+        window._apply_settings(replace(window.preferences, theme="dark"), changed_fields={"theme"})
+        assert _wait_until(lambda: _run_js(view, "S.theme") == "dark", timeout_ms=3000)
+        pause_state["armed"] = True
+        pause_state["paused"] = False
+        _run_js(view, "document.querySelector('[data-theme-v=\"light\"]').click(); true")
+        assert _wait_until(lambda: pause_state["paused"] and window._theme_reveal is not None, timeout_ms=4000)
+        reveal2 = window._theme_reveal
+
+        _run_js(view, "document.querySelector('[data-theme-v=\"system\"]').click(); true")
+        assert _wait_until(lambda: pending_theme_switch(window) == "system", timeout_ms=3000)
+
+        reveal2.finish()
+        assert _wait_until(
+            lambda: (
+                window.preferences.theme == "system"
+                and theme.current() == "light"
+                and _run_js(view, "S.theme") == "system"
+                and _run_js(view, "document.querySelector('[data-theme-v=\"system\"]').classList.contains('on')") is True
+            ),
+            timeout_ms=4000,
+        )
+        assert window._theme_reveal is None
+        assert pending_theme_switch(window) is None
+    finally:
+        ThemeReveal._start_animation_now = orig_start_now
+        if window._theme_reveal is not None:
+            window._theme_reveal.finish(drain_pending=False)
+
+    dialog.reject()
+    QApplication.processEvents()

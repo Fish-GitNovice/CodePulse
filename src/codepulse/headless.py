@@ -18,7 +18,7 @@ from .agent import Agent, AgentOptions, AgentRuntime, CoreSessionService, Event,
 from .agent.budget import TurnLimits
 from .agent.runner import make_hook_subagent_runner
 from .agent.agent_tool import SubAgentHost
-from .config import ConfigError, ProviderConfig, load_effective
+from .config import ConfigError, ProviderConfig, load_effective, select_provider as _select_provider
 from .conversation import Conversation
 from .hook import Event as HookEvent, load_with_pending as load_hooks_with_pending
 from .llm import ImageBlock, new_provider, summary_provider_for
@@ -104,23 +104,6 @@ class HeadlessResult:
             },
             "duration_ms": round(self.duration_ms, 2),
         }
-
-
-def _select_provider(providers: Sequence[ProviderConfig], requested: str) -> ProviderConfig:
-    if not providers:
-        raise ValueError("尚未配置任何模型提供商（providers 为空）")
-    if not requested:
-        return providers[0]
-    needle = requested.strip()
-    for item in providers:
-        if item.name == needle or item.model == needle:
-            return item
-    low = needle.casefold()
-    for item in providers:
-        if item.name.casefold() == low or item.model.casefold() == low:
-            return item
-    available = ", ".join(f"{item.name}({item.model})" for item in providers)
-    raise ValueError(f"未找到模型 {requested!r}；可用配置：{available}")
 
 
 def _resolve_prompt(positional: str | None, option_prompt: str | None) -> str:

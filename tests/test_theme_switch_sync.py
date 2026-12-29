@@ -199,3 +199,123 @@ def test_repeated_clicks_never_stack_overlays(window, app):
     window._theme_reveal.finish()
     app.processEvents()
     assert window._theme_reveal is None
+
+
+def test_pending_theme_switch_coalesces_to_last_target_and_chains_reveal(window, app):
+    """过渡期间连点其他主题：只保留最后一次目标，当前扩散结束后自动衔接新一轮扩散。"""
+    from dataclasses import replace
+    from codepulse.desktop.theme.desktop_theme_transition import (
+        pending_theme_switch,
+        queue_theme_switch,
+    )
+
+    window._apply_settings(replace(window.preferences, theme=theme.DARK), changed_fields={'theme'})
+    settle(window)
+    assert toggle_theme(window)
+    first = window._theme_reveal
+    assert first is not None
+    first.animation.pause()
+    assert window.preferences.theme == theme.LIGHT
+
+    assert queue_theme_switch(window, theme.SYSTEM) == theme.SYSTEM
+    assert queue_theme_switch(window, theme.DARK) == theme.DARK
+    assert pending_theme_switch(window) == theme.DARK
+    assert window._theme_reveal is first
+    assert window.preferences.theme == theme.LIGHT
+    assert theme.current() == theme.LIGHT
+
+    first.finish()
+    app.processEvents()
+    second = window._theme_reveal
+    assert second is not None and second is not first
+    assert pending_theme_switch(window) is None
+    assert window.preferences.theme == theme.DARK
+    assert theme.current() == theme.DARK
+    second.finish()
+    app.processEvents()
+    assert window._theme_reveal is None
+
+
+def test_pending_theme_switch_cancelled_when_reselected_current_theme(window, app):
+    """过渡期内先点别的主题再点回当前主题，应清空排队槽，播完后不再触发二次动画。"""
+    from dataclasses import replace
+    from codepulse.desktop.theme.desktop_theme_transition import (
+        pending_theme_switch,
+        queue_theme_switch,
+    )
+
+    window._apply_settings(replace(window.preferences, theme=theme.DARK), changed_fields={'theme'})
+    settle(window)
+    assert toggle_theme(window)
+    first = window._theme_reveal
+    assert first is not None
+    first.animation.pause()
+
+    assert queue_theme_switch(window, theme.DARK) == theme.DARK
+    assert queue_theme_switch(window, theme.LIGHT) is None
+    assert pending_theme_switch(window) is None
+
+    first.finish()
+    app.processEvents()
+    assert window._theme_reveal is None
+    assert window.preferences.theme == theme.LIGHT
+
+
+def test_pending_theme_switch_drains_silently_on_resize_and_clears_on_close(window, app):
+    """Resize 打断旧遮罩时静默落盘最终主题（不叠第二段动画）；关窗时清空队列。"""
+    from dataclasses import replace
+    from codepulse.desktop.theme.desktop_theme_transition import (
+        pending_theme_switch,
+        queue_theme_switch,
+    )
+
+    window._apply_settings(replace(window.preferences, theme=theme.DARK), changed_fields={'theme'})
+    settle(window)
+    assert toggle_theme(window)
+    first = window._theme_reveal
+    assert first is not None
+    first.animation.pause()
+    assert queue_theme_switch(window, theme.DARK) == theme.DARK
+
+    window.resize(window.width() + 24, window.height() + 12)
+    app.processEvents()
+    assert window._theme_reveal is None
+    assert pending_theme_switch(window) is None
+    assert window.preferences.theme == theme.DARK
+    assert theme.current() == theme.DARK
+
+    # 窗口处于关闭中：遮罩结束必须清空排队，不能触发幽灵切换。
+    assert toggle_theme(window)
+    closing_reveal = window._theme_reveal
+    assert closing_reveal is not None
+    closing_reveal.animation.pause()
+    assert queue_theme_switch(window, theme.DARK) == theme.DARK
+    window._closing = True
+    try:
+        closing_reveal.finish()
+        app.processEvents()
+        assert window._theme_reveal is None
+        assert pending_theme_switch(window) is None
+        assert window.preferences.theme == theme.LIGHT
+    finally:
+        window._closing = False
+
+
+def test_external_theme_change_mid_reveal_dismisses_stale_overlay(window, app):
+    """动画进行中若外部/系统同步强行改了实际配色，应先收掉过时遮罩，避免旧帧播完瞬间跳色。"""
+    from dataclasses import replace
+
+    window._apply_settings(replace(window.preferences, theme=theme.DARK), changed_fields={'theme'})
+    settle(window)
+    assert toggle_theme(window)
+    first = window._theme_reveal
+    assert first is not None
+    first.animation.pause()
+    assert first._started is True
+
+    # 模拟外部进程/系统触发的非 UI 主题落账（不走设置页排队）
+    window._apply_settings(replace(window.preferences, theme=theme.DARK), changed_fields={'theme'})
+    app.processEvents()
+    assert window._theme_reveal is None
+    assert window.preferences.theme == theme.DARK
+    assert theme.current() == theme.DARK

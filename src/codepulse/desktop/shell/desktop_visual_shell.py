@@ -124,7 +124,10 @@ def teardown_visual_effects(window: Any) -> None:
     if theme_reveal is not None:
         finish = getattr(theme_reveal, "finish", None)
         if callable(finish):
-            finish()
+            try:
+                finish(drain_pending=not getattr(window, "_closing", False), animate_pending=False)
+            except TypeError:
+                finish()
         window._theme_reveal = None
     if hasattr(window, "_background_pixmap"):
         window._background_pixmap = QPixmap()

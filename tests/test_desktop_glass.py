@@ -3303,15 +3303,27 @@ def test_expiring_notification_does_not_clear_a_newer_error(window):
 
 
 def test_rename_editor_uses_glass_dialog(window):
+    from codepulse.glass.dialog import ModalScrim
+
+    observed = {}
+
     def complete():
         dialog = QApplication.activeModalWidget()
         assert isinstance(dialog, desktop_glass.GlassDialog)
         assert dialog.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        observed["scrim_open"] = bool(window.findChildren(ModalScrim))
         field = dialog.findChild(QLineEdit)
+        assert "rgba(255,255,255,75)" not in field.styleSheet()
+        field.setText("   ")
+        assert not dialog.save_button.isEnabled()
         field.setText("新标题")
+        assert dialog.save_button.isEnabled()
         dialog.accept()
     QTimer.singleShot(0, complete)
     assert window._ask_session_title("旧标题") == "新标题"
+    assert observed.get("scrim_open") is True
+    assert all(s._released for s in window.findChildren(ModalScrim))
+    assert wait_until(lambda: not window.findChildren(ModalScrim), timeout=1.0)
 
 
 def test_glass_dialog_region_matches_final_size(window):

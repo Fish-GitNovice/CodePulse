@@ -341,11 +341,13 @@ class _GlassBuildMixin:
         self.retry_notice.hide()
         self._dismissed_retry_message = None
         compose = QVBoxLayout(self.composer)
-        compose.setContentsMargins(16, 12, 14, 9)
+        compose.setContentsMargins(16, 11, 14, 9)
         compose.setSpacing(7)
         compose.addWidget(self.attachment_strip)
         self.attachment_strip.hide()
-        self.input = PromptEdit()
+        # 主输入卡采用顶部对齐（关闭单行垂直居中留白），让占位文字/首行距卡片
+        # 上边线的距离与底部工具栏距下边线的留白保持一致。
+        self.input = PromptEdit(center_content=False)
         self.input.setObjectName("promptInput")
         self.input.setFont(self._text_font())
         self._apply_input_palette()

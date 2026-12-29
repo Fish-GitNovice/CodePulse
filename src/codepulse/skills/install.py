@@ -245,6 +245,7 @@ def _extract(
             raise ValueError(f"unsafe path in zip: {info.filename}（符号链接）")
     target.parent.mkdir(parents=True, exist_ok=True)
     temp = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
+    preserve = False
     try:
         extracted_bytes = 0
         for info in entries:
@@ -288,9 +289,18 @@ def _extract(
             moved_old = True
         try:
             extracted.replace(target)
-        except Exception:
-            if moved_old and backup.exists() and not target.exists():
-                backup.replace(target)
+        except BaseException:
+            if moved_old:
+                # Never purge the last known good copy if rollback is blocked.
+                preserve = True
+                try:
+                    if target.exists():
+                        raise FileExistsError(str(target))
+                    backup.replace(target)
+                except OSError as exc:
+                    raise type(exc)(f"恢复旧版技能失败，原版已保留在 {backup}，请关闭占用程序后恢复。") from exc
+                preserve = False
             raise
     finally:
-        shutil.rmtree(temp, ignore_errors=True)
+        if not preserve:
+            shutil.rmtree(temp, ignore_errors=True)

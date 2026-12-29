@@ -357,17 +357,16 @@ def test_interior_exposed_band_leaves_the_window_frame_alone(app, monkeypatch):
 
 
 @pytest.mark.parametrize("height", [60, 61, 63])
-def test_fractional_bottom_edge_keeps_one_opaque_frame_row(app, height):
-    """150% 屏上奇数逻辑高度 = 半个物理像素，描边必须仍是一整格实色。
+def test_fractional_bottom_edge_keeps_opaque_snapped_frame_rows(app, height):
+    """150% 屏上奇数逻辑高度 = 半个物理像素，描边必须仍是整格实色（150% 下 2 物理像素）。"""
+    from codepulse.desktop.shell.desktop_window_shape import window_frame_thickness
 
-    旧实现里环和擦除带都压在半个像素上，底边被劈成两行各 50%：白底从擦除
-    边界渗回来，读成"两格、α≈0.75、颜色被壁纸稀释"的灰带（2026-11-16 用户
-    两张截图）；圆角处环甚至断成白洞。
-    """
     ratio = 1.5
     width = 120
+    px = int(window_frame_thickness(ratio))
+    assert px == 2
     device_bottom = math.ceil(height * ratio)
-    image = QImage(int(width * ratio) + 4, device_bottom + 4, QImage.Format_ARGB32_Premultiplied)
+    image = QImage(int(width * ratio) + 4, device_bottom + 4, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
     try:
@@ -379,21 +378,54 @@ def test_fractional_bottom_edge_keeps_one_opaque_frame_row(app, height):
 
     x = int(width * ratio) // 2
     bottom = device_bottom - 1
-    assert image.pixelColor(x, bottom) == QColor("#cdd6df"), (
-        "底边那一格必须是整格实色，不能是半透明灰")
-    assert image.pixelColor(x, bottom - 1).alpha() == 0, (
-        "底边上面不许再有一行半透明的灰（环被劈成两行的特征）")
-    assert image.pixelColor(0, bottom // 2) == QColor("#cdd6df"), (
-        "左右两侧早就是整格实色，修底边不许把它们弄坏")
+    for offset in range(px):
+        assert image.pixelColor(x, bottom - offset) == QColor("#cdd6df"), (
+            f"底边第 {offset + 1} 格必须是整格实色，不能是半透明灰")
+    assert image.pixelColor(x, bottom - px).alpha() == 0, (
+        "描边内侧不许再多出一行半透明灰")
+    for offset in range(px):
+        assert image.pixelColor(offset, bottom // 2) == QColor("#cdd6df"), (
+            f"左侧第 {offset + 1} 格必须是整格实色")
 
 
-def test_window_frame_rings_all_four_edges_with_exactly_one_pixel(app):
-    """窗口外框：四边**都有**，每边**整一格**，四边颜色一致。
+@pytest.mark.parametrize("ratio,expected_px", [
+    (1.0, 1),
+    (1.25, 1),
+    (1.5, 2),
+    (1.75, 2),
+    (2.0, 2),
+])
+def test_window_frame_scales_cleanly_to_integer_device_pixels(app, ratio, expected_px):
+    """窗口外框按 1 逻辑像素四舍五入到整数物理像素：100%/125% 为 1px，150%/175%/200% 为 2px。"""
+    width, height = 120, 80
+    image = QImage(round(width * ratio), round(height * ratio),
+                   QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    color = QColor("#3b3b3b")
+    painter = QPainter(image)
+    try:
+        painter.scale(ratio, ratio)
+        painter.fillRect(QRectF(0, 0, width, height), QColor("#111216"))
+        paint_window_frame(painter, QRectF(0, 0, width, height), 8, color, ratio=ratio)
+    finally:
+        painter.end()
 
-    2026-11-21 对齐参考窗口的 Windows 11 1px 边缘线：宽度定为 1 物理像素
-    （`WINDOW_BORDER_THICKNESS = 1.0`）。这里量的是三件不同的事：四边闭合、
-    每边整一格、第二格起不再是描边色——再多就是发虚或加粗，再少就是漏画。
-    """
+    w, h = image.width(), image.height()
+    cx, cy = w // 2, h // 2
+    for offset in range(expected_px):
+        assert image.pixelColor(cx, offset) == color
+        assert image.pixelColor(cx, h - 1 - offset) == color
+        assert image.pixelColor(offset, cy) == color
+        assert image.pixelColor(w - 1 - offset, cy) == color
+    assert image.pixelColor(cx, expected_px) == QColor("#111216")
+    assert image.pixelColor(cx, h - 1 - expected_px) == QColor("#111216")
+    assert image.pixelColor(expected_px, cy) == QColor("#111216")
+    assert image.pixelColor(w - 1 - expected_px, cy) == QColor("#111216")
+
+
+def test_window_frame_rings_all_four_edges_with_snapped_thickness(app):
+    """窗口外框：四边**都有**，每边宽度等于当前 DPI 下的整像素描边宽度，四边颜色一致。"""
+    from codepulse.desktop.shell.desktop_window_shape import window_frame_thickness
     from codepulse.desktop.theme import desktop_theme as theme
 
     window = QWidget()
@@ -408,36 +440,34 @@ def test_window_frame_rings_all_four_edges_with_exactly_one_pixel(app):
         image = window.grab().toImage()
         width, height = image.width(), image.height()
         frame = theme.token_color("window_frame")
+        px = int(window_frame_thickness(image.devicePixelRatio()))
         cx, cy = width // 2, height // 2
         edges = {
-            "上": ((cx, 0), (cx, 1)),
-            "下": ((cx, height - 1), (cx, height - 2)),
-            "左": ((0, cy), (1, cy)),
-            "右": ((width - 1, cy), (width - 2, cy)),
+            "上": ([(cx, i) for i in range(px)], (cx, px)),
+            "下": ([(cx, height - 1 - i) for i in range(px)], (cx, height - 1 - px)),
+            "左": ([(i, cy) for i in range(px)], (px, cy)),
+            "右": ([(width - 1 - i, cy) for i in range(px)], (width - 1 - px, cy)),
         }
-        for name, (outer, beyond) in edges.items():
-            got = image.pixelColor(*outer)
-            assert got == frame, f"{name}边没有描边或颜色不齐：{got.name()} != {frame.name()}"
+        for name, (ring_pts, beyond) in edges.items():
+            for pt in ring_pts:
+                got = image.pixelColor(*pt)
+                assert got == frame, f"{name}边描边缺失或颜色不齐：{got.name()} != {frame.name()}"
             assert image.pixelColor(*beyond) != frame, (
-                f"{name}边超过一格：第二格不该还是描边色（厚度 1 物理像素）")
+                f"{name}边超过 {px} 物理像素：内侧第 {px + 1} 格不该还是描边色")
         assert not border.mask().contains(window.rect().center())
     finally:
         window.close()
 
 
 def test_window_frame_token_is_the_subtlest_that_still_shows():
-    """深色档窗口描边上限锁死：不许再被调到"一圈亮条"。
-
-    58 是用户看着四档对比图挑的那一档（122 → 90 → 58，前两档都被否成"太厚/
-    突兀"）。这里给一个**上界**：比窗面最多亮 70 个灰阶，防止有人为了"看得
-    见"又一路加亮；下界只要求比窗面亮，不许暗到和窗面同色。
-    """
+    """深色档窗口描边锁定为中性暗灰 #3b3b3b，避免冷偏色或过亮成亮条。"""
     from codepulse.desktop.theme.desktop_theme import DARK, DESIGN_TOKENS, LIGHT
 
     def luma(hex_color):
         return QColor(hex_color).lightness()
 
     dark, light = DESIGN_TOKENS[DARK], DESIGN_TOKENS[LIGHT]
+    assert dark["window_frame"] == "#3b3b3b"
     gap = luma(dark["window_frame"]) - luma(dark["canvas"])
     assert 0 < gap <= 70, f"深色档描边比窗面亮 {gap}；超过 70 就会读成亮条"
     assert luma(light["canvas"]) - luma(light["window_frame"]) >= 30
