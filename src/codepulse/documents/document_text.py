@@ -1,6 +1,7 @@
 """Bounded document text for model attachments; never run on the UI thread."""
 from __future__ import annotations
 
+import hashlib
 import os
 from collections import OrderedDict
 from concurrent.futures import CancelledError
@@ -25,9 +26,9 @@ OCR_SECONDS = 60
 # 按文件指纹缓存提取结果：read 工具对文档是分页返回的，而每次翻页都会把
 # 探针子进程、全文提取、OCR 整条管线重跑一遍——文本型 PDF 每页白付 1–7 s，
 # 扫描版更是拿 OCR 预算重复烧（2026-11-19 性能审计 P-1）。指纹含
-# mtime/size，文件被修改即失效；只缓存成功结果（提取失败常与资源预算有关，
+# 内容摘要，保留时间戳的等长替换也能失效；只缓存成功结果（提取失败常与资源预算有关，
 # 让调用方每次重新面对）。4 份 × 192 KB 的上限对内存可忽略。
-_DOCUMENT_CACHE: OrderedDict[tuple[str, int, int], DocumentText] = OrderedDict()
+_DOCUMENT_CACHE: OrderedDict[tuple[str, bytes], DocumentText] = OrderedDict()
 _DOCUMENT_CACHE_LOCK = Lock()
 _DOCUMENT_CACHE_LIMIT = 4
 
@@ -179,18 +180,46 @@ def _word(path, text, cancelled):
     _check_package(path)
     document = Document(str(path))
     from .document_structure import paragraph_text, office_figures
+    from docx.text.paragraph import Paragraph
+
+    cells_left = MAX_CELLS
+
+    def table_rows(table, depth):
+        nonlocal cells_left
+        if depth > 16:
+            raise ValueError('Word 嵌套表格超过 16 层，请拆分文档后添加')
+        seen = set()
+        for row in table.rows:
+            _check_cancel(cancelled)
+            before = row.grid_cols_before
+            if not 0 <= before <= MAX_COLUMNS or any(
+                not 1 <= cell.grid_span <= MAX_COLUMNS for cell in row._tr.tc_lst
+            ):
+                raise ValueError(f'Word 表格列偏移或合并跨度超出范围（上限 {MAX_COLUMNS}）')
+            values = [''] * before
+            for cell in row.cells:
+                cells_left -= 1
+                if cells_left < 0:
+                    raise ValueError('Word 表格单元格过多，请拆分文档后添加')
+                if cell._tc in seen:
+                    values.append('')
+                    continue
+                seen.add(cell._tc)
+                parts = []
+                for child in cell.iter_inner_content():
+                    _check_cancel(cancelled)
+                    if isinstance(child, Table):
+                        parts.extend(table_rows(child, depth + 1))
+                    elif isinstance(child, Paragraph):
+                        parts.append(paragraph_text(child._p))
+                values.append('\n'.join(parts))
+            yield '\t'.join(values)
+
     for block in document.iter_inner_content():
         _check_cancel(cancelled)
         if isinstance(block, Table):
-            for row in block.rows:
-                _check_cancel(cancelled)
-                before = row.grid_cols_before
-                if not 0 <= before <= MAX_COLUMNS or any(
-                    not 1 <= cell.grid_span <= MAX_COLUMNS for cell in row._tr.tc_lst
-                ):
-                    raise ValueError(f'Word 表格列偏移或合并跨度超出范围（上限 {MAX_COLUMNS}）')
-                values = [''] * before + ['\n'.join(paragraph_text(p._p) for p in cell.paragraphs) for cell in row.cells]
-                if not text.add('\t'.join(values)):
+            for value in table_rows(block, 1):
+                if not text.add(value):
                     return
         elif not text.add(paragraph_text(block._p)):
             return
@@ -295,6 +324,19 @@ def _legacy_excel(path, text, cancelled):
         workbook.release_resources()
 
 
+def _document_digest(path, cancelled):
+    digest = hashlib.sha256()
+    size = 0
+    with path.open('rb') as handle:
+        while chunk := handle.read(256 * 1024):
+            _check_cancel(cancelled)
+            size += len(chunk)
+            if size > DOCUMENT_SIZE_LIMIT:
+                raise ValueError('文档超过 32 MB，请拆分后添加')
+            digest.update(chunk)
+    return digest.digest()
+
+
 def read_document(path, cancelled=None):
     path = Path(path)
     _check_cancel(cancelled)
@@ -303,7 +345,7 @@ def read_document(path, cancelled=None):
     stat = path.stat()
     if stat.st_size > DOCUMENT_SIZE_LIMIT:
         raise ValueError('文档超过 32 MB，请拆分后添加')
-    cache_key = (os.path.normcase(str(path)), stat.st_mtime_ns, stat.st_size)
+    cache_key = (os.path.normcase(str(path.resolve())), _document_digest(path, cancelled))
     with _DOCUMENT_CACHE_LOCK:
         cached = _DOCUMENT_CACHE.get(cache_key)
         if cached is not None:
@@ -324,6 +366,8 @@ def read_document(path, cancelled=None):
         raise ValueError('无法读取文档，请确认文件未损坏、未加密且格式正确') from exc
     _check_cancel(cancelled)
     document = text.result()
+    if _document_digest(path, cancelled) != cache_key[1]:
+        raise ValueError('读取期间文档发生变化，请重新添加')
     with _DOCUMENT_CACHE_LOCK:
         _DOCUMENT_CACHE[cache_key] = document
         _DOCUMENT_CACHE.move_to_end(cache_key)

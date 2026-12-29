@@ -195,6 +195,72 @@ def test_classify_truncation_keeps_thinking_exhausted_with_tiny_tool_fragment():
         tool_arg_units=12_000,
         has_pending_tools=True,
     ) == 'tool_args_truncated'
+    assert classify_truncation(
+        thinking_units=86_028, text_units=113, tool_arg_units=13_859, has_pending_tools=True,
+    ) == 'tool_args_truncated'
+
+
+def _interrupted_artifact(key, *, buffered=False):
+    usage = StreamEnd(stop_reason='length', output_tokens=100_000, reasoning_tokens=86_028,
+                      usage_available=True, reasoning_tokens_available=True)
+    return [
+        ThinkingDelta('思' * 18_000), TextDelta('已确定页面结构。'),
+        ToolCallStart(key, 'write'), ToolCallDelta('{"path":"unfinished.html","content":"' + ('x' * (0 if buffered else 8000)), key),
+        ResponseIncompleteError('响应不完整：length', output_limit=131_072, usage=usage),
+    ]
+
+
+def test_partial_artifact_after_long_reasoning_retries_one_small_step(tmp_path):
+    conv, provider, events = run(tmp_path, [
+        [ToolCallComplete('look', 'find', {'pattern': '*.html'}), StreamEnd(stop_reason='tool_calls')],
+        _interrupted_artifact('cut'),
+        [ToolCallComplete('new', 'write', {'path': 'page.html', 'content': 'complete'}),
+         StreamEnd(stop_reason='tool_calls')],
+        [TextDelta('已写入页面。'), StreamEnd()],
+        [TextDelta('已写入，尚未完成浏览器验收。'), StreamEnd()],
+    ], '创建一个HTML，内容是SVG绘制一个鹈鹕骑自行车的2D动画', budget=131_072)
+    assert events[-1].err is None
+    assert provider.budgets[:4] == [None, None, 131_072, None]  # Preserve room for a complete write.
+    assert provider.requests[2].max_thinking_tokens is None
+    assert '只提交一个完整的小步骤' in provider.reminders[2]
+    assert '只提交一个完整的小步骤' not in provider.reminders[3]
+    assert provider.requests[3].max_thinking_tokens is None
+    assert provider._max_output_tokens == 131_072
+    assert not (tmp_path / 'unfinished.html').exists()
+    assert (tmp_path / 'page.html').read_text(encoding='utf-8') == 'complete'
+    assert [c.tool_use_id for msg in conv.history for c in msg.tool_uses] == ['look', 'new']
+    assert any(e.tool and e.tool.tool_id == 'cut' and e.tool.execution_status == 'not_applied' for e in events)
+
+
+def test_buffered_tool_truncation_is_bounded_and_not_reported_as_empty_thinking(tmp_path):
+    _, provider, events = run(tmp_path, [
+        _interrupted_artifact('cut', buffered=True),
+        _interrupted_artifact('retry', buffered=True),
+    ], SCENE_TASK, budget=131_072)
+    assert provider.budgets == [None, 131_072]
+    assert events[-1].err.truncation_cause == 'tool_args_truncated'
+    assert events[-1].err.retries == 1
+    assert not (tmp_path / 'unfinished.html').exists()
+
+
+def test_slow_thinking_with_no_tool_does_not_trigger_artifact_replay(tmp_path, monkeypatch):
+    monkeypatch.setattr('codepulse.agent.runner_stream.TRUNCATION_SLOW_RETRY_SECONDS', 0)
+    _, provider, events = run(tmp_path, [
+        [ThinkingDelta('思' * 18_000), ResponseIncompleteError('响应不完整：length')],
+    ], SCENE_TASK, budget=131_072)
+    assert provider.budgets == [None]
+    assert events[-1].err.truncation_cause == 'thinking_exhausted'
+
+
+def test_slow_partial_tool_without_billing_details_uses_small_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr('codepulse.agent.runner_stream.TRUNCATION_SLOW_RETRY_SECONDS', 0)
+    _, provider, events = run(tmp_path, [
+        [*_interrupted_artifact('cut')[:-1], ResponseIncompleteError('响应不完整：length')],
+        [TextDelta('需要进一步确认。'), StreamEnd()],
+    ], SCENE_TASK, budget=131_072)
+    assert provider.budgets == [None, 131_072]
+    assert events[-1].done
+    assert not (tmp_path / 'unfinished.html').exists()
 
 
 def test_budget_above_ceiling_gets_one_same_budget_strategy_retry(tmp_path):

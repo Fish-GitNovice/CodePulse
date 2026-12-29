@@ -7,12 +7,13 @@ import logging
 import math
 import re
 import time
+import os
 from collections.abc import AsyncGenerator, Callable, Collection, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from ..capability import raise_output_budget
+from ..capability import OUTPUT_BUDGET_CEILING, raise_output_budget
 from ..compact import ContextCompactionError
 from ..compact.budget import safety_margin
 from ..compact.images import materialize_user_images, render_user_images_block
@@ -30,6 +31,7 @@ from ..prompt.reminder import SALUTATION, reply_focus, reply_strategy_reminder
 from ..prompt.projection import is_builtin_system_prompt, project_system_prompt, render_tool_guidance
 from ..secret_guard import redact
 from ..tool import Result
+from .draft_budget import DraftBudget, discovery_only, supports_thinking_budget
 from .events import ToolEvent, ToolPhase
 from .plan import PlanDoc, PlanStore
 from .repair_guard import RepairGuard
@@ -211,6 +213,7 @@ class _AgentPhasesMixin:
         deadline_closing: bool,
         turn_contract: OutputContract | None,
         progress: ToolProgress,
+        update_reminder: str,
         stalled: bool,
         completion: Any,
     ) -> str:
@@ -279,15 +282,12 @@ class _AgentPhasesMixin:
                 or progress.poll_rounds >= progress.policy.poll_warning
                 or (progress.unedited_run_failures >= 2 and progress.unedited_run_probes >= progress.policy.unedited_run_warning)
             )
+            context = ("这是同一用户请求的工具续接，以最近的真实用户意图为准，不重复开场或恢复历史任务。"
+                       if needs_progress_detail else "工具续接。")
+            reminder += "\n\n" + system_reminder(
+                context + update_reminder + "重大风险、须用户介入或被问进度时及时说明。完成后直接答复。")
             if needs_progress_detail:
-                reminder += "\n\n" + system_reminder(
-                    "这是同一用户请求的工具续接，不是新的用户消息。根据刚收到的工具结果推进，"
-                    "不要重新问好或重复开场；同批连续操作期间默认静默直接调用下一步工具，有阶段性新发现、"
-                    "切入下一阶段、方案切换或实质阻碍时用 1–2 句简报刚确认的事实与下一步，勿逐轮复述套话；"
-                    "以最近的真实用户意图为准，不擅自恢复历史任务。")
                 reminder += '\n' + system_reminder(progress.continuation_reminder())
-            else:
-                reminder += "\n\n" + system_reminder("工具续接：同批连续操作默认静默推进；有明确新发现、切入下一阶段或遇阻时简报 1–2 句后继续。")
         if self._repair_guard.missing:
             reminder += '\n' + system_reminder('已核实的操作前提：被指名的目标原本不存在：'
                 + ', '.join(sorted(self._repair_guard.missing))
@@ -413,6 +413,14 @@ class _AgentPhasesMixin:
         # 只对以内置模块开头的会话拆出工具边界；自定义 opaque 系统提示原本
         # 不含工具说明，这里也不能凭空拼入（否则撑大动态尾部、误中预算门）。
         builtin = is_builtin_system_prompt(self.system)
+        # Match a clear English request without overriding explicit output language,
+        # project rules, custom prompts or tool/JSON syntax.
+        language_sample = self._task_goal[:1024]
+        if (builtin and os.getenv("CODEPULSE_LANGUAGE_HINT", "auto") != "off"
+                and re.search(r"\b[A-Za-z]{2,}\s+[A-Za-z]{2,}\b", language_sample)
+                and not re.search(r"[\u3400-\u9fff]", self._task_goal)):
+            stable_system += ("\n\nThe current request is in English. Respond in English unless the user specifies "
+                              "another language or output format. Preserve exact identifiers and tool arguments.")
         guidance_names = {
             name for name in exposed_names
             if name == DISCOVERY_NAME or name.startswith('mcp__') or self.registry.is_builtin_tool(name)
@@ -560,6 +568,8 @@ class _AgentPhasesMixin:
         assert self._trace is not None
         if active_response.end is None or active_response.end.stop_reason not in {'stop', 'end_turn', 'stop_sequence'}:
             return
+        if os.getenv("CODEPULSE_REPLY_CALIBRATION", "1") == "0":
+            return
         cal = await calibrate_reply(
             self.reply_review_provider,
             request.messages,
@@ -577,7 +587,7 @@ class _AgentPhasesMixin:
                 cache_read=cal.end.cache_read,
                 cache_write=cal.end.cache_write or cal.end.cache_creation,
                 input_includes_cache=cal.end.input_includes_cache,
-                usage_purpose='reply_review',
+                usage_purpose='reply_calibration',
                 elapsed_ms=cal.elapsed_ms,
             )
         if cal.status == 'calibrated' and cal.text != active_response.text:
@@ -1166,6 +1176,9 @@ class _AgentPhasesMixin:
         tool_defs: list[dict[str, Any]],
         full_input: int,
         input_limit: int,
+        *,
+        budget_overhead: int = 0,
+        project_messages: Callable[[list[Message]], list[Message]] | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Run proactive or threshold-based auto-compaction; store compacted messages on state."""
         manager = self.context_manager
@@ -1207,8 +1220,23 @@ class _AgentPhasesMixin:
         has_prunable_tools = any(m.tool_results or m.tool_uses for m in messages)
         if has_prunable_tools:
             pruned_messages, extra_spilled = await manager.aprepare_messages_under_pressure(state.conv)
-            pruned_req = replace(budget_request, messages=pruned_messages)
-            pruned_input = estimate_request(pruned_req, state.conv, tokenizer=manager._tokenizer())
+            projected_pruned = (
+                project_messages(pruned_messages)
+                if project_messages is not None
+                else pkg_symbol('deduplicate_results', deduplicate_results)(
+                    sanitize_request_messages(self._project_steering_input(pruned_messages)),
+                    runtime=manager.runtime,
+                )
+            )
+            pruned_req = replace(budget_request, messages=projected_pruned)
+            est_fn = pkg_symbol('estimate_request', estimate_request)
+            pruned_input = (
+                est_fn(pruned_req, state.conv, overhead_tokens=budget_overhead)
+                if (est_fn is DEFAULT_ESTIMATE_REQUEST and budget_overhead > 0)
+                else est_fn(pruned_req, state.conv, tokenizer=manager._tokenizer())
+                if est_fn is DEFAULT_ESTIMATE_REQUEST
+                else est_fn(pruned_req, state.conv)
+            )
             if pruned_input < input_limit and pruned_input < full_input:
                 state.compact_messages = pruned_messages
                 state.reuse_budget = False
@@ -1329,6 +1357,11 @@ class _AgentPhasesMixin:
         reminder = self._build_iteration_reminder(
             mode, iteration, budget=state.budget, deadline_closing=state.budget.closing,
             turn_contract=state.turn_contract, progress=state.progress, stalled=state.stalled, completion=completion,
+            update_reminder=state.work_updates.reminder(
+                has_new_result=state.progress.has_new_result,
+                closing=final_round or state.budget.warned
+                or (self.plan is not None and all(step.status == 'completed' for step in self.plan.steps)),
+            ),
         )
         standalone_chat = False
         if (iteration == 1 and mode is PlanMode.NORMAL and not state.turn_contract
@@ -1372,14 +1405,17 @@ class _AgentPhasesMixin:
                         '落盘一致或语法检查不能替代内容核对。对多表数据核对关联键和分组列。')
                 table = evidence_table(goal, conv.history)
                 if (table and state.decision_table is None and not final_round
+                        and os.getenv("CODEPULSE_DECISION_CHECK", "1") != "0"
                         and state.budget.deadline - asyncio.get_running_loop().time() > 15):
                     state.decision_table = table
+                    check_started = time.monotonic()
                     state.decision_report, usage = await check_decision(
                         self.provider, goal, table, self._trace, iteration)
                     if usage:
                         yield Event(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
                                     cache_read=usage.cache_read, cache_write=usage.cache_write or usage.cache_creation,
-                                    input_includes_cache=usage.input_includes_cache, usage_purpose='decision_check')
+                                    input_includes_cache=usage.input_includes_cache, usage_purpose='decision_check',
+                                    elapsed_ms=(time.monotonic() - check_started) * 1000)
                 if table:
                     if state.decision_report and state.decision_table == table:
                         self._decision_guard = state.decision_report
@@ -1422,6 +1458,14 @@ class _AgentPhasesMixin:
                 # Selection still intersects requested names with the authorized definitions.
                 self._tool_loading.loaded.add('verify_task')
         available_defs, tool_defs, tool_directory = self._select_iteration_tools(mode)
+        if state.progress.discovery_exhausted and not final_round:
+            # Leave the rest of the authorized tool set usable. Some providers
+            # require a fixed tool list for the entire turn.
+            if not freeze_tools:
+                tool_defs = [tool for tool in tool_defs if tool['name'] not in {'find', 'search'}]
+            reminder += '\n' + system_reminder(
+                '暂停重复搜索。直接读取已知路径或继续其他独立步骤。有新证据后再搜索；'
+                '若确实缺少资料，说明具体缺口。')
         if iteration == 1 and tool_directory and not final_round and mode is PlanMode.NORMAL:
             tool_defs, tool_directory = self._offer_named_tool(available_defs, conv.history) or (tool_defs, tool_directory)
         available_names = {d['name'] for d in available_defs}
@@ -1637,12 +1681,15 @@ class _AgentPhasesMixin:
                     out.append(msg)
             return out if changed else history
 
-        def assemble_request(history: list[Message]) -> Request:
+        def project_request_messages(history: list[Message]) -> list[Message]:
             projected = sanitize_request_messages(self._project_steering_input(history))
             deduped = pkg_symbol('deduplicate_results', deduplicate_results)(
                 projected, runtime=getattr(self.context_manager, 'runtime', None))
+            return _project_untrusted_tool_results(deduped)
+
+        def assemble_request(history: list[Message]) -> Request:
             return Request(
-                messages=_project_untrusted_tool_results(deduped),
+                messages=project_request_messages(history),
                 chat_reasoning=getattr(self.provider, 'chat_reasoning', None),
                 context_identity=(getattr(self.provider, 'model', ''), getattr(self.provider, 'name', '')),
                 tools=[] if final_round else tool_defs,
@@ -1695,7 +1742,10 @@ class _AgentPhasesMixin:
                 raise ContextCompactionError(
                     "系统提示、工具定义和输出预留已超过上下文安全预算；"
                     "压缩对话无法解决，请减少工具或输出上限，或选择更大窗口的模型")
-            async for ev in self._maybe_auto_compact(state, messages, budget_request, tool_defs, full_input, input_limit):
+            async for ev in self._maybe_auto_compact(
+                state, messages, budget_request, tool_defs, full_input, input_limit,
+                budget_overhead=budget_overhead, project_messages=project_request_messages,
+            ):
                 yield ev
             messages = state.compact_messages
             reuse_budget = state.reuse_budget
@@ -1735,19 +1785,13 @@ class _AgentPhasesMixin:
         )
         output_budget = limits.limit_output(max(current_budget, reserve))
         thinking_cap = limits.max_thinking_tokens_per_request
-        if thinking_cap is None and state.budget.closing and limits.task_wall_budget_s is not None:
-            thinking_cap = 2_048
-        if thinking_cap is not None:
-            request.max_thinking_tokens = thinking_cap
-            if limits.max_output_tokens_per_request is None and bool(getattr(self.provider, '_reasoning_active', False)):
-                # On shared-budget reasoning endpoints without wire thinking_budget,
-                # bound max_tokens so thinking cannot run away into a multi-minute tail.
-                gen_opts = getattr(self.provider, '_gen_options', None)
-                extra_b = gen_opts.get('extra_body') if isinstance(gen_opts, dict) else None
-                has_wire_tb = isinstance(extra_b, dict) and 'thinking_budget' in extra_b
-                if not has_wire_tb:
-                    soft_cap = max(2_048, thinking_cap + 2_048)
-                    output_budget = min(output_budget, soft_cap) if output_budget > 0 else soft_cap
+        if state.budget.closing and limits.task_wall_budget_s is not None:
+            thinking_cap = min(thinking_cap, 2_048) if thinking_cap is not None else 2_048
+        if (thinking_cap is not None and limits.max_output_tokens_per_request is None
+                and getattr(self.provider, '_reasoning_active', False) and not supports_thinking_budget(self.provider)):
+            # Only a user-configured or closing cap should reduce shared output up front.
+            soft_cap = max(2_048, thinking_cap + 2_048)
+            output_budget = min(output_budget, soft_cap) if output_budget > 0 else soft_cap
         if context_window > 0 and full_input + output_budget + safety >= context_window and self.context_manager is not None:
             # Last-resort Layer-1 pressure spill when active-turn tool results overflow
             # a small window before Layer-2 has any earlier history to summarize.
@@ -1842,6 +1886,20 @@ class _AgentPhasesMixin:
                     raise ContextCompactionError(
                         f"完整请求预计需要 {full_input:,} 输入 tokens 和 {output_budget:,} 输出 tokens，"
                         "超过上下文安全预算；请减少工具、附件或输出上限，或选择更大窗口的模型")
+        # Apply after all possible request rebuilds. Never lower a shared
+        # output budget preemptively: a long write needs its full allowance.
+        request.max_thinking_tokens = thinking_cap
+        if (thinking_cap is None and output_budget > OUTPUT_BUDGET_CEILING
+                and completion.ui.active and mode is PlanMode.NORMAL and not final_round
+                and not completion.ui.changed and not completion.ui.game and not completion.ui.recreate
+                and {'write', 'edit'} <= exposed and self.origin == 'main'
+                and not state.turn_contract and not self._task_updates and self.plan is None
+                and not state.draft_redirected and not state.progress.read_succeeded
+                and not state.budget.soft_due and state.active_response is not None
+                and discovery_only(conv.history)):
+            draft = DraftBudget(output_budget, state.budget.remaining_seconds, state.peak_thinking_units)
+            state.active_response.draft_budget = draft
+            self._trace.write('draft_thinking_budget', iteration=iteration, review_after=draft.review_after)
         self._trace.write('prepare', iteration=iteration,
                           duration_ms=round((time.perf_counter() - prepare_started) * 1000, 3),
                           estimated_input_tokens=full_input, output_reserve=output_budget)

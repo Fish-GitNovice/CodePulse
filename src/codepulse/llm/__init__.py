@@ -30,7 +30,7 @@ import os
 import threading
 import types
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Literal, Protocol, Union, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterable, AsyncIterator, Literal, Protocol, TypeVar, Union, cast
 
 _LOG = logging.getLogger(__name__)
 
@@ -52,6 +52,8 @@ class ThinkingBlock:
 
     thinking: str
     signature: str = ""
+    # Local display metadata (milliseconds); excluded from provider payloads and equality.
+    duration_ms: float | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -384,6 +386,20 @@ def safe_error_text(exc: BaseException, limit: int = 500) -> str:
     if len(text) > limit:
         return text[:limit] + "..."
     return text
+
+
+_StreamItem = TypeVar("_StreamItem")
+
+
+async def provider_stream_items(stream: AsyncIterable[_StreamItem]) -> AsyncIterator[_StreamItem]:
+    """Classify failures while reading SDK events separately from local adapter bugs."""
+    from .errors import UpstreamError
+
+    try:
+        async for event in stream:
+            yield event
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise UpstreamError(f"上游流式响应解码失败：{safe_error_text(exc)}") from exc
 
 
 def is_loopback_base_url(base_url: str | None) -> bool:

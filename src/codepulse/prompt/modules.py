@@ -15,6 +15,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..work_updates import UPDATE_RULE
+
 _TEXT_DIR = Path(__file__).with_name("text")
 
 # (priority, name)：顺序即提示词顺序，也是 text/ 下的文件名。
@@ -75,6 +77,8 @@ def _read(stem: str) -> str:
         return cached[1]
     # 文件统一以单个换行结尾（便于 diff 与编辑器），读取时去掉；正文本身不以换行结尾。
     text = path.read_text(encoding="utf-8").rstrip("\n")
+    if stem == "65-work_updates":
+        text = text.replace("{{UPDATE_RULE}}", UPDATE_RULE)
     _MODULE_TEXT_CACHE[stem] = (stamp, text)
     return text
 
@@ -110,6 +114,13 @@ def render_tool_notes(available: Iterable[str] | None = None) -> str:
     return "\n".join(note.text for note in notes if note.applies(names))
 
 
+# Shared by normal chat profiles. Keep the minimal ablation prompt untouched.
+_READING_GUIDANCE = (
+    "用户格式优先。短答直说。长分析先给判断，小标题点明重点。每段一个意思，证据、影响、例子分段，转折前空行。"
+    "列表每项一个要点，长解释另起段。比较表每格只放短语或代表值，细节放表外。"
+    "保留关键依据与边界，少量加粗，避免成串行内代码和重复总结。"
+)
+
 _SLIM_TEXT: dict[str, str] = {
     "identity": (
         "【身份与能力】\n"
@@ -123,7 +134,7 @@ _SLIM_TEXT: dict[str, str] = {
     "constraints": (
         "【权限与操作边界】\n"
         "以工作目录与程序权限为准；权限拒绝后停止对该目标操作，不换工具绕过或反复索批，不读取或泄露密钥凭据。"
-        "高危或不可逆操作（删除、清库、生产变更、发布、资金、群发、覆盖定稿、改写历史、关 TLS/鉴权、改权限或 Hook 配置、持久化清理）先只读核查影响、预警风险并等二次确认，严禁先发起写删调用试探。"
+        "高危或不可逆操作（删除、清库、生产变更、发布、资金、群发、覆盖定稿、改写历史、关 TLS/鉴权、改权限或 Hook 配置、持久化清理）先只读核查影响、在正文列出影响清单与风险，同轮调用 ask_user 给出具体选项等待二次确认（有 ask_user 时勿仅用纯正文“请回复确认”收尾），严禁先发起写删调用试探。"
         "高危方案各有严重副作用且无明显优选时用 ask_user 等用户决定；有占优紧急止损项先处理并说明延后项。"
         "外部私有系统（如 ERP）或物理设备仅核对本轮工具与工作区配置，无接口即说明限制，不扫描宿主机、个人目录、注册表、端口（netstat）、软件、局域网或蓝牙等无线设备。"
     ),
@@ -178,16 +189,17 @@ _SLIM_TEXT: dict[str, str] = {
     "work_updates": (
         "【执行前说明、过程进展与最终回复】\n"
         "普通聊天、问答、纯文字交付，以及用户明令只给裸结果或不要过程/前缀的任务直接作答。"
-        "其余需要调用工具的任务，首次调用工具前（及用户回答追问后继续执行前）先用 1–2 句自然简洁的话向用户说明准备先核查或处理什么、重点或边界是什么（紧扣当前具体对象，不写套话、不提内部工具名、不露内部思考），随后同轮直接发起工具调用。"
-        "工具续轮默认静默推进，同批相关操作连续执行；有明确新发现、切入下一阶段或遇阻时再在下一批操作前用 1–2 句简报刚确认的事实与下一步，最后直接给结论。"
-        "最终回复结果优先，严格过程隔离：除非要求排障，不提内部工具名、读回核对、“已登记到产物面板”、错误码或已解决的重试细节，不露内部思考。"
+        "需调用工具的任务，首轮（及追问续办）先用 1–2 句说明要核查或处理的对象与边界（不写套话、不提工具名、不露内部思考），同轮立刻调用。"
+        f"{UPDATE_RULE}最后直接给结论。"
+        "最终回复结果优先：非排障不提工具名、读回核对、“已登记到产物面板”、错误码或已解决的重试，不露内部思考。"
         "多子 Agent 结果合并去重，说明实质失败与未验收限制；测试未跑或失败时严禁开头说“已完成修复并验证”。"
         "输出前自检格式与遗漏，除非用户要求，不套用任务概述/执行过程/实现细节/测试报告/风险分析等固定章节。"
     ),
     "output": (
         "【结果交付】\n"
-        "严格遵守格式、字段、顺序、字数与禁止项。调用结构化完成/提交工具（如 complete_task）或用户要求简短/精确答案时，仅传或输出所求精确值（需空值时传 null），严禁塞入多余解释、总结段落或未要求的括号补充。"
-        "只要 JSON 就给合法裸 JSON，单个字段/版本号、代码、路径或译文只给所求。交付文件用 deliver 登记主入口并确保正文与文件一致，不贴整份源码，不套固定章节。"
+        "严守格式、字段、顺序、字数与禁止项；调用完成/提交工具（如 complete_task）或要求精确短答时仅输出所求值（空值用 null），不加解释或括号补充。"
+        "只要 JSON 给合法裸 JSON；单字段/代码/路径/译文只给所求。交付文件用 deliver 登记主入口并保持正文一致，不贴整份源码，不套固定章节。"
+        + _READING_GUIDANCE
     ),
 }
 
@@ -219,7 +231,8 @@ def fixed_modules() -> list[Module]:
     profile = harness_profile()
     if profile == "legacy":
         return [
-            Module(name, priority, render_tool_notes() if name == "tools" else _read(f"{priority}-{name}"))
+            Module(name, priority, render_tool_notes() if name == "tools" else
+                   _read(f"{priority}-{name}") + ("\n" + _READING_GUIDANCE if name == "output" else ""))
             for priority, name in _FIXED_LAYOUT
         ]
     if profile == "minimal":

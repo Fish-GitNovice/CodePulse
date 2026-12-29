@@ -68,7 +68,7 @@ DIRECT_REPLY = re.compile(
     r'(?:有什么(?:我)?可以帮(?:你|您)的(?:吗)?[？?]?)?)', re.IGNORECASE,
 )
 VERBATIM_REQUEST = re.compile(
-    r'(?:只|仅)(?:给出?|输出|返回|要)\s*(?:译文|翻译结果|改写结果|正文|原文)|原样输出|逐字照抄'
+    r'(?:只|仅)(?:给出?|输出|返回|要)\s*(?:译文|翻译结果|改写结果|正文|原文)|原样|逐字|照抄|原封不动|\b(?:verbatim|repeat exactly|copy exactly)\b'
     r'|\b(?:only (?:give|return|output)|(?:return|output) only) (?:the )?(?:translation|rewritten text)\b',
     re.IGNORECASE,
 )
@@ -110,6 +110,12 @@ _STRAY_CONTEXT_CLOSE_RE = re.compile(r'</(?:context-summary|task-notification)\s
 _CODE_SPAN_RE = re.compile(r'```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|`[^`\n]*`')
 
 
+def requested_literal(text: str, user_text: str) -> bool:
+    """Only protect text supplied by the current user, never a model-invented block."""
+    value = text.strip()
+    return bool(value and value in user_text and VERBATIM_REQUEST.search(user_text))
+
+
 def strip_leaked_system_reminders(text: str, *, user_texts: Sequence[str] = ()) -> str:
     """Strip accidentally echoed `<system-reminder>`, `<context-summary>`, or `<task-notification>` tags.
 
@@ -117,6 +123,8 @@ def strip_leaked_system_reminders(text: str, *, user_texts: Sequence[str] = ()) 
     Markdown fenced code blocks and inline code spans while still stripping bare leaked blocks.
     """
     if not text:
+        return text
+    if user_texts and requested_literal(text, user_texts[-1]):
         return text
     low = text.lower()
     has_rem = 'system-reminder' in low
@@ -510,7 +518,15 @@ def collapse_stitched_duplicate_draft(draft: str) -> str | None:
     if match is not None:
         return match.group("unit")
     stitched = _STITCHED_DUP_DRAFT.fullmatch(text)
-    if stitched is not None:
+    # A line break denotes two sections, even when the headings match.
+    if stitched is not None and stitched.start('body2') == stitched.end('first') + len(stitched['head']) + 1:
+        if stitched['body1'] == stitched['body2']:
+            return stitched['first']
+        # Only collapse a second verdict stitched directly onto the first sentence.
+        if not re.fullmatch(r'(?:不?可行|不?可以|不?建议|是|否|同意|不同意|正确|错误|通过|不通过)', stitched['head']):
+            return None
+        if re.findall(r'\d+', stitched['body1']) != re.findall(r'\d+', stitched['body2']):
+            return None
         b1 = _char_bigrams(stitched.group("body1"))
         b2 = _char_bigrams(stitched.group("body2"))
         if b1 and b2 and (len(b1 & b2) / min(len(b1), len(b2))) >= 0.35:
@@ -542,7 +558,7 @@ async def review_reply(provider: Provider, messages: list[Message], draft: str, 
         return ReviewResult(draft, 'trimmed' if reminder_stripped else 'skipped')
     literal = ''
     if screen:
-        if visible_chars >= len(draft):
+        if visible_chars >= len(draft) or verbatim_reply(messages):
             return ReviewResult(draft, 'trimmed' if reminder_stripped else 'not_needed')
         deduped = _dedup_adjacent_duplicate_sentence(draft, visible_chars)
         if deduped is not None:

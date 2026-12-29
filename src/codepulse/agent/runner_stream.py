@@ -5,6 +5,7 @@ import asyncio
 import random
 import re
 import time
+import os
 from collections import deque
 from collections.abc import AsyncGenerator, Collection
 from contextlib import aclosing
@@ -15,9 +16,10 @@ if TYPE_CHECKING:
     from .budget import TurnBudget
 
 from ..capability import ARTIFACT_OUTPUT_FLOOR, OUTPUT_BUDGET_CEILING, grow_output_budget
+from ..compact import ContextCompactionError
 from ..compact.budget import safety_margin
-from ..compact.token import estimate_request
-from ..conversation import Conversation, text_units
+from ..compact.token import estimate_request, request_overhead
+from ..conversation import Conversation, StreamUnits
 from ..llm import (
     Request,
     StreamEnd,
@@ -44,8 +46,9 @@ from ..prompt import system_reminder
 from ..reasoning import DISCOVERED_THINKING_OUTPUT_BUDGET
 from ..request_trace import error_metadata
 from ..tool import Result
+from .draft_budget import RepetitionWatch, supports_thinking_budget
 from .events import ToolEvent, ToolPhase
-from .reply_review import streaming_boundary, verbatim_reply
+from .reply_review import requested_literal, streaming_boundary, verbatim_reply
 from .runner_helpers import _TurnRunState, pkg_symbol
 from .types import (
     EMPTY_REPLY_MAX_RETRIES,
@@ -72,6 +75,12 @@ from .types import (
 
 
 _STREAM_IDLE_TIMEOUT = 120.0
+
+
+class _DraftThinkingLimit(Exception):
+    """Local strategy change before any text or tool, not a transport failure."""
+
+
 _FENCED_CODE_RE = re.compile(r"(```|~~~).*?\1", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _DSML_BAR = r"[|｜│¦]"
@@ -140,14 +149,14 @@ def detect_leaked_tool_markup(
     return None
 
 
-def strip_leaked_tool_markup(text: str) -> str:
+def strip_leaked_tool_markup(text: str, *, user_text: str = '') -> str:
     """Strip raw leaked DSML tool-call markup outside Markdown code fences and inline code.
 
     Intended as a last-resort sanitizer on final / no-tool wrap-up turns where
     retrying with structured tool calls is impossible. Preserves legitimate
     prose and fenced/inline code examples discussing DSML.
     """
-    if not text or detect_leaked_tool_markup(text) is None:
+    if not text or requested_literal(text, user_text) or detect_leaked_tool_markup(text) is None:
         return text
     protected: list[tuple[int, int]] = []
     for pat in (_FENCED_CODE_RE, _INLINE_CODE_RE):
@@ -174,12 +183,14 @@ def strip_leaked_tool_markup(text: str) -> str:
     def _in_cuts(pos: int) -> bool:
         return any(lo <= pos < hi for lo, hi in cuts)
 
-    # Also strip truncated/unclosed leaked DSML blocks running to the end of the turn.
+    # Keep prose after a broken wrapper. Unclosed parameter payloads remain private.
     for match in _DSML_OPEN_RE.finditer(text):
         if _in_cuts(match.start()) or _pos_in_protected(match.start()):
             continue
-        cuts.append((match.start(), len(text)))
-        break
+        if match[1].lower() == 'parameter':
+            cuts.append((match.start(), len(text)))
+            break
+        cuts.append(match.span())
 
     if not cuts:
         return text
@@ -249,6 +260,7 @@ class _AgentStreamMixin:
         steering: SteeringInbox
         _trace: Any
         _trace_iteration: int
+        _task_goal: str
         _turn_tool_ids: set[str]
         _steering_cut_stream: bool
 
@@ -265,7 +277,8 @@ class _AgentStreamMixin:
         ) -> AsyncGenerator[Event, None]: ...
 
     def _reply_review_active(self) -> bool:
-        return self.reply_review_provider is not None and bool(getattr(self.reply_review_provider, 'enabled', True))
+        return (os.getenv('CODEPULSE_REPLY_REVIEW', '1') != '0' and self.reply_review_provider is not None
+                and bool(getattr(self.reply_review_provider, 'enabled', True)))
 
     async def _stream_once(self, conv: Conversation, response: _Response, request: Request, *, format_retry: bool = True) -> AsyncGenerator[Event, None]:
         record = self._trace.begin(request, self._trace_iteration)
@@ -284,8 +297,11 @@ class _AgentStreamMixin:
         remapped_ids: dict[str, str] = {}
         stream_started = time.perf_counter()
         first_output_perf: float | None = None
+        thinking_started_perf: float | None = None
         ttft_ms = 0.0
         stream_tokens = 0
+        text_counter, thinking_counter, tool_counter = StreamUnits(), StreamUnits(), StreamUnits()
+        watch = RepetitionWatch(response.draft_budget) if response.draft_budget else None
         last_tool_progress_emit = 0.0
 
         open_raws: set[str] = set()
@@ -361,6 +377,10 @@ class _AgentStreamMixin:
                         error_code="stream_idle_timeout",
                         is_timeout=True,
                     ) from exc
+                # Actual events, including a single byte, take precedence over estimates.
+                if (isinstance(event, (ToolCallStart, ToolCallDelta, ToolCallComplete, ThinkingComplete))
+                        or (isinstance(event, TextDelta) and event.text)):
+                    watch = None
                 kind = ('text' if isinstance(event, TextDelta) and event.text else
                         'thinking' if isinstance(event, ThinkingDelta) and event.text else
                         'tool' if isinstance(event, (ToolCallStart, ToolCallComplete)) else None)
@@ -373,7 +393,7 @@ class _AgentStreamMixin:
                         ttft_ms = round((first_output_perf - stream_started) * 1000.0, 3)
                 if isinstance(event, TextDelta):
                     if event.text:
-                        units = text_units(event.text)
+                        units = text_counter.feed(event.text)
                         stream_tokens += units
                         response.text_units += units
                     if request.output_contract is None and not buffer_tail:
@@ -422,9 +442,16 @@ class _AgentStreamMixin:
                     # 完整且带签名的思考块由 ThinkingComplete 收尾（见下），随回复
                     # 入库、并在下一轮原样回传——两条路径互不重复。
                     if event.text:
-                        units = text_units(event.text)
+                        if thinking_started_perf is None:
+                            thinking_started_perf = time.perf_counter()
+                        units = thinking_counter.feed(event.text)
                         stream_tokens += units
                         response.thinking_units += units
+                        if (watch and not response.text and not self.steering.pending
+                                and watch.observe(event.text, response.thinking_units,
+                                                  time.perf_counter() - thinking_started_perf)
+                                and _budget_allows(self.budget, 60.0)):
+                            raise _DraftThinkingLimit
                     yield Event(
                         thinking=event.text,
                         stream_output_tokens=stream_tokens,
@@ -432,7 +459,13 @@ class _AgentStreamMixin:
                         ttft_ms=ttft_ms,
                     )
                 elif isinstance(event, ThinkingComplete):
-                    response.thinking.append(ThinkingBlock(event.thinking, event.signature))
+                    duration_ms = (
+                        round((time.perf_counter() - thinking_started_perf) * 1000.0, 1)
+                        if thinking_started_perf is not None
+                        else None
+                    )
+                    thinking_started_perf = None
+                    response.thinking.append(ThinkingBlock(event.thinking, event.signature, duration_ms=duration_ms))
                 elif isinstance(event, ToolCallStart):
                     if not tool_seen:
                         tool_seen = True
@@ -461,7 +494,7 @@ class _AgentStreamMixin:
                         if first_output_perf is None:
                             first_output_perf = time.perf_counter()
                             ttft_ms = round((first_output_perf - stream_started) * 1000.0, 3)
-                        units = text_units(event.text)
+                        units = tool_counter.feed(event.text)
                         stream_tokens += units
                         response.tool_arg_units += units
                     tool_id = _unique_tool_id(event.tool_id) if event.tool_id else ""
@@ -553,6 +586,13 @@ class _AgentStreamMixin:
             text_synced = True
             if response.end is None:
                 raise UpstreamError("模型响应异常结束，工具未执行")
+            if response.end.stop_reason == "refusal":
+                # A provider may refuse after streaming tentative calls. Never
+                # execute these or replay them as unanswered calls on the next turn.
+                response.calls.clear()
+                response.end = replace(response.end, response_items=[
+                    item for item in response.end.response_items if item.get("type") != "function_call"
+                ])
             if assigned_seq and response.end.response_items:
                 item_cursors: dict[str, int] = {}
                 rewritten_items = []
@@ -659,6 +699,9 @@ class _AgentStreamMixin:
                 response.visible_chars = len(validated)
                 yield Event(text=validated)
                 yield Event(text_done=True)
+        except _DraftThinkingLimit:
+            record('draft_thinking_redirect', estimated_thinking_units=response.thinking_units)
+            raise
         except asyncio.CancelledError:
             if response.end is None:
                 record('request_error', error_type='CancelledError')
@@ -823,6 +866,24 @@ class _AgentStreamMixin:
             if isinstance(tool, dict) and tool.get("name")
         )
         truncated = 0
+        compact_retry = False
+        draft = state.active_response.draft_budget
+        redirected = False
+
+        def retry_space(guidance: str) -> tuple[str, int]:
+            # Each strategy replaces the previous hint. Reserve only the new
+            # wrapper and its text in addition to the original input.
+            suffix = ('\n' if base_reminder else '') + system_reminder(guidance)
+            window = self.context_manager.context_window
+            available = window - state.full_input - state.safety
+            if window > 0:
+                tokenizer = getattr(self.context_manager, '_tokenizer', lambda: None)()
+                available -= request_overhead(Request(reminder=suffix), tokenizer=tokenizer) + 1
+            limit = state.budget.limits.max_output_tokens_per_request
+            if limit is not None:
+                available = min(available, limit)
+            return base_reminder + suffix, available
+
         truncation_elapsed = 0.0
         malformed_tool_retries = 0
         empty_reply_retries = 0
@@ -835,6 +896,8 @@ class _AgentStreamMixin:
         while True:
             emitted = False
             attempt_started = time.monotonic()
+            if not truncated and not redirected:
+                state.active_response.draft_budget = draft
             try:
                 async with aclosing(self._stream_until_steering(
                     state.conv, state.active_response, request,
@@ -845,6 +908,16 @@ class _AgentStreamMixin:
                         if event.tool is not None and event.tool.phase == ToolPhase.REQUESTED:
                             state.pending_tools[event.tool.tool_id] = (event.tool.name, event.tool.arguments)
                         yield event
+                if not self._steering_cut_stream and state.pending_tools:
+                    final_call_ids = {call.tool_id for call in state.active_response.calls}
+                    for tool_id in list(state.pending_tools):
+                        if tool_id in final_call_ids:
+                            continue
+                        name, arguments = state.pending_tools.pop(tool_id)
+                        yield Event(tool=ToolEvent(
+                            tool_id, name, arguments, ToolPhase.END,
+                            Result('工具请求未完成，此步骤未执行。', True, 'stream_interrupted'),
+                            'not_applied'))
                 leaked_markup = (
                     detect_leaked_tool_markup(
                         state.active_response.text,
@@ -853,6 +926,9 @@ class _AgentStreamMixin:
                     if (
                         offered_tool_names
                         and request.output_contract is None
+                        and state.active_response.end is not None
+                        and state.active_response.end.stop_reason != "refusal"
+                        and not requested_literal(state.active_response.text, self._task_goal)
                         and not state.active_response.calls
                         and not self._steering_cut_stream
                     )
@@ -893,6 +969,9 @@ class _AgentStreamMixin:
                                 _EMPTY_REPLY_GUIDANCE
                             )
                         continue
+                    if state.active_response.end and state.active_response.calls:
+                        state.peak_thinking_units = max(state.peak_thinking_units, state.active_response.thinking_units,
+                                                        state.active_response.end.reasoning_tokens)
                     break
                 if malformed_tool_retries >= MALFORMED_TOOL_CALL_MAX_RETRIES:
                     if getattr(self, '_trace', None) is not None:
@@ -933,12 +1012,44 @@ class _AgentStreamMixin:
                         _LEAKED_TOOL_CALL_GUIDANCE
                     )
                 continue
+            except _DraftThinkingLimit:
+                # The stream has closed. No text, tool invocation or signed
+                # reasoning from this discarded attempt enters the conversation.
+                assert draft is not None
+                if self.steering.pending:
+                    self._steering_cut_stream = True
+                    state.active_response = _Response()
+                    break
+                state.draft_redirected = True
+                redirected = True
+                state.total_retries += 1
+                state.active_response = _Response()
+                # Only adjust independent reasoning controls. Preserve space for a long write.
+                if supports_thinking_budget(self.provider):
+                    request.max_thinking_tokens = draft.review_after
+                request.reminder, available = retry_space(
+                    '上次生成持续重复，尚未执行新操作。保留已完成的检查，简短构思，'
+                    '按用户要求继续一个可验证的小步骤。长文件可分步写入，之后补全并验收。')
+                if self.context_manager.context_window > 0 and available < state.output_budget:
+                    if available < ARTIFACT_OUTPUT_FLOOR:
+                        raise ContextCompactionError('上下文剩余空间不足，无法安全重试。')
+                    state.output_budget = available
+                    request.max_output_tokens = available
+                yield Event(reset_text=True)
+                yield Event(notice='检测到持续重复的思考，尚未输出正文或调用工具。已保留之前的操作，正在分步重试。',
+                            notice_kind='retry')
+                continue
             except PromptTooLongError as exc:
+                for tool_id, (name, arguments) in state.pending_tools.items():
+                    yield Event(tool=ToolEvent(
+                        tool_id, name, arguments, ToolPhase.END,
+                        Result('对话内容过长，正在压缩重试，此步骤未执行。', True, 'stream_interrupted'),
+                        'not_applied'))
+                state.pending_tools.clear()
                 if emergency_compacted:
                     raise
                 emergency_compacted = True
                 state.active_response = _Response()
-                state.pending_tools.clear()
                 async with aclosing(self._prepare_emergency_compaction(
                     state.conv, request, state.tool_defs, state.active_block,
                     state.output_budget, state.safety, exc, state.skip_emergency_compaction,
@@ -962,6 +1073,9 @@ class _AgentStreamMixin:
                         cache_read=usage.cache_read, cache_write=usage.cache_write or usage.cache_creation,
                         input_includes_cache=usage.input_includes_cache, response_model=usage.response_model,
                     )
+                if exc.truncation_cause and exc.truncation_cause not in {"thinking_exhausted", "tool_args_truncated"}:
+                    # A policy stop cannot be fixed by increasing the output budget.
+                    raise LLMError(str(exc), error_code=exc.truncation_cause) from exc
                 truncation_elapsed += attempt_elapsed
                 resp = state.active_response
                 had_pending_tools = bool(state.pending_tools)
@@ -971,14 +1085,26 @@ class _AgentStreamMixin:
                     text_units=resp.text_units,
                     tool_arg_units=resp.tool_arg_units,
                     has_pending_tools=had_pending_tools,
+                    usage=exc.usage,
                 )
                 guidance = truncation_retry_guidance(cause, truncated_tools, offered_tools=offered_tool_names)
-                available = self.context_manager.context_window - state.full_input - state.safety
-                if self.context_manager.context_window > 0:
-                    available -= text_units(guidance)
-                limit = state.budget.limits.max_output_tokens_per_request
-                if limit is not None:
-                    available = min(available, limit)
+                # On a long shared-budget response, replaying 100k+ tokens can
+                # repeat the same failure. Retry only the unexecuted step once.
+                compact_step = (
+                    truncated == 1 and had_pending_tools and cause == 'tool_args_truncated'
+                    and not final_round
+                    and (redirected or (state.output_budget > OUTPUT_BUDGET_CEILING and (
+                        attempt_elapsed >= TRUNCATION_SLOW_RETRY_SECONDS
+                        or (exc.usage is not None and exc.usage.reasoning_tokens >= OUTPUT_BUDGET_CEILING))))
+                )
+                if compact_step:
+                    guidance += ' 本轮只提交一个完整的小步骤，控制在约 4000 tokens 内，收到执行结果后再继续。'
+                retry_reminder, available = retry_space(guidance)
+                compact_budget = 0
+                if compact_step:
+                    compact_budget = state.budget.limits.limit_output(state.output_budget)
+                    if self.context_manager.context_window > 0:
+                        compact_budget = min(compact_budget, available)
                 grown = grow_output_budget(state.output_budget, available=available)
                 # 运行时自发现：任何未收录的新模型只要实测吐出思考 token 且撞上 thinking_exhausted，
                 # 在未手动钉死 max_output_tokens 且窗口足够时，直接跃迁到安全思考基线（65,536）
@@ -1048,7 +1174,10 @@ class _AgentStreamMixin:
                 )
                 if (
                     truncated > TRUNCATION_MAX_RETRIES
-                    or (not grown and not same_budget_retry)
+                    or compact_retry
+                    or (redirected and cause == 'thinking_exhausted' and not had_pending_tools and not resp.text_units)
+                    or (compact_step and compact_budget < ARTIFACT_OUTPUT_FLOOR)
+                    or (not compact_step and not grown and not same_budget_retry)
                     or repeated_thinking_loop
                     or slow_zero_progress
                     or slow_thinking_exhausted
@@ -1058,10 +1187,15 @@ class _AgentStreamMixin:
                         code=had_pending_tools or state.completion.ui.active,
                         cause=cause,
                         truncated_tools=truncated_tools,
-                        attempts=max(0, truncated - 1),
+                        attempts=max(0, truncated - 1) + int(redirected),
                         elapsed_seconds=truncation_elapsed,
                     ) from exc
                 retry_budget = grown if grown else state.output_budget
+                if compact_step:
+                    compact_retry = True
+                    retry_budget = compact_budget
+                    if supports_thinking_budget(self.provider):
+                        request.max_thinking_tokens = min(request.max_thinking_tokens or 4_096, 4_096)
                 state.total_retries += 1
                 yield Event(reset_text=True)
                 state.active_response = _Response()
@@ -1069,7 +1203,12 @@ class _AgentStreamMixin:
                     f"把上限提到 {retry_budget:,}" if retry_budget > state.output_budget
                     else f"保持上限 {retry_budget:,}"
                 )
-                if cause == 'thinking_exhausted':
+                if compact_step:
+                    notice = (
+                        '模型输出被截断，本次工具调用未执行。已保留之前的操作，'
+                        f'正在用较小步骤重试一次（本次上限 {retry_budget:,} tokens）。'
+                    )
+                elif cause == 'thinking_exhausted':
                     notice = (
                         f"思考过程耗尽单轮上限（{state.output_budget:,} tokens），"
                         f"已要求精简思考并改为分步交付，{budget_action} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
@@ -1086,12 +1225,12 @@ class _AgentStreamMixin:
                         f"已改为精简分步并{budget_action} 后重试（第 {truncated}/{TRUNCATION_MAX_RETRIES} 次）…"
                     )
                 yield Event(notice=notice, notice_kind="retry")
-                if grown and cause != 'thinking_exhausted' and not explicit_cap:
+                if grown and not compact_step and cause != 'thinking_exhausted' and not explicit_cap:
                     prev_floor = int(getattr(self, '_turn_output_floor', 0) or 0)
                     self._turn_output_floor = max(prev_floor, grown)
                 state.output_budget = retry_budget
                 request.max_output_tokens = retry_budget
-                request.reminder = (f"{base_reminder}\n" if base_reminder else "") + system_reminder(guidance)
+                request.reminder = retry_reminder
             except (RateLimitError, NetworkError) as exc:
                 consecutive_retries += 1
                 attempt_seconds = time.monotonic() - attempt_started

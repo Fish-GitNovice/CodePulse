@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from uuid import uuid4
 from typing import TYPE_CHECKING, Any, AsyncIterator
 from urllib.parse import urlsplit
@@ -39,6 +40,7 @@ from . import (
     request_context,
     safe_error_text,
     sdk_client_options,
+    provider_stream_items,
     stream_client,
 )
 from .errors import (
@@ -96,6 +98,15 @@ class OpenAICompatProvider:
         self._stream_usage_supported = True
         # Reasoning models can reject sampling overrides while thinking.
         self._gen_options = generation_options(cfg)
+        from ..reasoning import sampling_policy
+        policy = sampling_policy(cfg)
+        self._sampling_changes = {}
+        for key in ("temperature", "top_p"):
+            requested = cfg.params.get(key, getattr(cfg, key, None))
+            actual = self._gen_options.get(key)
+            if requested is not None and requested != actual:
+                self._sampling_changes[key] = {"requested": requested, "effective": actual}
+        self._sampling_reason = policy.reason
         self._routine_gen_options = generation_options(cfg, routine=True)
 
     @property
@@ -112,9 +123,9 @@ class OpenAICompatProvider:
 
     @property
     def cache_guided_instructions(self) -> bool:
-        """Use the implicit-cache prefix layout on verified DeepSeek-V4.1-Flash models."""
+        """Use the stable locally authored prefix for DeepSeek tool requests."""
         slug = canonical_deepseek_slug(self._model)
-        return self._prompt_cache == "auto" and slug.startswith("deepseek-v4.1-flash")
+        return self._prompt_cache == "auto" and bool(slug)
 
     @property
     def context_window(self) -> int:
@@ -140,21 +151,30 @@ class OpenAICompatProvider:
         #    （该协议没有独立 system 参数，和 Responses 不同）
         messages = build_chat_completion_messages(
             req.messages,
-            include_reasoning=self.chat_reasoning,
+            include_reasoning=bool(req.tools) and self.chat_reasoning and req.chat_reasoning is not False,
             strip_old_reasoning=True,
         )
-        if req.system.stable:
-            content: Any = req.system.stable
-            if self._prompt_cache == 'ephemeral':
-                content = [{'type': 'text', 'text': req.system.stable,
-                            'cache_control': {'type': 'ephemeral'}}]
-            messages.insert(0, {"role": "system", "content": content})
         context = request_context(req)
-        if context:
-            # P1-7: 严格的 Chat Completions 端点会拒绝「非首条 system」。把每轮都会变
-            # 的运行时上下文（环境快照、模式提醒）改作末尾 user 轮发送：它之前的整段
-            # 历史逐轮不变，隐式前缀缓存继续命中；块内仍带「不是用户原文」的包装，边界
-            # 不混进真实用户材料。与 Anthropic 把动态尾块放在缓存断点之后是同一落点。
+        context_role = os.getenv("CODEPULSE_CONTEXT_ROLE", "auto").strip().lower()
+        if context_role not in {"auto", "system", "user"}:
+            raise ValueError("CODEPULSE_CONTEXT_ROLE must be auto, system or user")
+        # Use one leading system message on strict endpoints. Keep the existing
+        # cache layout for unknown relays unless the operator opts into system.
+        in_system = context_role == "system" or (context_role == "auto" and self.chat_reasoning)
+        stable = req.system.stable
+        if context and in_system:
+            stable = "\n\n".join(filter(None, (stable, context)))
+        if stable:
+            content: Any = stable
+            if self._prompt_cache == 'ephemeral':
+                content = []
+                if req.system.stable:
+                    content.append({'type': 'text', 'text': req.system.stable,
+                                    'cache_control': {'type': 'ephemeral'}})
+                if context and in_system:
+                    content.append({'type': 'text', 'text': context})
+            messages.insert(0, {"role": "system", "content": content})
+        if context and not in_system:
             messages.append({"role": "user", "content": context})
 
         # 注意：这里的预算参数叫 max_tokens（Responses API 叫 max_output_tokens）
@@ -190,9 +210,12 @@ class OpenAICompatProvider:
             kwargs["stream_options"] = {"include_usage": True}
         if req.tools:
             kwargs["tools"] = build_tool_definitions(req.tools, "openai-compat", strict=self.strict_tools)
+        if self._sampling_changes and req.audit is not None:
+            req.audit("sampling_policy", changes=self._sampling_changes, reason=self._sampling_reason)
         record_transport(req, kwargs, 'openai-compat')
 
         stop_reason = None
+        refused = False
         usage_in = usage_out = cache_read = cache_write = 0
         usage_available = cache_read_available = False
         reasoning_tokens = 0
@@ -223,7 +246,7 @@ class OpenAICompatProvider:
                 from ..quota_feature import record_stream_completed_if_enabled, record_stream_headers_if_enabled
                 record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
                 response_id = response_model = ""
-                async for chunk in stream:
+                async for chunk in provider_stream_items(stream):
                     chunk_id = getattr(chunk, "id", None)
                     if not response_id and isinstance(chunk_id, str) and chunk_id.strip():
                         response_id = chunk_id
@@ -250,19 +273,26 @@ class OpenAICompatProvider:
                     if not chunk.choices:
                         continue
                     choice = chunk.choices[0]
-                    if choice.finish_reason and (stop_reason is None or not (calls and choice.finish_reason == "stop")):
+                    if choice.finish_reason and (stop_reason in (None, "stop")
+                                                 or choice.finish_reason == "content_filter"
+                                                 or (choice.finish_reason == "length" and stop_reason != "content_filter")):
                         stop_reason = choice.finish_reason
                     delta_obj = choice.delta
                     if delta_obj is None:
                         continue
-                    reasoning = getattr(delta_obj, "reasoning_content", None)
-                    if reasoning:
+                    reasoning = getattr(delta_obj, "reasoning_content", None) or getattr(delta_obj, "reasoning", None)
+                    if isinstance(reasoning, str) and reasoning:
                         thinking_parts.append(reasoning)
                         yield ThinkingDelta(text=reasoning)
-                    if delta_obj.content:
+                    refusal = getattr(delta_obj, "refusal", None)
+                    if isinstance(refusal, str) and refusal:
+                        refused = True
+                        yield TextDelta(text=refusal)
+                    elif getattr(delta_obj, "content", None):
                         yield TextDelta(text=delta_obj.content)
-                    for delta in delta_obj.tool_calls or []:
-                        raw_index = delta.index if isinstance(delta.index, int) else None
+                    for delta in getattr(delta_obj, "tool_calls", None) or []:
+                        raw_index = getattr(delta, "index", None)
+                        raw_index = raw_index if isinstance(raw_index, int) else None
                         if raw_index is not None:
                             if raw_index in active_raw_index:
                                 mapped_index = active_raw_index[raw_index]
@@ -276,29 +306,16 @@ class OpenAICompatProvider:
                             existing_call = calls.get(mapped_index)
                             incoming_name = (delta.function.name if delta.function else "") or ""
                             incoming_args = (delta.function.arguments if delta.function else "") or ""
-                            deferred_id_same_call = bool(
-                                existing_call is not None
-                                and not existing_call["id"]
-                                and delta.id
-                                and incoming_name == existing_call["name"]
-                                and not incoming_args
+                            # Repeated names are metadata, not fragments of a new call.
+                            # No JSON parsing per fragment. Split only at a fresh object
+                            # boundary with positive evidence of a distinct call.
+                            new_after_unnamed = bool(
+                                existing_call and not existing_call["id"] and existing_call["args"]
+                                and existing_call["args"][-1].rstrip().endswith("}")
+                                and incoming_name and incoming_args.lstrip().startswith("{")
+                                and (incoming_name != existing_call["name"] or
+                                     (not delta.id and existing_call["args"] != ["{}"]))
                             )
-                            new_after_unnamed = False
-                            if (
-                                existing_call is not None
-                                and not existing_call["id"]
-                                and not deferred_id_same_call
-                                and existing_call["name"]
-                                and existing_call["args"]
-                                and incoming_name
-                            ):
-                                if incoming_name != existing_call["name"]:
-                                    new_after_unnamed = True
-                                else:
-                                    try:
-                                        new_after_unnamed = isinstance(json.loads("".join(existing_call["args"])), dict)
-                                    except (ValueError, TypeError, RecursionError):
-                                        new_after_unnamed = False
                             if existing_call is not None and (
                                 new_after_unnamed
                                 or (delta.id and existing_call["id"] and delta.id != existing_call["id"])
@@ -317,16 +334,16 @@ class OpenAICompatProvider:
                         else:
                             call_index = max(calls, default=0)
                         state = calls.setdefault(call_index, {"id": "", "emitted_id": "", "name": "", "args": [], "started": False})
-                        had_id = bool(state["id"])
                         if delta.id:
                             state["id"] = delta.id
                         if delta.function:
-                            if delta.function.name and not (
-                                (state["args"] or (delta.id and not had_id))
-                                and delta.function.name == state["name"]
-                            ):
-                                state["name"] += delta.function.name
+                            name = delta.function.name or ""
+                            if name and name != state["name"] and not state["started"]:
+                                state["name"] = name if name.startswith(state["name"]) else state["name"] + name
                             fragment = delta.function.arguments or ""
+                            if (not state["started"] and state["args"] == ["{}"] and
+                                    fragment.lstrip().startswith("{") and (not name or name == state["name"])):
+                                state["args"].clear()
                             if not state["started"] and state["name"] and state["id"] and state["args"]:
                                 # Open the call once the upstream id is known and something is
                                 # already buffered, flushing it first: every event then carries
@@ -347,6 +364,9 @@ class OpenAICompatProvider:
             # Even a length-limited response can be billed. Notify before the
             # terminal event, since callers need not resume the generator.
             record_stream_completed_if_enabled(self._endpoint_host, self._connection_id)
+            if refused and stop_reason not in {"length", "content_filter"}:
+                stop_reason = "refusal"
+                calls.clear()
             if calls and stop_reason in {"function_call", "stop"}:
                 stop_reason = "tool_calls"
             end = StreamEnd(
@@ -371,7 +391,8 @@ class OpenAICompatProvider:
                     output_limit=kwargs["max_tokens"], usage=end if usage_available else None,
                 )
             if stop_reason == "content_filter":
-                raise LLMError("Chat Completions 输出被内容安全策略拦截（content_filter）")
+                raise ResponseIncompleteError("Chat Completions 输出被内容安全策略拦截（content_filter）",
+                                              truncation_cause="content_filter", usage=end if usage_available else None)
             if thinking_parts:
                 yield ThinkingComplete(thinking="".join(thinking_parts))
             for index in sorted(calls):
@@ -463,7 +484,9 @@ class OpenAICompatProvider:
             raise NetworkError(
                 f"兼容接口流式传输中断（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e
-        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError) as e:
-            raise UpstreamError(
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise UpstreamError(f"流式响应解码失败：{safe_error_text(e)}") from e
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            raise LLMError(
                 f"兼容接口流式响应解析异常（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e

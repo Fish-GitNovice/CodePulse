@@ -31,6 +31,36 @@ def test_task_status_polling_is_not_a_stalled_task():
         assert observation(tracker, name='TaskGet') == 0
 
 
+def test_progress_update_requires_fresh_success_not_retries_or_polling():
+    tracker = ToolProgress()
+    assert not tracker.has_new_result
+    observation(tracker)
+    assert tracker.has_new_result
+    observation(tracker)
+    assert not tracker.has_new_result
+    observation(tracker, name='TaskGet', value='pending')
+    assert not tracker.has_new_result
+    tracker.observe([ToolCallComplete('id', 'read', {'path': 'b'})], [ToolResultBlock('id', 'missing', True)])
+    assert not tracker.has_new_result
+    observation(tracker, value='changed')
+    assert tracker.has_new_result
+    observation(tracker, name='update_plan', value='step completed')
+    assert not tracker.has_new_result
+    observation(tracker, name='search', value='same match', path='first')
+    assert tracker.has_new_result
+    observation(tracker, name='search', value='same match', path='second')
+    assert not tracker.has_new_result
+
+
+def test_cache_receipt_does_not_cancel_a_fresh_result_in_the_same_batch():
+    tracker = ToolProgress()
+    tracker.observe(
+        [ToolCallComplete('1', 'read', {'path': 'a'}), ToolCallComplete('2', 'read', {'path': 'b'})],
+        [ToolResultBlock('1', 'new evidence'), ToolResultBlock('2', '{"code":"already_read","content":"cached"}')],
+    )
+    assert tracker.has_new_result
+
+
 def test_preview_retries_cannot_be_reset_by_unrelated_successes():
     tracker = ToolProgress()
     for index in range(6):
@@ -212,3 +242,91 @@ def test_identical_task_polling_eventually_warns_and_stalls():
     # New polling evidence resets the polling streak.
     tracker.observe([call], [ToolResultBlock('poll', 'completed')])
     assert tracker.poll_rounds == 0 and not tracker.stalled
+
+
+def test_agent_reads_required_file_after_five_optional_misses(tmp_path):
+    import asyncio
+    from codepulse.agent import Agent
+    from codepulse.conversation import Conversation
+    from codepulse.llm import StreamEnd, TextDelta
+    from codepulse.tool import new_default_registry
+
+    (tmp_path / 'required.txt').write_text('REQUIRED_CONTENT_OK', encoding='utf-8')
+    seen_tools = []
+    step = {'index': 0}
+
+    class Provider:
+        name, model, context_window = 'offline', 'test-model', 128_000
+
+        async def stream(self, request):
+            idx = step['index']
+            step['index'] += 1
+            seen_tools.append({t['name'] for t in request.tools})
+            if idx < 5:
+                yield ToolCallComplete(f'opt-{idx}', 'read', {'path': f'optional_{idx}.txt'})
+                yield StreamEnd(stop_reason='tool_calls')
+            elif idx == 5:
+                assert 'read' in seen_tools[-1]
+                assert 'find' not in seen_tools[-1] and 'search' not in seen_tools[-1]
+                yield ToolCallComplete('req', 'read', {'path': 'required.txt'})
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                assert any('REQUIRED_CONTENT_OK' in r.content for m in request.messages for r in m.tool_results)
+                yield TextDelta('已读取必要文件 required.txt。')
+                yield StreamEnd()
+
+    conv = Conversation()
+    conv.add_user('检查 5 个可选文件，最后读取 required.txt。')
+    agent = Agent(Provider(), new_default_registry(tmp_path), 'system', cwd=str(tmp_path))
+
+    async def collect():
+        return [ev async for ev in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert events[-1].outcome == 'answered'
+    assert '已读取必要文件' in conv.history[-1].content
+
+
+def test_search_miss_with_new_command_result_does_not_stall(tmp_path):
+    import asyncio
+    from codepulse.agent import Agent
+    from codepulse.conversation import Conversation
+    from codepulse.llm import StreamEnd, TextDelta
+    from codepulse.permission import PermissionEngine
+    from codepulse.tool import new_default_registry
+
+    step = {'index': 0}
+
+    class Provider:
+        name, model, context_window = 'offline', 'test-model', 128_000
+
+        async def stream(self, request):
+            idx = step['index']
+            step['index'] += 1
+            if idx < 7:
+                yield ToolCallComplete(f's-{idx}', 'search', {'pattern': f'NO_SUCH_TOKEN_{idx}'})
+                yield ToolCallComplete(f'r-{idx}', 'run', {'command': f'echo progress-{idx}'})
+                yield StreamEnd(stop_reason='tool_calls')
+            else:
+                yield TextDelta('全部独立命令已取得新结果。')
+                yield StreamEnd()
+
+    conv = Conversation()
+    conv.add_user('每轮同时搜索和运行独立命令，最后汇总。')
+    agent = Agent(
+        Provider(),
+        new_default_registry(tmp_path),
+        'system',
+        cwd=str(tmp_path),
+        permission_engine=PermissionEngine(tmp_path, mode='bypassPermissions', user_dir=tmp_path / 'u'),
+    )
+
+    async def collect():
+        return [ev async for ev in agent.run(conv)]
+
+    events = asyncio.run(collect())
+    assert events[-1].outcome == 'answered'
+    assert events[-1].stop_reason != 'no_progress'
+    run_results = [r for m in conv.history for r in m.tool_results if r.tool_use_id.startswith('r-')]
+    assert len(run_results) == 7 and all(not r.is_error and 'progress-' in r.content for r in run_results)
+    assert not any('停止重复执行' in (ev.notice or '') for ev in events)

@@ -54,7 +54,7 @@ def reply_focus(text: str) -> str:
         r'(?:[，,]\s*(?:别|不要|不用)(?:给我)?(?:提|给)?建议)?|不想听建议)[。！!]*$',
         text,
     ):
-        return '只用对方说过的具体细节，像聊天一样简短回应一两句就好（≤60字）。别编造细节、替对方定义情绪、重复安慰、劝导、提建议或邀请继续说。'
+        return '只用对方说过的具体细节，像聊天一样简短回应一两句就好。别编造细节、替对方定义情绪、重复安慰、劝导、提建议或邀请继续说。'
     if (re.match(r'^(?:请|麻烦)?(?:你)?(?:只)?用一句话(?:解释|概括|说明|回答|总结)', text)
             or re.search(r'[，。！？；\s](?:只用|限|只要)?一句话(?:[，,](?:不要|不必|无需|不用)[^。！？]{1,12})?[。！!]*$', text)):
         return '用户明确限定一句话的部分只写一句完整的话，不附加解释或例子。其他任务仍按要求完成。'
@@ -95,7 +95,7 @@ _PERM_PREF_RE = re.compile(
     r"(?:长期|永久|整个会话|整个对话|全程|接下来凡是|一直|始终|一律|"
     r"(?:默认都(?:用|以|按|给|回答|回复|输出|带|保持)|(?:回答|回复|输出|代码|对话)默认|默认有[一二两三四五\d]+个偏好)|"
     r"(?<![完之过后了到线启录布交束回来])(?<!如果我)(?<!如果)(?<!万一)(?<!假如)(?:以后|今后)"
-    r"(?!\s*(?:再(?:说|看|聊|定|决定)|(?:才|会|就|想|要|可能|需要|再\s*[A-Za-z_])))|"
+    r"(?=[\s，,：:]*(?:你|请|我(?:希望|喜欢|偏好|要求)|每|都|不要|别|必须|默认|尽量|一律|只|用|按|给|在|写|称呼|叫我|回答|回复|输出|对话|聊天|代码|遇到|涉及|如果|凡是|无论|优先|记得|保持|不再|所有|任何|统一))|"
     r"后续(?:对话|回答|回复|输出|均|都|一律|请|默认|不要|别|保持|只|每轮|所有|统一)|"
     r"我的(?:阅读)?习惯|我的环境|长期约定|长期偏好|长期背景|长期规范|"
     r"改一下偏好|更新(?:一下)?(?:长期)?偏好|记住(?:我的)?(?:长期)?偏好|"
@@ -169,7 +169,7 @@ _PREF_ITEM_COUNT_RE = re.compile(
     re.I,
 )
 _EXACT_ITEMS_RE = re.compile(
-    r"(?:仅|恰好|刚好|砍到|压成|压缩成|拆成|分成|只列|只给|只写)\s*(\d{1,2})\s*"
+    r"(?:仅|恰好|刚好|砍到|压成|压缩成|拆成|分成|只列|只给|只写)\s*(\d{1,2}|[两二三四五六七八九十])\s*"
     r"(?:个)?(?:核心)?(?:步骤|步|条|项|点|个原则|原则|要点)|"
     r"(?:设计|列出|给出)[^，。！？\n]{0,24}?的\s*(\d{1,2})\s*(?:个)?(?:核心)?(?:原则|要点|步骤)",
     re.I,
@@ -370,6 +370,8 @@ def _extract_compacted_long_term_prefs(messages: Sequence[Any]) -> list[str]:
             clean = line.strip().lstrip("-*• ").strip()
             if not clean:
                 continue
+            if re.search(r"已(?:取消|撤销|废止|失效|作废|被替代)|不再(?:有效|适用|生效)|(?:cancelled|revoked|superseded)", clean, re.I):
+                continue
             if re.search(r"临时|一次性|已完成|仅(?:此|本次|该次)|不要将|勿误记|不得将|单次", clean) and not re.search(r"长期有效偏好|长期偏好|永久", clean):
                 continue
             if re.search(r"长期(?:有效)?偏好|永久|始终|一律|永远不要|绝对不要|以后每次", clean):
@@ -393,16 +395,28 @@ def _extract_user_texts(messages: Sequence[Any]) -> list[str]:
     return out
 
 
+_CANCEL_PREF_RE = re.compile(r"取消.{0,12}(?:限制|偏好|约定)|\bcancel\b.{0,20}\bpreference\b", re.I)
+
+
+def _active_preferences(prior: Sequence[str], latest: str, messages: Sequence[Any]) -> list[str]:
+    if _PREF_OVERRIDE_RE.search(latest) or _CANCEL_PREF_RE.search(latest):
+        return []
+    return _effective_persistent_prefs(prior, _extract_compacted_long_term_prefs(messages))
+
+
 def _effective_persistent_prefs(prior: Sequence[str], compacted_prefs: Sequence[str] = ()) -> list[str]:
     """Return active permanent preferences, discarding older ones superseded by an explicit override."""
     active: list[str] = [p for p in compacted_prefs if p]
     for t in prior:
+        if _CANCEL_PREF_RE.search(t):
+            active.clear()
+            # A replacement can be supplied after cancellation in the same turn.
+            t = _CANCEL_PREF_RE.split(t, maxsplit=1)[-1].lstrip("，,。；; ")
+            if not _PERM_PREF_RE.search(t):
+                continue
         if _TEMP_SCOPE_RE.search(t) and not _PERM_PREF_RE.search(t):
             continue
         if _PREF_OVERRIDE_RE.search(t):
-            if re.search(r"取消.{0,12}(?:限制|偏好|约定)|\bcancel\b.{0,20}\bpreference\b", t, re.I):
-                active.clear()
-                continue
             active.clear()
             if not re.search(r"这一轮|仅此一次|本次只|这次只", t):
                 active.append(t)
@@ -416,7 +430,7 @@ def _active_task_prior(prior: Sequence[str]) -> list[str]:
     """Return prior user turns belonging to the current ongoing task (excluding one-off temp scopes)."""
     active: list[str] = []
     for text in reversed(prior[-4:]):
-        if _TASK_SWITCH_RE.search(text):
+        if _TASK_SWITCH_RE.search(text) or _CANCEL_PREF_RE.search(text):
             break
         if _TEMP_SCOPE_RE.search(text) and not _PERM_PREF_RE.search(text):
             continue
@@ -509,7 +523,7 @@ def _parse_item_counts(texts: Sequence[str]) -> tuple[int | None, int | None]:
         for m in _EXACT_ITEMS_RE.finditer(t):
             num_s = m.group(1) or m.group(2)
             if num_s:
-                n = int(num_s)
+                n = int(num_s) if num_s.isdigit() else _CN_EXACT_NUM[num_s]
                 if 2 <= n <= 20:
                     exact_val = n
                     max_val = None
@@ -603,20 +617,9 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         return None
     latest = _strip_code_fences(user_msgs[-1]).strip()
     prior = [_strip_code_fences(t).strip() for t in user_msgs[:-1]]
-    compacted_prefs = _extract_compacted_long_term_prefs(messages)
     is_task_switch = bool(prior and _TASK_SWITCH_RE.search(latest))
-    active_prior = [] if is_task_switch else _active_task_prior(prior)
-    cancelled_perm = any(
-        re.search(r"取消.{0,12}(?:限制|偏好|约定)|\bcancel\b.{0,20}\bpreference\b", t, re.I)
-        for t in user_msgs[1:]
-    )
-    persistent_prior = (
-        []
-        if cancelled_perm
-        else _effective_persistent_prefs(prior, compacted_prefs=compacted_prefs)
-    )
-    if _PREF_OVERRIDE_RE.search(latest):
-        persistent_prior = []
+    active_prior = [] if is_task_switch or _CANCEL_PREF_RE.search(latest) else _active_task_prior(prior)
+    persistent_prior = _active_preferences(prior, latest, messages)
     pref_and_task_turns = [*persistent_prior, *[t for t in active_prior if t not in persistent_prior], latest]
     task_turns = [*active_prior, latest]
 
@@ -785,11 +788,7 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
     cues: list[str] = []
 
     # 1. Persistent session preferences (only active, non-superseded; safely parses <context-summary> sec 6)
-    compacted_prefs = _extract_compacted_long_term_prefs(messages)
-    cancelled = any(re.search(r"取消.{0,12}(?:限制|偏好|约定)", t) for t in user_msgs[1:])
-    persistent_notes: list[str] = []
-    if not cancelled and not _PREF_OVERRIDE_RE.search(latest):
-        persistent_notes = [t[:140] for t in _effective_persistent_prefs(prior, compacted_prefs=compacted_prefs)]
+    persistent_notes = [t[:140] for t in _active_preferences(prior, latest, messages)]
     if persistent_notes:
         cues.append(
             "【长期偏好】保持本会话当前生效的长期偏好（新偏好覆盖冲突旧偏好，除非本轮明确声明例外）："
@@ -816,31 +815,30 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
                 f"【精确字数】仅回复恰好 {spec.exact_char_count} 个字（不含多余标点、前缀、换行或补充说明）。"
             )
         elif spec.explicit_max_sentences == 1:
-            cues.append("【严格一句】仅输出 1 句凝练完整话（单句、单段，≤95 字），准确涵盖核心含义，不加开场白、额外解释、举例、对比建议或总结。")
+            cues.append("【严格一句】仅输出 1 句凝练完整话（单句、单段），准确涵盖核心含义，不加开场白、额外解释、举例、对比建议或总结。")
         elif spec.command_only:
             cues.append("【严格单命令】只输出最直接有效的 1 条核心命令本身，禁止附带 # 注释、前置查询、诊断命令、替代变体或解释文字。")
         elif spec.local_explain:
             cues.append(
-                "【严格局部单点】仅用单段 1–3 句（≤145 字）解释用户点名的那一处，直接讲清核心作用；"
+                "【严格局部单点】聚焦用户指定的部分，简洁解释用户点名的那一处，直接讲清核心作用；"
                 "严禁第二段换词复述、等价代码写法、要点清单或未请求的底层细节。"
             )
         elif spec.key_config_only:
             cues.append(
-                "【严格关键配置】仅给出最核心必需的 1 处关键配置及重载命令（≤220 字；若另一层默认无限制用半句带过），"
-                "严禁科普原理或附带缓冲/超时参数、应用层校验代码、验证脚本、CDN 或多级代理提醒。"
+                "【严格关键配置】聚焦用户指定的配置，说明生效条件和必要的验证步骤。"
             )
         elif spec.single_issue_only:
-            cues.append("【仅指一处】只指出最核心的 1 个真实隐患/Bug（≤140 字），绝不顺带补充第二个问题或多余假设。")
+            cues.append("【仅指一处】只指出最核心的 1 个真实隐患/Bug，绝不顺带补充第二个问题或多余假设。")
         elif spec.short_closed_fact_q:
-            cues.append("【简短是非问答】直接先给明确结论，再用至多 1 句说明规范/事实依据（≤110 字）；未要求时绝不额外罗列替代格式、变通做法或扩展建议。")
+            cues.append("【简短是非问答】直接先给明确结论，再简要说明依据和适用条件；未要求时绝不额外罗列替代格式、变通做法或扩展建议。")
         elif spec.short_single_fact_q:
-            cues.append("【单问直答】用户只问了一个明确事实问题：用 1 句直给核心答案（≤55 字），严禁自行扩展举例、代码块、典型场景清单、关联命令、补充说明或额外建议。")
+            cues.append("【单问直答】直接给出答案，必要时说明适用条件或不确定性。")
         elif spec.simple_compare_or_howto:
-            cues.append("【简明直答】用 1–3 句（≤170 字）直接回答核心区别或最常用命令，不附带额外补充列表、响应头冷知识、重复小结或延伸场景。")
+            cues.append("【简明直答】先说核心区别或做法，按问题复杂度补充依据、限制和必要步骤。")
         elif spec.brief_requested:
             cues.append("【简明直答】用户明确要求简短/简要回答：直奔核心机制与要点，篇幅紧凑精炼，不铺陈背景、完整示例代码、冗长排查清单或总结段。")
         elif spec.colloquial_quick_q:
-            cues.append("【口语轻问直答】用户是快节奏口语轻问：用 2–4 句大白话直给含义或最直接的 1 种改法（≤260 字），点到即止，不写成教程、多方案枚举或长清单。")
+            cues.append("【口语轻问直答】用户是快节奏口语轻问：用通俗语言说明含义或做法，点到即止，不写成教程、多方案枚举或长清单。")
         elif _LOCAL_FOCUS_RE.search(latest):
             cues.append("【严格局部聚焦】只答用户明确点名的部分，不展开未问及的周边背景、替代方案或扩展建议。")
         elif spec.explicit_max_chars is not None or spec.explicit_max_sentences is not None or _CONCISE_LIMIT_RE.search(latest):
@@ -857,7 +855,7 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
                 if spec.required_keep_terms else ""
             )
             cues.append(
-                "【延续本任务精简约束】前轮已要求精简压缩，最终成品务必紧凑短小（≤190 字，直接列核心步骤，"
+                "【延续本任务精简约束】前轮已要求精简压缩，最终成品务必紧凑短小（直接列核心步骤，"
                 "删去冗余的目标/前提/风控/通过标准/交付物等重复小节）" + keep_hint + "。"
             )
         elif spec.is_detailed:

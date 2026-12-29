@@ -437,7 +437,7 @@ class AgentTool:
                     denied_tools=denied,
                     dont_ask=definition.dont_ask,
                     origin="fork" if is_fork else "definition",
-                    tool_loading=caller[0].tool_loading if caller is not None else None,
+                    tool_loading=caller[0].tool_loading_override if caller is not None else None,
                 ),
                 runtime=AgentRuntime(
                     file_history=history,

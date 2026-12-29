@@ -37,12 +37,13 @@ from ..permission.models import APPROVAL_TTL_SECONDS, PermissionMode
 from ..prompt import build_system_prompt, compose_role_prompt, plan_reminder, reply_reminder, system_reminder
 from ..prompt.scoped import ScopedInstructions
 from ..tool import Registry
-from ..tool.ask_user import MAX_QUESTION_CHAIN, asked_in_chain
+from ..tool.ask_user import MAX_QUESTION_CHAIN, asked_rounds_in_chain
 from .pending_question import pending_choice
 from .continuation_guard import (
     MAX_PREMATURE_STOP_RECOVERIES,
     continuation_nudge_reminder,
     detect_premature_stop,
+    read_only_wrap_up,
     is_continuation_request,
     is_status_check_request,
     pending_file_verification,
@@ -72,7 +73,7 @@ from .runner_phases import _AgentPhasesMixin
 from .runner_stream import _AgentStreamMixin
 from .runner_tools import _AgentToolsMixin
 from .budget import TurnBudget, TurnLimits
-from .tool_loading import DISCOVERY_NAME, ToolLoading
+from .tool_loading import DISCOVERY_NAME, ToolLoading, select_tool_loading_mode
 from .explicit_steps import FirstProbe
 from .repair_guard import RepairGuard
 from .plan import PlanDoc, PlanStore
@@ -80,6 +81,7 @@ from .spec_check import audit as audit_spec, checklist_reminder, extract_turn_co
 from ..skills import ActiveSkills
 from .steering import SteeringInbox, SteerResult, wrap_steering_content
 from ..request_trace import TurnTrace
+from ..work_updates import WorkUpdates
 
 from .types import (
     CANCELLED_NOTICE,
@@ -144,10 +146,10 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self.provider = provider
         self.include_environment = bool(include_environment)
         self.stop_after_tool_batch = bool(options and options.stop_after_tool_batch)
-        self.tool_loading = tool_loading if tool_loading is not None else os.getenv('CODEPULSE_TOOL_LOADING', 'adaptive')
-        if self.tool_loading not in {'full', 'adaptive', 'guided'}:
+        explicit_loading = tool_loading if tool_loading is not None else os.getenv('CODEPULSE_TOOL_LOADING')
+        if explicit_loading is not None and explicit_loading not in {'full', 'adaptive', 'guided'}:
             raise ValueError('tool_loading must be full, adaptive or guided')
-        self._tool_loading = ToolLoading() if self.tool_loading != 'full' else None
+        self._tool_loading: ToolLoading | None = None
         self._mcp_warm_tasks: set[asyncio.Task[None]] = set()
         self._base_request_overhead = 0
         self._current_messages_tokens = 0
@@ -296,6 +298,13 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                 and registry.get("read_image") is not None):
             denied_by_cap.add("review_ui")
         self.capability_denied_tools = frozenset(denied_by_cap)
+        # Child agents can have different windows and authorized registries.
+        # Only an explicit override is inherited, never an automatic decision.
+        self.tool_loading_override = explicit_loading
+        self.tool_loading = explicit_loading or select_tool_loading_mode(
+            self._available_tool_definitions(PlanMode.NORMAL), int(getattr(provider, 'context_window', 0) or 0),
+        )
+        self._tool_loading = ToolLoading() if self.tool_loading != 'full' else None
         # Hook 引擎：为 None 时所有 dispatchHook 调用都是空操作，Agent 行为与
         # 未安装 Hook 系统时完全一致（测试与 fork 子 Agent 都走这条路径）。
         if isinstance(hook_engine, HookEngine) and getattr(getattr(registry, "sandbox", None), "root_only", False):
@@ -707,23 +716,12 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
 
     def _reset_turn_state(self, conv: Conversation) -> None:
         self.permission_unavailable.clear()
+        self._project_rules.begin_turn()
         self.steering.open()
         self._tool_loading = ToolLoading() if self.tool_loading != 'full' else None
-        if self._tool_loading is not None:
-            # 同一会话内保留先前轮次已使用过的非核心工具，避免多轮对话反复
-            # 退回 discover_tools 多等一轮推理，并保住工具定义前缀缓存。
-            prior_tools = {
-                call.name
-                for message in conv.history
-                for call in message.tool_uses
-                if call.name and call.name != DISCOVERY_NAME
-                and self.registry.get(call.name) is not None
-                and self._tool_allowed(call.name)
-                and (self.tool_filter is None or self.tool_filter(call.name))
-            }
-            if prior_tools:
-                self._tool_loading.loaded.update(prior_tools)
         self._task_goal = self._last_user_text(conv)
+        if self._tool_loading is not None:
+            self._tool_loading.restore(conv.history, self._available_tool_definitions(PlanMode.NORMAL), goal=self._task_goal)
         self._decision_guard = ''
         self._decision_warned = False
         self._lookup_warned = False
@@ -759,16 +757,16 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self.permission_engine.set_scope(self.turn_scope)
         # 回答提问继续任务时，把追问预算送到模型眼前的决策点上：提示词它可能不重读，
         # 但这句 reminder 在下一次请求里一定出现。能定的都自己定，别把机会浪费掉。
-        asked = asked_in_chain(conv.history)
-        if asked:
-            left = MAX_QUESTION_CHAIN - len(asked)
+        rounds = asked_rounds_in_chain(conv.history)
+        if rounds:
+            left = MAX_QUESTION_CHAIN - rounds
             if left > 0:
-                budget_note = (f'本任务已向用户追问 {len(asked)} 次（上限 {MAX_QUESTION_CHAIN} 次）。'
+                budget_note = (f'本任务已向用户追问 {rounds} 次（上限 {MAX_QUESTION_CHAIN} 次）。'
                                f'剩下的不确定项能定的都自己定并说明假设；再追问最多还有 {left} 次机会。')
             else:
                 budget_note = (f'本任务已向用户追问 {MAX_QUESTION_CHAIN} 次，达到上限。'
-                               '剩下的不确定项一律按现有信息选合理默认值继续并说明假设，'
-                               '再调用 ask_user 只会被打回。')
+                               '常规不确定项一律按现有信息选合理默认值继续并说明假设，'
+                               '再调用 ask_user 只会被打回（高危不可逆二次确认及需用户本人登录/验证交接除外）。')
             self.context_manager.runtime.append_reminders([budget_note])
 
     def _init_turn_trace(self) -> TurnTrace:
@@ -828,7 +826,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         state.finished = False
         reviewed = self._reply_review_active() and state.turn_contract is None
         if state.turn_contract is None and active_response.text:
-            from .reply_review import collapse_stitched_duplicate_draft, strip_leaked_system_reminders
+            from .reply_review import collapse_stitched_duplicate_draft, strip_leaked_system_reminders, verbatim_reply
             from .runner_stream import strip_leaked_tool_markup
             user_texts = [m.content for m in conv.history if m.role == 'user' and not m.tool_results and m.content]
             original_text = active_response.text
@@ -839,7 +837,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                     iteration=iteration,
                     removed_chars=len(original_text) - len(cleaned_text),
                 )
-            dsml_stripped = strip_leaked_tool_markup(cleaned_text)
+            dsml_stripped = strip_leaked_tool_markup(cleaned_text, user_text=self._last_user_text(conv))
             if dsml_stripped != cleaned_text:
                 if self._trace is not None:
                     self._trace.write(
@@ -848,7 +846,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                         removed_chars=len(cleaned_text) - len(dsml_stripped),
                     )
                 cleaned_text = dsml_stripped
-            if reviewed and cleaned_text:
+            if reviewed and cleaned_text and not verbatim_reply(request.messages):
                 collapsed = collapse_stitched_duplicate_draft(cleaned_text)
                 if collapsed is not None:
                     cleaned_text = collapsed
@@ -879,8 +877,11 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             op.get('tool') in domain_tools for op in (report.get('operations') or ())
         )
         from ..harness_profile import is_legacy, is_minimal
-        waiting_for_user = not self.is_subagent and pending_choice(active_response.text) is not None
-        if (not state.quantitative_review_used and not final_round and not waiting_for_user
+        refused = active_response.end is not None and active_response.end.stop_reason == 'refusal'
+        can_ask = (not refused and not self.is_subagent and not self.dont_ask and state.turn_contract is None
+                   and self._tool_allowed('ask_user') and (not self.tool_filter or self.tool_filter('ask_user')))
+        skip_repair = refused or (can_ask and pending_choice(active_response.text, user_text=goal) is not None)
+        if (not state.quantitative_review_used and not final_round and not skip_repair
                 and not self._task_updates and not self.steering.pending and state.turn_contract is None
                 and state.mode is PlanMode.NORMAL and iteration < self.max_iterations
                 and not state.budget.closing and (state.quantity_checkpoint or self._decision_guard)):
@@ -899,7 +900,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         premature = (
             None
             if (is_minimal() or state.turn_contract is not None or state.mode is not PlanMode.NORMAL
-                or waiting_for_user)
+                or skip_repair)
             else detect_premature_stop(
                 active_response.text,
                 had_tools=state.progress.completed > 0,
@@ -946,7 +947,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             return
         missing_ui = completion.ui.assessment()['missing']
         ui_needs_retest = is_legacy() or (completion.ui.tested_revision != completion.ui.revision)
-        if (not is_minimal() and not waiting_for_user and ui_needs_retest and completion.ui.can_trigger_recovery()
+        if (not is_minimal() and not skip_repair and ui_needs_retest and completion.ui.can_trigger_recovery()
                 and state.turn_contract is None
                 and state.mode is PlanMode.NORMAL and iteration < self.max_iterations):
             completion.ui.mark_recovery_triggered()
@@ -974,11 +975,11 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         artifacts = list((report.get('delivery') or {}).get('artifacts') or [])
         violations = (
             []
-            if (state.turn_contract is not None or waiting_for_user)
+            if (state.turn_contract is not None or skip_repair)
             else await asyncio.to_thread(self._spec_audit, active_response.text, artifacts)
         )
         self.spec_violations = violations
-        if (not is_minimal() and violations and not waiting_for_user and not self._spec_repair_used and not final_round
+        if (not is_minimal() and violations and not skip_repair and not self._spec_repair_used and not final_round
                 and state.turn_contract is None
                 and state.mode is PlanMode.NORMAL and iteration < self.max_iterations):
             self._spec_repair_used = True
@@ -999,7 +1000,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             return
         if reviewed:
             from ..prompt.projection import is_builtin_system_prompt
-            if (not is_minimal() and not waiting_for_user
+            if (not is_minimal() and not skip_repair
                     and state.mode is PlanMode.NORMAL
                     and is_builtin_system_prompt(self.system)):
                 async for ev in self._run_reply_calibration(
@@ -1011,7 +1012,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         from ..verification import detect_false_completion_claim
         false_claim = (
             None
-            if (state.turn_contract is not None or waiting_for_user or state.mode is not PlanMode.NORMAL)
+            if (state.turn_contract is not None or skip_repair or state.mode is not PlanMode.NORMAL)
             else detect_false_completion_claim(active_response.text, report)
         )
         if false_claim is not None:
@@ -1043,7 +1044,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             banner = f'注意：以下操作未成功（{failed_list}），当前为部分完成而非全部完成。\n\n'
             if not active_response.text.startswith('注意：以下操作未成功'):
                 # A second false all-clear cannot be left in the delivered answer.
-                active_response.text = banner.rstrip() + ' 请核对失败回执，修复后重新验证原任务。'
+                corrected = active_response.text.replace(claimed_phrase, '部分完成', 1)
+                active_response.text = banner + corrected
                 if active_response.end is not None:
                     active_response.end = replace(active_response.end, response_items=[])
                 if active_response.visible_chars > 0:
@@ -1088,7 +1090,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         self.completion_report = await asyncio.to_thread(self._assess_delivery, completion)
         self.completion_report['goal'] = {'original': self._task_goal, 'updates': self._task_updates}
         self.completion_report['pending_steering'] = 0
-        waited = None if (self.is_subagent or was_empty_reply) else pending_choice(active_response.text)
+        waited = pending_choice(active_response.text, user_text=goal) if can_ask and not was_empty_reply else None
         from ..verification import completion_notice, should_save_report, task_status
         saved_report = self.completion_report if should_save_report(self.completion_report) else None
         self._save(
@@ -1154,6 +1156,8 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
         """Persist assistant tool calls, execute tool batch, and update loop-progress guards."""
         assert state.active_response is not None and state.request is not None
         conv, active_response, request = state.conv, state.active_response, state.request
+        if active_response.text.strip():
+            state.work_updates.observe(active_response.text)
         self._save(conv, active_response)
         self._usage(conv, active_response, request)
         state.response_saved = True
@@ -1280,6 +1284,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
             turn_contract=turn_contract,
             progress=ToolProgress(self.stall_policy),
             turn_started=time.perf_counter(),
+            work_updates=WorkUpdates(self._task_goal),
         )
         with bind_log_context(
             trace_id=self._trace.trace_id,
@@ -1360,7 +1365,16 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                     verified_final = (
                         not state.stalled
                         and not state.active_response.calls
-                        and (final_status == 'completed' or (iteration == 1 and final_status == 'answered'))
+                        and (final_status == 'completed' or (final_status == 'answered' and (
+                            iteration == 1 or (
+                                not self.is_subagent and not deadline_closing and state.turn_contract is None
+                                and not self._workspace_mutated and not self._input_failures
+                                and state.progress.completed > 0 and not self._repair_guard.missing
+                                and not self.steering.pending
+                                and not (self.plan and any(step.status != 'completed' for step in self.plan.steps))
+                                and read_only_wrap_up(self._last_user_text(conv), state.active_response.text)
+                            )
+                        )))
                     )
                     if final_round and not verified_final:
                         assert state.request is not None
@@ -1370,7 +1384,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                             user_texts = [m.content for m in conv.history if m.role == 'user' and not m.tool_results and m.content]
                             orig_final = state.active_response.text
                             cleaned_final = strip_leaked_system_reminders(orig_final, user_texts=user_texts)
-                            dsml_stripped = strip_leaked_tool_markup(cleaned_final)
+                            dsml_stripped = strip_leaked_tool_markup(cleaned_final, user_text=self._last_user_text(conv))
                             if dsml_stripped != cleaned_final:
                                 if self._trace is not None:
                                     self._trace.write(

@@ -117,7 +117,7 @@ def test_variant_empty_queries_count_and_new_evidence_resets():
     p = ToolProgress(StallPolicy.with_limits(discovery_rounds=3))
     for i in range(3):
         p.observe([ToolCallComplete(str(i), "find", {"pattern": f"p{i}"})], [ToolResultBlock(str(i), "未找到匹配文件")])
-    assert p.discovery_exhausted and p.stalled
+    assert p.discovery_exhausted and not p.stalled
     p.observe([ToolCallComplete("4", "read", {"path": "new"})], [ToolResultBlock("4", "new evidence")])
     assert p.discovery_misses == p.discovery_rounds == 0 and not p.stalled
     for i in range(10):

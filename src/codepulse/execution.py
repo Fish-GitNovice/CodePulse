@@ -416,6 +416,19 @@ def is_explicit_retryable_error(result) -> bool:
     code = str(getattr(result, 'code', '') or '')
     if code in _ALWAYS_UNCERTAIN_CODES:
         return False
+    # A missing prerequisite is a precondition failure only when the tool
+    # confirms that classification, with no transport or partial-commit signals.
+    if code in {'missing_token', 'missing_config', 'missing_dependency', 'missing_prerequisite',
+                'missing_credential', 'missing_credentials', 'missing_permission'}:
+        detail = str(getattr(result, 'content', '') or '')
+        if _UNCERTAIN_TRANSPORT_RE.search(detail):
+            return False
+        try:
+            payload = json.loads(detail)
+        except (ValueError, RecursionError):
+            return False
+        return (isinstance(payload, dict) and set(payload) == {'error'}
+                and str(payload['error']).split(':', 1)[0].strip() == code)
     if code in _EXPLICIT_RETRYABLE_CODES:
         return True
     content = str(getattr(result, 'content', '') or '')
@@ -440,7 +453,7 @@ def mutation_uncertain(result, read_only=False):
             'tool_filtered', 'path_outside_project', 'plan_mode_blocked', 'file_not_found', 'not_a_file',
             'file_exists', 'shell_unavailable', 'shell_start_error', 'process_protected', 'video_generation_not_configured',
             'video_generation_config_error', 'image_generation_not_configured', 'project_instructions_required',
-            'automation_precondition', 'local_state_changed', 'user_steering_pending', 'already_executed',
+            'automation_precondition', 'project_instructions_unavailable', 'local_state_changed', 'user_steering_pending', 'already_executed',
             'git_unavailable', 'not_a_repository', 'git_nothing_staged', 'git_conflict',
             'git_dirty_worktree', 'git_remote_missing', 'precondition_failed'}
     if not result.is_error or read_only or result.code in safe:

@@ -170,7 +170,7 @@ class TeamRuntime:
                 denied_tools=list(definition.disallowed_tools),
                 dont_ask=definition.dont_ask,
                 origin="team",
-                tool_loading=base.tool_loading,
+                tool_loading=base.tool_loading_override,
             ),
             runtime=AgentRuntime(
                 permission_engine=base.permission_engine,

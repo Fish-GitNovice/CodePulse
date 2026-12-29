@@ -350,6 +350,78 @@ def test_p1_2_tool_progress_catches_varying_unedited_run_probes_and_resets_on_ed
     assert not tracker3.stalled
     assert tracker3.unedited_run_failures == 0 and tracker3.unedited_run_probes == 0
 
+    # Succeeding at probe 5 after 3 failed runs must NOT stall right after recovery.
+    tracker4 = ToolProgress()
+    for idx in range(3):
+        tracker4.observe(
+            [ToolCallComplete(f"rf{idx}", "run", {"command": f"javac fail_{idx}"})],
+            [ToolResultBlock(f"rf{idx}", f'{{"exit_code": 1, "stderr": "err {idx}"}}', True)],
+        )
+    tracker4.observe(
+        [ToolCallComplete("rok1", "run", {"command": "dir jars"})],
+        [ToolResultBlock("rok1", '{"exit_code": 0, "stdout": "spring-jcl.jar"}', False)],
+    )
+    tracker4.observe(
+        [ToolCallComplete("rok2", "run", {"command": "java HashTool"})],
+        [ToolResultBlock("rok2", '{"exit_code": 0, "stdout": "MATCH=true"}', False)],
+    )
+    assert tracker4.unedited_run_failures == 3 and tracker4.unedited_run_probes == 5
+    assert not tracker4.stalled
+
+    # Mixed rounds with both passing and failing runs must NOT be counted as failed shell-probing rounds.
+    tracker5 = ToolProgress()
+    for idx in range(6):
+        tracker5.observe(
+            [
+                ToolCallComplete(f"mok{idx}", "run", {"command": f"check_ok_{idx}"}),
+                ToolCallComplete(f"mfl{idx}", "run", {"command": f"check_fail_{idx}"}),
+            ],
+            [
+                ToolResultBlock(f"mok{idx}", f'{{"exit_code": 0, "stdout": "ok-{idx}"}}', False),
+                ToolResultBlock(f"mfl{idx}", f'{{"exit_code": 1, "stderr": "err-{idx}"}}', True),
+            ],
+        )
+    assert tracker5.unedited_run_failures == 0 and tracker5.unedited_run_probes == 0
+    assert not tracker5.stalled
+
+    # Warning and stall must never fire on the exact same round (give the model one turn to react).
+    tracker6 = ToolProgress()
+    tracker6.observe(
+        [ToolCallComplete("w0", "run", {"command": "mysql -e bad_col"})],
+        [ToolResultBlock("w0", '{"exit_code": 1, "stderr": "Unknown column"}', True)],
+    )
+    for idx in range(2):
+        tracker6.observe(
+            [ToolCallComplete(f"wp{idx}", "run", {"command": f"desc_tbl_{idx}"})],
+            [ToolResultBlock(f"wp{idx}", f'{{"exit_code": 0, "stdout": "col-{idx}"}}', False)],
+        )
+    # One mixed round clears clean streak without adding a failure, then another ok run pushes probes to 5
+    tracker6.observe(
+        [
+            ToolCallComplete("wm_ok", "run", {"command": "check_ok"}),
+            ToolCallComplete("wm_fl", "run", {"command": "findstr missing"}),
+        ],
+        [
+            ToolResultBlock("wm_ok", '{"exit_code": 0, "stdout": "FRONT=200"}', False),
+            ToolResultBlock("wm_fl", '{"exit_code": 1, "stderr": "not found"}', True),
+        ],
+    )
+    tracker6.observe(
+        [ToolCallComplete("wp_last", "run", {"command": "mysql select"})],
+        [ToolResultBlock("wp_last", '{"exit_code": 0, "stdout": "rows"}', False)],
+    )
+    tracker6.observe(
+        [ToolCallComplete("w1", "run", {"command": "mysqldump bad"})],
+        [ToolResultBlock("w1", '{"exit_code": 1, "stderr": "mysqldump error"}', True)],
+    )
+    assert tracker6.warning_due is True
+    assert not tracker6.stalled
+    tracker6.observe(
+        [ToolCallComplete("w2", "run", {"command": "mysqldump bad2"})],
+        [ToolResultBlock("w2", '{"exit_code": 1, "stderr": "mysqldump error 2"}', True)],
+    )
+    assert tracker6.stalled is True
+
 
 def test_p1_2_slim_prompt_rules_and_byte_budget(monkeypatch):
     monkeypatch.delenv("CODEPULSE_HARNESS_PROFILE", raising=False)

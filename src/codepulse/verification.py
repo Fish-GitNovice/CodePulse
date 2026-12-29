@@ -350,19 +350,124 @@ def _test_scope(command: str) -> str:
 
 
 _TEST_PASS_RECEIPT_RE = re.compile(
-    r'(?:\b[1-9]\d*\s+passed\b(?!.*\b(?:failed|error|errors)\b))'
-    r'|(?:\bRan\s+[1-9]\d*\s+tests?\b[\s\S]*\bOK\b(?!.*\bFAILED\b))'
-    r'|(?:\bTests?\s+run:\s*[1-9]\d*,\s*Failures:\s*0,\s*Errors:\s*0\b)'
+    r'(?:\b[1-9]\d*\s+passed\b(?!.*\b[1-9]\d*\s+(?:failed|errors?)\b))'
     r'|(?:\btest\s+result:\s*ok\.\s*[1-9]\d*\s+passed;\s*0\s+failed\b)',
     re.I,
 )
 
-_CODE_SUFFIXES = frozenset({
-    '.py', '.pyi', '.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs',
-    '.go', '.rs', '.java', '.kt', '.c', '.cc', '.cpp', '.h', '.hpp',
-    '.cs', '.rb', '.php', '.swift', '.scala', '.lua', '.sql',
-    '.sh', '.bash', '.ps1', '.bat', '.cmd',
-})
+_JAVA_RESULTS = re.compile(
+    r'\bTests?\s+run:\s*([\d,]{1,18}),\s*Failures:\s*(\d{1,12}),\s*Errors:\s*(\d{1,12})(?:,\s*Skipped:\s*([\d,]{1,18}))?', re.I,
+)
+_UNIT_RESULTS = re.compile(r'\bRan\s+(\d+)\s+tests?\b[^\n]*\s+OK\b(?:\s*\(([^)]*)\))?', re.I)
+_CARGO_IGNORED_RESULTS = re.compile(
+    r'\btest\s+result:\s*ok\.\s*([0-9]+)\s+passed;\s*0\s+failed;\s*([0-9]+)\s+ignored\b', re.I,
+)
+_SKIPPED_COUNT_RE = re.compile(r'\b([1-9]\d*)\s+(?:skipped|ignored)\b', re.I)
+
+
+def _test_receipt_info(output: str) -> dict | None:
+    """Classify test output into passed, partial_skipped, all_skipped, or failed."""
+    output = re.sub(r'\x1b\[[0-9;]*m', '', output)
+    java = _JAVA_RESULTS.findall(output)
+    if java:
+        counts = [tuple(int(n.replace(',', '') or '0') for n in row) for row in java]
+        if any(failed or errors for _, failed, errors, _ in counts):
+            return {'status': 'failed', 'test_state': 'failed'}
+        ran_any = any(total > skipped for total, _, _, skipped in counts)
+        skipped_total = sum(skipped for _, _, _, skipped in counts)
+        if not ran_any:
+            return {'status': 'skipped', 'test_state': 'all_skipped', 'skipped': skipped_total}
+        if skipped_total > 0:
+            return {'status': 'passed', 'test_state': 'partial_skipped', 'skipped': skipped_total}
+        return {'status': 'passed', 'test_state': 'passed'}
+    units = _UNIT_RESULTS.findall(output)
+    if units:
+        ran_any = False
+        skipped_total = 0
+        for total, extra in units:
+            skipped = re.search(r'\bskipped=(\d+)', extra)
+            skip_count = int(skipped[1][:12]) if skipped else 0
+            skipped_total += skip_count
+            if len(total) <= 12 and int(total) > skip_count:
+                ran_any = True
+        if not ran_any:
+            return {'status': 'skipped', 'test_state': 'all_skipped', 'skipped': skipped_total}
+        if skipped_total > 0:
+            return {'status': 'passed', 'test_state': 'partial_skipped', 'skipped': skipped_total}
+        return {'status': 'passed', 'test_state': 'passed'}
+    if re.search(r'\b[1-9]\d*\s+(?:failed|errors?)\b|\b(?:failures|errors)=[1-9]\d*\b', output, re.I):
+        return {'status': 'failed', 'test_state': 'failed'}
+    cargo = _CARGO_IGNORED_RESULTS.findall(output)
+    if cargo:
+        passed_total = sum(int(p) for p, _ in cargo)
+        ignored_total = sum(int(i) for _, i in cargo)
+        if passed_total <= 0:
+            return {'status': 'skipped', 'test_state': 'all_skipped', 'skipped': ignored_total}
+        if ignored_total > 0:
+            return {'status': 'passed', 'test_state': 'partial_skipped', 'skipped': ignored_total}
+        return {'status': 'passed', 'test_state': 'passed'}
+    if _TEST_PASS_RECEIPT_RE.search(output):
+        skipped_match = _SKIPPED_COUNT_RE.search(output)
+        if skipped_match:
+            return {'status': 'passed', 'test_state': 'partial_skipped', 'skipped': int(skipped_match[1])}
+        return {'status': 'passed', 'test_state': 'passed'}
+    if re.search(r'\b\d+\s+(?:skipped|ignored)\b|\bno tests ran\b|\bTests are skipped\b|\[no test files\]|\bcollected 0 items\b', output, re.I):
+        return {'status': 'skipped', 'test_state': 'all_skipped'}
+    return None
+
+
+def _test_receipt(output: str) -> str | None:
+    """Return the coarse status for a test runner output receipt."""
+    info = _test_receipt_info(output)
+    return info['status'] if info else None
+
+
+_SUITE_LANGUAGES = {
+    'pytest unittest nosetests tox': {'.py', '.pyi'},
+    'npm yarn pnpm bun vitest jest': {'.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.vue'},
+    'mvn gradle gradlew': {'.java', '.kt', '.scala'},
+    'go': {'.go'}, 'cargo': {'.rs'}, 'dotnet': {'.cs'}, 'phpunit': {'.php'},
+    'ctest': {'.c', '.cc', '.cpp', '.h', '.hpp'},
+}
+
+
+def _suite_covers(op: dict, target: str) -> bool:
+    """Only infer suite-level checks for an unfiltered, matching project suite."""
+    command = op['target']
+    driver = _TEST_DRIVER.match(command)
+    if not driver or not op.get('run_cwd') or not Path(target).is_relative_to(Path(op['run_cwd'])):
+        return False
+    executable = driver[0].lower().replace('\\', '/').rsplit('/', 1)[-1]
+    executable = re.sub(r'^.*\s-m\s+', '', executable).lstrip(' &"\'')
+    name = re.split(r"""[\s."']""", executable)[0]
+    # Unknown flags may select a subset. A focused run verifies the command,
+    # but needs independent file checks to establish coverage of an edit.
+    allowed = r'-[qv]+|--quiet|--verbose|--runInBand|--run'
+    if any(not (re.fullmatch(allowed, arg) or (name == 'go' and arg == './...'))
+           for arg in command[driver.end():].split()):
+        return False
+    return any(name in names.split() and Path(target).suffix.lower() in extensions
+               for names, extensions in _SUITE_LANGUAGES.items())
+
+
+_HEX_COMMIT_RE = re.compile(r'^[0-9a-f]{7,64}$', re.I)
+
+
+def _commit_matches(commit: str | None, hashes: set[str]) -> bool:
+    """Match exact commit IDs, or unique-length hex prefixes (>=7 chars)."""
+    if not commit or not isinstance(commit, str):
+        return False
+    if commit in hashes:
+        return True
+    if not _HEX_COMMIT_RE.fullmatch(commit):
+        return False
+    low = commit.lower()
+    return any(
+        _HEX_COMMIT_RE.fullmatch(h) and (h.lower().startswith(low) or low.startswith(h.lower()))
+        for h in hashes
+    )
+
+
 _SCRIPT_SUFFIXES = frozenset({'.py', '.sh', '.bash', '.ps1', '.bat', '.cmd', '.js', '.mjs', '.cjs', '.ts'})
 _BLOCKED_FAILURE_CODES = frozenset({
     'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable',
@@ -829,9 +934,12 @@ class CompletionTracker:
         self._created_paths: set[str] = set()
         self._deleted_paths: set[str] = set()
         self._script_refs: dict[str, set[str]] = {}
-        self._git_reads: list[tuple[str, int]] = []
+        self._git_reads: list[tuple[str, int, set[str]]] = []
+        # Keep environment values out of persisted reports and model reminders.
+        self._env_ids: dict[tuple[tuple[str, str], ...], int] = {(): 0}
+        self._encoding_failures: set[int] = set()
+        self._utf8_retries: dict[int, int] = {}
         self._edit_positions: dict[str, int] = {}
-        self._succeeded_web_research: bool = False
 
     def _resolved_path(self, value):
         if not isinstance(value, (str, Path)) or not value:
@@ -885,15 +993,48 @@ class CompletionTracker:
         if call.arguments.get('path'):
             # The failure itself must remain reportable for malformed paths.
             target = self._resolved_path(target) or str(target)
-        # Different parameterized external calls must not overwrite one another.
-        key = (call.tool_name, str(target) or json.dumps(call.arguments, sort_keys=True))
-        # Keep failed test runs even if a later invocation has the same text
-        # but no passing receipt or a different execution directory.
-        if call.tool_name == 'run' and result.is_error and _TEST_DRIVER.match(str(target)):
-            key = (call.tool_name, f'{target}#{self.position}')
-        # Administrative calls do not create a separate business deliverable.
         administrative = {'load_skill', 'ask_user', 'schedule', 'TeamCreate', 'TeamDelete', 'TaskCreate',
                           'TaskUpdate', 'deliver'}
+        track = (not read_only and call.tool_name not in administrative) or result.is_error
+        returned = {}
+        if track or call.tool_name in {'git_status', 'git_log', 'run'}:
+            try:
+                payload = json.loads(result.content)
+                if isinstance(payload, dict):
+                    returned = payload
+            except (ValueError, TypeError):
+                pass
+        repo_path = None
+        if call.tool_name in {'git_status', 'git_log', 'git_stage', 'git_unstage', 'git_commit'}:
+            status = returned.get('status')
+            root = returned.get('root') or (status.get('root') if isinstance(status, dict) else None)
+            repo_path = self._resolved_path(root or call.arguments.get('path') or '.')
+
+        key = (call.tool_name, str(target) or json.dumps(call.arguments, sort_keys=True))
+        run_cwd = run_shell = None
+        run_env = 0
+        if call.tool_name == 'run':
+            cwd = returned.get('cwd') or call.arguments.get('cwd') or '.'
+            run_cwd = self._resolved_path(cwd) or str(cwd)
+            run_shell = str(returned.get('shell') or call.arguments.get('shell') or '').lower()
+            raw_env = returned.get('env') if isinstance(returned.get('env'), dict) else call.arguments.get('env')
+            if isinstance(raw_env, dict):
+                env = tuple(sorted((str(k), str(v)) for k, v in raw_env.items()))
+                run_env = self._env_ids.setdefault(env, len(self._env_ids))
+                if str(raw_env.get('PYTHONIOENCODING', '')).lower() in {'utf8', 'utf-8'}:
+                    other = tuple(pair for pair in env if pair[0] != 'PYTHONIOENCODING')
+                    self._utf8_retries[self.position] = self._env_ids.setdefault(other, len(self._env_ids))
+            if result.is_error and 'UnicodeEncodeError' in result.content:
+                self._encoding_failures.add(self.position)
+            # Failed tests need a positive retry receipt, not merely another invocation.
+            attempt = self.position if result.is_error and _TEST_DRIVER.match(str(target)) else None
+            key = ('run', json.dumps([target, run_cwd, run_shell, run_env, attempt]))
+        elif call.tool_name == 'git_commit' and returned.get('commit'):
+            key = ('git_commit', json.dumps([repo_path, returned['commit']]))
+        elif call.tool_name in {'git_stage', 'git_unstage'} and isinstance(call.arguments.get('paths'), list) and call.arguments['paths']:
+            import posixpath
+            staged_targets = sorted(posixpath.normpath(str(p).replace('\\', '/')) for p in call.arguments['paths'])
+            key = (call.tool_name, json.dumps([repo_path, staged_targets]))
         if not result.is_error:
             if call.tool_name == 'deliver' and target:
                 self._delivered_paths.add(str(target))
@@ -926,27 +1067,24 @@ class CompletionTracker:
                         self._deleted_paths.discard(resolved)
                         self._record_script_refs(resolved, call.arguments.get('patch'))
             elif call.tool_name == 'run' and isinstance(call.arguments.get('command'), str):
-                for deleted in _extract_cleanup_deleted_paths(call.arguments['command'], self.project):
+                for deleted in _extract_cleanup_deleted_paths(call.arguments['command'], Path(run_cwd)):
                     self._deleted_paths.add(deleted)
-            elif call.tool_name in {'git_status', 'git_log', 'git_diff'}:
-                self._git_reads.append((call.tool_name, self.position))
-            elif call.tool_name in {'web_search', 'web_fetch'}:
-                self._succeeded_web_research = True
+            elif repo_path and call.tool_name in {'git_status', 'git_log'}:
+                commits = returned.get('commits') or []
+                hashes = {str(c['hash']) for c in commits if isinstance(c, dict) and c.get('hash')}
+                if returned.get('head'):
+                    hashes.add(str(returned['head']))
+                if hashes:
+                    self._git_reads.append((repo_path, self.position, hashes))
         if not result.is_error and (read_only or call.tool_name in administrative):
             self.operations.pop(key, None)
             # Clear earlier schema-rejected invalid_arguments attempts on the same
             # read-only tool once a corrected call to that tool succeeds.
             for old, op in list(self.operations.items()):
-                if (read_only and old[0] == call.tool_name and op.get('read_only')
+                if (read_only and call.tool_name != 'web_fetch' and old[0] == call.tool_name and op.get('read_only')
                         and op.get('code') == 'invalid_arguments'):
                     self.operations.pop(old)
-        if (not read_only and call.tool_name not in administrative) or result.is_error:
-            try:
-                returned = json.loads(result.content)
-            except (ValueError, TypeError):
-                returned = {}
-            if not isinstance(returned, dict):
-                returned = {}
+        if track:
             op_evidence = getattr(result, 'verification', None)
             if (op_evidence is None and call.tool_name == 'run' and not result.is_error
                     and call.tool_id in getattr(self.ui, 'accepted_run_ids', ())):
@@ -963,19 +1101,14 @@ class CompletionTracker:
                 combined_out = '\n'.join(
                     str(returned.get(field) or '') for field in ('stdout', 'stderr')
                 )
-                if _TEST_PASS_RECEIPT_RE.search(combined_out):
-                    op_evidence = {'status': 'passed', 'scope': 'test_runner_receipt'}
-            repo_path = (
-                self._resolved_path(call.arguments.get('path', '.'))
-                if call.tool_name in {'git_stage', 'git_unstage', 'git_commit'}
-                else None
-            )
+                test_info = _test_receipt_info(combined_out)
+                if test_info:
+                    op_evidence = {'scope': 'test_runner_receipt', **test_info}
             self.operations[key] = {'tool': call.tool_name, 'tool_id': call.tool_id, 'target': str(target) or key[1], 'failed': result.is_error,
-                                    'run_cwd': (returned.get('cwd') or call.arguments.get('cwd') or str(self.project))
-                                    if call.tool_name == 'run' else None,
+                                    'run_cwd': run_cwd, 'run_shell': run_shell, 'run_env': run_env,
                                     'read_only': bool(read_only), 'position': self.position,
                                     'page_id': returned.get('page_id', call.arguments.get('page_id')),
-                                    'repo': repo_path,
+                                    'repo': repo_path, 'commit': returned.get('commit') if call.tool_name == 'git_commit' else None,
                                     'code': result.code, 'evidence': op_evidence}
             for path in patch_targets[1:]:
                 resolved = self._resolved_path(path) or path
@@ -1116,7 +1249,6 @@ class CompletionTracker:
         return (
             self._version, self.position, len(self.checks), len(self.unverified_artifacts),
             len(self._delivered_paths), len(self._deleted_paths), len(self._git_reads),
-            self._succeeded_web_research,
             ui.active, ui.game, ui.graphics, ui.recreate, ui.changed,
             ui.position, ui.revision, ui.tested_revision,
             len(ui.screenshots), len(ui.viewed), len(ui.visual_issues), len(ui.visual_advisories),
@@ -1247,17 +1379,23 @@ class CompletionTracker:
         # recovery succeeded (never auto-clearing blocked permission/rule failures).
         succeeded_runs = [op for op in operations if not op['failed'] and op['tool'] == 'run']
         succeeded_writes = [op for op in operations if not op['failed'] and op['tool'] in {'write', 'edit', 'apply_patch'}]
-        succeeded_script_positions: dict[str, int] = {}
-        succeeded_run_refs: list[tuple[int, set[str]]] = []
-        succeeded_readonly_git: list[tuple[int, set[tuple[str, str]]]] = []
+        def execution_context(op):
+            return (op.get('run_cwd'), op.get('run_shell'), op.get('run_env') or ())
+
+        succeeded_script_positions = {}
+        succeeded_run_refs = []
+        succeeded_readonly_git = []
         for op in succeeded_runs:
-            script = _extract_script_target(op['target'], self.project)
+            context = execution_context(op)
+            cwd = Path(op['run_cwd']) if op.get('run_cwd') else self.project
+            script = _extract_script_target(op['target'], cwd)
             if script:
-                succeeded_script_positions[script] = max(succeeded_script_positions.get(script, 0), op['position'])
-            succeeded_run_refs.append((op['position'], _extract_file_refs_from_text(op['target'], self.project)))
+                succeeded_script_positions[context, script] = max(
+                    succeeded_script_positions.get((context, script), 0), op['position'])
+            succeeded_run_refs.append((op['position'], context, _extract_file_refs_from_text(op['target'], cwd)))
             git_sigs = _readonly_git_signatures(op['target'])
             if git_sigs:
-                succeeded_readonly_git.append((op['position'], git_sigs))
+                succeeded_readonly_git.append((op['position'], context, git_sigs))
 
         def _failure_recovered(op: dict) -> bool:
             code = op.get('code', '')
@@ -1274,38 +1412,42 @@ class CompletionTracker:
                 return True
             if code in _BLOCKED_FAILURE_CODES:
                 return False
-            if (
-                op.get('read_only')
-                and op['tool'] == 'web_fetch'
-                and code in {'web_fetch_error', 'network_error', 'network_timeout'}
-                and self._succeeded_web_research
-            ):
-                return True
             if op['tool'] == 'run' and code == 'nonzero_exit':
+                context = execution_context(op)
+                cwd = Path(op['run_cwd']) if op.get('run_cwd') else self.project
+                # A verified retry correcting only Python stdout encoding can
+                # resolve a prior encoding failure without relaxing env isolation.
+                if fpos in self._encoding_failures and any(
+                    retry['position'] > fpos and retry['target'] == op['target']
+                    and retry['run_cwd'] == op['run_cwd'] and retry['run_shell'] == op['run_shell']
+                    and self._utf8_retries.get(retry['position']) == op['run_env']
+                    and direct_covered(retry) for retry in succeeded_runs
+                ):
+                    return True
                 if _TEST_DRIVER.match(op['target']):
                     scope = _test_scope(op['target'])
                     return any(
-                        later['position'] > fpos and later['run_cwd'] == op['run_cwd']
+                        later['position'] > fpos and execution_context(later) == context
                         and _test_scope(later['target']) == scope
                         for later in verified_tests
                     )
-                script = _extract_script_target(op['target'], self.project)
-                if script and succeeded_script_positions.get(script, 0) > fpos:
+                script = _extract_script_target(op['target'], cwd)
+                if script and succeeded_script_positions.get((context, script), 0) > fpos:
                     return True
                 failed_git_sigs = _readonly_git_signatures(op['target'])
                 if failed_git_sigs and any(
-                    rpos > fpos and failed_git_sigs <= rsigs
-                    for rpos, rsigs in succeeded_readonly_git
+                    rpos > fpos and other == context and failed_git_sigs <= rsigs
+                    for rpos, other, rsigs in succeeded_readonly_git
                 ):
                     return True
-                refs = _extract_file_refs_from_text(op['target'], self.project)
+                refs = _extract_file_refs_from_text(op['target'], cwd)
                 if refs:
                     for vpath, vpos in verified_file_latest_pos.items():
                         if vpos <= fpos or not _path_matches_refs(vpath, refs):
                             continue
                         touched_later = any(
-                            rpos > fpos and _path_matches_refs(vpath, rrefs)
-                            for rpos, rrefs in succeeded_run_refs
+                            rpos > fpos and other == context and _path_matches_refs(vpath, rrefs)
+                            for rpos, other, rrefs in succeeded_run_refs
                         ) or any(
                             wop['position'] > fpos and wop['target'] == vpath
                             for wop in succeeded_writes
@@ -1317,7 +1459,7 @@ class CompletionTracker:
                 if target and verified_file_latest_pos:
                     later_read = any(
                         rpos > fpos and _path_matches_refs(target, rrefs)
-                        for rpos, rrefs in succeeded_run_refs
+                        for rpos, _, rrefs in succeeded_run_refs
                     )
                     if later_read and any(vpos > fpos for vpos in verified_file_latest_pos.values()):
                         return True
@@ -1339,6 +1481,9 @@ class CompletionTracker:
 
         def direct_covered(op):
             # Unrelated successful checks cannot clear an unchecked operation.
+            evidence = op.get('evidence') or {}
+            if evidence.get('scope') == 'test_runner_receipt' and evidence.get('status') != 'passed':
+                return False
             op_target_resolved = _op_resolved_target(op)
             if op['target'] and op_target_resolved is None:
                 return False
@@ -1379,14 +1524,15 @@ class CompletionTracker:
                 return False
             pos = op['position']
             # Cleanup deletion of temporary non-delivered files when deliverables are verified.
-            cleaned = _extract_cleanup_deleted_paths(op['target'], self.project)
-            if (cleaned and _is_cleanup_only_command(op['target'], self.project)
+            cwd = Path(op['run_cwd']) if op.get('run_cwd') else self.project
+            cleaned = _extract_cleanup_deleted_paths(op['target'], cwd)
+            if (cleaned and _is_cleanup_only_command(op['target'], cwd)
                     and verified_file_latest_pos and all(
                         p not in self._delivered_paths and not Path(p).exists() for p in cleaned
                     )):
                 return True
-            refs = _extract_file_refs_from_text(op['target'], self.project)
-            script = _extract_script_target(op['target'], self.project)
+            refs = _extract_file_refs_from_text(op['target'], cwd)
+            script = _extract_script_target(op['target'], cwd)
             if script:
                 refs |= self._refs_for_script(script)
             if refs and any(vpos > pos and _path_matches_refs(vpath, refs)
@@ -1410,17 +1556,20 @@ class CompletionTracker:
         failures = [op for op in operations if op['failed'] and not _failure_recovered(op)]
         # A passing runner receipt can resolve the corresponding test failure.
         # Linking a successful test to code edits still needs explicit verification.
-        verified_test_run_positions = [op['position'] for op in verified_tests if direct_covered(op)]
+        verified_suites = [op for op in verified_tests if direct_covered(op)
+                           and (op.get('evidence') or {}).get('scope') == 'test_runner_receipt']
         covered_script_run_positions: dict[str, int] = {}
         for op in succeeded_runs:
-            script = _extract_script_target(op['target'], self.project)
+            script = _extract_script_target(op['target'], Path(op['run_cwd']) if op.get('run_cwd') else self.project)
             if script and run_covered(op):
                 covered_script_run_positions[script] = max(covered_script_run_positions.get(script, 0), op['position'])
 
         covered_git_commits = [
             (op['position'], op.get('repo')) for op in operations
             if not op['failed'] and op['tool'] == 'git_commit'
-            and (direct_covered(op) or any(gpos > op['position'] for _, gpos in self._git_reads))
+            and (direct_covered(op) or any(
+                gpos > op['position'] and repo == op.get('repo') and _commit_matches(op.get('commit'), hashes)
+                for repo, gpos, hashes in self._git_reads))
         ]
         covered_git_commit_positions = [pos for pos, _repo in covered_git_commits]
 
@@ -1432,7 +1581,7 @@ class CompletionTracker:
             if op['tool'] in {'git_stage', 'git_unstage'}:
                 op_repo = op.get('repo')
                 return direct_covered(op) or any(
-                    cpos > op['position'] and (not op_repo or not crepo or op_repo == crepo)
+                    cpos > op['position'] and op_repo and op_repo == crepo
                     for cpos, crepo in covered_git_commits
                 )
             if direct_covered(op):
@@ -1447,7 +1596,7 @@ class CompletionTracker:
                     return True
                 suffix = Path(target_path).suffix.lower()
                 # Source code edits verified by a subsequent verified test-suite run.
-                if suffix in _CODE_SUFFIXES and any(tpos > op['position'] for tpos in verified_test_run_positions):
+                if any(test['position'] > op['position'] and _suite_covers(test, target_path) for test in verified_suites):
                     return True
                 # Helper/build script executed cleanly afterward with verified run or output.
                 if suffix in _SCRIPT_SUFFIXES and covered_script_run_positions.get(target_path, 0) > op['position']:
@@ -1484,13 +1633,18 @@ class CompletionTracker:
               and not _is_internal_artifact_path(str(check_meta[id(check)][1])))]))
         delivery = ({'artifacts': artifacts, 'verified_operations': verified}
                     if operations or self.checks or self.unverified_artifacts else {})
+        partial_skip_notes = [
+            f"部分测试被跳过，跳过的用例未执行：{op['target']}"
+            for op in verified_tests
+            if (op.get('evidence') or {}).get('test_state') == 'partial_skipped'
+        ]
         result = {'status': status, 'checks': self.checks[-20:], 'failed_operations': failures,
                   'delivery': delivery,
                   'ui_quality': ui,
                   'unverified_operations': unchecked,
                   'unverified_artifacts': list(self.unverified_artifacts.values()),
                   'scope': 'explicit_checks' if explicit else 'observed_tool_results',
-                  'not_checked': ['未声明的业务要求和内容正确性不会因模型结束回复而自动通过', *ui['missing']]}
+                  'not_checked': ['未声明的业务要求和内容正确性不会因模型结束回复而自动通过', *partial_skip_notes, *ui['missing']]}
         self._assessment_cache = (key, result)
         return dict(result)
 

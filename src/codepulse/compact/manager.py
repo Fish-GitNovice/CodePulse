@@ -5,7 +5,6 @@ import asyncio
 import json
 import math
 import random
-import re
 import secrets
 import time
 from copy import deepcopy
@@ -84,6 +83,26 @@ class ContextCompactionError(RuntimeError):
 
 class HistoryConflictError(RuntimeError):
     """Conversation history changed during compaction; commit aborted safely."""
+
+
+def _parse_summary_body(text: str) -> str:
+    """Read the outer envelope, allowing quoted closing tags inside the summary."""
+    body = text.strip()
+    opening = body.find("<summary>")
+    closing = body.rfind("</summary>")
+    if opening >= 0 and closing > opening:
+        body = body[opening + len("<summary>"):closing].strip()
+    elif opening >= 0 and closing < 0:
+        from ..harness_profile import is_slim
+
+        body = body[opening + len("<summary>"):].strip()
+        if not is_slim() or not body:
+            raise ResponseIncompleteError("摘要缺少结束标签")
+    elif opening >= 0 or closing >= 0 or "<analysis>" in body:
+        raise ContextCompactionError("摘要格式不完整")
+    if not body:
+        raise ContextCompactionError("模型没有返回摘要")
+    return body
 
 
 def _is_transient_compaction_error(exc: BaseException) -> bool:
@@ -401,6 +420,7 @@ class ContextManager:
             image_pressure=elide,
             single_limit=single_limit,
             message_limit=message_limit,
+            input_budget=self.auto_threshold,
         )
 
     async def aprepare_messages(self, conv: Conversation) -> tuple[list[Message], int]:
@@ -417,6 +437,7 @@ class ContextManager:
             image_pressure=elide,
             single_limit=single_limit,
             message_limit=message_limit,
+            input_budget=self.auto_threshold,
         )
 
     async def aprepare_messages_under_pressure(self, conv: Conversation) -> tuple[list[Message], int]:
@@ -435,6 +456,7 @@ class ContextManager:
             image_pressure=True,
             single_limit=tight_single,
             message_limit=tight_message,
+            input_budget=self.auto_threshold,
             rescan_kept=True,
         )
 
@@ -538,25 +560,7 @@ class ContextManager:
                 owned_trace.close()
         if not complete:
             raise ContextCompactionError("摘要响应未完整结束")
-        text = "".join(output).strip()
-        match = re.search(r"<summary>(.*?)</summary>", text, re.DOTALL)
-        if match:
-            text = match.group(1).strip()
-        elif "<summary>" in text and "</summary>" not in text:
-            from ..harness_profile import is_slim
-            unclosed = re.search(r"<summary>(.*)\Z", text, re.DOTALL)
-            body = unclosed.group(1).strip() if unclosed is not None else ""
-            if is_slim() and complete and body:
-                text = body
-            else:
-                # Some providers report stop even when the closing tag is missing.
-                # Retry this range in smaller pieces, never commit a partial body.
-                raise ResponseIncompleteError("摘要缺少结束标签")
-        elif any(tag in text for tag in ("<analysis>", "<summary>", "</summary>")):
-            raise ContextCompactionError("摘要格式不完整")
-        if not text:
-            raise ContextCompactionError("模型没有返回摘要")
-        return text
+        return _parse_summary_body("".join(output))
 
     async def _summary_once(self, text: str) -> str:
         """跑一次摘要请求；限流 / 网络 / 上游 5xx 在内部退避重试。
@@ -786,12 +790,8 @@ class ContextManager:
                 summary += appendix
                 constraint_err = await asyncio.to_thread(_verify_summary_preserves_state, summary, prefix, kept)
                 attachment, kept, after_chars, before_chars = await asyncio.to_thread(_measure_compacted)
-        if constraint_err and reason == "auto" and is_slim():
-            # Never reject auto compaction or trip the circuit breaker on regex constraint heuristics.
-            # Also avoid leaving a stale last_error on a compaction that succeeded.
-            import logging
-            logging.getLogger(__name__).debug("auto compaction constraint hint ignored in slim mode: %s", constraint_err)
-            constraint_err = ""
+        # If exact recovery cannot fit, keep the original history rather than
+        # committing a summary which silently drops a required file or literal.
         if constraint_err:
             if reason == 'auto':
                 self.runtime.auto_compact.failed()
@@ -819,6 +819,7 @@ class ContextManager:
                 elide_mutations=preview.replacements.mutations_elided,
                 single_limit=single_limit,
                 message_limit=message_limit,
+                input_budget=self.auto_threshold,
             )
             projected = deduplicate_results(sanitize_request_messages(projected), runtime=preview)
             counter = Conversation()

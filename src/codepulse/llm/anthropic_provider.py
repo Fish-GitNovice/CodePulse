@@ -50,6 +50,7 @@ from . import (
     request_context,
     safe_error_text,
     sdk_client_options,
+    provider_stream_items,
     stream_client,
 )
 from .errors import (
@@ -190,6 +191,7 @@ class AnthropicProvider:
         self._name = cfg.name
         self._connection_id = str(getattr(cfg, "connection_id", "") or cfg.name or "")
         self._thinking = reasoning_active(cfg) and not canonical_deepseek_slug(cfg.model)
+        self._supports_wire_thinking_budget = self._thinking and not _supports_adaptive_thinking(self._model)
         self._max_output_tokens = output_budget(cfg)
         self._explicit_output_budget = cfg.max_output_tokens is not None
         # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
@@ -282,8 +284,8 @@ class AnthropicProvider:
                         f"{output_budget}）：请在模型设置里调大输出预算，或关闭思考。"
                     )
                 budget_tokens = _fixed_thinking_budget(output_budget)
-                if req.max_thinking_tokens is not None and req.max_thinking_tokens >= 1024:
-                    budget_tokens = min(budget_tokens, req.max_thinking_tokens)
+                if req.max_thinking_tokens is not None and req.max_thinking_tokens > 0:
+                    budget_tokens = min(budget_tokens, max(1024, req.max_thinking_tokens))
                 kwargs["thinking"] = {
                     "type": "enabled",
                     "budget_tokens": budget_tokens,
@@ -306,7 +308,7 @@ class AnthropicProvider:
             async with client.messages.stream(**kwargs) as stream:
                 from ..quota_feature import record_stream_headers_if_enabled
                 record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
-                async for event in stream:
+                async for event in provider_stream_items(stream):
                     etype = event.type
                     index = getattr(event, "index", 0)
                     if etype in {"message_start", "message_delta"}:
@@ -377,7 +379,11 @@ class AnthropicProvider:
             if stop_reason == "model_context_window_exceeded":
                 raise PromptTooLongError("Anthropic 请求超过上下文窗口")
             if stop_reason == "max_tokens":
-                raise ResponseIncompleteError(f"Anthropic 响应不完整：{stop_reason}")
+                raise ResponseIncompleteError(f"Anthropic 响应不完整：{stop_reason}", usage=StreamEnd(
+                    stop_reason=stop_reason, input_tokens=usage_in, output_tokens=usage_out,
+                    cache_read=cache_read, cache_creation=cache_creation, cache_write=cache_creation,
+                    usage_available=True, cache_read_available=cache_read_available,
+                ) if usage_available else None)
             if stop_reason == "refusal":
                 # Keep refusal distinguishable from normal completion for upstream UI/reporting.
                 yield StreamEnd(
@@ -465,5 +471,7 @@ class AnthropicProvider:
             raise RequestTimeoutError(f"Anthropic 流式传输超时：{safe_error_text(e)}") from e
         except httpx.HTTPError as e:
             raise NetworkError(f"Anthropic 流式传输中断：{safe_error_text(e)}") from e
-        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError) as e:
-            raise UpstreamError(f"Anthropic 流式响应解析异常：{safe_error_text(e)}") from e
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise UpstreamError(f"流式响应解码失败：{safe_error_text(e)}") from e
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            raise LLMError(f"Anthropic 流式响应解析异常：{safe_error_text(e)}") from e

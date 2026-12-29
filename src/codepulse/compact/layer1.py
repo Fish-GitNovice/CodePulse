@@ -348,19 +348,22 @@ def _existing_archive_digest(path: Path | None, root: Path | None, expected: str
 
 def _extract_middle_error_excerpt(content: str, preview: str) -> str:
     """从被省略的中间段落提取少量高信号关键错误行，避免关键报错被吞掉。"""
-    if len(content) <= PREVIEW_HEAD_CHARS + PREVIEW_TAIL_CHARS:
+    if content == preview:
         return ''
-    middle = content[PREVIEW_HEAD_CHARS:-PREVIEW_TAIL_CHARS]
+    # Either the character cap or the line cap can remove a diagnostic.
+    # Search the original lines and exclude those still visible in the preview.
     hits: list[str] = []
     seen_lines: set[str] = set()
     budget = 800
     used = 0
-    for raw_line in middle.splitlines():
+    for raw_line in content.splitlines():
         line = raw_line.strip()
-        if not line or line in seen_lines or line in preview:
+        if not line or line in seen_lines:
             continue
-        if _MIDDLE_ERROR_RE.search(line):
-            clipped = line[:200] + ('…' if len(line) > 200 else '')
+        match = _MIDDLE_ERROR_RE.search(line)
+        if match and line not in preview:
+            start = max(0, match.start() - 40)
+            clipped = ('…' if start else '') + line[start:start + 200] + ('…' if len(line) > start + 200 else '')
             if used + len(clipped) + 1 > budget or len(hits) >= 6:
                 break
             seen_lines.add(line)
@@ -416,6 +419,7 @@ def offload_and_snip(
     image_pressure: bool = False,
     single_limit: int | None = None,
     message_limit: int | None = None,
+    input_budget: int | None = None,
     rescan_kept: bool = False,
 ) -> tuple[list[Message], int]:
     """Read-only projection: clone only messages/blocks whose content changes.
@@ -425,6 +429,12 @@ def offload_and_snip(
     Unchanged protocol items, signatures and images are shared, never mutated.
     A consumer that edits other fields must first copy them, as with messages().
     """
+    from ..conversation import text_units
+
+    # Keep the existing character caps for disk and UI stability. Also enforce
+    # actual input headroom after reserving output, accounting for dense CJK/JSON.
+    unit_cap = max(1, input_budget // 2) if input_budget is not None else None
+    batch_cap = max(1, input_budget * 3 // 4) if input_budget is not None else None
     result = list(messages)
     ledger = runtime.replacements
     spilled = 0
@@ -447,6 +457,9 @@ def offload_and_snip(
                 continue
             blocks = list(message.tool_results)
             candidates: list[tuple[int, int, ToolResultBlock]] = []
+            measure = batch_cap is not None and sum(len(b.content) for b in blocks) > (unit_cap or 0)
+            units = [text_units(b.content) for b in blocks] if measure else []
+            total_units = sum(units)
             total = 0
             for block_index, block in enumerate(message.tool_results):
                 if block.tool_use_id in ledger.seen_ids:
@@ -454,6 +467,8 @@ def offload_and_snip(
                     if cached is not None and cached != block.content:
                         meta = ledger.replacement_meta.get(block.tool_use_id, ('', ''))
                         blocks[block_index] = replace(block, content=cached, raw_hash=meta[0], archive_path=meta[1])
+                        if measure:
+                            total_units += text_units(cached) - units[block_index]
                         total += len(blocks[block_index].content)
                         continue
                     if not rescan_kept or cached is not None:
@@ -464,10 +479,12 @@ def offload_and_snip(
                 candidates.append((size, block_index, block))
             candidates.sort(key=lambda item: item[0], reverse=True)
             for size, block_index, block in candidates:
+                over_units = (measure and unit_cap is not None and batch_cap is not None
+                              and (units[block_index] > unit_cap or total_units > batch_cap))
                 # Below all three limits ordinary, targeted and full archive
                 # reads take the same path. Avoid resolving both paths while
                 # holding the ledger lock when that decision cannot change.
-                if size <= single_limit and total <= message_limit and size <= reread_limit:
+                if not over_units and size <= single_limit and total <= message_limit and size <= reread_limit:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
                 call = by_id.get(block.tool_use_id)
@@ -480,19 +497,19 @@ def offload_and_snip(
                         # A bounded slice is already a targeted projection. Preserve
                         # its middle unless a real window or message budget binds.
                         target_limit = single_limit if reread_limit == ARCHIVE_REREAD_CHARS else min(single_limit, reread_limit)
-                        if size <= target_limit and total <= message_limit:
+                        if not over_units and size <= target_limit and total <= message_limit:
                             ledger.seen_ids.add(block.tool_use_id)
                             continue
                         # 定向读取超大窗口时仅做本次内联截断，不计入整段重读禁读计数。
                         replacement = _archive_excerpt(block.content, archive, 1, targeted=True, limit_chars=reread_limit)
-                    elif size > reread_limit:
+                    elif size > reread_limit or over_units:
                         # 整段回读归档：内联截断，不再落新归档（否则每轮都会产生新文件和新预览）。
                         archive_reads[str(archive)] += 1
                         replacement = _archive_excerpt(block.content, archive, archive_reads[str(archive)], limit_chars=reread_limit)
                     else:
                         ledger.seen_ids.add(block.tool_use_id)
                         continue
-                elif size <= single_limit and total <= message_limit:
+                elif not over_units and size <= single_limit and total <= message_limit:
                     ledger.seen_ids.add(block.tool_use_id)
                     continue
                 else:
@@ -525,6 +542,8 @@ def offload_and_snip(
                     ledger.replacement_meta[block.tool_use_id] = (raw_hash, spilled_path)
                 ledger.seen_ids.add(block.tool_use_id)
                 total += len(replacement) - size
+                if measure:
+                    total_units += text_units(replacement) - units[block_index]
                 ledger.projection_counts[projection] += 1
                 spilled += 1
             if any(old is not new for old, new in zip(message.tool_results, blocks)):

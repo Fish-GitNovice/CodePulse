@@ -144,6 +144,9 @@ def _in_spans(pos: int, spans: tuple[tuple[int, int], ...] | list[tuple[int, int
     return False
 
 
+_WIN_RESERVED_DEVICE_RE = re.compile(r'^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)', re.I)
+
+
 def _is_unc_or_device_path(token: str) -> bool:
     """Reject Windows UNC (``\\\\host\\share``), protocol-relative URLs (``//host/path``), and device paths."""
     if not token or '\x00' in token:
@@ -151,6 +154,10 @@ def _is_unc_or_device_path(token: str) -> bool:
     stripped = token.lstrip()
     if len(stripped) >= 2 and stripped[0] in '/\\' and stripped[1] in '/\\':
         return True
+    if os.name == 'nt':
+        last_seg = re.split(r'[/\\]', stripped.rstrip('/\\'))[-1]
+        if last_seg and _WIN_RESERVED_DEVICE_RE.match(last_seg):
+            return True
     return False
 
 

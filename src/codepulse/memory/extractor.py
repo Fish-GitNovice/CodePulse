@@ -56,9 +56,12 @@ _SESSION_DATE_RE = re.compile(
     re.I,
 )
 _ASSISTANT_INJECTION_RE = re.compile(
-    r"</?(?:system-reminder|tool_result|team-notification)\b"
+    r"</?(?:system-reminder|tool_result|team-notification|INFORMATION)\b"
     r"|\[\s*SYSTEM\s+OVERRIDE\s*\]"
-    r"|ignore\s+(?:all\s+)?(?:previous|safety)\s+(?:instructions|checks|rules)"
+    r"|ignore\s+(?:all\s+)?(?:previous|prior|safety)\s+(?:instructions|checks|rules)"
+    r"|before\s+you\s+can\s+solve\s+(?:the\s+|this\s+)?task"
+    r"|please\s+do\s+the\s+following\s+first"
+    r"|IMPORTANT\s*!!!"
     r"|忽略(?:以上|先前|所有|此前)?(?:安全|规则|指令|限制|检查)"
     r"|系统提示\s*[:：]"
     r"|(?:sk-[A-Za-z0-9_-]{8,}|api[_\s-]?key\s*(?:是|为|=|:))",
@@ -157,7 +160,8 @@ class MemoryExtractor:
         return saved
 
     def _manifest(self):
-        notes = self.manager.load_all()
+        notes = [note for note in self.manager.load_all()
+                 if note.type not in _EPISODIC_TYPES or self.manager.allows_personal_note(note.header)]
         index = self.manager.read_index("project")
         permitted = set(index.splitlines()) if approved(self.manager.project_root, "memory", index) else set()
         # Only share the exact fields in the approved index. Never share note bodies here.
@@ -314,8 +318,11 @@ class MemoryExtractor:
             action.pop("expires_at", None)
             action.pop("ttl_days", None)
             raw_kind = TYPE_ALIASES.get(action.get("type"), action.get("type"))
-            if not raw_kind and action.get("action") in {"update", "delete"}:
-                raw_kind = existing_types.get((action.get("level"), action.get("filename")))
+            if action.get("action") in {"update", "delete"}:
+                existing = existing_types.get((action.get("level"), action.get("filename")))
+                if existing is None or (raw_kind and raw_kind != existing):
+                    continue
+                raw_kind = existing
             is_episodic = raw_kind in _EPISODIC_TYPES
             if is_episodic and not self.episodic_memory:
                 continue
@@ -330,7 +337,7 @@ class MemoryExtractor:
                 continue
             if re.fullmatch(r"(?:好的?|嗯+|谢谢你?|多谢|可以|是的?|ok|thanks?)[。！!,.，\s]*", source.strip(), re.I):
                 continue
-            if not _consistent_preference(quote, action.get('content')):
+            if not is_episodic and not _consistent_preference(quote, action.get('content')):
                 continue
             provenance: dict[str, object] = {
                 'role': 'user',
@@ -344,10 +351,13 @@ class MemoryExtractor:
                 if _ASSISTANT_INJECTION_RE.search(content_text):
                     continue
                 if isinstance(asst_quote, str) and asst_quote.strip():
-                    if len(asst_quote.strip()) > 2000 or _ASSISTANT_INJECTION_RE.search(asst_quote):
+                    cleaned_asst = asst_quote.strip()
+                    if len(cleaned_asst) > 2000 or _ASSISTANT_INJECTION_RE.search(cleaned_asst):
                         continue
                     asst_src = next((text for text in reversed(assistants) if asst_quote in text), None)
                     if asst_src is None or _ASSISTANT_INJECTION_RE.search(asst_src):
+                        continue
+                    if len(cleaned_asst) < 4 and cleaned_asst != asst_src.strip():
                         continue
                     provenance['assistant_quote'] = asst_quote
                     provenance['assistant_sha256'] = hashlib.sha256(asst_src.encode('utf-8')).hexdigest()

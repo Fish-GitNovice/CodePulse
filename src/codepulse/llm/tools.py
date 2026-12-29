@@ -125,11 +125,14 @@ def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
             properties: dict[str, Any] = {}
             for name, value in node.get('properties', {}).items():
                 value = visit(value)
-                properties[name] = value if name in required else {'anyOf': [value, {'type': 'null'}]}
+                kind = value.get('type') if isinstance(value, dict) else None
+                nullable = kind == 'null' or (isinstance(kind, list) and 'null' in kind)
+                if nullable and ('enum' in value or 'const' in value):
+                    nullable = _schema_accepts_null(value, *_validator_args())
+                properties[name] = value if name in required or nullable else {'anyOf': [value, {'type': 'null'}]}
             node.update(properties=properties, required=list(properties), additionalProperties=False)
-        for key in ('items', 'anyOf', 'oneOf', 'allOf'):
-            if key in node:
-                node[key] = visit(node[key])
+        if 'items' in node:
+            node['items'] = visit(node['items'])
         for key in ('$defs', 'definitions'):
             if key in node:
                 node[key] = {name: visit(value) for name, value in node[key].items()}

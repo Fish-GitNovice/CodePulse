@@ -195,6 +195,7 @@ class ToolProgress:
         self.read_succeeded = False
         self.latest: deque[dict[str, str]] = deque(maxlen=4)
         self.routine_success = False
+        self.has_new_result = False
         self.preview_failures = 0
         self._warning_due = False
         self.failure_counts: dict[bytes, int] = {}
@@ -209,8 +210,11 @@ class ToolProgress:
         self.unedited_run_probes = 0
         self._unedited_run_clean_streak = 0
         self._unedited_run_warned = False
+        self._unedited_run_warned_at_probe: int | None = None
+        self._unedited_run_last_failed = False
         self.discovery_rounds = 0
         self.discovery_misses = 0
+        self._recovery_misses = 0
         self._found: set[bytes] = set()
 
     @property
@@ -221,6 +225,7 @@ class ToolProgress:
 
     def reset_discovery(self) -> None:
         self.discovery_rounds = self.discovery_misses = 0
+        self._recovery_misses = 0
         self._found.clear()
 
     @property
@@ -229,12 +234,17 @@ class ToolProgress:
 
     @property
     def stalled(self) -> bool:
-        return (self.discovery_exhausted or self.stale_rounds >= self.policy.stale_rounds or self.failure_rounds >= self.policy.failure_rounds
+        # Exhausting broad search does not exhaust the task. Allow a change
+        # of strategy, but keep a bound on fruitless follow-up probes.
+        return (self._recovery_misses >= 2 or self.stale_rounds >= self.policy.stale_rounds or self.failure_rounds >= self.policy.failure_rounds
                 or self.preview_failures >= self.policy.preview_failures
                 or self.repeated_failures >= self.policy.repeated_failures
                 or self.total_repeated_failures >= self.policy.repeated_failures_cap
                 or self.poll_rounds >= self.policy.poll_rounds
-                or (self.unedited_run_failures >= 2
+                or (self._unedited_run_last_failed
+                    and self._unedited_run_warned_at_probe is not None
+                    and self.unedited_run_probes > self._unedited_run_warned_at_probe
+                    and self.unedited_run_failures >= 2
                     and self.unedited_run_probes > self.unedited_run_failures
                     and self.unedited_run_probes >= self.policy.unedited_run_probes))
 
@@ -263,6 +273,9 @@ class ToolProgress:
                   '写入只证明落盘。遇到真实阻碍或用户要求暂停时停下。' + discovery + recovery + unedited_run + preview + polling)
 
     def observe(self, calls: list[ToolCallComplete], results: list[ToolResultBlock]) -> int:
+        from .runner_helpers import result_code_from_content
+
+        self.has_new_result = False
         previous_failures = self.failure_rounds
         by_id = {result.tool_use_id: result for result in results}
         evidence = set()
@@ -271,6 +284,7 @@ class ToolProgress:
         round_edited = False
         round_non_preview_run = False
         round_non_preview_run_failed = False
+        round_non_preview_all_failed = True
         known = set().union(*self.recent)
         routine = []
         current_failures: set[bytes] = set()
@@ -309,6 +323,8 @@ class ToolProgress:
                 round_non_preview_run = True
                 if result.is_error:
                     round_non_preview_run_failed = True
+                else:
+                    round_non_preview_all_failed = False
             image_token: Any = None
             if result.image is not None:
                 img = result.image
@@ -324,6 +340,7 @@ class ToolProgress:
             # distinct failed paths together, but allow a mixed parallel batch
             # with real results to advance, independent of completion order.
             empty = False
+            fresh = call.tool_name not in _ADMIN_RECEIPT_TOOLS
             if call.tool_name in {'find', 'search', 'read'}:
                 text = result.content.strip()
                 empty = (not text or (call.tool_name != 'read' and text.startswith('未找到匹配')))
@@ -332,11 +349,17 @@ class ToolProgress:
                 # on the same path are already covered by evidence_id.
                 if result.is_error or empty or evidence_id in self._found:
                     misses += 1
+                    fresh = False
                 else:
                     self._found.add(evidence_id)
                     discovered = True
+                    # The first cache hit counts for loop detection, but has
+                    # no new file contents to report to the user.
+                    if call.tool_name == 'read' and 'already_read' in text:
+                        fresh = result_code_from_content(text) != 'already_read'
             new_ok = not result.is_error and not empty and key not in known and call.tool_name not in self.POLL_TOOLS
             new_success |= new_ok
+            self.has_new_result |= new_ok and fresh
             if new_ok and call.tool_name in {'write', 'edit', 'apply_patch'}:
                 round_edited = True
             if result.is_error:
@@ -362,9 +385,12 @@ class ToolProgress:
                                 'status': 'error' if result.is_error else 'ok'})
         if round_edited:
             self.reset_discovery()
-        elif discovered:
+        elif discovered or self.has_new_result:
             self.discovery_rounds = self.discovery_misses = 0
+            self._recovery_misses = 0
         elif misses:
+            if self.discovery_exhausted:
+                self._recovery_misses += 1
             self.discovery_rounds += 1
             self.discovery_misses += misses
         if round_edited:
@@ -373,25 +399,31 @@ class ToolProgress:
             self.unedited_run_probes = 0
             self._unedited_run_clean_streak = 0
             self._unedited_run_warned = False
+            self._unedited_run_warned_at_probe = None
+            self._unedited_run_last_failed = False
         elif round_non_preview_run:
-            if round_non_preview_run_failed:
+            if round_non_preview_all_failed:
                 self.unedited_run_failures += 1
                 self.unedited_run_probes += 1
                 self._unedited_run_clean_streak = 0
-            elif self.unedited_run_failures >= 1:
-                if new_success:
-                    self._unedited_run_clean_streak += 1
-                else:
-                    self._unedited_run_clean_streak = 0
-                if self._unedited_run_clean_streak >= 3:
-                    # Three consecutive error-free run rounds with fresh output prove the
-                    # agent recovered from earlier transient shell errors (e.g. read-only audits).
-                    self.unedited_run_failures = 0
-                    self.unedited_run_probes = 0
-                    self._unedited_run_clean_streak = 0
-                    self._unedited_run_warned = False
-                else:
-                    self.unedited_run_probes += 1
+                self._unedited_run_last_failed = True
+            else:
+                self._unedited_run_last_failed = False
+                if self.unedited_run_failures >= 1:
+                    if new_success and not round_non_preview_run_failed:
+                        self._unedited_run_clean_streak += 1
+                    else:
+                        self._unedited_run_clean_streak = 0
+                    if self._unedited_run_clean_streak >= 3:
+                        # Three consecutive error-free run rounds with fresh output prove the
+                        # agent recovered from earlier transient shell errors (e.g. read-only audits).
+                        self.unedited_run_failures = 0
+                        self.unedited_run_probes = 0
+                        self._unedited_run_clean_streak = 0
+                        self._unedited_run_warned = False
+                        self._unedited_run_warned_at_probe = None
+                    else:
+                        self.unedited_run_probes += 1
         for failure in current_failures:
             self.total_failure_counts[failure] = self.total_failure_counts.pop(failure, 0) + 1
             self._failure_progress_streak[failure] = 0
@@ -448,6 +480,7 @@ class ToolProgress:
         )
         if unedited_run_warning_now:
             self._unedited_run_warned = True
+            self._unedited_run_warned_at_probe = self.unedited_run_probes
         # Discovery already injects its own scoped guidance. Do not also
         # schedule a second, generic stale-tool warning for the same receipts.
         self._warning_due = (self.stale_rounds == self.policy.stale_warning

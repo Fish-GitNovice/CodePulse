@@ -191,9 +191,7 @@ class TurnBudget:
 
     @property
     def soft_due(self) -> bool:
-        if self.elapsed >= self.limits.soft_seconds:
-            return True
-        return self.limits.task_wall_budget_s is not None and self.remaining_ratio <= 0.20
+        return self.elapsed >= self.limits.soft_seconds
 
     @property
     def closing(self) -> bool:

@@ -7,6 +7,8 @@ class NoteType(StrEnum):
     CORRECTION_FEEDBACK = "correction_feedback"
     PROJECT_KNOWLEDGE = "project_knowledge"
     REFERENCE_MATERIAL = "reference_material"
+    EPISODIC_EVENT = "episodic_event"
+    PERSONAL_FACT = "personal_fact"
 
 
 @dataclass(frozen=True)
@@ -29,4 +31,5 @@ class UpdateAction:
     slug: str = ""
     content: str = ""
     filename: str = ""
+    event_date: str = ""
 

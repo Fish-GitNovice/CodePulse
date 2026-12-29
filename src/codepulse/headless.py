@@ -25,6 +25,7 @@ from .llm import ImageBlock, new_provider, summary_provider_for
 from .memory.context_trust import prompt_instructions
 from .memory.manager import MemoryManager
 from .permission import PermissionEngine
+from .permission.models import DECISION_UNAVAILABLE
 from .permission.settings import PERMISSION_MODES
 from .prompt import build_system_prompt, render_skills_catalog
 from .runtime_policy import MAX_AGENT_ITERATIONS
@@ -76,6 +77,7 @@ class HeadlessResult:
     cache_read: int = 0
     cache_write: int = 0
     review_usage: dict[str, int] = field(default_factory=dict)
+    auxiliary_usage: dict[str, dict[str, int]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -98,6 +100,7 @@ class HeadlessResult:
                 "cache_read": self.cache_read,
                 "cache_write": self.cache_write,
                 "reply_review": self.review_usage,
+                "auxiliary": self.auxiliary_usage,
             },
             "duration_ms": round(self.duration_ms, 2),
         }
@@ -327,7 +330,7 @@ async def run_headless_async(
             tool_name = str(getattr(request, "tool_name", "") or "")
             if tool_name:
                 blocked_tools.append(tool_name)
-            return "deny"
+            return DECISION_UNAVAILABLE
 
         system = build_system_prompt(
             instructions=prompt_instructions(cwd),
@@ -402,11 +405,20 @@ async def run_headless_async(
         allowed_tools = list(options.allowed_tools) if options.allowed_tools is not None else None
         mode = PlanMode.PLAN if options.permission_mode == "plan" else PlanMode.NORMAL
 
-        wall_limits = None
+        env_limits = TurnLimits.from_env()
+        wall_limits: TurnLimits | None = env_limits
         if options.timeout is not None:
             remaining_wall = max(0.0, options.timeout - (time.monotonic() - started))
             if remaining_wall >= 5.0:
-                wall_limits = TurnLimits(task_wall_budget_s=remaining_wall)
+                eff_wall = (
+                    min(env_limits.task_wall_budget_s, remaining_wall)
+                    if env_limits.task_wall_budget_s is not None
+                    else remaining_wall
+                )
+                wall_limits = TurnLimits(
+                    task_wall_budget_s=eff_wall,
+                    max_thinking_tokens_per_request=env_limits.max_thinking_tokens_per_request,
+                )
         agent_options = AgentOptions(
             cwd=str(cwd),
             max_iterations=options.max_turns,
@@ -455,6 +467,7 @@ async def run_headless_async(
         cache_read = 0
         cache_write = 0
         review_usage: dict[str, int] = {}
+        auxiliary_usage: dict[str, dict[str, int]] = {}
         warnings: list[str] = []
         stream_jsonl = options.output_format == "jsonl"
         timed_out = False
@@ -470,12 +483,20 @@ async def run_headless_async(
                 async for event in stream:
                     if not isinstance(event, Event):
                         continue
-                    if event.input_tokens or event.output_tokens or event.cache_read or event.cache_write:
+                    # Some relays omit token telemetry. Count auxiliary calls and
+                    # latency even when all counters are unavailable or zero.
+                    if event.usage_purpose or event.input_tokens or event.output_tokens or event.cache_read or event.cache_write:
                         input_tokens += event.input_tokens
                         output_tokens += event.output_tokens
                         cache_read += event.cache_read
                         cache_write += event.cache_write
-                        if event.usage_purpose == "reply_review":
+                        if event.usage_purpose:
+                            usage = auxiliary_usage.setdefault(event.usage_purpose, {})
+                            usage["calls"] = usage.get("calls", 0) + 1
+                            usage["elapsed_ms"] = usage.get("elapsed_ms", 0) + round(event.elapsed_ms or 0)
+                            for key in ("input_tokens", "output_tokens", "cache_read", "cache_write"):
+                                usage[key] = usage.get(key, 0) + getattr(event, key)
+                        if event.usage_purpose in {"reply_review", "reply_calibration"}:
                             for key in ("input_tokens", "output_tokens", "cache_read", "cache_write"):
                                 review_usage[key] = review_usage.get(key, 0) + getattr(event, key)
                     if event.notice and event.notice_kind == "checkpoint":
@@ -602,6 +623,7 @@ async def run_headless_async(
             cache_read=cache_read,
             cache_write=cache_write,
             review_usage=review_usage,
+            auxiliary_usage=auxiliary_usage,
             duration_ms=(time.monotonic() - started) * 1000.0,
         )
         if stream_jsonl:

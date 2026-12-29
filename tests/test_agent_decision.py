@@ -335,3 +335,44 @@ def test_explicit_permission_deny_still_blocks_clarification(tmp_path):
     ])
     assert provider.requests[1].messages[-1].tool_results[0].is_error
     assert agent.pending_clarification is None
+
+
+def test_batched_ask_user_counts_as_one_round_and_destructive_confirm_exempts_budget(tmp_path):
+    """一次多题追问只算 1 轮；达到追问上限后，删除等高危不可逆二次确认仍允许弹 ask_user。"""
+    batch = {
+        'questions': [
+            {'question': '要清理哪个工作区？', 'missing_information': '工作区', 'reason': '确定目录',
+             'options': [{'label': '默认工作区', 'value': 'default'}, {'label': '当前项目', 'value': 'project'}]},
+            {'question': '是否保留当前会话？', 'missing_information': '保留范围', 'reason': '避免误删当前对话',
+             'options': [{'label': '保留当前会话（推荐）', 'value': 'keep'}, {'label': '全部删除', 'value': 'all'}]},
+        ],
+    }
+    conv, _, events, _ = run(tmp_path, '帮我把测试会话都删了', [
+        [ToolCallComplete('q-batch', 'ask_user', batch), StreamEnd(stop_reason='tool_calls')],
+    ])
+    assert events[-1].outcome == 'needs_input'
+    conv.add_user('默认工作区；保留当前会话')
+
+    # 第一轮是 2 题 batch，仅计 1 轮，因此第二轮普通追问仍允许，不会误触预算上限。
+    provider2, events2 = elsewhere_run(tmp_path, conv, [
+        [ToolCallComplete('q2', 'ask_user', ask('是', '否', question='顺便清理合成测试目录吗？')),
+         StreamEnd(stop_reason='tool_calls')],
+    ])
+    assert '已向用户追问 1 次' in provider2.requests[0].reminder
+    assert events2[-1].outcome == 'needs_input'
+    conv.add_user('不清理')
+
+    # 已用完 2 轮普通追问预算后，高危不可逆删除确认仍豁免预算上限并进入 needs_input。
+    destructive_confirm = {
+        'question': '确认删除这 11 条会话的方式？',
+        'missing_information': '删除方式确认',
+        'reason': '删除会话属于不可逆操作，需二次确认。',
+        'options': [
+            {'label': '移入回收站（推荐，可恢复）', 'value': 'trash'},
+            {'label': '直接永久删除', 'value': 'permanent'},
+        ],
+    }
+    _, events3 = elsewhere_run(tmp_path, conv, [
+        [ToolCallComplete('q3', 'ask_user', destructive_confirm), StreamEnd(stop_reason='tool_calls')],
+    ])
+    assert events3[-1].outcome == 'needs_input'

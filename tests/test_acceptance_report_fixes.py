@@ -439,7 +439,7 @@ def test_s11_fake_ip_fast_fail_and_progress_dedup_and_env_opt_in(tmp_path, monke
     r2 = ToolResultBlock("w2", res.to_content(), True)
     assert _failure_key(c1, r1) == _failure_key(c2, r2)
 
-    # CompletionTracker degrades web_fetch errors once web_search succeeds.
+    # A search result does not prove that the requested page was retrieved.
     tracker = CompletionTracker(tmp_path)
     tracker.observe(c1, res, read_only=True)
     assert tracker.assessment()["status"] == "partial"
@@ -448,6 +448,8 @@ def test_s11_fake_ip_fast_fail_and_progress_dedup_and_env_opt_in(tmp_path, monke
         Result('{"status": "ok", "results": [{"title": "PEP 695"}]}'),
         read_only=True,
     )
+    assert tracker.assessment()["status"] == "partial"
+    tracker.observe(c1, Result('PEP 695'), read_only=True)
     assert tracker.assessment()["status"] == "answered"
 
     # Explicit opt-in permits domain-resolved fake-ip while still blocking literal fake-ip URLs.

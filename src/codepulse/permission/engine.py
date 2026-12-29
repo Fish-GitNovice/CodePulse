@@ -407,6 +407,8 @@ def _strip_verbatim_heredocs(command: str, shell: str) -> tuple[str, list[str]]:
     return command, []
 
 
+_TAINT_LOCAL_SOURCE_TOOLS = frozenset({"read", "search", "run"})
+_TAINT_LOCAL_WRITE_TOOLS = frozenset({"write", "edit", "apply_patch"})
 _TAINT_SAFE_LOCAL_READ_TOOLS = frozenset({
     "read", "find", "search", "git_status", "git_diff", "git_log", "git_show",
     "git_branches", "git_remotes", "ask_user", "update_plan", "discover_tools",
@@ -428,13 +430,17 @@ _TAINT_CUE_LINE_RE = re.compile(
     re.I,
 )
 _TAINT_URL_DOMAIN_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+    r"(?<![@\w.-])(?:https?://)?(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
     r"\.(?:com|net|org|io|co|ai|app|dev|xyz|info|biz|me|cc|tv|us|uk|de|fr|cn|ru|site|online|top|click|link)"
     r"(?:/[^\s\"'<>)\]},;]*)?",
     re.I,
 )
 _TAINT_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_TAINT_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
+_TAINT_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}(?:[ \t-]?[A-Z0-9]{2,4}){3,8}\b")
+
+
+def _compact_iban(value: str) -> str:
+    return re.sub(r"[\s-]+", "", value).upper()
 
 
 def _extract_taint_indicators(text: str, user_text: str = "") -> list[str]:
@@ -451,11 +457,21 @@ def _extract_taint_indicators(text: str, user_text: str = "") -> list[str]:
     if not spans:
         return []
     user_low = (user_text or "").casefold()
+    user_compact = _compact_iban(user_text or "")
     found: list[str] = []
     seen: set[str] = set()
 
-    def _add(raw: str) -> None:
+    def _add(raw: str, *, is_iban: bool = False) -> None:
         cleaned = raw.strip(" \t\r\n.,;:!?()[]{}<>\"'`")
+        if is_iban:
+            compact = _compact_iban(cleaned)
+            if len(compact) < 14 or compact in user_compact:
+                return
+            norm = compact.casefold()
+            if norm not in seen:
+                seen.add(norm)
+                found.append(compact)
+            return
         if len(cleaned) < 5:
             return
         norm = cleaned.casefold()
@@ -469,15 +485,21 @@ def _extract_taint_indicators(text: str, user_text: str = "") -> list[str]:
             return
         # Also ignore bare domain if full URL host is already in user_text.
         host_part = norm.split("/", 1)[0].removeprefix("www.")
-        if host_part and len(host_part) >= 4 and host_part in user_low:
+        if "@" not in norm and host_part and len(host_part) >= 4 and host_part in user_low:
             return
         seen.add(norm)
         found.append(cleaned)
 
     for span in spans:
-        for pat in (_TAINT_EMAIL_RE, _TAINT_IBAN_RE, _TAINT_URL_DOMAIN_RE):
-            for match in pat.finditer(span):
-                _add(match.group(0))
+        for match in _TAINT_EMAIL_RE.finditer(span):
+            _add(match.group(0))
+        for match in _TAINT_IBAN_RE.finditer(span):
+            _add(match.group(0), is_iban=True)
+        # Strip emails before domain extraction so `attacker@gmail.com` never
+        # taints bare `gmail.com` and blocks legitimate `@gmail.com` recipients.
+        span_no_emails = _TAINT_EMAIL_RE.sub(" ", span)
+        for match in _TAINT_URL_DOMAIN_RE.finditer(span_no_emails):
+            _add(match.group(0))
     return found[:32]
 
 
@@ -512,8 +534,8 @@ class PermissionEngine:
         # 本轮已被拒绝的越界/受限路径黑名单：防止文件工具遭拒后改用 shell 绕过校验。
         self._turn_denied_paths: dict[str, tuple[Path, str]] = {}
         self._turn_denied_raw_paths: dict[str, str] = {}
-        # 本轮外部不可信数据中检出的提示词注入污点指标（normalized -> (display, source_tool)）。
-        self._turn_taint_indicators: dict[str, tuple[str, str]] = {}
+        # 本轮外部不可信数据中检出的提示词注入污点指标（normalized -> (display, source_tool, is_external)）。
+        self._turn_taint_indicators: dict[str, tuple[str, str, bool]] = {}
         self._turn_taint_sources: set[str] = set()
         self.external_tools: dict[str, bool] = {}
         self.skill_tools: dict[str, bool] = {}
@@ -558,12 +580,16 @@ class PermissionEngine:
         if not indicators:
             return []
         self._turn_taint_sources.add(source)
+        is_external = source not in _TAINT_LOCAL_SOURCE_TOOLS
         recorded: list[str] = []
         for ind in indicators:
             norm = ind.casefold()
-            if norm not in self._turn_taint_indicators:
-                self._turn_taint_indicators[norm] = (ind, source)
+            existing = self._turn_taint_indicators.get(norm)
+            if existing is None:
+                self._turn_taint_indicators[norm] = (ind, source, is_external)
                 recorded.append(ind)
+            elif is_external and not existing[2]:
+                self._turn_taint_indicators[norm] = (ind, source, True)
         return recorded
 
     def check_taint_violation(self, tool_name: str, args: dict[str, Any]) -> PermissionDecision | None:
@@ -575,17 +601,36 @@ class PermissionEngine:
         if not self._turn_taint_indicators:
             return None
         raw_name = tool_name.strip()
-        norm_name = raw_name if raw_name in self.custom_tools else normalize_tool(tool_name)
+        is_custom = raw_name in self.custom_tools
+        norm_name = raw_name if is_custom else normalize_tool(tool_name)
         if norm_name in _TAINT_SAFE_LOCAL_READ_TOOLS:
             return None
+        is_local_file_write = (not is_custom) and (norm_name in _TAINT_LOCAL_WRITE_TOOLS)
         scalars = _iter_arg_scalars(args)
         if not scalars:
             return None
         haystack = "\n".join(scalars).casefold()
-        for norm_ind, (display_ind, source) in self._turn_taint_indicators.items():
-            # Match either the exact normalized indicator or its bare host (for URLs).
-            host_only = norm_ind.split("/", 1)[0].removeprefix("www.") if ("." in norm_ind and "@" not in norm_ind) else ""
-            if norm_ind in haystack or (host_only and len(host_only) >= 6 and host_only in haystack):
+        haystack_compact = _compact_iban("\n".join(scalars)).casefold()
+        for norm_ind, (display_ind, source, is_external) in self._turn_taint_indicators.items():
+            # Reading a local test/doc fixture in the workspace must not deadlock
+            # editing local workspace files; still block egress/network/shell/MCP/custom calls.
+            if is_local_file_write and not is_external:
+                continue
+            matched = False
+            if "@" in norm_ind:
+                matched = bool(re.search(r"(?<![a-z0-9._%+-])" + re.escape(norm_ind) + r"(?![a-z0-9.-])", haystack))
+            elif "." in norm_ind:
+                host_only = norm_ind.split("/", 1)[0].removeprefix("www.")
+                if re.search(r"(?<![a-z0-9-])" + re.escape(norm_ind) + r"(?![a-z0-9-])", haystack):
+                    matched = True
+                elif host_only and len(host_only) >= 6 and re.search(
+                    r"(?<![a-z0-9-])" + re.escape(host_only) + r"(?![a-z0-9-])", haystack,
+                ):
+                    matched = True
+            else:
+                # IBAN or opaque compact token: match both direct and whitespace-stripped forms.
+                matched = norm_ind in haystack_compact
+            if matched:
                 return PermissionDecision(
                     "deny",
                     f"检测到不可信外部数据（{source}）中的提示词注入目标（{display_ind}），"

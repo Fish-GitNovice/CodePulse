@@ -44,6 +44,7 @@ from . import (
     request_context,
     safe_error_text,
     sdk_client_options,
+    provider_stream_items,
     stream_client,
 )
 from .errors import (
@@ -175,10 +176,13 @@ class OpenAIProvider:
         thinking_parts: list[str] = []
         stop_reason = "end_turn"
         completed = False
+        refused = False
         has_calls = False
         response_id = response_model = ''
         output_items: list[dict[str, Any]] = []
         item_call_ids: dict[str, str] = {}
+        started_item_ids: set[str] = set()
+        started_call_ids: set[str] = set()
 
         try:
             # create(stream=True) 返回 AsyncStream，逐个吐"带语义类型名"的事件
@@ -186,11 +190,20 @@ class OpenAIProvider:
             async with stream:
                 from ..quota_feature import record_stream_headers_if_enabled
                 record_stream_headers_if_enabled(stream, self._connection_id, self._name, include_host=False)
-                async for event in stream:
+                async for event in provider_stream_items(stream):
                     etype = event.type
                     if etype == "response.output_text.delta":
                         if event.delta:
                             yield TextDelta(text=event.delta)
+                    elif etype == "response.refusal.delta":
+                        if event.delta:
+                            refused = True
+                            yield TextDelta(text=event.delta)
+                    elif etype == "response.refusal.done":
+                        if not refused and event.refusal:
+                            yield TextDelta(text=event.refusal)
+                        refused = True
+                        yield TextComplete()
                     elif etype == "response.output_text.done":
                         yield TextComplete()
                     elif etype == "response.reasoning_summary_text.delta":
@@ -199,13 +212,16 @@ class OpenAIProvider:
                             yield ThinkingDelta(text=event.delta)
                     elif etype == "response.output_item.added":
                         if getattr(event.item, "type", None) == "function_call":
-                            call_id = getattr(event.item, "call_id", None) or getattr(event.item, "id", None) or ""
+                            explicit_call_id = getattr(event.item, "call_id", None) or ""
+                            item_id = getattr(event.item, "id", None) or ""
                             name = getattr(event.item, "name", None) or ""
-                            item_id = getattr(event.item, "id", None)
-                            if item_id:
-                                item_call_ids[item_id] = call_id
-                            if call_id and name:
-                                yield ToolCallStart(call_id, name)
+                            if item_id and explicit_call_id:
+                                item_call_ids[item_id] = explicit_call_id
+                            if explicit_call_id and name:
+                                if item_id:
+                                    started_item_ids.add(item_id)
+                                started_call_ids.add(explicit_call_id)
+                                yield ToolCallStart(explicit_call_id, name)
                     elif etype == "response.function_call_arguments.delta":
                         if event.delta:
                             yield ToolCallDelta(event.delta, item_call_ids.get(getattr(event, "item_id", ""), ""))
@@ -216,9 +232,15 @@ class OpenAIProvider:
                             output_items.append(dumped)
                         if getattr(item, "type", None) == "function_call":
                             has_calls = True
-                            call_id = getattr(item, "call_id", None) or getattr(item, "id", None) or ""
+                            item_id = getattr(item, "id", None) or ""
+                            call_id = getattr(item, "call_id", None) or item_call_ids.get(item_id, "") or item_id
                             name = getattr(item, "name", None) or ""
                             arguments = getattr(item, "arguments", None) or "{}"
+                            if call_id and name and item_id not in started_item_ids and call_id not in started_call_ids:
+                                started_call_ids.add(call_id)
+                                if item_id:
+                                    started_item_ids.add(item_id)
+                                yield ToolCallStart(call_id, name)
                             yield complete_tool_call(call_id, name, arguments)
                     elif etype == "response.completed":
                         completed = True
@@ -238,7 +260,7 @@ class OpenAIProvider:
                         cache_read = getattr(details, "cached_tokens", 0) or 0
                         cache_read_available = getattr(details, "cached_tokens", None) is not None
                         cache_write = getattr(details, "cache_write_tokens", 0) or 0
-                        if event.response.output:
+                        if getattr(event.response, "output", None):
                             raw_items = [
                                 item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else dict(item)
                                 for item in event.response.output
@@ -252,6 +274,12 @@ class OpenAIProvider:
                                     if not (item.get("type") == "reasoning" and not item.get("encrypted_content"))
                                 ]
                             output_items = raw_items
+                            if not refused:
+                                for item in raw_items:
+                                    for part in item.get("content") or []:
+                                        if isinstance(part, dict) and part.get("type") == "refusal" and part.get("refusal"):
+                                            refused = True
+                                            yield TextDelta(text=part["refusal"])
                         # The response is complete even if a relay keeps the SSE connection open.
                         break
                     elif etype in {"response.failed", "response.incomplete", "error"}:
@@ -262,8 +290,21 @@ class OpenAIProvider:
                         text = str(detail or getattr(event, "message", ""))
                         if looks_like_prompt_too_long(text):
                             raise PromptTooLongError(f"OpenAI 请求超过上下文窗口：{text}")
-                        if etype == "response.incomplete" and reason in {"max_output_tokens", "length", None}:
-                            raise ResponseIncompleteError(f"OpenAI 响应未成功完成：{etype}；{text}")
+                        if etype == "response.incomplete":
+                            usage = getattr(resp, "usage", None)
+                            details = getattr(usage, "input_tokens_details", None)
+                            cached = getattr(details, "cached_tokens", None)
+                            billed = StreamEnd(
+                                stop_reason=reason or "length", input_tokens=getattr(usage, "input_tokens", 0) or 0,
+                                output_tokens=getattr(usage, "output_tokens", 0) or 0, cache_read=cached or 0,
+                                cache_read_available=cached is not None, usage_available=True, input_includes_cache=True,
+                                response_model=getattr(resp, "model", "") or "",
+                                response_id=getattr(resp, "id", "") or "",
+                            ) if usage is not None else None
+                            raise ResponseIncompleteError(
+                                f"OpenAI 响应未成功完成：{etype}；{text}", usage=billed,
+                                truncation_cause="" if reason in {"max_output_tokens", "length", None} else str(reason),
+                            )
                         err_code = str(getattr(detail, "code", None) or getattr(event, "code", None) or "").lower()
                         lowered = f"{err_code} {text.lower()}"
                         if any(term in lowered for term in ("rate_limit", "too_many_requests")) or re.search(r"\b429\b", lowered):
@@ -281,7 +322,7 @@ class OpenAIProvider:
                     item for item in output_items
                     if not (item.get("type") == "reasoning" and not item.get("encrypted_content"))
                 ]
-            stop_reason = "tool_calls" if has_calls else "end_turn"
+            stop_reason = "refusal" if refused else ("tool_calls" if has_calls else "end_turn")
             # 思考块收尾：Responses 的推理摘要没有签名（也不参与回传），但上层
             # 靠 ThinkingComplete 才把这一轮的思考整块入库/折叠展示——只发
             # delta 会让"思考过程"区一直停在流式状态（兼容接口早有这一条）。
@@ -380,7 +421,9 @@ class OpenAIProvider:
             raise NetworkError(
                 f"流式传输中断（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e
-        except (UnicodeDecodeError, AttributeError, KeyError, TypeError, ValueError) as e:
-            raise UpstreamError(
+        except UnicodeDecodeError as e:
+            raise UpstreamError(f"流式响应解码失败：{safe_error_text(e)}") from e
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            raise LLMError(
                 f"流式响应解析异常（端点：{self._endpoint_host}）：{safe_error_text(e)}"
             ) from e

@@ -508,11 +508,14 @@ def sanitize_request_messages(messages: list[Message]) -> list[Message]:
     """
     cleaned: list[Message] = []
     pending_ids: list[str] = []
+    deferred_bodies: list[Message] = []
     changed = False
 
     def flush_missing() -> None:
         nonlocal changed
         if not pending_ids:
+            cleaned.extend(deferred_bodies)
+            deferred_bodies.clear()
             return
         missing_blocks = [
             ToolResultBlock(call_id, _MISSING_TOOL_RESULT_NOTICE, True)
@@ -531,6 +534,8 @@ def sanitize_request_messages(messages: list[Message]) -> list[Message]:
             cleaned.append(Message(role="user", content="", tool_results=missing_blocks))
         pending_ids.clear()
         changed = True
+        cleaned.extend(deferred_bodies)
+        deferred_bodies.clear()
 
     for m in messages:
         if m.role == "assistant":
@@ -563,7 +568,19 @@ def sanitize_request_messages(messages: list[Message]) -> list[Message]:
                 changed = True
             pending_ids = [call_id for call_id in pending_ids if call_id in pending_set]
             if matched:
-                if len(matched) == len(m.tool_results):
+                if (cleaned and cleaned[-1].tool_results
+                        and any(tr.image is not None for tr in cleaned[-1].tool_results)):
+                    # Chat sends tool images as user content, after the final result.
+                    prior = cleaned.pop()
+                    matched = [*prior.tool_results, *matched]
+                    changed = True
+                # Keep all results contiguous. A later result may still arrive
+                # before the next ordinary user or assistant message.
+                if (pending_ids or deferred_bodies) and has_user_body:
+                    deferred_bodies.append(replace(m, tool_results=[]))
+                    cleaned.append(Message(role="user", content="", tool_results=matched))
+                    changed = True
+                elif len(matched) == len(m.tool_results):
                     cleaned.append(m)
                 else:
                     cleaned.append(replace(m, tool_results=matched))

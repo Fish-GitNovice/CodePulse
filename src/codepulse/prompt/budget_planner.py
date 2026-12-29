@@ -46,7 +46,9 @@ def _trim_text_to_tokens(text: str, max_tokens: int, notice: str, tokenizer: Any
     if _estimate_tokens(text, tokenizer) <= max_tokens:
         return text
     notice_tokens = _estimate_tokens(notice, tokenizer)
-    target = max(16, max_tokens - notice_tokens)
+    if notice_tokens >= max_tokens:
+        notice = ""
+    target = max(0, max_tokens - _estimate_tokens("\n" + notice, tokenizer)) if notice else max_tokens
     raw = text.encode("utf-8")
     # Binary search on byte prefix so UTF-8 boundaries and tokenizer counts remain exact.
     lo, hi = 0, len(raw)
@@ -58,47 +60,36 @@ def _trim_text_to_tokens(text: str, max_tokens: int, notice: str, tokenizer: Any
         else:
             hi = mid - 1
     clipped = raw[:lo].decode("utf-8", errors="ignore").rstrip()
-    return f"{clipped}\n{notice}" if clipped else notice
+    return f"{clipped}\n{notice}" if clipped and notice else clipped or notice
 
 
 def bound_reminder_text(reminder: str, *, max_tokens: int = REMINDER_MAX_TOKENS, tokenizer: Any = None) -> tuple[str, bool]:
     """Bound per-iteration reminder text to ``max_tokens`` while preserving balanced tags."""
     if not reminder or _estimate_tokens(reminder, tokenizer) <= max_tokens:
         return reminder, False
+    # A raw output contract can sit before, after, or between reminder blocks.
+    # Reserve space for it first, even when many smaller reminders would fit.
     blocks = _REMINDER_BLOCK_RE.findall(reminder)
-    if blocks:
-        kept: list[str] = []
-        used = 0
-        omitted = 0
-        reserve_notice = _estimate_tokens(
-            "<system-reminder>\n[部分较长提醒已按上下文预算裁剪]\n</system-reminder>",
-            tokenizer,
-        )
-        budget = max(64, max_tokens - reserve_notice)
-        for block in blocks:
-            cost = _estimate_tokens(block, tokenizer)
-            if used + cost <= budget:
-                kept.append(block)
-                used += cost
-            elif not kept:
-                inner = block[len("<system-reminder>"):-len("</system-reminder>")].strip()
-                trimmed_inner = _trim_text_to_tokens(
-                    inner,
-                    max(32, budget - 16),
-                    "[提醒超预算已截断]",
-                    tokenizer,
-                )
-                kept.append(f"<system-reminder>\n{trimmed_inner}\n</system-reminder>")
-                used = budget
-                omitted += 1
-            else:
-                omitted += 1
-        if omitted:
-            kept.append(
-                f"<system-reminder>\n[已按上下文预算省略 {omitted} 条次要提醒，聚焦当前核心目标与验证。]\n</system-reminder>"
-            )
+    raw = _REMINDER_BLOCK_RE.sub("\n", reminder).strip()
+    kept = [_trim_text_to_tokens(raw, max_tokens, "[提醒超上下文预算已截断]", tokenizer)] if raw else []
+    if not blocks:
         return "\n".join(kept), True
-    return _trim_text_to_tokens(reminder, max_tokens, "[提醒超上下文预算已截断]", tokenizer), True
+    priority = re.compile(r"输出契约|用户原始目标|原始任务|当前核心目标|用户补充|累积生效约束|output contract", re.I)
+    blocks.sort(key=lambda block: not priority.search(block))
+    opening, closing = "<system-reminder>\n", "\n</system-reminder>"
+    for block in blocks:
+        prefix = "\n".join(kept) + ("\n" if kept else "")
+        if _estimate_tokens(prefix + block, tokenizer) <= max_tokens:
+            kept.append(block)
+            continue
+        budget = max_tokens - _estimate_tokens(prefix + opening + closing, tokenizer) - 1
+        if budget > 0:
+            inner = block[len("<system-reminder>"):-len("</system-reminder>")].strip()
+            clipped = _trim_text_to_tokens(inner, budget, "[提醒超预算已截断]", tokenizer)
+            if clipped and _estimate_tokens(prefix + opening + clipped + closing, tokenizer) <= max_tokens:
+                kept.append(opening + clipped + closing)
+        break
+    return "\n".join(kept), True
 
 
 @dataclass(frozen=True)

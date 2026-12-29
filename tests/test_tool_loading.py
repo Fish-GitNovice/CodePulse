@@ -278,8 +278,9 @@ def test_default_and_environment_switch(tmp_path, monkeypatch):
     monkeypatch.delenv('CODEPULSE_TOOL_LOADING', raising=False)
     provider = Provider([finish()])
     run(Agent(provider, new_default_registry(tmp_path)))
-    assert 'generate_image' not in names(provider.requests[0])
-    assert DISCOVERY_NAME in names(provider.requests[0])
+    # A normal-sized registry on a wide window uses the desktop selector.
+    assert 'generate_image' in names(provider.requests[0])
+    assert DISCOVERY_NAME not in names(provider.requests[0])
     monkeypatch.setenv('CODEPULSE_TOOL_LOADING', 'full')
     assert Agent(provider, new_default_registry(tmp_path)).tool_loading == 'full'
     monkeypatch.setenv('CODEPULSE_TOOL_LOADING', 'adaptive')

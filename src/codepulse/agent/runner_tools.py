@@ -720,7 +720,7 @@ class _AgentToolsMixin:
                 )
             if decision.effect == "ask":
                 # Suppressing questions cannot turn missing consent into a grant.
-                answer = "deny" if self.dont_ask else await self._resolve_ask(call, decision, approval_lock, on_state=on_state)
+                answer = DECISION_UNAVAILABLE if self.dont_ask else await self._resolve_ask(call, decision, approval_lock, on_state=on_state)
                 journal = self.execution_journal
                 if journal is not None and self.execution_id:
                     approval_code = "lock_reuse" if answer == DECISION_REUSE else decision.code
@@ -738,12 +738,7 @@ class _AgentToolsMixin:
                 if answer == DECISION_UNAVAILABLE:
                     self.permission_engine.record_denied_path(call.tool_name, call.arguments, decision=decision)
                     if decision.code == "task_scope":
-                        hint = (
-                            "（替代方案：不要在工作区创建临时脚本文件；如需用 Python 核算数据或生成 "
-                            ".xlsx/.docx/.pptx/.pdf，请改用 run 通过内联命令或标准输入 python - 执行。）"
-                            if call.tool_name in {"write", "edit"}
-                            else ""
-                        )
+                        hint = " 仅继续执行当前授权范围内的任务，不要通过其他工具重试被拒绝的操作。"
                         return Result(
                             f"权限需要确认，但当前界面无法询问：{decision.reason}",
                             True,
@@ -767,12 +762,7 @@ class _AgentToolsMixin:
                 else:
                     self.permission_engine.record_denied_path(call.tool_name, call.arguments, decision=decision)
                     if decision.code == "task_scope":
-                        hint = (
-                            "（替代方案：不要在工作区创建临时脚本文件；如需用 Python 核算数据或生成 "
-                            ".xlsx/.docx/.pptx/.pdf，请改用 run 通过内联命令或标准输入 python - 执行。）"
-                            if call.tool_name in {"write", "edit"}
-                            else ""
-                        )
+                        hint = " 仅继续执行当前授权范围内的任务，不要通过其他工具重试被拒绝的操作。"
                         return Result(
                             f"用户拒绝了权限请求：{decision.reason}",
                             True,
@@ -821,6 +811,25 @@ class _AgentToolsMixin:
                 )
             except (OSError, ValueError, RuntimeError, UnicodeError) as exc:
                 return Result(f'无法检查适用项目规范，操作未执行：{exc}', True, 'project_instructions_unavailable')
+            if entry and entry[1] and not self._project_rules.trusted(entry):
+                scope, rules, digest = entry
+                # Reading a file does not imply consent to send adjacent instructions.
+                # Show the exact bounded text before a mutation, independent of file grants.
+                self._project_rules.observe((scope, '', ''))
+                if self.registry.is_read_only(call.tool_name):
+                    entry = None
+                else:
+                    approval = PermissionRequest(
+                        "project_instructions", {"directory": scope}, rules,
+                        "允许本轮将该目录的项目规范发送给模型？内容变化后需重新确认。",
+                        "project_instructions", detail=rules, options=("allow_once", "deny"),
+                    )
+                    answer = (DECISION_UNAVAILABLE if self.dont_ask else
+                              await self._ask(approval, "project_instructions"))
+                    if answer != "allow_once":
+                        return Result("目录规范未获授权，未发送给模型，本次修改未执行。",
+                                      True, "project_instructions_unavailable")
+                    self._project_rules.confirm(scope, digest)
             unseen = self._project_rules.observe(entry)
             if unseen and not self.registry.is_read_only(call.tool_name):
                 return Result('已加载目标目录的项目规范，本次修改尚未执行。请先核对下一次请求中的适用目录规范，再提交修改。',
@@ -933,8 +942,10 @@ class _AgentToolsMixin:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logging.getLogger(__name__).warning('tool %s failed unexpectedly', call.tool_name, exc_info=True)
-                result = Result(f'工具内部异常（{type(exc).__name__}），未能取得完整结果；'
+                from ..llm import safe_error_text
+                detail = ' '.join(safe_error_text(exc, 300).split())
+                logging.getLogger(__name__).warning('tool %s failed (%s): %s', call.tool_name, type(exc).__name__, detail)
+                result = Result(f'工具内部异常（{type(exc).__name__}）：{detail}。未能取得完整结果；'
                                 '请先核对执行状态，再决定是否重试。', True, 'internal_error')
         if cached is None and not result.is_error and call.tool_name in {'write', 'edit'}:
             write_tool = self.registry.get(call.tool_name) or pre_write_tool
@@ -1241,16 +1252,16 @@ class _AgentToolsMixin:
         completed_results: dict[str, Result] = {}
         from .progress import StallPolicy
         miss_limit = (getattr(self, 'stall_policy', None) or StallPolicy()).discovery_misses
-        misses = 0
+        misses = {'read': 0, 'search': 0}
         discovery_only = all(c.tool_name in {'find', 'search', 'read'} for c in calls)
 
         def complete(call: ToolCallComplete, result: Result) -> None:
-            nonlocal misses
             if call.tool_id not in completed_ids:
                 if discovery_only:
                     empty = not result.content.strip() or (
                         call.tool_name != 'read' and result.content.lstrip().startswith('未找到匹配'))
-                    misses = misses + 1 if result.is_error or empty or result.code == 'already_read' else 0
+                    group = 'read' if call.tool_name == 'read' else 'search'
+                    misses[group] = misses[group] + 1 if result.is_error or empty or result.code == 'already_read' else 0
                 completed_ids.add(call.tool_id)
                 completed_results[call.tool_id] = result
                 if on_complete is not None:
@@ -1315,7 +1326,8 @@ class _AgentToolsMixin:
                     dispatched_ids.add(call.tool_id)
                     queue.put_nowait((call, None))
                     try:
-                        if discovery_only and misses >= miss_limit:
+                        group = 'read' if call.tool_name == 'read' else 'search'
+                        if discovery_only and misses[group] >= miss_limit:
                             result = Result('本批连续未命中，剩余探查未执行。请核对目录或向用户确认资料位置。',
                                             True, 'discovery_budget')
                         else:

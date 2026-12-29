@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import os
 from contextlib import ExitStack, contextmanager
 import re
@@ -107,6 +108,7 @@ class MemoryManager:
         tenant_id: str | None = None,
     ) -> None:
         self.project_root = Path(work_dir).resolve()
+        self._project_key = hashlib.sha256(os.path.normcase(str(self.project_root)).encode()).hexdigest()[:24]
         self.project_dir = self.project_root / ".codepulse" / "memory"
         tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         self.tenant_id = tid
@@ -122,6 +124,7 @@ class MemoryManager:
         # 逐字节一致——prompt cache 的前缀匹配才不会因为重新拼装而打断。
         self._reminder_cache_key: tuple | None = None
         self._reminder_cache_text: str = ""
+        self._user_index_cache: tuple[tuple[int, int, int], str] | None = None
 
     def _validated_dir(self, scope: str, directory: Path) -> Path | None:
         """Ensure memory directory cannot escape its owning root via symlinks."""
@@ -170,7 +173,12 @@ class MemoryManager:
                                                kind, body, header))
                 except (OSError, ValueError, RuntimeError, yaml.YAMLError, AttributeError):
                     continue
-        return sorted(memories, key=lambda note: (note.name.casefold(), str(note.path)))
+        # Preserve deterministic order within ties without letting an ASCII
+        # title outrank a newer preference in a bounded prompt index.
+        memories.sort(key=lambda note: str(note.path))
+        memories.sort(key=lambda note: str(note.header.get("updated") or note.header.get("created") or ""), reverse=True)
+        memories.sort(key=lambda note: (note.type not in {"user", "feedback"}, note.type in {"fact", "episodic"}))
+        return memories
 
     def load_all(self) -> list[MemoryFile]:
         with _LOCK:
@@ -203,6 +211,8 @@ class MemoryManager:
         marker = f"<!-- expires_at={deadline.isoformat()} --> " if deadline else ""
         event_date = note.header.get("event_date")
         date_tag = f", {cls._one_line(str(event_date))[:40]}" if isinstance(event_date, str) and event_date.strip() else ""
+        if note.type in {"episodic", "fact"}:
+            marker += f"<!-- origin={note.header.get('origin_project', 'unknown')} --> "
         return marker + f"- [{cls._one_line(note.name)}]({note.path.name}) ({note.type}{date_tag}) — {cls._one_line(note.description)}"
 
     def rebuild_index(self, *, missing_only: bool = False, scopes: set[str] | None = None) -> None:
@@ -226,12 +236,41 @@ class MemoryManager:
                 lines = [self.index_line(n) for n in items]
                 atomic_write(index_file, bounded_index("\n".join(lines)), mode=0o600)
             self._reminder_cache_key = None
+            self._user_index_cache = None
 
     rebuildIndex = rebuild_index
 
     @staticmethod
     def _one_line(text: str) -> str:
         return " ".join(text.split()).replace("[", "(").replace("]", ")")
+
+    def allows_personal_note(self, header: dict) -> bool:
+        return (os.getenv("CODEPULSE_SHARE_PERSONAL_MEMORY", "").lower() in {"1", "true", "on"}
+                or header.get("origin_project") == self._project_key)
+
+    def _visible_user_index(self, text: str) -> str:
+        visible = []
+        for line in text.splitlines():
+            line = _EXPIRES.sub("", line)
+            match = re.match(r"<!-- origin=([a-f0-9]{24}|unknown) --> ", line)
+            if match or re.search(r"\.md\) \((?:episodic|fact)[,)]", line):
+                if not self.allows_personal_note({"origin_project": match[1] if match else None}):
+                    continue
+                if match:
+                    line = line[match.end():]
+            visible.append(line)
+        return "\n".join(visible)
+
+    def _full_user_index(self, path: Path) -> str:
+        # MEMORY.md is a shared, bounded preview. Only overflow needs a full scan.
+        # Cache the unfiltered lines, since expiry and sharing can change between turns.
+        with _LOCK:
+            stat = path.stat()
+            key = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if self._user_index_cache is None or self._user_index_cache[0] != key:
+                lines = (self.index_line(n) for n in self._scan() if n.scope == "user")
+                self._user_index_cache = key, "\n".join(lines)
+            return self._user_index_cache[1]
 
     def read_index(self, scope: str) -> str:
         directory = self.project_dir if scope == "project" else self.user_dir
@@ -248,7 +287,12 @@ class MemoryManager:
                 raw = handle.read(MAX_ENTRYPOINT_BYTES + 1)
                 if len(raw) > MAX_ENTRYPOINT_BYTES:
                     raw = raw[:MAX_ENTRYPOINT_BYTES].rpartition("\n")[0] or raw[:MAX_ENTRYPOINT_BYTES]
-                return redact(_active_index(raw.strip()))[0]
+            if scope == "user" and raw.rstrip().endswith("(index truncated)"):
+                raw = self._full_user_index(path)
+            active = _active_index(raw.strip())
+            if scope == "user":
+                active = bounded_index(self._visible_user_index(active))
+            return redact(active)[0]
         except (OSError, UnicodeError, ValueError, RuntimeError):
             return ""
 
@@ -347,6 +391,8 @@ class MemoryManager:
                     header = {**old_header, "name": redact(title)[0][:200],
                               "description": redact(str(description))[0][:300], "type": kind,
                               "created": old_header.get("created", now), "updated": now}
+                    if kind in {"episodic", "fact"}:
+                        header.setdefault("origin_project", self._project_key)
                     raw_event_date = action.get("event_date")
                     if isinstance(raw_event_date, str) and raw_event_date.strip():
                         header["event_date"] = redact(self._one_line(raw_event_date.strip()))[0][:64]
@@ -413,7 +459,8 @@ class MemoryManager:
                 self.rebuild_index(scopes=changed)
             return removed
 
-    def clear(self, scope: str = "project") -> None:
+    def clear(self, scope: str = "project") -> str:
+        deleted = failed = 0
         if scope not in {"project", "user", "all"}:
             raise ValueError("scope must be project, user or all")
         with self._write_guard():
@@ -424,15 +471,36 @@ class MemoryManager:
             )
             for target_scope, directory in targets:
                 base = self._validated_dir(target_scope, directory)
-                if base is None or not base.is_dir():
+                if base is None:
+                    failed += 1
                     continue
-                for path in directory.glob("*.md"):
-                    try:
-                        if path.resolve().is_relative_to(base):
-                            path.unlink()
-                    except OSError:
+                try:
+                    files = list(directory.iterdir())
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    failed += 1
+                    continue
+                for path in files:
+                    if path.suffix.lower() != ".md":
                         continue
-            self.rebuild_index(scopes={key for key, _ in targets})
+                    try:
+                        if not path.resolve().is_relative_to(base):
+                            failed += 1
+                            continue
+                        path.unlink()
+                        deleted += path.name.upper() != "MEMORY.MD"
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        failed += 1
+            try:
+                self.rebuild_index(scopes={key for key, _ in targets})
+            except OSError:
+                failed += 1
+        if failed:
+            return f"未能完全清空 {scope} 范围的长期记忆。已删除 {deleted} 条笔记，{failed} 项操作失败，请检查文件权限后重试。"
+        return f"已清空 {scope} 范围的长期记忆。"
 
 class Manager(MemoryManager):
     """Compatibility facade matching the provider-aware API."""

@@ -105,6 +105,7 @@ class UxViolation:
     code: str
     detail: str
     target_chars: int = 0
+    advisory: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,6 +167,44 @@ def _command_lines_stats(draft: str) -> tuple[int, int, int]:
             cmd_count += 1
         prev_cont = line.endswith("\\") or line.endswith("`")
     return cmd_count, comments, len(outside)
+
+
+def _readability_hints(prose: str) -> list[UxViolation]:
+    """Detect clusters, never grade an answer by total length or require a table."""
+    long_items = dense_code = long_paragraphs = 0
+    opening = closing = ""
+    for line in prose.splitlines():
+        if line.startswith(("    ", "\t")):
+            continue
+        line = line.strip()
+        if not line or line.startswith(("#", ">", "|")) or line.count("|") >= 2:
+            continue
+        if not opening:
+            opening = line
+        closing = line
+        if line.count("`") >= 8 and len(_INLINE_CODE_RE.findall(line)) >= 4:
+            dense_code += 1
+        if len(line) < 130:
+            continue
+        if _LIST_ITEM_LINE_RE.match(line):
+            long_items += 1
+        elif len(line) >= 200 and _count_sentences(line) >= 3:
+            long_paragraphs += 1
+
+    hints = []
+    if long_items >= 3:
+        hints.append(UxViolation("dense_list", "多条列表项包含长段分析，可分成小节。", advisory=True))
+    if dense_code >= 2:
+        hints.append(UxViolation("dense_inline_code", "多段集中标记了行内代码，可减少非必要标记。", advisory=True))
+    if long_paragraphs >= 2:
+        hints.append(UxViolation("dense_prose", "多段包含连续长句，可按论点分段。", advisory=True))
+    if opening != closing and re.match(r"^(?:\*\*)?(?:一句话总结|总结|总之|综上|结论)", closing):
+        # Only flag actual repeated wording, not a new conclusion or caveat.
+        sentences = re.split(r"[。！？!?]", opening.replace("**", ""))
+        tail = closing.replace("**", "")
+        if any(len(part) >= 16 and part in tail for part in sentences):
+            hints.append(UxViolation("repeated_summary", "结尾逐句重复了开头判断。", advisory=True))
+    return hints
 
 
 def audit_reply_ux(
@@ -334,6 +373,10 @@ def audit_reply_ux(
             target_chars=max(180, spec.max_item_count * 50),
         ))
 
+    if not (spec.is_verbatim_task or spec.plain_text or spec.code_only or spec.value_only
+            or spec.command_only or spec.link_only):
+        violations.extend(_readability_hints(prose_no_fence))
+
     # Following length/scope checks NEVER run on explicit detailed requests or verbatim tasks!
     if spec.is_detailed or spec.is_verbatim_task:
         return violations
@@ -373,7 +416,7 @@ def audit_reply_ux(
             violations.append(UxViolation(
                 "explicit_max_sentences",
                 f"单句篇幅偏长：当前单句长达 {chars} 字，用户要求一句话简短作答；"
-                "请压成 1 句凝练完整话（≤95 字），去掉多余分句与延伸举例。",
+                "请压成 1 句凝练完整话，去掉多余分句与延伸举例。",
                 target_chars=95,
             ))
 
@@ -400,7 +443,7 @@ def audit_reply_ux(
             violations.append(UxViolation(
                 "local_explain_bloat",
                 f"局部单点解释过度展开：当前 {chars} 字 / {sents} 句，用户只要求解释指定一处；"
-                "请重写为单段 1–3 句（≤145 字），直白讲清该行核心作用，彻底删去重复复述、等价代码、额外要点清单和未请求的底层细节。",
+                "请重写为单段 1–3 句，直白讲清该行核心作用，彻底删去重复复述、等价代码、额外要点清单和未请求的底层细节。",
                 target_chars=145,
             ))
 
@@ -408,8 +451,8 @@ def audit_reply_ux(
         violations.append(UxViolation(
             "key_config_bloat",
             f"关键配置回答过度展开：当前 {chars} 字，用户仅要求直接给关键配置；"
-            "请精简至 ≤220 字，仅保留最核心必需的 1 处关键配置及重载命令（若其他层默认无限制，用半句话带过即可），"
-            "彻底删除未请求的缓冲/超时参数、应用层校验代码、多级代理科普和额外提醒。",
+            "请保留关键配置及必要的生效条件，"
+            "删除与本次问题无关的扩展说明。",
             target_chars=220,
         ))
 
@@ -419,7 +462,7 @@ def audit_reply_ux(
         violations.append(UxViolation(
             "closed_fact_q_bloat",
             f"简短是非问答过度展开：当前 {chars} 字，在直接回答后追加了未请求的替代方案或变通清单；"
-            "请仅保留明确结论 + 1 句规范依据（≤110 字、≤2 句），彻底删除所有未请求的替代格式清单与建议。",
+            "请仅保留明确结论 + 1 句规范依据，彻底删除所有未请求的替代格式清单与建议。",
             target_chars=110,
         ))
 
@@ -430,7 +473,7 @@ def audit_reply_ux(
         violations.append(UxViolation(
             "single_fact_q_bloat",
             f"单问单答过度展开：当前 {chars} 字，用户只问了一个明确事实问题却附带了未请求的示例、代码块、场景清单或补充说明；"
-            "请压缩为 1 句精准直答（≤55 字），彻底删去代码块、举例、典型场景、关联命令和补充说明。",
+            "请压缩为 1 句精准直答，彻底删去代码块、举例、典型场景、关联命令和补充说明。",
             target_chars=55,
         ))
 
@@ -442,14 +485,14 @@ def audit_reply_ux(
             violations.append(UxViolation(
                 "brief_request_bloat",
                 f"用户明确要求简短/简要回答，当前长达 {chars} 字；"
-                f"请精简至 ≤{brief_target} 字直奔核心要点，删去铺陈背景、完整示例代码与冗长清单。",
+                "请直奔核心要点，删去铺陈背景、完整示例代码与冗长清单。",
                 target_chars=brief_target,
             ))
 
     if spec.simple_compare_or_howto and chars > 210:
         violations.append(UxViolation(
             "simple_compare_bloat",
-            f"简单区别/命令问答篇幅过长（{chars} 字）；请压缩至 1–3 句（≤170 字）直给核心区别或最常用命令，删去补充列表、响应头冷知识与重复总结。",
+            f"简单区别/命令问答篇幅过长（{chars} 字）；请压缩至 1–3 句直给核心区别或最常用命令，删去补充列表与重复总结。",
             target_chars=170,
         ))
 
@@ -457,7 +500,7 @@ def audit_reply_ux(
         violations.append(UxViolation(
             "colloquial_quick_q_bloat",
             f"口语轻问回复过长：当前长达 {chars} 字，写成教材式长清单；"
-            "请用 2–4 句大白话直给含义或最直接的 1 种改法（≤240 字），删去冗长枚举和未请求的变体。",
+            "请用 2–4 句大白话直给含义或最直接的 1 种改法，删去冗长枚举和未请求的变体。",
             target_chars=240,
         ))
 
@@ -472,7 +515,7 @@ def audit_reply_ux(
             )
             violations.append(UxViolation(
                 "prior_compression_drift",
-                f"未落实前轮精简压缩要求：当前 {chars} 字，仍偏冗长；请压缩至 ≤{target_cap} 字，"
+                f"未落实前轮精简压缩要求：当前 {chars} 字，仍偏冗长；请围绕核心内容精简，"
                 f"直接紧凑列出核心步骤（每步 1 短句），删去多余的目标/铺垫/通过标准/风控/交付物等重复小节，同时{keep_hint}。",
                 target_chars=target_cap,
             ))
@@ -481,7 +524,7 @@ def audit_reply_ux(
         violations.append(UxViolation(
             "single_issue_bloat",
             f"用户要求只指出一个核心隐患/Bug，草稿偏长（{chars} 字）或附带了第二个额外问题；"
-            "请只保留最核心的一个真实问题，删去其余延伸讨论，并控制在要求句数与 ≤135 字内。",
+            "请只保留最核心的一个真实问题，删去其余延伸讨论，遵守用户要求的篇幅。",
             target_chars=135,
         ))
 
@@ -548,6 +591,18 @@ async def calibrate_reply(
     if spec is None:
         return CalibrationResult(draft, "not_needed")
     violations = audit_reply_ux(messages, draft, spec=spec, skip_max_items=skip_max_items)
+    # Style alone must never trigger a second model call or consume the short
+    # rewrite budget. Log labels only, never the user's text or source code.
+    labels = [v.code for v in violations if v.advisory]
+    if labels and trace is not None:
+        trace.write("reply_readability", iteration=iteration, codes=labels)
+    violations = [v for v in violations if not v.advisory]
+    # Keep heuristic scores available to diagnostics without rewriting a useful
+    # explanation merely because its length crossed an internal threshold.
+    if not (spec.brief_requested or spec.explicit_max_chars or spec.explicit_max_sentences):
+        hints = {"simple_compare_bloat", "colloquial_quick_q_bloat", "local_explain_bloat",
+                 "closed_fact_q_bloat", "key_config_bloat"}
+        violations = [item for item in violations if item.code not in hints]
     if not violations:
         return CalibrationResult(draft, "not_needed")
 
@@ -647,6 +702,7 @@ async def calibrate_reply(
         )
         revised = answer.strip()
         after = audit_reply_ux(messages, revised, spec=spec, skip_max_items=skip_max_items)
+        after = [v for v in after if not v.advisory]
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         if _accept_calibrated(spec, draft, revised, violations, after):
             record(

@@ -263,7 +263,12 @@ def test_first_mutation_waits_for_next_request_to_expose_directory_rules(tmp_pat
     calls = ([ToolCallComplete('read1', 'read', {'path': 'src/existing.txt'})] if read_first else []) + [write, StreamEnd('tool_calls')]
     provider = ScriptProvider([calls, [ToolCallComplete('write2', 'write', write.arguments), StreamEnd('tool_calls')],
                                [TextDelta('done'), StreamEnd()]])
-    agent = make_agent(tmp_path, provider)
+    async def confirm_directory(request):
+        assert request.tool_name == 'project_instructions'
+        assert 'DIRECTORY_POLICY_SENTINEL' in request.content
+        return 'allow_once'
+
+    agent = make_agent(tmp_path, provider, permission_prompt=confirm_directory)
     conv = Conversation([Message('user', 'write the file')])
     events = run_agent(agent, conv)
     assert events[-1].done and not events[-1].err

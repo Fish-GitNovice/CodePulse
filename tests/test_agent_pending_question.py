@@ -66,3 +66,45 @@ def test_ordinary_replies_are_not_turned_into_a_card(text):
 def test_empty_input_is_not_a_question():
     assert pending_choice('') is None
     assert pending_choice(None) is None
+
+
+def test_inline_confirmation_choice_with_wait_tail_is_pending():
+    text = (
+        '目前还没有删任何文件。删除会话属于不可逆操作，需要你先确认。以下三点请留意：\n'
+        '- 这 11 条不含当前这条会话，当前会话会保留。\n'
+        '- 删除会连同整个目录（含 file-history、attachments 等）移除。\n\n'
+        '请回复确认：是直接永久删除，还是移入回收站（可恢复，更稳妥）？确认后我会立刻处理。'
+    )
+    question = pending_choice(text)
+    assert question is not None
+    assert question.question == '请回复确认：是直接永久删除，还是移入回收站（可恢复，更稳妥）？'
+    assert [option['label'] for option in question.options] == [
+        '直接永久删除',
+        '移入回收站（可恢复，更稳妥）',
+    ]
+
+
+def test_inline_confirmation_three_way_and_parentheses_are_preserved():
+    three_way = pending_choice('请回复确认：保留原有配置、覆盖为新配置，还是先备份再覆盖？')
+    assert three_way is not None
+    assert [o['label'] for o in three_way.options] == ['保留原有配置', '覆盖为新配置', '先备份再覆盖']
+
+    with_paren = pending_choice(
+        '请确认：移入回收站（含 file-history、attachments），还是直接永久删除？'
+    )
+    assert with_paren is not None
+    assert [o['label'] for o in with_paren.options] == [
+        '移入回收站（含 file-history、attachments）',
+        '直接永久删除',
+    ]
+
+
+@pytest.mark.parametrize('text', [
+    '要我继续帮你优化性能，还是先这样？',
+    '你觉得 A 还是 B 更好看？',
+    '示例：“请确认：直接删除还是移入回收站？”',
+    '请确认为什么是 A 还是 B？',
+    '这里之所以报错，是因为路径用了相对路径还是绝对路径？其实是因为工作目录不同。',
+])
+def test_inline_choice_rejects_ordinary_or_casual_questions(text):
+    assert pending_choice(text) is None

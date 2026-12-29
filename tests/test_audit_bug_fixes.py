@@ -1001,12 +1001,12 @@ def test_activity_width_does_not_materialize_collapsed_history_records(qapp):
         msg.deleteLater()
 
 
-def test_compact_chat_vertical_rhythm_bounds():
+def test_chat_vertical_rhythm_bounds():
     from codepulse.desktop.theme import desktop_typography as typography
 
-    assert typography.CHAT_LINE_HEIGHT_RATIO <= 1.45
-    assert typography.CHAT_PARAGRAPH_GAP_RATIO <= 0.65
-    assert typography.CHAT_LIST_ITEM_GAP_RATIO <= 0.35
+    assert 1.60 <= typography.CHAT_LINE_HEIGHT_RATIO <= 1.70
+    assert 0.90 <= typography.CHAT_PARAGRAPH_GAP_RATIO <= 1.00
+    assert 0.48 <= typography.CHAT_LIST_ITEM_GAP_RATIO <= 0.56
     assert (
         typography.CHAT_HEADING_SUB_LIFT_RATIO
         > typography.CHAT_PARAGRAPH_GAP_RATIO

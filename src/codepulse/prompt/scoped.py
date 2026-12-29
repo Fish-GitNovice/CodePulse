@@ -16,8 +16,24 @@ class ScopedInstructions:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.entries = OrderedDict()
+        self._confirmed: dict[str, str] = {}
         self.exposed: dict[str, str] = {}
         self._load_cache: dict[str, tuple[tuple, tuple[str, str, str]]] = {}
+
+    def trusted(self, entry: tuple[str, str, str]) -> bool:
+        from ..memory.context_trust import approved
+
+        scope, text, digest = entry
+        return (self._confirmed.get(scope) == digest
+                or approved(self.root, 'directory:' + scope, text))
+
+    def confirm(self, scope: str, digest: str) -> None:
+        self._confirmed[scope] = digest
+
+    def begin_turn(self) -> None:
+        self._confirmed.clear()
+        self.entries.clear()
+        self.exposed.clear()
 
     def _chain_fingerprint(self, directory: Path) -> tuple:
         """对目录链上所有候选规范文件做轻量 stat 指纹，新增或修改立即失效。"""

@@ -73,7 +73,8 @@ def resolve_context_window_info(
     lowered = model.strip().lower()
     # Only extend the verified Flash mapping to known aliases. Other relays
     # retain their own explicit limits or the conservative fallback.
-    if lowered == "raccoon/sn-deepseek-v4-1-flash-1214":
+    if (lowered == "raccoon/sn-deepseek-v4-1-flash-1214" or
+            re.fullmatch(r"deepseek-v4-1-flash(?:-\d{4}(?:-\d{2}-\d{2})?)?", lowered.rsplit("/", 1)[-1])):
         lowered = canonical_deepseek_slug(lowered)
     # Exact IDs in provider_catalog share a 1M preset. Do not infer dated Pro aliases.
     if lowered in {"deepseek-flash", "deepseek-v4-pro"}:

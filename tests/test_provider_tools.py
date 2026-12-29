@@ -251,3 +251,22 @@ def test_text_done_without_terminal_response_is_still_a_failure():
         with pytest.raises(LLMError, match='response.completed'):
             [item async for item in provider.stream(Conversation())]
     asyncio.run(check())
+
+
+def test_responses_deferred_call_id_does_not_orphan_tool_start():
+    async def check():
+        added_item = output_item("function_call", id="fc_1", call_id=None, name="read", arguments="")
+        done_item = output_item("function_call", id="fc_1", call_id="call_real", name="read", arguments='{"path":"a.py"}')
+        response = SimpleNamespace(usage=SimpleNamespace(input_tokens=2, output_tokens=2), output=[done_item])
+        provider, _ = provider_with([
+            event("response.output_item.added", item=added_item),
+            event("response.output_item.done", item=done_item),
+            event("response.completed", response=response),
+        ])
+        events = [item async for item in provider.stream(Conversation())]
+        starts = [item for item in events if isinstance(item, ToolCallStart)]
+        completes = [item for item in events if isinstance(item, ToolCallComplete)]
+        assert [s.tool_id for s in starts] == ["call_real"]
+        assert [c.tool_id for c in completes] == ["call_real"]
+    asyncio.run(check())
+

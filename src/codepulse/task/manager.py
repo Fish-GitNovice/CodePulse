@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -210,9 +210,11 @@ class BackgroundTask:
     is_inline: bool = False
     cancel_requested: bool = False
     note: str = ""
+    previous_runs: list[dict] = field(default_factory=list, repr=False)
     _inline_aggregator: asyncio.Task | None = field(default=None, repr=False)
     _inline_slot_held: bool = field(default=False, repr=False)
     _provider_closed: bool = field(default=False, repr=False)
+    _registering: bool = field(default=False, repr=False)
 
     @property
     def terminated(self) -> bool:
@@ -559,28 +561,26 @@ class Manager:
                 raise TaskBusy("该任务来自上次运行；请依据保存的结果新建任务，不自动重放外部操作。")
             if sum(not task.terminated for task in self._tasks.values()) >= self.max_pending:
                 raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
-            prev_messages = bt.conv.messages()
-            prev_end_time = bt.end_time
-            prev_events = bt.events
-            prev_work = bt.work
+            # Keep the lifetime counters consumed by team and usage views.
+            # Only the current request owns its result, activity and error.
+            prior = bt
+            bt = replace(prior, task=message, result="", err=None, note="",
+                         last_activity="", usage=replace(prior.usage),
+                         status=Status.QUEUED, finalized=False, cancel_requested=False,
+                         work=None, handle=None, events=asyncio.Queue(maxsize=EVENT_QUEUE_SIZE),
+                         start_time=time.monotonic(), end_time=0.0,
+                         previous_runs=[*prior.previous_runs, task_detail(prior)])
+            prev_messages = prior.conv.messages()
             bt.conv.add_user(message)
-            bt.work = None
-            bt.cancel_requested = False
-            bt.status = Status.QUEUED
-            bt.finalized = False
-            bt.end_time = 0.0
-            bt.events = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
+            self._tasks[bt.id] = bt
+            self._sync_snapshot(bt)
         try:
             await self._persist(bt)
         except BaseException:
             async with self._lock:
                 bt.conv.replace_messages(prev_messages)
-                bt.status = Status.COMPLETED
-                bt.finalized = True
-                bt.end_time = prev_end_time
-                bt.events = prev_events
-                bt.work = prev_work
-                bt.cancel_requested = False
+                self._tasks[bt.id] = prior
+                self._sync_snapshot(prior)
             raise
         bt.work = asyncio.create_task(self._run(bt, ""))
         self._sync_snapshot(bt)
@@ -640,14 +640,19 @@ class Manager:
         async with self._lock:
             if sum(not task.terminated for task in self._tasks.values()) >= self.max_pending:
                 raise TaskBusy("后台任务队列已满，请等待或停止部分任务")
+            # A registering task must accept cancellation even while disk I/O
+            # is pending. It cannot evict anything until the write succeeds.
+            bt._registering = True
             self._tasks[bt.id] = bt
-            self._prune()
         try:
             await self._persist(bt)
         except BaseException:
             async with self._lock:
                 self._tasks.pop(bt.id, None)
             raise
+        async with self._lock:
+            bt._registering = False
+            self._prune()
 
     async def _run(self, bt, task):
         if bt.cancel_requested:
@@ -700,8 +705,8 @@ class Manager:
 
     def _prune(self):
         old = sorted((t for t in self._tasks.values() if t.terminated and t.finalized), key=lambda t: t.end_time)
-        while len(self._tasks) > self.max_retained and old:
-            task = old.pop(0)
+        excess = sum(not t._registering for t in self._tasks.values()) - self.max_retained
+        for task in old[:max(0, excess)]:
             self._tasks.pop(task.id, None)
             provider = self._claim_provider_close(task)
             if provider is not None:
@@ -716,7 +721,10 @@ class Manager:
                     pass
             self._remove_snapshot(task.id)
             if self.storage_dir is not None:
-                (self.storage_dir / (task.id + ".json")).unlink(missing_ok=True)
+                try:
+                    (self.storage_dir / (task.id + ".json")).unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning("无法清理过期后台任务 %s", task.id, exc_info=True)
 
     async def _persist(self, bt):
         if self.storage_dir is None:
@@ -740,6 +748,7 @@ class Manager:
             "context_used": bt.context_used,
             "session_id": bt.session_id,
             "note": redact(str(bt.note or ""))[0],
+            "previous_runs": redact_json_value(bt.previous_runs),
             "messages": [redact_json_value(_message_to_dict(m)) for m in bt.conv.messages()],
         }
         await asyncio.to_thread(atomic_write, self.storage_dir / (bt.id + ".json"),
@@ -765,7 +774,9 @@ class Manager:
                 end = time.monotonic()
                 bt = BackgroundTask(path.stem, value["name"], None,
                                     Conversation.from_messages([_message_from_dict(m) for m in value.get("messages", [])]),
-                                    value["task"], status=status, result=value.get("result", ""),
+                                    value["task"], status=status,
+                                    result=value.get("result", "") if status == Status.COMPLETED else "",
+                                    previous_runs=list(value.get("previous_runs") or []),
                                     start_time=end-max(0, value.get("duration", 0)), end_time=end,
                                     usage=Usage(**value.get("usage", {})), tool_count=value.get("tool_count", 0),
                                     last_activity=value.get("last_activity", ""), finalized=True,

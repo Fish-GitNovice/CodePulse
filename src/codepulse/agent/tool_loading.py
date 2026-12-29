@@ -186,6 +186,9 @@ def guided_tools(goal: str, available: set[str]) -> set[str] | None:
     return (available - _DEFERABLE) | hints
 
 
+_PREVIOUS_DISCOVERY = re.compile(r'\s*请?继续(?:使用|调用|用)(?:上轮|上一轮|刚才)已?加载的工具(?:[，。\s,]|$)')
+
+
 def _last_discovery(history: Sequence[Message]) -> str | None:
     """Resolve a reference to one successful discovery in the preceding turn."""
     results = {}
@@ -222,6 +225,42 @@ class ToolLoading:
         self.full = False
         self._order: list[str] = []
 
+    def restore(self, history: Sequence[Message], available: list[dict[str, Any]], *, goal: str = '') -> None:
+        """Restore successful disclosures in order, limited to currently permitted tools."""
+        # An explicit reference to the last discovery must resolve unambiguously
+        # in the previous turn. Let named_candidate check locality and cost first.
+        if _PREVIOUS_DISCOVERY.match(goal):
+            return
+        allowed = {item["name"] for item in available}
+        if DISCOVERY_NAME in allowed:
+            return
+        order = [*sorted(allowed & self.loaded), DISCOVERY_NAME]
+        discovery_ids: set[str] = set()
+        for message in history:
+            for call in message.tool_uses:
+                if call.name == DISCOVERY_NAME:
+                    discovery_ids.add(call.tool_use_id)
+                elif call.name in allowed and call.name not in self.loaded:
+                    self.loaded.add(call.name)
+                    order.append(call.name)
+            for block in message.tool_results:
+                if block.tool_use_id not in discovery_ids or block.is_error or len(block.content) > 65536:
+                    continue
+                discovery_ids.discard(block.tool_use_id)
+                try:
+                    receipt = json.loads(block.content)
+                except (ValueError, RecursionError):
+                    continue
+                if (not isinstance(receipt, dict) or receipt.get('full_fallback') is not False
+                        or not isinstance(receipt.get('loaded'), list)):
+                    continue
+                for name in receipt['loaded']:
+                    if isinstance(name, str) and name in allowed and name not in self.loaded:
+                        self.loaded.add(name)
+                        order.append(name)
+        if len(order) > len(allowed & CORE_TOOLS) + 1:
+            self._order = order
+
     def named_candidate(self, goal: str, available: list[dict[str, Any]],
                         history: Sequence[Message] = ()) -> str | None:
         """Offer a small definition when the first requested action names it."""
@@ -233,7 +272,7 @@ class ToolLoading:
             r'`?([a-z][a-z0-9_]*_[a-z0-9_]+)(?![a-z0-9_.-])', goal, re.I)
         if match:
             name = match[1]
-        elif re.match(r'\s*请?继续(?:使用|调用|用)(?:上轮|上一轮|刚才)已?加载的工具(?:[，。\s,]|$)', goal):
+        elif _PREVIOUS_DISCOVERY.match(goal):
             name = _last_discovery(history)
         else:
             return None

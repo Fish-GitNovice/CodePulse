@@ -19,6 +19,7 @@ from .progress import StallPolicy
 MAX_ITERATIONS: int = _MAX_AGENT_ITERATIONS
 
 if TYPE_CHECKING:  # pragma: no cover
+    from .draft_budget import DraftBudget
     from ..compact import SessionRuntime
     from ..conversation import Conversation
     from ..filehistory import FileHistory
@@ -196,9 +197,19 @@ def classify_truncation(
     text_units: int = 0,
     tool_arg_units: int = 0,
     has_pending_tools: bool = False,
+    usage: StreamEnd | None = None,
 ) -> str:
     """按本轮流式产出占比判定截断主因，避免把思考耗尽误当成正文或工具过长。"""
     visible_units = max(0, text_units) + max(0, tool_arg_units)
+    # A substantial unfinished call is actionable even when reasoning consumed
+    # most of the response. Keep tiny header fragments on the thinking path.
+    if has_pending_tools:
+        # Some relays buffer tool deltas but still report total and reasoning tokens.
+        estimated_args = tool_arg_units
+        if usage is not None and usage.reasoning_tokens_available:
+            estimated_args = max(estimated_args, usage.output_tokens - usage.reasoning_tokens - text_units)
+        if estimated_args >= 512:
+            return "tool_args_truncated"
     if thinking_units > 0 and (visible_units == 0 or thinking_units >= max(200, visible_units * 4)):
         return "thinking_exhausted"
     if has_pending_tools or tool_arg_units > 0:
@@ -364,6 +375,7 @@ class _Response:
     text_units: int = 0
     tool_arg_units: int = 0
     usage_request: Request | None = None
+    draft_budget: DraftBudget | None = None
 
 
 @dataclass(frozen=True)

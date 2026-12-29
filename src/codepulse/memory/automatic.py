@@ -8,9 +8,13 @@ import re
 
 from .extractor import MemoryExtractor, is_memory_source
 
-SIGNALS = ('记住', '记忆', '别忘', '以后', '偏好', 'remember', 'memo', 'prefer', '不要再', '下次',
-           '纠正', '更正', '说错', 'correction')
-_SIGNALS_RE = re.compile('|'.join(re.escape(word) for word in SIGNALS), re.IGNORECASE)
+SIGNALS = ('记住', '别忘', '偏好', '不要再', '纠正', '更正', '说错', '请记忆', '保存到记忆')
+_SIGNALS_RE = re.compile(
+    '|'.join(re.escape(word) for word in SIGNALS)
+    + r'|\b(?:remember|memo|prefer|preference|correction)\b'
+      r'|(?:以后|今后|下次)[，, \t]*(?:你|请|每|都|别|不要|只|默认|回答|回复|记得|必须|用|优先|按|一律)',
+    re.IGNORECASE,
+)
 
 
 def _bounded_content(text, *, user):
@@ -67,7 +71,7 @@ class AutomaticMemory:
             return None
         self.turns += 1
         user = next((m.content for m in reversed(conversation.messages()) if m.role == 'user' and is_memory_source(m)), '')
-        if self.turns % 5 and not any(word in user.lower() for word in SIGNALS):
+        if self.turns % 5 and not _SIGNALS_RE.search(user):
             return None
         # Capture immutable text and the project-specific manager now. Switching
         # projects or clearing the foreground conversation cannot retarget it.

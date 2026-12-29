@@ -16,6 +16,7 @@ from ..permission import FILE_TOOLS, PermissionEngine
 from ..prompt import render_capabilities
 from ..prompt.projection import is_builtin_system_prompt, render_tool_guidance
 from ..tool import Result
+from ..work_updates import WorkUpdates
 from .events import ToolPhase
 from .types import CANCELLED_NOTICE, MAX_ITERATIONS_NOTICE, Event, PlanMode, _Response, _SYNTHETIC_TEXTS
 
@@ -62,12 +63,15 @@ class _TurnRunState:
     turn_contract: OutputContract | None
     progress: ToolProgress
     turn_started: float
+    work_updates: WorkUpdates = field(default_factory=WorkUpdates)
     unknown_rounds: int = 0
     rejected_clarifications: int = 0
     stalled: bool = False
     termination_reason: str = ""
     outcome: str = "failed"
     total_retries: int = 0
+    draft_redirected: bool = False
+    peak_thinking_units: int = 0
     auto_compaction_failed: bool = False
     skip_emergency_compaction: bool = False
     auto_compaction_transient: bool = False

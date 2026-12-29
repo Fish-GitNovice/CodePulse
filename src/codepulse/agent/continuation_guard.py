@@ -197,6 +197,17 @@ class PrematureStop:
     excerpt: str
 
 
+def read_only_wrap_up(goal: str, answer: str) -> bool:
+    """A read can satisfy a query at the iteration limit, never a pending action."""
+    if not answer.strip() or _UNFINISHED_WORK.search(answer) or _ANNOUNCED_NEXT_STEP.search(answer):
+        return False
+    if re.search(r'写入|删除|创建|部署|发送|安装|提交|发布|运行|\b(?:write|delete|create|deploy|send|install|commit|publish)\b', goal, re.I):
+        return False
+    return bool((_ADVISORY.search(goal) or _NO_EDIT_REQUEST.search(goal) or re.search(
+        r'读取|查询|查看|检查|告诉我|列出|回答|展示|分析|找出|显示|总结|获取|\b(?:read|fetch|get|list|show|find|check|summarize|what|which)\b', goal, re.I,
+    )) and not (_CHANGE_COMMAND.search(goal) or _EXECUTION.search(goal) or _BATCH_QUERY.search(goal)))
+
+
 def is_continuation_request(text: str) -> bool:
     """True when the user sent a brief 'keep going' / 'continue' follow-up."""
     return bool(isinstance(text, str) and _CONTINUATION_REQUEST.fullmatch(text))
