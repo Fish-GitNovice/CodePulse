@@ -33,7 +33,7 @@ import time
 
 from .git import git_toplevel, has_unpushed_commits, has_worktree_changes, resolve_head_sha_from_fs, run_git
 from .session import WorktreeSession, load_session, save_session
-from .setup import DEFAULT_SYMLINK_DIRS, perform_post_creation_setup, warn
+from .setup import DEFAULT_SYMLINK_DIRS, LOCAL_CONFIG_FILES, MAX_INCLUDE_BYTES, perform_post_creation_setup, warn
 from .slug import flat_slug, is_ephemeral, unflat_slug, validate_slug
 from ..background_registry import _pid_alive
 from ..mutations import atomic_write
@@ -300,10 +300,53 @@ class Manager:
             save_session(self.session_file, session)
             return session
 
+    def _ignored_data(self, directory: Path, names: str) -> bool:
+        # Git ignore rules describe version control, not ownership. Keep local
+        # data unless it is generated state or an unchanged setup copy.
+        for name in names.split("\0"):
+            if not name:
+                continue
+            if (name.startswith((".codepulse/sessions/", ".codepulse/execution-history/"))
+                    or re.fullmatch(r"\.codepulse/(?:journal\.gc\.lock|executions\.sqlite3(?:-wal|-shm)?|"
+                                    r"[0-9a-f]{32}\.execution\.lock|metrics/turns/[0-9a-f]{64}\.json)", name)):
+                continue
+            path = directory / name
+            source = Path(self.repo_root) / name
+            if is_link(path):
+                if name in self.symlink_dirs and path.resolve() == source.resolve():
+                    continue
+                return True
+            if "__pycache__" in path.relative_to(directory).parts and path.suffix == ".pyc":
+                continue
+            if name in LOCAL_CONFIG_FILES or (directory / ".worktreeinclude").is_file():
+                if (source.is_file() and not is_link(source) and path.is_file()
+                        and path.stat().st_size == source.stat().st_size <= MAX_INCLUDE_BYTES
+                        and source.read_bytes() == path.read_bytes()):
+                    continue
+            return True
+        return False
+
+    async def _must_keep(self, wt: Worktree) -> bool:
+        try:
+            if not wt.head_commit or is_link(Path(wt.path)):
+                return True
+            # Check the actual checkout, not just the commits reachable from
+            # whatever HEAD now happens to be.
+            if await run_git(wt.path, "symbolic-ref", "-q", "HEAD") != f"refs/heads/{wt.branch}":
+                return True
+            if await has_worktree_changes(wt.path, wt.head_commit):
+                return True
+            if await run_git(wt.path, "rev-parse", "HEAD") != wt.head_commit:
+                return True
+            ignored = await run_git(wt.path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+            return await asyncio.to_thread(self._ignored_data, Path(wt.path), ignored)
+        except (RuntimeError, OSError, ValueError):
+            return True
+
     async def exit(self, name: str, action: ExitAction = ExitAction.KEEP, opts: ExitOptions | None = None) -> ExitReport:
         """退出当前 Worktree 会话，可选删除。"""
         options = opts or ExitOptions()
-        async with self.lock:
+        async with self.lock, _cross_process_worktree_lock(self.repo_root):
             worktree = self.active.get(name)
             if worktree is None:
                 raise ValueError(f"没有这个 Worktree：{name}")
@@ -311,9 +354,9 @@ class Manager:
             if session is None or session.worktree_name != name:
                 raise ValueError(f"当前没有进入 {name}，只能退出当前 Worktree 会话")
             if action is ExitAction.REMOVE and not options.discard_changes:
-                if await has_worktree_changes(worktree.path, worktree.head_commit):
+                if await self._must_keep(worktree):
                     raise WorktreeHasChangesError(
-                        f"Worktree {name} 有未提交修改或新增 commit；确认要丢弃请显式指定 --discard"
+                        f"Worktree {name} 有未提交修改、新增 commit、本地文件或分支已变化；确认要丢弃请显式指定 --discard"
                     )
             # 兜底切回原 cwd：session 期间某个 Bash 调用可能残留过 chdir。
             with contextlib.suppress(OSError):
@@ -322,7 +365,7 @@ class Manager:
             save_session(self.session_file, None)
             removed = False
             if action is ExitAction.REMOVE:
-                await _finish_operation(self._remove_active(worktree))
+                await _finish_operation(self._remove_active(worktree, discard=options.discard_changes))
                 removed = True
             return ExitReport(removed=removed, path=worktree.path, branch=worktree.branch)
 
@@ -333,19 +376,20 @@ class Manager:
             worktree = self.active.get(name)
             if worktree is None:
                 raise ValueError(f"没有这个 Worktree：{name}")
-            if not options.discard_changes and await has_worktree_changes(worktree.path, worktree.head_commit):
+            if not options.discard_changes and await self._must_keep(worktree):
                 raise WorktreeHasChangesError(
-                    f"Worktree {name} 有未提交修改或新增 commit；确认要丢弃请显式指定 --discard"
+                    f"Worktree {name} 有未提交修改、新增 commit、本地文件或分支已变化；确认要丢弃请显式指定 --discard"
                 )
             if self._session is not None and self._session.worktree_name == name:
                 with contextlib.suppress(OSError):
                     os.chdir(self._session.original_cwd)
                 self._session = None
                 save_session(self.session_file, None)
-            await _finish_operation(self._remove_active(worktree))
+            await _finish_operation(self._remove_active(worktree, discard=options.discard_changes))
 
-    async def _remove_active(self, worktree: Worktree, *, prune: bool = True) -> None:
-        await self._remove_path(Path(worktree.path), worktree.branch, prune=prune)
+    async def _remove_active(self, worktree: Worktree, *, prune: bool = True, discard: bool = False) -> None:
+        await self._remove_path(Path(worktree.path), worktree.branch, prune=prune,
+                                expected_head=None if discard else worktree.head_commit)
         self.active.pop(worktree.name, None)
 
     async def merge_back(self, name: str, *, allow_dirty: bool = False) -> MergeReport:
@@ -446,7 +490,7 @@ class Manager:
                 if worktree.owner_pid and worktree.owner_pid != my_pid and _pid_alive(worktree.owner_pid):
                     continue
                 has_changes, has_unpushed = await asyncio.gather(
-                    has_worktree_changes(str(child), worktree.head_commit),
+                    self._must_keep(worktree),
                     has_unpushed_commits(str(child)),
                 )
                 if has_changes or has_unpushed:
@@ -464,7 +508,8 @@ class Manager:
 
     # ── 内部 ──────────────────────────────────────────────────
 
-    async def _remove_path(self, path: Path, branch: str, *, prune: bool = True) -> None:
+    async def _remove_path(self, path: Path, branch: str, *, prune: bool = True,
+                           expected_head: str | None = None) -> None:
         """底层删除：git worktree remove + 分支删除 + prune 兜底。"""
         from ..mutations import win_long_path
 
@@ -482,7 +527,9 @@ class Manager:
         try:
             await run_git(self.repo_root, "worktree", "remove", "--force", str(path))
         except RuntimeError as exc:
-            # 目录还在但 git 已经不认它（例如手工删过）——退化成直接删目录。
+            if expected_head and io_path.exists():
+                raise RuntimeError(f"Git 未确认移除，保留工作树：{path}") from exc
+            # Explicit discard or cleanup of a failed create.
             if io_path.is_symlink():
                 try:
                     io_path.unlink()
@@ -509,7 +556,10 @@ class Manager:
             raise RuntimeError(f"无法彻底删除 Worktree 目录（可能被其他进程占用）：{path}")
         if branch:
             try:
-                await run_git(self.repo_root, "branch", "-D", branch)
+                if expected_head:
+                    await run_git(self.repo_root, "update-ref", "-d", f"refs/heads/{branch}", expected_head)
+                else:
+                    await run_git(self.repo_root, "branch", "-D", branch)
             except RuntimeError as exc:
                 warn(f"branch -D {branch}: {exc}")
         if prune:

@@ -31,17 +31,23 @@ def _make_deep_project(tmp_path: Path, target_len: int) -> Path:
 
 
 def test_long_session_request_log_roundtrip(tmp_path):
-    from codepulse.request_trace import TurnTrace
+    from codepulse.request_trace import TurnTrace, prune_session_traces
     from codepulse.session_telemetry import load_session_telemetry
+    from codepulse.usage_events import LEDGER
 
     project = _make_deep_project(tmp_path, 210)
     try:
         directory = sessions.get_session_file_path(project, sessions.new_session_id()).parent
         assert len(str(directory / "requests.jsonl")) > 260
         trace = TurnTrace(directory)
-        trace.write("response", input_tokens=100, output_tokens=12)
+        trace.write("response", input_tokens=100, output_tokens=12, model="long-model")
         trace.close()
+        assert win_long_path(directory / LEDGER).is_file()
         assert load_session_telemetry(directory).request_count == 1
+        assert prune_session_traces(directory.parent, max_total_bytes=1) == 1
+        restored = load_session_telemetry(directory)
+        assert (restored.total_fresh_input, restored.total_output, restored.request_count) == (100, 12, 1)
+        assert restored.actual_model == "long-model"
     finally:
         shutil.rmtree(win_long_path(project, force=True), ignore_errors=True)
 

@@ -487,12 +487,29 @@ class Writer:
                 if self._chain.stopped:
                     break
 
-    def snapshot(self, messages: list[Message], title: str, *, replay: _ArchiveReplay | None = None) -> None:
+    def snapshot(self, messages: list[Message], title: str, *, replay: _ArchiveReplay | None = None,
+                 rollback_on_failure: bool = False) -> None:
         """One durable record replaces the view without truncating the log."""
         with self._lock, file_lock(self.path):
             # Another writer can append after this handle was opened.
-            start = self._file.seek(0, os.SEEK_END) if replay is not None else 0
-            encoded = self._write_locked({"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title})
+            start = self._file.seek(0, os.SEEK_END) if rollback_on_failure or replay is not None else 0
+            record = {"type": "snapshot", "messages": [_message_to_dict(m) for m in messages], "title": title}
+            try:
+                encoded = self._write_locked(record)
+            except OSError:
+                if not rollback_on_failure:
+                    # Ordinary snapshots remain dirty until the next flush.
+                    raise
+                # A failed flush may have published a complete JSON line. Keep
+                # the archive lock until the old end is restored as well.
+                try:
+                    self._file.truncate(start)
+                    self._file.flush()
+                    os.fsync(self._file.fileno())
+                    self._dirty_sync = False
+                except OSError as exc:
+                    raise OSError("会话保存失败，无法确认归档回退结果，请核对 " + str(self.path)) from exc
+                raise
             self._reset_chain(messages)
             if replay is not None and encoded is not None:
                 # Validate the exact serialized bytes without re-opening a large archive.
@@ -951,14 +968,20 @@ def _record_session_model_locked(path: Path, model: str, provider: str) -> bool:
 _MODEL_TAIL_BYTES = 64 * 1024
 
 
-def export_session(cwd: str | Path, session_id: str, destination: str | Path, *, format: str = "markdown") -> Path:
+def export_session(cwd: str | Path, session_id: str, destination: str | Path, *, format: str = "markdown",
+                   live: Conversation | None = None) -> Path:
     """Export a saved conversation in readable Markdown or lossless JSON.
 
     导出是会话离开本应用管辖范围的时刻：文件会被发给同事、放进工单、传到
     网盘。工具结果在进入历史时就已经脱敏，但**修复之前存下的历史**是明文，
     所以这里再过一遍，并把命中数写进文件本身——静默改写会让人以为原文如此。
     """
-    meta, conversation = load_session(str(cwd), session_id)
+    if live is None:
+        meta, conversation = load_session(str(cwd), session_id)
+        messages = conversation.messages()
+    else:
+        messages = live.messages()
+        meta = live_session_meta(str(cwd), session_id, messages)
     path = Path(destination)
     if format not in {"markdown", "json"}:
         raise ValueError("不支持的导出格式")
@@ -990,14 +1013,14 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
     if format == "json":
         payload = {"id": session_id, "title": meta.title, "model": meta.model,
                    "provider": meta.provider,
-                   "messages": [_message_to_dict(message) for message in conversation.messages()]}
+                   "messages": [_message_to_dict(message) for message in messages]}
         payload, hits = _redact_json(payload)
         if hits:
             payload["export_note"] = f"导出时已脱敏 {hits} 处疑似凭据；会话原始记录未改动。"
         content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     else:
         lines = [f"# {meta.title}", ""]
-        for message in conversation.messages():
+        for message in messages:
             if message.content.strip():
                 lines.extend((f"## {'你' if message.role == 'user' else 'CodePulse'}", "", message.content, ""))
             for call in message.tool_uses:
@@ -1011,7 +1034,8 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
         if hits:
             note = f"导出时已脱敏 {hits} 处疑似凭据；会话原始记录未改动。"
             content = content.rstrip("\n") + f"\n\n> {note}\n"
-    win_long_path(path).write_text(content, encoding="utf-8")
+    from .mutations import atomic_write
+    atomic_write(path, content)
     if hits:
         import sys
 
@@ -1182,11 +1206,21 @@ def _reconcile_trailing_tools_from_journal(
 def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
     """恢复历史和匹配该版本的实测锚点。旧档案无锚点时按本地估算。"""
     jsonl_path = get_session_file_path(cwd, session_id)
-    path = _session_json_path(cwd, session_id)
     archive_fp = _stat_fingerprint(jsonl_path)
     if archive_fp is not None:
+        # Most JSONL sessions never had a legacy backup. Probe its directory
+        # entry once, without following links (including dangling ones). Only
+        # a validated path may be fingerprinted or opened below.
+        try:
+            win_long_path(jsonl_path.parent.parent / f"{session_id}.json").lstat()
+        except FileNotFoundError:
+            path = None
+        else:
+            path = _session_json_path(cwd, session_id)
         meta_fp = _stat_fingerprint(jsonl_path.with_name("metadata.json"))
-        legacy_fp = _stat_fingerprint(path)
+        legacy_fp = _stat_fingerprint(path) if path is not None else None
+    else:
+        path = _session_json_path(cwd, session_id)
     meta, conversation = _read_session_archive(jsonl_path, path, session_id)
     if meta.needs_recovery and archive_fp is not None:
         meta = _reconcile_trailing_tools_from_journal(cwd, jsonl_path, meta, conversation)
@@ -1207,8 +1241,10 @@ def load_session(cwd: str, session_id: str) -> tuple[SessionMeta, Conversation]:
     return meta, conversation
 
 
-def _read_session_archive(jsonl_path: Path, path: Path, session_id: str) -> tuple[SessionMeta, Conversation]:
+def _read_session_archive(jsonl_path: Path, path: Path | None, session_id: str) -> tuple[SessionMeta, Conversation]:
     """JSONL 优先、旧版 .json 兜底：按更新时间取较新的那份。"""
+    if path is None:
+        return _load_jsonl(jsonl_path, session_id)
     if win_long_path(jsonl_path).exists():
         current = _load_jsonl(jsonl_path, session_id)
         if win_long_path(path).exists():
@@ -1588,7 +1624,7 @@ def seed_live_meta(
     return _remember_meta(cwd, session_id, meta)
 
 
-def _live_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMeta:
+def live_session_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMeta:
     """Summarise an open conversation without re-reading its archive."""
     meta = _get_remembered_meta(cwd, session_id)
     if meta is None:
@@ -1616,6 +1652,9 @@ def _live_meta(cwd: str, session_id: str, messages: list[Message]) -> SessionMet
         message_count=len(messages), updated_at=updated or meta.updated_at,
         preview=preview))
 
+
+
+_live_meta = live_session_meta  # Older clients import the private spelling.
 
 
 def _fast_jsonl_meta_preview(archive: Path, session_id: str, size: int) -> SessionMeta:
@@ -1787,7 +1826,7 @@ def list_sessions(
                     legacy = legacy_files.get(session_id)
                     live_fp = (archive_fp, _stat_fingerprint(meta_str), legacy[1] if legacy else None)
                     deferred.append((Path(archive_str), session_id, live_fp))
-                meta = _live_meta(cwd, session_id, messages)
+                meta = live_session_meta(cwd, session_id, messages)
             else:
                 meta_fp = _stat_fingerprint(meta_str)
                 legacy_entry = legacy_files.get(session_id)
@@ -1917,22 +1956,62 @@ def _remove_tree(directory: Path) -> None:
             time.sleep(DELETE_BACKOFF * (2 ** attempt))
 
 
-def delete_session(cwd: str, session_id: str) -> bool:
-    """删掉会话目录（含 file-history）与旧版单文件 ``<id>.json``。
+def _detach_session_path(path: Path, target: Path) -> None:
+    """A failed Windows rename must leave every member of the live tree intact."""
+    for attempt in range(DELETE_ATTEMPTS):
+        try:
+            win_long_path(path, force=True).rename(win_long_path(target, force=True))
+            return
+        except OSError as exc:
+            if attempt + 1 == DELETE_ATTEMPTS or not _is_share_conflict(exc):
+                raise
+            time.sleep(DELETE_BACKOFF * (2 ** attempt))
 
-    **调用方必须先放开自己手里的写句柄**：``Writer`` 用 ``open("ab")`` 常开
-    ``conversation.jsonl``，Windows 不允许删除仍被打开的文件，``rmtree`` 会抛
-    ``PermissionError [WinError 32]``——画面上的「删除失败：另一个程序正在使用
-    此文件」就是它。桌面端因此在删当前会话前先 ``session_controller.close()``
-    （只放句柄、不换身份），删成功后才 ``new_chat()``；这里的重试只负责杀软/
-    索引器那类瞬时占用。
+
+class SessionInUseError(PermissionError):
+    """A live turn owns the session, even if no writer has opened the archive."""
+
+
+def delete_session(cwd: str, session_id: str) -> bool:
+    """Detach a whole session under the same lock used when a turn starts.
+
+    Only detached paths are recursively purged. Never roll a partially purged
+    tree back into the live namespace.
     """
-    json_path = _session_json_path(cwd, session_id)  # Validate before building deletion targets.
-    removed = False
-    directory = get_session_file_path(cwd, session_id).parent
-    if win_long_path(directory).exists():
-        _remove_tree(directory)
-        removed = True
+    from .session.lease import _lease_path, inspect_session_lease
+
+    json_path = _session_json_path(cwd, session_id)
+    archive = get_session_file_path(cwd, session_id)
+    directory = archive.parent
+    detached = directory.with_name(f".deleted-{uuid.uuid4().hex}")
+    old_json = detached.with_suffix(".legacy")
+    with file_lock(_lease_path(cwd, session_id)), file_lock(archive):
+        if inspect_session_lease(cwd, session_id) is not None:
+            raise SessionInUseError("会话仍由其他任务使用，请等待任务结束后再删除。")
+        modern = win_long_path(directory).is_dir()
+        legacy = win_long_path(json_path).is_file()
+        if not modern and not legacy:
+            return False
+        if legacy:
+            _detach_session_path(json_path, old_json)
+        try:
+            if modern:
+                _detach_session_path(directory, detached)
+        except BaseException:
+            if legacy:
+                _detach_session_path(old_json, json_path)
+            raise
+    # A cleanup failure cannot make the session reappear or remove a new
+    # session created with the original ID.
+    for trash, present, folder in ((detached, modern, True), (old_json, legacy, False)):
+        if present:
+            try:
+                if folder:
+                    _remove_tree(trash)
+                else:
+                    win_long_path(trash).unlink()
+            except OSError:
+                _LOG.warning("会话已移出列表，仍待清理：%s", trash, exc_info=True)
     with _META_MEMO_LOCK:
         _LOADED_META_CACHE.pop((str(directory / "conversation.jsonl"), session_id), None)
     with _META_CACHE_LOCK:
@@ -1945,21 +2024,14 @@ def delete_session(cwd: str, session_id: str) -> bool:
                     or os.path.normcase(str(Path(cache_key[1]).resolve())) == norm_cwd
                 ):
                     cache_dict.pop(cache_key, None)
+    session_cache.forget(str(sessions_dir(cwd)), session_id)
     try:
-        win_long_path(json_path).unlink()
-        removed = True
-    except FileNotFoundError:
-        pass
-    except OSError:
-        _LOG.debug("删除旧版 JSON 会话失败: %s", json_path, exc_info=True)
-    if removed:
-        session_cache.forget(str(sessions_dir(cwd)), session_id)
-        try:
-            from .artifacts import release_session_deliverables
-            release_session_deliverables(Path(cwd), session_id)
-        except Exception:
-            pass
-    return removed
+        from .artifacts import release_session_deliverables
+        release_session_deliverables(Path(cwd), session_id)
+    except Exception:
+        _LOG.debug("清理会话成品登记失败", exc_info=True)
+    return True
+
 
 
 _SESSION_PRUNE_LOCK = threading.Lock()
@@ -2007,36 +2079,19 @@ def prune_old_sessions(
     Never removes ``keep_session_id`` or any session currently holding an active ``SessionLease``.
     """
     limit = max(1, int(max_sessions))
-    root = sessions_dir(str(cwd))
-    io_root = win_long_path(root)
-    if not io_root.is_dir():
-        return 0
-    client_subdirs = {c.lower() for c in CLIENTS if c != CLIENT_TERMINAL}
-    entries: dict[str, float] = {}
-    try:
-        with os.scandir(io_root) as it:
-            for entry in it:
-                name = entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    if current_client() == CLIENT_TERMINAL and name.lower() in client_subdirs:
-                        continue
-                    try:
-                        jsonl = Path(entry.path) / "conversation.jsonl"
-                        mtime = jsonl.stat().st_mtime if jsonl.exists() else entry.stat().st_mtime
-                    except OSError:
-                        continue
-                    entries[name] = max(entries.get(name, 0.0), mtime)
-                elif entry.is_file(follow_symlinks=False) and name.endswith(".json"):
-                    sid = name[:-5]
-                    if not sid:
-                        continue
-                    try:
-                        mtime = entry.stat().st_mtime
-                    except OSError:
-                        continue
-                    entries[sid] = max(entries.get(sid, 0.0), mtime)
-    except OSError:
-        return 0
+    # Count the same materialized conversations the user sees. Lease-only
+    # directories, checkpoint caches and malformed archives never consume quota.
+    entries = {}
+    for meta in list_sessions(str(cwd)):
+        sid = meta.session_id
+        try:
+            archive = win_long_path(get_session_file_path(cwd, sid))
+            legacy = win_long_path(_session_json_path(cwd, sid))
+            stamps = [p.stat().st_mtime_ns for p in (archive, legacy) if p.is_file()]
+        except (OSError, ValueError):
+            continue
+        if stamps:
+            entries[sid] = max(stamps)
     if len(entries) <= limit:
         return 0
     from .session.lease import inspect_session_lease

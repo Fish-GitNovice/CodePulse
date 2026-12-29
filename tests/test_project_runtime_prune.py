@@ -286,6 +286,16 @@ def test_deleted_idle_active_space_keeps_transcript_and_never_recreates_on_switc
     assert window.session_controller.writer is None
     window._refresh_sessions()
     assert doomed.resolve() in window.project_paths
+    # Let the sidebar's background meta-warm worker finish reading doomed's archive before simulating external removal.
+    view = window.conversation_view
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        QApplication.processEvents()
+        with view._meta_warm_lock:
+            idle = not view._meta_warm_active and not view._meta_warm_pending
+        if idle:
+            break
+        time.sleep(0.01)
 
     shutil.rmtree(doomed)
     window._refresh_sessions()

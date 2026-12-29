@@ -681,44 +681,45 @@ def snapshot_protected_deliverables(
     return guarded
 
 
-def restore_violated_deliverables(guarded: dict[Path, tuple[int, int, str, bytes]]) -> list[str]:
-    """Verify guarded deliverables after a shell command; restore any modified or deleted file."""
-    if not guarded:
-        return []
-    from .safe_paths import is_link
+def protect_command_inputs(root: Path, sid: str, command: str, guarded: dict) -> dict[Path, Path]:
+    """Fail closed on explicit writes. Keep immutable originals for opaque commands.
 
-    violated: list[str] = []
-    for path, (orig_mtime_ns, orig_size, orig_sha256, orig_bytes) in guarded.items():
-        try:
-            io_path = win_long_path(path)
-            if is_link(io_path):
-                continue
-            parent_chain_unsafe = False
-            cur = path.parent
-            for _ in range(4):
-                if is_link(win_long_path(cur)):
-                    parent_chain_unsafe = True
-                    break
-                if cur.parent == cur:
-                    break
-                cur = cur.parent
-            if parent_chain_unsafe:
-                continue
-            if io_path.is_file():
-                st = io_path.stat()
-                if st.st_mtime_ns == orig_mtime_ns and st.st_size == orig_size:
-                    continue
-                current = file_sha256(path)
-                if current is not None and current[0] == orig_sha256:
-                    continue
-            with file_lock(path):
-                if is_link(win_long_path(path)):
-                    continue
-                atomic_write_bytes(path, orig_bytes, durable=False)
-            violated.append(path.name)
-        except OSError:
-            continue
-    return violated
+    A before/after comparison cannot attribute a file change to a process. In
+    particular it never authorizes a write to the working copy on return.
+    """
+    from .sessions import get_session_file_path
+
+    if not guarded:
+        return {}
+    # This preflight covers common explicit output targets. It is NOT used as
+    # proof that an arbitrary program is safe or wrote any particular path.
+    writing = re.search(
+        r"(?i)(?:>{1,2}|\b(?:rm|del|erase|mv|move|cp|copy|tee|remove-item|set-content|out-file|"
+        r"add-content|writefile(?:sync)?|unlink(?:sync)?|unlink|remove|rename|replace|truncate|"
+        r"write_text|write_bytes|writealltext|writeallbytes|rmtree)\b|"
+        r"\bopen\s*\([^)]*,\s*[\x22'][rwax+]*[wax+])", command,
+    )
+    normalized = os.path.normcase(command.replace("\\", "/")).replace("\\", "/")
+    backups = {}
+    folder = get_session_file_path(str(root), sid).parent / "artifacts"
+    for path, (_, size, digest, data) in guarded.items():
+        rel = path.relative_to(root.resolve()).as_posix()
+        needle = os.path.normcase(rel).replace("\\", "/")
+        if writing and re.search(r"(?<![\w.-])" + re.escape(needle) + r"(?![\w.-])", normalized):
+            raise PermissionError(f"命令涉及受保护的成品文件 {rel}，请指定独立输出文件或先确认替换。")
+        target = folder / digest / path.name
+        if not target.resolve().is_relative_to(folder.parent.resolve()):
+            raise OSError("会话备份路径无效")
+        if file_sha256(target) != (digest, size):
+            atomic_write_bytes(target, data, durable=True)
+        backups[path] = target
+    return backups
+
+
+def changed_command_inputs(guarded: dict, backups: dict[Path, Path]) -> dict[str, str]:
+    """Report conflicts without overwriting an editor's concurrent save."""
+    return {str(path): str(backup) for path, backup in backups.items()
+            if file_sha256(path) != (guarded[path][2], guarded[path][1])}
 
 
 def artifact_path(name, arguments, content, is_error, root):

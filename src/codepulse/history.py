@@ -42,6 +42,16 @@ def append_memory(entries: list[str], text: str) -> tuple[list[str], bool]:
     return updated[-MAX_ENTRIES:], changed
 
 
+def record_input(host, project: Path, text: str) -> None:
+    """Update this window immediately. Only the locked disk append can decide global duplicates."""
+    if not text.strip():
+        return
+    host.prompt_history, _ = append_memory(host.prompt_history, text)
+    if getattr(host, "input", None) is not None:
+        host.input.history = host.prompt_history
+    host._enqueue_persist(append, project / ".codepulse", host.prompt_history[-1])
+
+
 def save(directory: str | Path, entries: list[str], *, durable: bool = False) -> None:
     target = Path(directory) / FILENAME
     with file_lock(target):

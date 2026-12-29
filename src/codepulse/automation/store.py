@@ -14,6 +14,20 @@ from ..user_scope import resolve_user_key
 from .paths import ensure_home
 
 
+def task_preview(task):
+    """Build a bounded, read-only list representation without mutating the definition."""
+    spec = dict(task['spec'])
+    prompt = str(spec.get('prompt') or '')
+    spec['prompt'] = prompt[:512]
+    policy = spec.get('execution')
+    tools = policy.get('allowed_tools') if isinstance(policy, dict) else None
+    count = len(tools) if isinstance(tools, list) else 0
+    if count:
+        spec['execution'] = {**policy, 'allowed_tools': tools[:30]}
+    return {**task, 'spec': spec, 'is_preview': True,
+            'prompt_truncated': len(prompt) > 512, 'tools_truncated': count > 30, 'tool_count': count}
+
+
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 

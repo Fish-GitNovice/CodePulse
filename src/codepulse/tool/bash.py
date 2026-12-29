@@ -776,8 +776,6 @@ class Bash(BaseTool):
                 return Result(str(exc), True, "sandbox_unavailable")
         use_cmd_shell = shell == 'cmd' and direct_argv is None
         effective_argv = direct_argv if direct_argv is not None else argv
-        if args.get('run_in_background') is True:
-            return self._start_background(args, shell, effective_argv, work_dir, child_env, use_cmd_shell=use_cmd_shell)
         runtime = getattr(getattr(caller[0], "context_manager", None), "runtime", None) if caller else None
         can_archive = bool(getattr(runtime, "session_id", "")) and not getattr(runtime, "preview_only", False)
         guarded_deliverables: dict[Path, tuple[int, int, str, bytes]] = {}
@@ -798,6 +796,17 @@ class Bash(BaseTool):
                         snapshot_protected_deliverables,
                         work_dir, session_id, conversation, current_session_tracked=tracked_keys,
                     )
+        backups = {}
+        if guarded_deliverables:
+            from ..artifacts import protect_command_inputs
+            try:
+                backups = await asyncio.to_thread(
+                    protect_command_inputs, Path(work_dir), session_id, args["command"], guarded_deliverables,
+                )
+            except (OSError, ValueError) as exc:
+                return Result(f"未启动命令，无法保证现有成品安全：{exc}", True, "deliverable_conflict")
+        if args.get('run_in_background') is True:
+            return self._start_background(args, shell, effective_argv, work_dir, child_env, use_cmd_shell=use_cmd_shell)
         try:
             captured = await run_process(
                 command=args['command'] if use_cmd_shell else None,
@@ -810,15 +819,10 @@ class Bash(BaseTool):
             return Result(str(exc), True, 'process_protected')
         except OSError as exc:
             return Result(json.dumps({"error": f"无法启动命令进程：{exc}", "shell": shell, "cwd": work_dir}, ensure_ascii=False), True, "shell_start_error")
-        except BaseException:
-            if guarded_deliverables:
-                from ..artifacts import restore_violated_deliverables
-                await asyncio.to_thread(restore_violated_deliverables, guarded_deliverables)
-            raise
-        violated_files: list[str] = []
-        if guarded_deliverables:
-            from ..artifacts import restore_violated_deliverables
-            violated_files = await asyncio.to_thread(restore_violated_deliverables, guarded_deliverables)
+        conflicts = {}
+        if backups:
+            from ..artifacts import changed_command_inputs
+            conflicts = await asyncio.to_thread(changed_command_inputs, guarded_deliverables, backups)
         exit_code = captured.exit_code if captured.exit_code is not None else -1
         # 总输出上限分配给两个流，字段仍是完整的 JSON 结构。
         # Decode and mask before either writing an archive or clipping a preview.
@@ -853,16 +857,15 @@ class Bash(BaseTool):
                 metadata["partial_archive_path"] = path
                 metadata["how_to_read"] = "部分输出已归档（命令输出未完整捕获）；如需查看可用 read(path=partial_archive_path, offset=..., limit=...)。"
             metadata["archive_complete"] = bool(archive)
-        if violated_files:
-            names = '、'.join(violated_files)
+        if conflicts:
+            names = '、'.join(Path(p).name for p in conflicts)
             payload = {
                 "stdout": stdout, "stderr": stderr, "exit_code": exit_code, "shell": shell, "cwd": work_dir,
                 **metadata,
-                "restored_files": violated_files,
+                "original_backups": conflicts,
                 "error": (
-                    f"已自动恢复被命令覆盖或删除的已有成品文件：{names}。"
-                    "这些文件属于其他会话且用户本轮未要求修改或替换它们，命令对它们的改动已被撤销。"
-                    "请改用按当前任务主题命名的独立文件名（如 <topic>.html）或独立子目录（如 <topic>/index.html）重新生成。"
+                    f"执行期间已有成品发生变化：{names}。变更来源未确认，已保留现场和原始备份。"
+                    "请比较两版内容，确认归属后再处理，不要直接覆盖。"
                 ),
             }
             encoded = json.dumps(payload, ensure_ascii=False)

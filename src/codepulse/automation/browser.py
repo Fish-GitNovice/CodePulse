@@ -202,7 +202,7 @@ def _serve_public_route(route, req, *, error_sink: list[str] | None = None) -> N
     req_host = urlsplit(req.url).hostname or ""
     allow_fake_ip = _allow_fake_ip_browser(req_host)
     try:
-        stream_ctx = open_public_stream(
+        with open_public_stream(
             req.url,
             method=req.method,
             headers=headers,
@@ -210,14 +210,7 @@ def _serve_public_route(route, req, *, error_sink: list[str] | None = None) -> N
             content=req.post_data_buffer,
             allow_custom_ports=True,
             allow_fake_ip=allow_fake_ip,
-        )
-    except PublicAddressError as exc:
-        if error_sink is not None:
-            error_sink.append(str(exc))
-        route.abort("accessdenied")
-        return
-    try:
-        with stream_ctx as response:
+        ) as response:
             if 300 <= response.status_code < 400 and response.headers.get("location"):
                 try:
                     dest = urlsplit(http_url(urljoin(req.url, response.headers["location"])))

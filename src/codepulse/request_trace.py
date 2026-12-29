@@ -17,6 +17,7 @@ from .llm.errors import LLMError, ResponseIncompleteError, extract_status_and_co
 from .llm.serialization import image_payload_counts
 from .metrics import TurnMetrics, categories
 from .mutations import win_long_path
+from .usage_events import record_usage, retire_trace
 from .secret_guard import MASK, is_secret_field, redact, redact_json_value
 
 _MAX_PAYLOAD_TRACE_BYTES = 10 * 1024 * 1024
@@ -361,8 +362,8 @@ def prune_session_traces(
         return 0
     current = time.time() if now is None else float(now)
     cutoff = current - age_days * 86400.0 if age_days > 0.0 else None
-    protected = {os.path.normcase(str(win_long_path(p).resolve())) for p in active_paths}
-    io_root = win_long_path(sessions_root)
+    protected = {os.path.normcase(str(win_long_path(p, force=True).resolve())) for p in active_paths}
+    io_root = win_long_path(sessions_root, force=True)
     if not io_root.is_dir():
         return 0
 
@@ -414,7 +415,7 @@ def prune_session_traces(
             pass
         if cutoff is not None and not is_protected and mtime < cutoff:
             try:
-                fp.unlink(missing_ok=True)
+                retire_trace(fp)
                 removed += 1
                 continue
             except OSError:
@@ -431,7 +432,7 @@ def prune_session_traces(
                 try:
                     if os.path.normcase(str(fp.resolve())) in protected:
                         continue
-                    fp.unlink(missing_ok=True)
+                    retire_trace(fp)
                     total -= size
                     removed += 1
                 except OSError:
@@ -539,10 +540,7 @@ class TurnTrace:
                     pass
                 self._stream = None
             backup = self.path.with_name('requests.jsonl.prev')
-            try:
-                backup.unlink(missing_ok=True)
-            except OSError:
-                pass
+            retire_trace(backup)
             self.path.replace(backup)
         except OSError:
             pass
@@ -661,6 +659,11 @@ class TurnTrace:
                     if self._write_count >= 128:
                         self._write_count = 0
                         self._rotate_if_oversize()
+                if event in ('response', 'request_error'):
+                    try:
+                        record_usage(self.path, record)
+                    except (OSError, TypeError, ValueError, TimeoutError):
+                        logging.getLogger(__name__).warning('用量明细写入失败，保留诊断记录', exc_info=True)
                 encoded = json.dumps(record, ensure_ascii=False) + '\n'
                 if self._closed:
                     # Late auxiliary records (e.g. background memory extraction) open-append-close

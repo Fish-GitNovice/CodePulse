@@ -1,6 +1,7 @@
 """User-level plugin store (`~/.codepulse/plugins/`) with atomic state persistence."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import logging
@@ -8,6 +9,7 @@ from pathlib import Path
 import shutil
 import threading
 from typing import Any
+from uuid import UUID, uuid4
 
 from filelock import FileLock
 
@@ -17,6 +19,7 @@ from codepulse.safe_paths import is_link
 from .integrity import fingerprint, require_https
 from ..plugin_approval import PluginApproval
 from codepulse.plugins.manifest import (
+    PLUGIN_ID_PATTERN,
     PluginInspection,
     PluginManifest,
     PluginManifestError,
@@ -83,10 +86,81 @@ class PluginStore:
         self.state_file = self.root / "state.json"
         self.trust_file = self.root.parent / "plugin-trust.yaml"
         self._lock = threading.RLock()
+        self._journal = self.root / ".pending-change.json"
+        if self._journal.exists():
+            with self._file_lock():
+                pass  # Recover before the first read after an interrupted operation.
 
-    def _file_lock(self) -> FileLock:
+    @contextmanager
+    def _file_lock(self):
         self.root.mkdir(parents=True, exist_ok=True)
-        return FileLock(str(self.root / ".state.lock"), thread_local=False)
+        with FileLock(str(self.root / ".state.lock"), thread_local=False):
+            if self._journal.exists():
+                with file_lock(self.trust_file):
+                    self._rollback()
+            yield
+
+    def _rollback(self):
+        """Restore just this plugin. A second interruption can repeat these steps."""
+        change = json.loads(self._journal.read_text(encoding="utf-8"))
+        pid = change["id"]
+        if not PLUGIN_ID_PATTERN.fullmatch(pid):
+            raise ValueError("插件恢复记录无效")
+        target = self.installed_dir / pid
+        old = self.installed_dir / (".previous-" + UUID(change["transaction"]).hex)
+        if any(is_link(p) for p in (self.root, self.installed_dir, target, old, self._journal)):
+            raise ValueError("拒绝从链接目录恢复插件")
+        if old.exists() or not change["existed"]:
+            if target.exists():
+                shutil.rmtree(target)
+            if old.exists():
+                old.replace(target)
+        previous = change["state"]
+        if previous is None:
+            self.state_file.unlink(missing_ok=True)
+        elif not self.state_file.exists() or self.state_file.read_text(encoding="utf-8") != previous:
+            atomic_write(self.state_file, previous, mode=0o600)
+        scope = str(self.installed_dir.resolve())
+        approval = change["approval"]
+        if approval:
+            if not trust_store.is_trusted(trust_store.load(self.trust_file), scope, pid, approval):
+                trust_store.remember(self.trust_file, scope, pid, approval)
+        else:
+            trust_store.revoke(self.trust_file, scope, pid)
+        self._journal.unlink()
+
+    @contextmanager
+    def _change_directory(self, plugin_id: str):
+        """Caller holds the store lock. Removing the journal commits the whole change."""
+        target = self.installed_dir / plugin_id
+        transaction = uuid4().hex
+        old = self.installed_dir / (".previous-" + transaction)
+        if not PLUGIN_ID_PATTERN.fullmatch(plugin_id) or any(
+            is_link(p) for p in (self.root, self.installed_dir, target, old, self._journal)
+        ):
+            raise ValueError("无效的插件事务路径")
+        with file_lock(self.trust_file):
+            trust = trust_store.load(self.trust_file, strict=True)
+            scope = trust_store.normalize_root(self.installed_dir)
+            approval = next((v.get(plugin_id) for k, v in trust.items()
+                             if trust_store.normalize_root(k) == scope and plugin_id in v), None)
+            change = {"id": plugin_id, "transaction": transaction,
+                      "existed": target.exists(), "approval": approval,
+                      "state": self.state_file.read_text(encoding="utf-8") if self.state_file.exists() else None}
+            atomic_write(self._journal, json.dumps(change, ensure_ascii=False), mode=0o600)
+            try:
+                if target.exists():
+                    target.replace(old)
+                yield target
+                self._journal.unlink()
+            except BaseException:
+                self._rollback()
+                raise
+            if old.exists():
+                try:
+                    shutil.rmtree(old)
+                except OSError:
+                    log.warning("插件已提交，未能清理旧目录 %s", old, exc_info=True)
 
     def _read_state(self, *, strict: bool = False) -> dict[str, Any]:
         empty = {"enabled": {}, "sources": {}, "registries": []}
@@ -206,14 +280,11 @@ class PluginStore:
             if base not in target.parents:
                 raise ValueError(f"拒绝删除插件目录外的路径：{target}")
             state = self._read_state(strict=True)
-            shutil.rmtree(target)
-            state["enabled"].pop(plugin_id, None)
-            state["sources"].pop(plugin_id, None)
-            self._write_state(state)
-            try:
+            with self._change_directory(plugin_id):
+                state["enabled"].pop(plugin_id, None)
+                state["sources"].pop(plugin_id, None)
+                self._write_state(state)
                 trust_store.revoke(self.trust_file, str(self.installed_dir.resolve()), plugin_id)
-            except OSError:
-                log.warning("卸载插件 %s 时撤回信任记录失败", plugin_id, exc_info=True)
             return True
 
     # ---- Custom marketplace registry URLs -------------------------------

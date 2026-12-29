@@ -71,7 +71,12 @@ def test_01_render_commits_less_than_one_third_source_frames(view, record_proper
             QTest.qWait(2)
     row.stream.finish()
     until(lambda: not row.stream.pending())
-    assert row.body.toPlainText() == answer
+    rendered = row.body.toPlainText()
+    assert rendered.replace('\n', '') == answer
+    # Long Chinese prose intentionally splits into readable paragraphs at sentence boundaries.
+    for index, ch in enumerate(rendered):
+        if ch == '\n':
+            assert index > 0 and rendered[index - 1] in '。！？；'
     assert row.stream.flushes < frames/3
     record_property('source_frames', frames)
     record_property('render_commits', row.stream.flushes)

@@ -28,6 +28,19 @@ from codepulse.tool import Registry
 
 # ── Pure telemetry & archive parsing ─────────────────────────────────────────
 
+def test_fallback_carries_partial_units_per_channel_and_per_step():
+    tel = SessionTelemetry()
+    tel.note_stream_delta(text="abc", thinking="xyz")
+    assert tel.active_stream_tokens == 0
+    other = tel.clone()
+    for current in (other, tel):
+        current.note_stream_delta(text="d", thinking="w")
+        assert current.active_stream_tokens == 2
+        current.reset_active_step()
+        current.note_stream_delta(text="abc", thinking="xyz")
+        assert current.active_stream_tokens == 0
+
+
 def test_session_telemetry_live_streaming_and_step_aggregation():
     tel = SessionTelemetry()
     assert tel.current_speed_tps() == 0.0

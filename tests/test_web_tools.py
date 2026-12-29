@@ -194,6 +194,14 @@ def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_pat
         return url, "<title>天气来源</title><p>2026-10-19 玉林天气预报</p>", "text/html"
     monkeypatch.setattr(web, "_provider_request", request)
     monkeypatch.setattr(web, "fetch_public_page", fetch)
+
+    def projected_result(request, tool_name):
+        block = request.messages[-1].tool_results[0]
+        prefix = f'<untrusted-data source="{tool_name}" trust="data-only">\n'
+        suffix = '\n</untrusted-data>'
+        assert not block.is_error and block.content.startswith(prefix) and block.content.endswith(suffix)
+        return json.loads(block.content[len(prefix):-len(suffix)])
+
     class Provider:
         model = name = "offline-integration"
         def __init__(self):
@@ -210,14 +218,12 @@ def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_pat
                 yield ToolCallComplete("search", "web_search", {"query": "玉林 2026-10-19 天气"})
                 yield StreamEnd("tool_calls")
             elif index == 2:
-                # 成功结果直接是 web_search 自己的负载（无 JSON 包装）
-                payload = json.loads(request.messages[-1].tool_results[0].content)
+                payload = projected_result(request, "web_search")
                 assert payload["results"][0]["url"] == "https://example.com/weather"
                 yield ToolCallComplete("read", "web_fetch", {"url": payload["results"][0]["url"]})
                 yield StreamEnd("tool_calls")
             else:
-                # web_fetch 成功结果直接是自己的负载 JSON（无外层包装）
-                payload = json.loads(request.messages[-1].tool_results[0].content)
+                payload = projected_result(request, "web_fetch")
                 assert "2026-10-19" in payload["content"]
                 yield TextDelta("已核对 [天气来源](https://example.com/weather)。")
                 yield StreamEnd()
@@ -231,6 +237,11 @@ def test_agent_executes_search_then_reads_page_then_answers(monkeypatch, tmp_pat
     events = asyncio.run(run())
     assert len(provider.requests) == 3 + int(tool_loading == 'adaptive') and events[-1].done
     assert "天气来源" in conversation.history[-1].content
+    # The data-only envelope is request-local. Stored receipts retain their native JSON.
+    stored = {b.tool_use_id: json.loads(b.content) for m in conversation.history for b in m.tool_results
+              if b.tool_use_id in {"search", "read"}}
+    assert stored["search"]["results"][0]["url"] == "https://example.com/weather"
+    assert "2026-10-19" in stored["read"]["content"]
     assert all(not event.tool.result.is_error for event in events if event.tool and event.tool.result)
 
 

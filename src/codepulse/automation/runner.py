@@ -185,7 +185,8 @@ class ServiceWorkers:
                 del self._services[self.home]
 
 
-def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | None = None, resume_from: str | None = None):
+def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | None = None,
+             resume_from: str | None = None, paused_at: str | None = None):
     store = Store(Path(home))
     workers = ServiceWorkers.lookup(store.home) or ServiceWorkers(store.home, register=False)
     if workers.stopping:
@@ -204,9 +205,13 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                 task = store.get(task_id)
             except ValueError:
                 return
-            if scheduled and task['state'] != 'active':
-                return
-            if scheduled and task['spec'].get('revision') != revision:
+            # A manual request may explicitly target a paused task. A later pause cancels it.
+            def can_start(current):
+                if scheduled:
+                    return current['state'] == 'active' and current['spec'].get('revision') == revision
+                return current['state'] != 'paused' or current['updated'] == paused_at
+
+            if not can_start(task):
                 return
             spec = task['spec']
             if resume_from:
@@ -271,7 +276,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                         except ValueError:
                             store.finish(run_id, 'interrupted', '任务在排队等待期间已被删除，未启动。')
                             return
-                        if latest_task['state'] == 'paused' or (scheduled and latest_task['state'] != 'active'):
+                        if not can_start(latest_task):
                             store.finish(run_id, 'interrupted', '任务在排队等待期间已被暂停或停用，未启动。')
                             return
                         process = workers.start(
@@ -473,7 +478,6 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
                 allowed_tools=allowed,
                 denied_tools=denied,
                 max_iterations=30,
-                tool_loading='adaptive' if len(allowed) > 16 else 'full',
             ),
             runtime=AgentRuntime(
                 active_skills=active,

@@ -137,7 +137,7 @@ async def has_worktree_changes(wt_path: str | Path, base_commit: str) -> bool:
     if any(entry and not (
         entry.startswith("?? .codepulse/sessions/")
         or entry.startswith("?? .codepulse/execution-history/")
-        or entry.startswith("?? .codepulse/executions.sqlite3")
+        or re.fullmatch(r"\?\? \.codepulse/executions\.sqlite3(?:-shm|-wal)?", entry)
         or entry == "?? .codepulse/journal.gc.lock"
         or re.fullmatch(r'\?\? \.codepulse/[0-9a-f]{32}\.execution\.lock', entry)
         or re.fullmatch(r'\?\? \.codepulse/metrics/turns/[0-9a-f]{64}\.json', entry)

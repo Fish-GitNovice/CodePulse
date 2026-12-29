@@ -76,7 +76,7 @@ class ContinueTask(BaseTool):
                         allowed_tools=allowed,
                         denied_tools=list(parent.denied_tools | {'continue_task'}),
                         max_iterations=min(parent.max_iterations, policy.get('max_iterations', parent.max_iterations)),
-                        tool_loading=parent.tool_loading,
+                        tool_loading=parent.tool_loading_override,
                     ),
                     runtime=AgentRuntime(
                         permission_engine=engine,

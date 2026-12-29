@@ -785,7 +785,8 @@ def _title_text(content: str) -> str:
     残片不会再被任何一道闸门拦下。
     """
     masked, _ = redact(content)
-    return " ".join(masked.split())
+    cleaned = re.sub(r"(`+)([^`\n]+?)\1", r"\2", masked)
+    return " ".join(cleaned.split())
 
 def title_from_messages(messages: list[Message]) -> str:
     """取第一条有正文的用户消息做标题；脱敏后截断加省略号。"""
@@ -918,7 +919,18 @@ def _message_to_dict(m: Message, *, include_tool_calls: bool = True) -> dict[str
             for tr in m.tool_results
         ],
         "thinking_blocks": [
-            {"thinking": tb.thinking, "signature": tb.signature}
+            {
+                "thinking": tb.thinking,
+                "signature": tb.signature,
+                **(
+                    {"duration_ms": tb.duration_ms}
+                    if isinstance(tb.duration_ms, (int, float))
+                    and not isinstance(tb.duration_ms, bool)
+                    and math.isfinite(tb.duration_ms)
+                    and tb.duration_ms > 0
+                    else {}
+                ),
+            }
             for tb in m.thinking_blocks
         ],
         "response_items": m.response_items,
@@ -965,7 +977,18 @@ def _message_from_dict(d: dict[str, Any]) -> Message:
             for tr in d.get("tool_results", [])
         ],
         thinking_blocks=[
-            ThinkingBlock(thinking=tb["thinking"], signature=tb.get("signature", ""))
+            ThinkingBlock(
+                thinking=tb["thinking"],
+                signature=tb.get("signature", ""),
+                duration_ms=(
+                    float(tb["duration_ms"])
+                    if isinstance(tb.get("duration_ms"), (int, float))
+                    and not isinstance(tb.get("duration_ms"), bool)
+                    and math.isfinite(tb["duration_ms"])
+                    and tb["duration_ms"] > 0
+                    else None
+                ),
+            )
             for tb in d.get("thinking_blocks", [])
         ],
         response_items=d.get("response_items", []),

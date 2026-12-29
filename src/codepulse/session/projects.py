@@ -16,7 +16,7 @@ from typing import Any, Callable
 from ..config import Config, load, user_config_path
 from ..conversation import Conversation
 from ..model_scope import same_path
-from ..mutations import win_long_path
+from ..mutations import file_lock, win_long_path
 
 
 # 项目路径的解析结果缓存。侧栏每刷一次会为**每一行**问一次项目名与置顶键，
@@ -104,6 +104,7 @@ class ProjectRegistry:
         self._dirty_paths = False
         removed = _read_path_entries(settings.value("projects/removed", []))
         self.removed = set(removed)
+        self._removal_changes: dict[str, tuple[str, bool]] = {}
         dropped_on_init = False
         for item in _read_path_entries(settings.value("projects/paths", [])):
             try:
@@ -206,7 +207,7 @@ class ProjectRegistry:
         project = resolved_path(project)
         if self.is_removed(project):
             self.removed = {item for item in self.removed if item.casefold() != str(project).casefold()}
-            self.settings.setValue("projects/removed", sorted(self.removed))
+            self._removal_changes[_path_key(project)] = (str(project), False)
         if project != self.general_project and project not in self.paths:
             self.paths.append(project)
             self._dirty_paths = True
@@ -259,14 +260,15 @@ class ProjectRegistry:
             # Pure external removal: match the updated baseline without marking
             # local state dirty so refresh_projects() will not overwrite another
             # window's concurrent additions to ``projects/paths``.
-            self._last_written_paths = [str(path) for path in self.paths]
+            deleted = {_path_key(path) for path in pruned}
+            self._last_written_paths = [p for p in self._last_written_paths if _path_key(p) not in deleted]
         return pruned
 
     def remove(self, project: str | Path) -> None:
         project = resolved_path(project)
         self.paths[:] = [path for path in self.paths if path != project]
         self.removed.add(str(project))
-        self.settings.setValue("projects/removed", sorted(self.removed))
+        self._removal_changes[_path_key(project)] = (str(project), True)
         # 内存里的那份视图和"上次停留"指针都指向已经不存在的档案（移除项目会连
         # 聊天记录一起删）：留着它们，重新添加同一个文件夹时窗口会先去恢复一场
         # 已经不存在的对话，侧栏也可能按旧指针排序。项目名称（metadata/name）保留，
@@ -315,19 +317,57 @@ class ProjectRegistry:
 
     def persist(self, *, sync: bool = True) -> bool:
         paths = [str(path) for path in self.paths]
-        if not self._dirty_paths and paths == self._last_written_paths:
+        if not self._dirty_paths and not self._removal_changes and paths == self._last_written_paths:
             return False
-        if _read_path_entries(self.settings.value("projects/paths", [])) == paths:
-            self._dirty_paths = False
-            self._last_written_paths = paths
-            return False
-        self.settings.setValue("projects/paths", paths)
-        self._dirty_paths = False
-        self._last_written_paths = paths
+        ini = self._settings_ini_path()
+        if ini is None:
+            return self._persist_merged(sync)
+        # Sync while the inter-process lock is held, including for normally deferred
+        # writes. Otherwise the next window can still read the pre-merge list.
+        with file_lock(ini):
+            self.settings.sync()
+            return self._persist_merged(True)
+
+    def _persist_merged(self, sync: bool) -> bool:
+        current = _read_path_entries(self.settings.value("projects/paths", []))
+        disk = {_path_key(item): item for item in current}
+        removed = {_path_key(item): item for item in _read_path_entries(self.settings.value("projects/removed", []))}
+        for key, (name, deleting) in self._removal_changes.items():
+            if deleting:
+                removed[key] = name
+            else:
+                removed.pop(key, None)
+        changed = bool(self._removal_changes)
+        self.removed = set(removed.values())
+        baseline = {_path_key(item) for item in self._last_written_paths}
+        local = {_path_key(p): p for p in self.paths}
+        # Preserve the on-disk order when this window has only appended/removed items.
+        existing = [k for k in local if k in baseline and k in disk]
+        original = [k for k in map(_path_key, self._last_written_paths) if k in local and k in disk]
+        merged = {k: path for k, path in local.items() if k not in removed
+                  and (k not in baseline or k in disk or k in self._removal_changes)}
+        for key, name in disk.items():
+            if key in baseline or key in merged or key in removed:
+                continue
+            path = Path(name)
+            if path != self.general_project and not _is_definitely_missing_dir(path):
+                merged[key] = path
+        if existing == original:
+            merged = {key: merged[key] for key in dict.fromkeys((*disk, *merged)) if key in merged}
+        self.paths[:] = merged.values()
+        paths = [str(p) for p in self.paths]
+        if changed:
+            self.settings.setValue("projects/removed", sorted(self.removed))
+        if current != paths:
+            self.settings.setValue("projects/paths", paths)
+            changed = True
         if sync:
             self.settings.sync()
             self._capture_disk_snapshot()
-        return True
+        self._removal_changes.clear()
+        self._dirty_paths = False
+        self._last_written_paths = paths
+        return changed
 
     @staticmethod
     @lru_cache(maxsize=256)

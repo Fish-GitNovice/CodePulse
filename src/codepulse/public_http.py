@@ -202,7 +202,10 @@ def _is_fake_ip_address(value: str) -> bool:
     return any(address in network for network in _FAKE_IP_NETWORKS)
 
 
-_INTERNAL_DOMAIN_SUFFIXES = (".internal", ".local", ".lan", ".corp", ".home", ".arpa", ".localhost")
+_INTERNAL_DOMAIN_SUFFIXES = (
+    ".internal", ".local", ".localdomain", ".localnet",
+    ".lan", ".corp", ".home", ".arpa", ".localhost", ".intranet", ".private",
+)
 _TUN_FAKE_IP_CANARIES = ("example.com", "iana.org")
 _TUN_CACHE_TTL_SECONDS = 30.0
 _TUN_CACHE_LOCK = threading.Lock()
@@ -295,7 +298,7 @@ def proxy_url_for(url: str) -> str | None:
         return None
     if host == "localhost" or host.endswith(".localhost"):
         return None
-    if "." not in host or host.endswith((".internal", ".local", ".lan", ".corp", ".home", ".arpa")):
+    if "." not in host or host.endswith(_INTERNAL_DOMAIN_SUFFIXES):
         return None
     if _is_literal_ip(host) and address_problem(host):
         return None

@@ -497,21 +497,13 @@ def _locate_unique_span(
     """Locate the single match span (start, end, normalized_new) for an edit hunk."""
     old = raw_old
     new = raw_new
-    count = text.count(old)
-    if count == 0 and "\r\n" in text and "\r\n" not in old and "\n" in old:
-        # read 工具展示时会按行剥掉 \r\n；唯一匹配 CRLF 版本时沿用文件原有 CRLF 与 BOM。
-        crlf_old = old.replace("\n", "\r\n")
-        crlf_count = text.count(crlf_old)
-        if crlf_count == 1:
-            old = crlf_old
-            if "\r\n" not in new:
-                new = new.replace("\n", "\r\n")
-            count = 1
-        elif crlf_count > 1:
-            old = crlf_old
-            count = crlf_count
-    if count != 1:
-        if count > 1:
+    first = text.find(old)
+    if first < 0 and "\r\n" in text and "\r\n" not in old and "\n" in old:
+        old = old.replace("\n", "\r\n")
+        first = text.find(old)
+    # The second match can start inside the first one (e.g. aba in ababa).
+    if first < 0 or text.find(old, first + 1) >= 0:
+        if first >= 0:
             hits: list[str] = []
             pos = 0
             while len(hits) < 5:
@@ -519,8 +511,10 @@ def _locate_unique_span(
                 if idx < 0:
                     break
                 hits.append(str(text.count("\n", 0, idx) + 1))
-                pos = idx + max(1, len(old))
-            loc = f"（第 {'、'.join(hits)} 行{'等' if count > len(hits) else ''}）" if hits else ""
+                pos = idx + 1
+            more = text.find(old, pos) >= 0
+            count = f'至少 {len(hits)}' if more else str(len(hits))
+            loc = f"（第 {'、'.join(hits)} 行{'等' if more else ''}）"
             return Result(f"匹配到 {count} 处{loc}：原文不唯一，请提供更长上下文", True, "match_count")
         anchor = next((line.strip() for line in old.splitlines() if len(line.strip()) >= 6), "")
         hints = []
@@ -533,8 +527,15 @@ def _locate_unique_span(
                         break
         suffix = f"；相近行：{' | '.join(hints)}（请核对缩进与最新内容后重试）" if hints else ""
         return Result(f"匹配到 0 处：未找到原文{suffix}", True, "match_count")
-    idx = text.index(old)
-    return idx, idx + len(old), new
+    if "\n" in new:
+        # Follow the matched line, then the previous line at EOF. Never rewrite untouched bytes.
+        eol = text.find("\n", first)
+        if eol < 0:
+            eol = text.rfind("\n", 0, first)
+        if eol >= 0:
+            newline = "\r\n" if eol and text[eol - 1] == "\r" else "\n"
+            new = new.replace("\r\n", "\n").replace("\n", newline)
+    return first, first + len(old), new
 
 
 def _apply_edit_spans(text: str, spans: list[tuple[int, int, str]]) -> str:

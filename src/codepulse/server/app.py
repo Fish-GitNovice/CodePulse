@@ -16,7 +16,6 @@ import shutil
 import subprocess
 import sys
 import threading
-import time
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -1112,6 +1111,16 @@ def create_app(state: ServerState) -> Starlette:
         return JSONResponse({"providers": _provider_summary(project, user_config_file=scoped_cfg)})
 
     # ---------- Sessions ----------
+    def _session_info(meta):
+        return {
+            "session_id": meta.session_id,
+            "title": redact(meta.title or meta.preview or "未命名会话")[0],
+            "updated_at": meta.updated_at,
+            "model": meta.model,
+            "provider": meta.provider,
+            "message_count": meta.message_count,
+        }
+
     async def list_sessions_endpoint(request: Request) -> Response:
         blocked = _guard(request)
         if blocked is not None:
@@ -1125,12 +1134,7 @@ def create_app(state: ServerState) -> Starlette:
         metas = await asyncio.to_thread(sessions.list_sessions, str(project))
         items = [
             {
-                "session_id": m.session_id,
-                "title": redact(m.title or m.preview or "未命名会话")[0],
-                "updated_at": m.updated_at,
-                "message_count": m.message_count,
-                "model": m.model,
-                "provider": m.provider,
+                **_session_info(m),
                 "size_bytes": m.size_bytes,
                 "preview": redact(m.preview or "")[0],
             }
@@ -1157,17 +1161,11 @@ def create_app(state: ServerState) -> Starlette:
         # Read prefix, projection and cursor together. Disk commits can trail live
         # output by many frames, especially during model streaming or parallel tools.
         if active is not None and active.display is not None:
-            live_msgs = [redact_json_value(serialize_message(m)) for m in active.display.prefix
+            prefix = list(active.display.prefix)
+            live_msgs = [redact_json_value(serialize_message(m)) for m in prefix
                          if not _is_hidden_transcript_message(m)]
-            return JSONResponse({
+            response = {
                 "project": str(project),
-                "session": {
-                    "session_id": session_id,
-                    "title": next((b["text"][:60] for m in live_msgs if m["role"] == "user"
-                                   for b in m["content"] if b["type"] == "text"), "新会话"),
-                    "updated_at": time.time(),
-                    "model": "", "provider": "", "message_count": len(live_msgs),
-                },
                 "messages": live_msgs,
                 "display": redact_json_value(active.display.snapshot()),
                 "running": not active.terminal_status,
@@ -1176,21 +1174,19 @@ def create_app(state: ServerState) -> Starlette:
                 "last_seq": active.last_seq,
                 "pending_permissions": redact_json_value(active.pending_permission_payloads()),
                 "locked_by": lease_holder.public_dict() if lease_holder is not None else None,
-            })
+            }
+            # Capture the projection and cursor before yielding. Merge only
+            # metadata afterwards, leaving the live message sequence intact.
+            meta = await asyncio.to_thread(sessions.live_session_meta, str(project), session_id, prefix)
+            response["session"] = {**_session_info(meta), "message_count": len(live_msgs)}
+            return JSONResponse(response)
         try:
             meta, conv = await asyncio.to_thread(sessions.load_session, str(project), session_id)
         except Exception as exc:
             return JSONResponse({"error": _safe_error_message("加载会话失败", exc)}, status_code=404)
         return JSONResponse({
             "project": str(project),
-            "session": {
-                "session_id": meta.session_id,
-                "title": redact(meta.title or meta.preview or "未命名会话")[0],
-                "updated_at": meta.updated_at,
-                "model": meta.model,
-                "provider": meta.provider,
-                "message_count": meta.message_count,
-            },
+            "session": _session_info(meta),
             "messages": [redact_json_value(serialize_message(m)) for m in conv.messages() if not _is_hidden_transcript_message(m)],
             "running": active is not None,
             "active_run_id": active.run_id if active is not None else None,
@@ -1268,7 +1264,12 @@ def create_app(state: ServerState) -> Starlette:
                 {"error": "该会话正在其他进程中运行，请先停止后再删除", "locked_by": lease_holder.public_dict()},
                 status_code=409,
             )
-        ok = await asyncio.to_thread(sessions.delete_session, str(project), session_id)
+        try:
+            ok = await asyncio.to_thread(sessions.delete_session, str(project), session_id)
+        except sessions.SessionInUseError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except OSError as exc:
+            return JSONResponse({"error": _safe_error_message("删除会话失败", exc)}, status_code=500)
         return JSONResponse({"ok": bool(ok), "session_id": session_id})
 
     # ---------- Agent Turn SSE ----------

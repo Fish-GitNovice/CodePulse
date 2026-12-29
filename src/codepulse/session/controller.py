@@ -237,6 +237,15 @@ class SessionController:
             self.persistence_error = exc
             raise
 
+    def commit_rewind(self, messages: list[Message]) -> None:
+        """Publish one complete archive record before changing the visible conversation."""
+        with self._writer_lock:
+            if self._discarded:
+                raise ValueError("会话已删除")
+            self.ensure_writer().snapshot(messages, sessions.title_from_messages(messages), rollback_on_failure=True)
+            self.persistence_error = None
+            self.conversation.persistence_error = None
+
     def save(self, *, model: str = "", provider: str = "", title: str | None = None) -> None:
         if self._discarded or (not self.conversation.history and self.session_id is None):
             return

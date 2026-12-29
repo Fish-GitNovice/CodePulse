@@ -28,7 +28,8 @@ from .errors import AutomationError
 from .paths import ensure_home, restrict_to_current_user
 from .runner import ServiceWorkers, run_task
 from .specs import validate
-from .store import Store
+from .outcomes import RESUMABLE
+from .store import Store, task_preview
 from .triggers import build_trigger, normalize_spec
 
 _restrict_to_current_user = restrict_to_current_user
@@ -225,28 +226,21 @@ class AutomationService:
             raise ValueError('未知自动化操作')
         arguments = dict(arguments)
         execution = arguments.pop('_execution', None)
+        expected_revision = arguments.pop('_expected_revision', None)
         validate(method, arguments)
         stop_after_lock_task_id: str | None = None
         delete_response: dict | None = None
         with self.lock:
             if method == 'schedule_list':
-                tasks = self.store.tasks(project)
-                if arguments.get('task_id'):
-                    tasks = [self.store.get(arguments['task_id'], project)]
+                task_id = arguments.get('task_id')
+                tasks = [self.store.get(task_id, project)] if task_id else self.store.tasks(project)
                 for task in tasks:
                     self._expire(task)
                     _annotate_risk(task)
                     job = self.scheduler.get_job(task['id'])
                     task['next_run_time'] = job.next_run_time.isoformat() if job and job.next_run_time else None
-                    if not arguments.get('task_id'):
-                        task['prompt_truncated'] = len(task['spec']['prompt']) > 512
-                        task['spec']['prompt'] = task['spec']['prompt'][:512]
-                        policy = task['spec'].get('execution', {})
-                        names = policy.get('allowed_tools', [])
-                        task['tool_count'] = len(names)
-                        task['tools_truncated'] = len(names) > 30
-                        if names:
-                            policy['allowed_tools'] = names[:30]
+                if not task_id:
+                    tasks = [task_preview(task) for task in tasks]
                 return {'status': 'ok', 'tasks': tasks, 'runs': self.store.runs(project, arguments.get('task_id')),
                         'service_pid': os.getpid(), 'runs_after_app_exit': True}
             action = arguments['action']
@@ -269,6 +263,8 @@ class AutomationService:
                 task = _annotate_risk(self.store.get(task_id, project))
                 spec = task['spec']
                 if action == 'update':
+                    if expected_revision is not None and expected_revision != spec.get('revision'):
+                        raise ValueError('任务已被其他操作修改，请重新打开最新详情后再保存')
                     merged = {**spec, **{key: value for key, value in arguments.items() if key not in {'action', 'task_id'}}}
                     if any(key in arguments for key in ('trigger', 'seconds')):
                         merged.pop('anchor', None)
@@ -299,14 +295,16 @@ class AutomationService:
                         'running_may_continue': False,
                     }
                 elif action == 'run_now':
+                    job_kwargs = {'paused_at': task['updated']} if task['state'] == 'paused' else {}
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
+                                           kwargs=job_kwargs,
                                            executor=self._executor(task['spec']),
                                            id=f'{task_id}:manual:run:{uuid.uuid4().hex[:8]}',
                                            run_date=datetime.now(timezone.utc))
                 elif action == 'continue_run':
                     runs = self.store.runs(project, task_id)
                     previous = next((run for run in runs if run['id'] == arguments.get('run_id')), None) if arguments.get('run_id') else (runs[0] if runs else None)
-                    if not previous or previous['status'] not in {'interrupted', 'timeout', 'partial', 'needs_attention', 'failed'}:
+                    if not previous or previous['status'] not in RESUMABLE:
                         raise ValueError('没有可以续做的中断执行记录')
                     from ..execution import ExecutionJournal
                     journal = ExecutionJournal(project)
@@ -314,8 +312,11 @@ class AutomationService:
                         journal.restore(previous['id'])
                     finally:
                         journal.close()
+                    job_kwargs = {'resume_from': previous['id']}
+                    if task['state'] == 'paused':
+                        job_kwargs['paused_at'] = task['updated']
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
-                                           kwargs={'resume_from': previous['id']},
+                                           kwargs=job_kwargs,
                                            id=f'{task_id}:manual:continue:{uuid.uuid4().hex[:8]}',
                                            run_date=datetime.now(timezone.utc))
                 elif action == 'pause':

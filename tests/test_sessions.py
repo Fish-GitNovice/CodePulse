@@ -50,6 +50,28 @@ def test_round_trip_preserves_everything(tmp_path):
     assert loaded.messages()[3].content == "这是一个终端 Agent 项目"
 
 
+def test_jsonl_load_only_resolves_legacy_path_when_an_entry_exists(tmp_path, monkeypatch):
+    save_session(str(tmp_path), "mixed", _make_conversation())
+    legacy = sessions_module._session_json_path(tmp_path, "mixed")
+    validated = []
+    check_link = sessions_module._is_reparse_or_symlink
+
+    def reject_legacy(path):
+        if path == legacy:
+            validated.append(path)
+            return True
+        return check_link(path)
+
+    monkeypatch.setattr(sessions_module, "_is_reparse_or_symlink", reject_legacy)
+    assert load_session(str(tmp_path), "mixed")[0].message_count == 4
+    assert not validated
+    # A newly appearing directory entry must still pass the normal link check.
+    legacy.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="会话路径超出项目范围"):
+        load_session(str(tmp_path), "mixed")
+    assert validated == [legacy]
+
+
 def test_list_sessions_sorted_newest_first(tmp_path):
     save_session(str(tmp_path), "old", Conversation(), title="旧会话")
     save_session(str(tmp_path), "new", Conversation(), title="新会话")
@@ -552,40 +574,6 @@ def test_first_screen_probe_keeps_the_newest_snapshot_reset(tmp_path, monkeypatc
     monkeypatch.setattr(sessions_module, "_PROBE_WINDOW_BYTES", 256)
     work = sessions_module.first_screen_work(str(tmp_path), "compacted", records=48)
     assert work == sum(record_display_chars(m) for m in compacted.messages())
-
-
-def test_record_session_model_appends_without_touching_messages(tmp_path):
-    """换模型只追加一条 metadata：历史原样，下次打开就是这个模型。"""
-    conversation = _make_conversation()
-    save_session(str(tmp_path), "picked", conversation, title="会话")
-
-    assert sessions_module.record_session_model(str(tmp_path), "picked", model="model-b", provider="beta")
-
-    meta, loaded = load_session(str(tmp_path), "picked")
-    assert (meta.model, meta.provider) == ("model-b", "beta")
-    assert [m.content for m in loaded.history] == [m.content for m in conversation.history]
-    # 再记一遍同样的模型不重复写（避免每次点都长一行）。
-    assert not sessions_module.record_session_model(str(tmp_path), "picked", model="model-b", provider="beta")
-
-
-def test_record_session_model_ignores_missing_sessions(tmp_path):
-    """不能因为点了一下模型就在磁盘上凭空造出空会话。"""
-    assert not sessions_module.record_session_model(str(tmp_path), "never-created", model="model-a")
-    assert not sessions_module.get_session_file_path(str(tmp_path), "never-created").parent.exists()
-
-
-def test_record_session_model_survives_a_crashed_tail(tmp_path):
-    """崩溃留下的半行先补换行，新记录不能和它粘成一条坏行。"""
-    save_session(str(tmp_path), "crashy", _make_conversation(), title="会话")
-    archive = sessions_module.get_session_file_path(str(tmp_path), "crashy")
-    with archive.open("a", encoding="utf-8") as handle:
-        handle.write('{"role": "assistant", "content": "半截')
-
-    assert sessions_module.record_session_model(str(tmp_path), "crashy", model="model-c", provider="gamma")
-
-    meta, loaded = load_session(str(tmp_path), "crashy")
-    assert meta.model == "model-c"
-    assert loaded.history[0].content == "帮我看看这个仓库"
 
 
 def test_record_session_model_appends_without_touching_messages(tmp_path):

@@ -562,7 +562,7 @@ class GitRepository:
                                   '--format=%H%x00%an%x00%aI%x00%s%x00', '--end-of-options',
                                   args.get('ref', 'HEAD'), '--', *paths)
             values = raw.rstrip('\n').split('\0')
-            return {'commits': [{'hash': values[i].strip(), 'author': values[i+1], 'date': values[i+2],
+            return {'root': str(root), 'commits': [{'hash': values[i].strip(), 'author': values[i+1], 'date': values[i+2],
                                  'subject': values[i+3]} for i in range(0, len(values)-1, 4)]}
         if name == 'git_branches':
             raw = await self.text(root, 'for-each-ref', '--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(HEAD)%00%(refname)',

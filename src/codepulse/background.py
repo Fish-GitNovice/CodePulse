@@ -665,6 +665,12 @@ class BackgroundTasks:
         views.sort(key=lambda view: (not view.running, -view.started_at))
         return views
 
+    def running_snapshot(self) -> list[TerminalView]:
+        """Desktop task center only. Keep session-scoped snapshot() isolated."""
+        with self._lock:
+            tasks = [task for task in self._tasks.values() if task.ended_at is None]
+        return [view for task in tasks if (view := task.view()).running]
+
     def active_count(self, scope: tuple[str, str] | None = None) -> int:
         return sum(1 for view in self.snapshot(scope) if view.running)
 
@@ -979,23 +985,52 @@ class BackgroundTasks:
             self._subscribers.clear()
 
 
-def _redact_segment(context_bytes: bytes, rel_start: int, rel_end: int, *, final: bool) -> tuple[str, int, int]:
-    """Decode and redact ``context_bytes[rel_start:rel_end]`` using full surrounding context."""
-    window = context_bytes[:rel_end]
+def _utf8_window_start(data: bytes, start: int, end: int, *, trimmed: bool) -> int:
+    """Skip a split character, never an initial OEM byte at the true stream origin."""
+    if start >= end or not 0x80 <= data[start] <= 0xBF:
+        return start
+    lead = start
+    while lead > 0 and start - lead < 3 and 0x80 <= data[lead] <= 0xBF:
+        lead -= 1
+    stop = start
+    while stop < min(end, start + 3) and 0x80 <= data[stop] <= 0xBF:
+        stop += 1
+    if lead == 0 and trimmed and 0x80 <= data[0] <= 0xBF:
+        # The ring buffer already discarded the lead byte. Check the remaining line.
+        line_end = data.find(b'\n', stop, end)
+        sample = data[stop:line_end if line_end >= 0 else end]
+        sample = sample[:complete_prefix_length(sample)]
+    else:
+        sample = data[lead:stop]
+    try:
+        sample.decode("utf-8")
+    except UnicodeDecodeError:
+        return start
+    return stop
+
+
+def _redact_segment(context_bytes: bytes, rel_start: int, rel_end: int, *,
+                    final: bool, trimmed: bool = False) -> tuple[str, int, int]:
+    """Offsets include skipped prefix bytes. Keep redaction context before the requested slice."""
+    original_start = rel_start
+    head = _utf8_window_start(context_bytes, 0, rel_end, trimmed=trimmed)
+    rel_start = _utf8_window_start(context_bytes, rel_start, rel_end, trimmed=trimmed)
+    window = context_bytes[head:rel_end]
     if final and rel_end == len(context_bytes):
         end_cut = len(window)
         full_text = _decode_text(window)
     else:
         full_text, end_cut = decode_prefix(window)
-        if end_cut < rel_start:
-            return "", 0, 0
+    end_cut += head
+    if end_cut < rel_start:
+        return "", 0, 0
     masked, hits = redact(full_text)
-    consumed = max(0, end_cut - rel_start)
-    if rel_start == 0:
+    consumed = max(0, end_cut - original_start)
+    if rel_start == head:
         return masked, consumed, hits
     if not hits:
         return _decode_text(context_bytes[rel_start:end_cut]), consumed, 0
-    prefix = redact(_decode_text(context_bytes[:rel_start]))[0]
+    prefix = redact(_decode_text(context_bytes[head:rel_start]))[0]
     return masked[len(os.path.commonprefix([prefix, masked])):], consumed, hits
 
 
@@ -1024,12 +1059,12 @@ def _slice_redacted_window(
 
     if offset < head_len:
         end = head_len if max_bytes is None else min(head_len, offset + max_bytes)
-        text, consumed, hits = _redact_segment(head, offset, end, final=True)
+        text, consumed, hits = _redact_segment(head, offset, end, final=False)
         next_off = offset + consumed
         skipped = 0
-        if next_off >= head_len:
+        if end == head_len:
+            skipped = tail_start - next_off
             next_off = tail_start
-            skipped = dropped
         return text, next_off, skipped, hits
 
     skipped = 0
@@ -1039,7 +1074,7 @@ def _slice_redacted_window(
         effective = tail_start
     rel_start = effective - tail_start
     rel_end = tail_len if max_bytes is None else min(tail_len, rel_start + max_bytes)
-    text, consumed, hits = _redact_segment(tail, rel_start, rel_end, final=final)
+    text, consumed, hits = _redact_segment(tail, rel_start, rel_end, final=final, trimmed=True)
     return text, effective + consumed, skipped, hits
 
 

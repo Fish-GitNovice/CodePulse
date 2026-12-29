@@ -22,10 +22,44 @@ _HUMAN_HANDOFF_RE = re.compile(
     r'(?:log\s*in|sign\s*in|captcha|2fa|mfa|passkey|authoriz)',
     re.I,
 )
+_DESTRUCTIVE_ACTION_RE = re.compile(
+    r'永久删除|移入回收站|回收站|删除|清理|清空|清库|删库|彻底移除|覆盖(?:定稿|原文件|已有)?|'
+    r'丢弃(?:未提交|修改|变更)|改写历史|强制推送|不可逆|'
+    r'\b(?:delete|remove|purge|truncate|drop\s+table|overwrite|force\s+push|irreversible|recycle\s+bin|trash)\b',
+    re.I,
+)
+_CONFIRM_DECISION_RE = re.compile(
+    r'确认|二次确认|风险|保留|永久|回收站|直接删|是否继续|处理方式|清理方式|删除方式|'
+    r'\b(?:confirm|confirmation|proceed|permanent|trash|recycle|keep)\b',
+    re.I,
+)
 
 
 def _normalized(text: object) -> str:
     return ' '.join(str(text).split()).casefold()
+
+
+def _chain_ask_calls(history: Sequence[Message]) -> list[dict[str, Any]]:
+    """返回当前任务链内所有有效（未出错）的 ask_user 调用入参列表。"""
+    scan = history[-_CHAIN_SCAN_LIMIT:]
+    errored_ids = {
+        result.tool_use_id
+        for message in scan
+        for result in message.tool_results
+        if result.is_error and result.tool_use_id
+    }
+    calls: list[dict[str, Any]] = []
+    for message in reversed(history[-_CHAIN_SCAN_LIMIT:-1]):
+        if message.role != 'assistant':
+            continue
+        if message.turn_status not in ('', 'needs_input'):
+            break
+        for call in message.tool_uses:
+            if call.name == 'ask_user' and isinstance(call.input, dict):
+                if call.tool_use_id and call.tool_use_id in errored_ids:
+                    continue
+                calls.append(call.input)
+    return calls
 
 
 def asked_in_chain(history: Sequence[Message]) -> list[str]:
@@ -37,31 +71,21 @@ def asked_in_chain(history: Sequence[Message]) -> list[str]:
     那条消息在这之前已经写入 `history[-1]`，不能算进"已经问过"。
     因参数校验失败、权限拒绝等原因未真正呈递给用户的出错调用也不计入已提问。
     """
-    scan = history[-_CHAIN_SCAN_LIMIT:]
-    errored_ids = {
-        result.tool_use_id
-        for message in scan
-        for result in message.tool_results
-        if result.is_error and result.tool_use_id
-    }
-    asked = []
-    for message in reversed(history[-_CHAIN_SCAN_LIMIT:-1]):
-        if message.role != 'assistant':
-            continue
-        if message.turn_status not in ('', 'needs_input'):
-            break
-        for call in message.tool_uses:
-            if call.name == 'ask_user' and isinstance(call.input, dict):
-                if call.tool_use_id and call.tool_use_id in errored_ids:
-                    continue
-                items = call.input.get('questions')
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, dict):
-                            asked.append(_normalized(item.get('question', '')))
-                else:
-                    asked.append(_normalized(call.input.get('question', '')))
+    asked: list[str] = []
+    for payload in _chain_ask_calls(history):
+        items = payload.get('questions')
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    asked.append(_normalized(item.get('question', '')))
+        else:
+            asked.append(_normalized(payload.get('question', '')))
     return asked
+
+
+def asked_rounds_in_chain(history: Sequence[Message]) -> int:
+    """当前任务链里实际发起过的追问轮数（一次多题 batch 计为 1 轮）。"""
+    return len(_chain_ask_calls(history))
 
 
 _QUESTION_ITEM_PROPERTIES = {
@@ -88,7 +112,9 @@ _COMPACT_ITEM_PROPERTIES = {
 class AskUser:
     name = 'ask_user'
     description = (
-        "仅当上下文无法推断、猜错代价高且无合理默认时追问；可查证的配置/路径/依赖先用工具查，已给信息不再问，连续追问≤2次。"
+        "仅当上下文无法推断、猜错代价高且无合理默认，或执行删除/清库等高危不可逆操作前需要用户二次确认时调用；"
+        "可查证的配置/路径/依赖先用工具查，已给信息不再问，连续追问≤2次。"
+        "需先展示待删清单或影响说明时，可在同条回复正文列出清单再调用本工具（勿仅在正文里写“请回复确认”就结束回合）。"
         "2–4 个独立问题用 questions 一次提交；优先给 2–3 个真实选项（首项标推荐，value 用原名）。"
         "需用户登录、验证码、2FA、系统授权或人工核对时也用此工具交接进入等待态（勿索取凭据或用于绕过操作审批）。"
     )
@@ -148,9 +174,18 @@ class AskUser:
             _HUMAN_HANDOFF_RE.search(item.question + ' ' + item.missing_information + ' ' + item.reason)
             for item in clarification.items
         )
-        if len(asked) >= MAX_QUESTION_CHAIN and not is_human_handoff:
+        is_destructive_confirm = any(
+            _DESTRUCTIVE_ACTION_RE.search(blob) and _CONFIRM_DECISION_RE.search(blob)
+            for item in clarification.items
+            for blob in (
+                item.question + ' ' + item.missing_information + ' ' + item.reason + ' '
+                + ' '.join(o.get('label', '') for o in item.options),
+            )
+        )
+        rounds = asked_rounds_in_chain(conversation.history)
+        if rounds >= MAX_QUESTION_CHAIN and not is_human_handoff and not is_destructive_confirm:
             return Result(json.dumps({'status': 'clarification_budget',
-                                      'message': f'本任务已经连续追问 {len(asked)} 次；剩下的不确定项'
+                                      'message': f'本任务已经连续追问 {rounds} 次；剩下的不确定项'
                                                  '按现有信息选合理默认值继续执行，并在回复里一句话说明假设，'
                                                  '不要再追问。'},
                                      ensure_ascii=False), True, 'clarification_budget')

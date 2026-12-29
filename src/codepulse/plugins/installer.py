@@ -190,29 +190,17 @@ def _commit_staged_dir(
                 raise PluginManifestError("复制期间插件内容发生变化")
             inspection = inspect_plugin_dir(staged)
             plugin_id = inspection.manifest.id
-            target = store.installed_dir / plugin_id
-            backup = Path(tmp) / "old"
             with store._lock, store._file_lock():
                 store._read_state(strict=True)
-                if is_link(target):
-                    raise PluginManifestError("拒绝覆盖链接目录")
-                if target.exists():
-                    target.replace(backup)
-                try:
+                with store._change_directory(plugin_id) as target:
                     staged.replace(target)
                     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     store._record_install_locked(plugin_id, enabled=enable, source=source,
                                                  installed_at=timestamp, digest=digest, archive_sha256=archive_sha256)
-                except Exception:
-                    if not staged.exists() and target.exists():
-                        target.replace(staged)
-                    if backup.exists():
-                        backup.replace(target)
-                    raise
-                installed = store.get(plugin_id)
-                if installed is None or installed.fingerprint != digest:
-                    raise PluginManifestError("安装后插件内容发生变化，请重新检查")
-                return installed
+                    installed = store.get(plugin_id)
+                    if installed is None or installed.fingerprint != digest:
+                        raise PluginManifestError("安装后插件内容发生变化，请重新检查")
+                    return installed
     except (ValueError, OSError) as exc:
         raise PluginInstallError(str(exc)) from exc
 

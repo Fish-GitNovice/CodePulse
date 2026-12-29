@@ -1058,7 +1058,11 @@ def grep_sync(args: dict[str, Any], files: Iterable[str] | None = None) -> Resul
                             continue
                         shown_path: str | None = rel_posix if (same_base and rel_posix is not None) else None
                         def_lines: set[int] | None = None
-                        for line_number, line in enumerate(text.splitlines(), 1):
+                        # Same physical line numbers as read(offset=...) and ripgrep.
+                        physical = text.replace("\r\n", "\n").split("\n")
+                        if not physical[-1]:
+                            physical.pop()
+                        for line_number, line in enumerate(physical, 1):
                             match = expression.search(line)
                             if match:
                                 # A whole-file prefilter misses line anchors on interior lines.

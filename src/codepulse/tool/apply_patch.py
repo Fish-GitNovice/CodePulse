@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -48,6 +49,8 @@ class PatchHunk:
     old_lines: tuple[str, ...]
     new_lines: tuple[str, ...]
     eof: bool = False
+    # (source index, output index) for unchanged context lines.
+    context: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -66,7 +69,7 @@ def parse_patch(patch_text: str) -> list[PatchAction]:
     if len(patch_text.encode("utf-8")) > MAX_PATCH_BYTES:
         raise PatchError("补丁体积超过 2 MiB 上限，请拆分为多次操作", "invalid_arguments")
 
-    lines = patch_text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    lines = patch_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     # Skip leading/trailing blank lines.
     start = 0
     while start < len(lines) and not lines[start].strip():
@@ -143,6 +146,7 @@ def parse_patch(patch_text: str) -> list[PatchAction]:
                     )
                 old_lines: list[str] = []
                 new_lines: list[str] = []
+                context = []
                 is_eof = False
                 while idx < stop:
                     cur = lines[idx]
@@ -153,6 +157,7 @@ def parse_patch(patch_text: str) -> list[PatchAction]:
                     if cur.startswith("@@") or cur.startswith("*** "):
                         break
                     if cur.startswith(" "):
+                        context.append((len(old_lines), len(new_lines)))
                         old_lines.append(cur[1:])
                         new_lines.append(cur[1:])
                     elif cur.startswith("-"):
@@ -161,6 +166,7 @@ def parse_patch(patch_text: str) -> list[PatchAction]:
                         new_lines.append(cur[1:])
                     elif cur == "":
                         # Tolerate bare blank context lines inside hunks.
+                        context.append((len(old_lines), len(new_lines)))
                         old_lines.append("")
                         new_lines.append("")
                     else:
@@ -171,7 +177,7 @@ def parse_patch(patch_text: str) -> list[PatchAction]:
                     idx += 1
                 if not old_lines and not new_lines:
                     raise PatchError(f"Update File ({rel}) 包含空 hunk", "invalid_arguments")
-                hunks.append(PatchHunk(anchor=anchor, old_lines=tuple(old_lines), new_lines=tuple(new_lines), eof=is_eof))
+                hunks.append(PatchHunk(anchor=anchor, old_lines=tuple(old_lines), new_lines=tuple(new_lines), eof=is_eof, context=tuple(context)))
             if not hunks and move_to is None:
                 raise PatchError(f"Update File ({rel}) 未包含任何修改 hunk 或 Move to", "invalid_arguments")
             actions.append(PatchAction(kind="update", path=rel, move_to=move_to, hunks=tuple(hunks)))
@@ -211,44 +217,31 @@ def _find_hunk_positions(
     eof: bool,
 ) -> list[int]:
     """Return candidate start indices matching ``pattern`` cleanly."""
-    pat_len = len(pattern)
-    if pat_len == 0:
-        return [len(file_lines)]
-    n = len(file_lines)
-    if pat_len > n:
-        return []
-
-    def _scan(match_fn: Any, lo: int) -> list[int]:
-        if eof:
-            pos = n - pat_len
-            if pos >= lo and all(match_fn(file_lines[pos + i], pattern[i]) for i in range(pat_len)):
-                return [pos]
-        hits: list[int] = []
-        for idx in range(lo, n - pat_len + 1):
-            if all(match_fn(file_lines[idx + i], pattern[i]) for i in range(pat_len)):
-                hits.append(idx)
-        return hits
-
-    # Narrow search window if an @@ anchor header is present and found before the hunk.
-    search_start = start_from
+    lo, hi = start_from, len(file_lines)
     if anchor:
-        for idx in range(start_from, n):
-            if file_lines[idx].strip() == anchor or anchor in file_lines[idx]:
-                search_start = idx
-                break
-
-    # Pass 1: exact line equality from narrowed anchor window.
-    hits = _scan(lambda a, b: a == b, search_start)
-    if not hits and search_start > start_from:
-        hits = _scan(lambda a, b: a == b, start_from)
-    if hits:
-        return hits
-
-    # Pass 2: trailing-whitespace normalized match (strictly unique required by caller).
-    hits = _scan(lambda a, b: a.rstrip() == b.rstrip(), search_start)
-    if not hits and search_start > start_from:
-        hits = _scan(lambda a, b: a.rstrip() == b.rstrip(), start_from)
-    return hits
+        exact = [i for i in range(lo, hi) if file_lines[i].strip() == anchor]
+        positions = exact or [i for i in range(lo, hi) if anchor in file_lines[i]]
+        if len(positions) != 1:
+            raise PatchError(f"补丁锚点 {anchor!r} 匹配到 {len(positions)} 处，已取消修改", "match_count")
+        lo = positions[0]
+        if re.fullmatch(r"\[.+\]", anchor):
+            hi = next((i for i in range(lo + 1, hi) if re.fullmatch(r"\[.+\]", file_lines[i].strip())), hi)
+    if not pattern:
+        return [lo + 1 if anchor and not eof else hi]
+    last = hi - len(pattern)
+    if last < lo:
+        return []
+    candidates = range(last if eof else lo, last + 1)
+    # Never widen the search past an explicit anchor, even on the fuzzy pass.
+    for trim in (False, True):
+        hits = []
+        for idx in candidates:
+            if all((file_lines[idx + i].rstrip() == line.rstrip() if trim else file_lines[idx + i] == line)
+                   for i, line in enumerate(pattern)):
+                hits.append(idx)
+        if hits:
+            return hits
+    return []
 
 
 def _apply_hunks_to_text(rel_path: str, original_text: str, hunks: tuple[PatchHunk, ...]) -> str:
@@ -257,12 +250,15 @@ def _apply_hunks_to_text(rel_path: str, original_text: str, hunks: tuple[PatchHu
         return original_text
     has_bom = original_text.startswith("\ufeff")
     body = original_text[1:] if has_bom else original_text
-    newline = "\r\n" if "\r\n" in body else "\n"
-    ends_with_nl = body.endswith("\n") or body.endswith("\r")
-    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    file_lines = normalized.split("\n")
-    if ends_with_nl and file_lines and file_lines[-1] == "":
+    # Store terminators separately; an empty file has no logical lines.
+    parts = re.split(r"(\r\n|\r|\n)", body)
+    file_lines, endings = parts[::2], parts[1::2]
+    newline = endings[0] if endings else "\n"
+    if not file_lines[-1]:
         file_lines.pop()
+    else:
+        endings.append("")
+    final_newline = not body or bool(endings[-1])
 
     cursor = 0
     for hunk_idx, hunk in enumerate(hunks, 1):
@@ -286,12 +282,21 @@ def _apply_hunks_to_text(rel_path: str, original_text: str, hunks: tuple[PatchHu
                 "match_count",
             )
         pos = hits[0]
-        file_lines[pos:pos + len(hunk.old_lines)] = list(hunk.new_lines)
-        cursor = pos + len(hunk.new_lines)
+        stop = pos + len(hunk.old_lines)
+        inserted = list(hunk.new_lines)
+        local_newline = next((e for e in endings[pos:stop] if e), newline)
+        inserted_endings = [local_newline] * len(inserted)
+        for source, dest in hunk.context:
+            inserted[dest] = file_lines[pos + source]
+            inserted_endings[dest] = endings[pos + source]
+        file_lines[pos:stop] = inserted
+        endings[pos:stop] = inserted_endings
+        cursor = pos + len(inserted)
 
-    out = newline.join(file_lines)
-    if ends_with_nl or (not body and file_lines):
-        out += newline
+    if endings and not final_newline:
+        endings[-1] = ""
+    out = "".join(line + (ending or (newline if i + 1 < len(file_lines) else ""))
+                  for i, (line, ending) in enumerate(zip(file_lines, endings)))
     return ("\ufeff" if has_bom else "") + out
 
 

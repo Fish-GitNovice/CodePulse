@@ -1,7 +1,9 @@
 """Checkpoint files changed by built-in write/edit tools, including created files."""
 from __future__ import annotations
 
+import difflib
 import hashlib
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -39,6 +41,16 @@ class Snapshot:
     @property
     def messages(self):
         return self._messages if self._messages is not None else self.store.load(self.message_ref)
+
+
+@dataclass(frozen=True)
+class RewindPreview:
+    index: int
+    snapshot: Snapshot
+    stamp: tuple | None
+    backups: dict[str, str | None]
+    versions: dict[Path, str | None]
+    changes: tuple[tuple[str, int, int], ...]
 
 
 class FileHistory:
@@ -237,7 +249,8 @@ class FileHistory:
     def _backup(self, path: Path) -> str | None:
         return self._stage_backup(path)
 
-    def _stage_backup(self, path: Path, *, created: set[str] | None = None) -> str | None:
+    @staticmethod
+    def _read_target(path: Path) -> bytes | None:
         io_path = win_long_path(path)
         try:
             st = io_path.stat()
@@ -256,7 +269,17 @@ class FileHistory:
                 content += handle.read(MAX_EDIT_BYTES + 1 - len(content))
         if len(content) > MAX_EDIT_BYTES:
             raise ValueError("检查点文件超过 16 MiB 上限")
-        name = hashlib.sha256(content).hexdigest() + ".bak"
+        return content
+
+    @staticmethod
+    def _version(content: bytes | None) -> str | None:
+        return None if content is None else hashlib.sha256(content).hexdigest() + ".bak"
+
+    def _stage_backup(self, path: Path, *, created: set[str] | None = None) -> str | None:
+        content = self._read_target(path)
+        if content is None:
+            return None
+        name = self._version(content)
         if self._dir_checked > 0:
             io_backup = self._handle_dir / name
             backup = io_backup
@@ -524,64 +547,63 @@ class FileHistory:
             snapshot.message_count = counts
         return counts
 
-    def summarize_changes(self, index: int) -> list[tuple[str, int, int]]:
-        """比对某检查点的备份与当前磁盘，返回 `(相对路径, 新增行, 删除行)`。
-
-        只读不写、不上锁：供编辑确认框在工作线程里调用，真正的还原走
-        rewind()（带锁、先校验后落盘）。读不动的文件按空内容参与比对，
-        与 _backup_text 的兜底一致；内容相同（含“文件已被还原”）不列。
-        """
-        import difflib
-
+    def preview_rewind(self, index: int, *, for_message=False, count_lines=True) -> RewindPreview | None:
+        """Pin checkpoint and preimages together. Absent, empty and unreadable are distinct."""
         with self._lock:
-            try:
-                snapshot = self.snapshots[index]
-            except IndexError:
-                return []
+            self._require_index()
+            if for_message:
+                index = self.snapshot_for_history_index(index)
+                if index is None:
+                    return None
+            if not -len(self.snapshots) <= index < len(self.snapshots):
+                raise ValueError("检查点已失效，请重新选择")
+            snapshot = self.snapshots[index]
+            stamp = self._stamp
             backups = dict(snapshot.backups)
-        changed: list[tuple[str, int, int]] = []
-        for name, backup_name in backups.items():
-            before = ""
-            if backup_name:
-                try:
-                    before = win_long_path(self.directory / backup_name).read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    before = ""
-            try:
-                target = self._path(name)
-            except (OSError, ValueError):
-                continue
-            after = ""
-            io_target = win_long_path(target)
-            if io_target.is_file():
-                try:
-                    after = io_target.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    after = ""
+        versions = {}
+        changes = []
+        for name, backup in backups.items():
+            path = self._path(name)
+            after = self._read_target(path)
+            versions[path] = self._version(after)
+            before = self._read_backup(backup) if backup is not None else None
             if before == after:
                 continue
             added = removed = 0
-            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
-                    None, before.splitlines(), after.splitlines()).get_opcodes():
-                if tag == "insert":
-                    added += j2 - j1
-                elif tag == "delete":
-                    removed += i2 - i1
-                elif tag == "replace":
-                    removed += i2 - i1
-                    added += j2 - j1
-            changed.append((name, added, removed))
-        return changed
+            if count_lines:
+                # Bytes decide whether to offer restoration. Counts are just a display hint.
+                a, b = (before or b"").splitlines(), (after or b"").splitlines()
+                for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b).get_opcodes():
+                    if tag != "equal":
+                        added += j2 - j1
+                        removed += i2 - i1
+            changes.append((name, added, removed))
+        return RewindPreview(index, snapshot, stamp, backups, versions, tuple(changes))
 
-    def rewind(self, index: int, *, restore_files: bool = True) -> tuple[list[str], list[Message]]:
+    def summarize_changes(self, index: int) -> list[tuple[str, int, int]]:
+        with self._lock:
+            if not -len(self.snapshots) <= index < len(self.snapshots):
+                return []
+        return list(self.preview_rewind(index).changes)
+
+    def rewind(self, index: int | RewindPreview, *, restore_files: bool = True,
+               commit_messages=None) -> tuple[list[str], list[Message]]:
         with self._transaction(rewind=True), ExitStack() as locks:
-            self._require_index()
+            preview = index if isinstance(index, RewindPreview) else None
+            if preview is not None:
+                index = preview.index
+                if (not -len(self.snapshots) <= index < len(self.snapshots)
+                        or self.snapshots[index] is not preview.snapshot
+                        or self._stamp != preview.stamp or preview.snapshot.backups != preview.backups):
+                    raise ValueError("检查点已变化，请重新预览后再撤回")
             if restore_files:
                 if self.snapshots[index].skipped:
                     logging.getLogger(__name__).warning("回滚保留未备份文件：%s", "、".join(sorted(self.snapshots[index].skipped)))
                 for name in sorted(self.snapshots[index].backups):
                     locks.enter_context(file_lock(self._path(name)))
-            return self._rewind(index, restore_files=restore_files)
+            return self._rewind(index, restore_files=restore_files,
+                                versions=preview.versions if preview and restore_files else None,
+                                commit_messages=commit_messages)
 
     def _read_backup(self, name: str) -> bytes:
         if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", name):
@@ -602,7 +624,7 @@ class FileHistory:
             atomic_write_bytes(path, self._read_backup(name))
 
     @contextmanager
-    def _restore_files(self, targets):
+    def _restore_files(self, targets, versions=None):
         """Stage all preimages before publication and retain them through index commit."""
         created: set[str] = set()
         applied = []
@@ -611,6 +633,8 @@ class FileHistory:
             prepared = []
             for path, target in targets:
                 before = self._stage_backup(path, created=created)
+                if versions is not None and (path not in versions or before != versions[path]):
+                    raise ValueError(f"{path.name} 在确认期间已变化，请重新预览后再还原")
                 if before != target:
                     prepared.append((path, before, target))
             for path, before, target in prepared:
@@ -631,7 +655,7 @@ class FileHistory:
             if created and not failed:
                 self._collect_orphan_backups(created)
 
-    def _rewind(self, index, *, restore_files):
+    def _rewind(self, index, *, restore_files, versions=None, commit_messages=None):
         snapshot = self.snapshots[index]
         messages = [_message_from_dict(d) for d in snapshot.messages]
         if snapshot.message_count is not None and len(messages) != snapshot.message_count:
@@ -658,7 +682,7 @@ class FileHistory:
             index += len(self.snapshots)
         retired = {bak for item in self.snapshots[index + 1:] for bak in item.backups.values() if bak}
         retired.update(bak for bak in self.tracked.values() if bak)
-        with self._restore_files(targets.items()) as changes:
+        with self._restore_files(targets.items(), versions) as changes:
             previous = self.snapshots, self.tracked
             try:
                 self.snapshots = self.snapshots[:index + 1]
@@ -667,6 +691,18 @@ class FileHistory:
             except BaseException:
                 self.snapshots, self.tracked = previous
                 raise
+            # The old chain and preimages remain available until the archive commits.
+            if commit_messages is not None:
+                try:
+                    commit_messages(messages)
+                except BaseException:
+                    self.snapshots, self.tracked = previous
+                    try:
+                        self.save()
+                    except Exception as exc:
+                        self._index_error = True
+                        raise OSError("会话未保存，检查点索引恢复失败，请核对备份目录 " + str(self.directory)) from exc
+                    raise
         self._chain_prefix = ([], [])
         self.store.collect(s.message_ref for s in self.snapshots)
         self._collect_orphan_backups(retired)
