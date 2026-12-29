@@ -624,6 +624,7 @@ class ProvidersBridgeMixin:
             finish_surface,
             style_combo_popups,
         )
+        from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, ui_px
         from codepulse.glass.dialog import GlassDialog
 
         self._build_provider_groups()
@@ -649,15 +650,15 @@ class ProvidersBridgeMixin:
 
         header = QFrame(dlg)
         header.setObjectName("settingsTitleBar")
-        header.setFixedHeight(44)
+        set_ui_height(header, 44)
         hbox = QHBoxLayout(header)
-        hbox.setContentsMargins(20, 0, 12, 0)
+        hbox.setContentsMargins(ui_px(20), 0, ui_px(12), 0)
         title_lbl = QLabel("编辑模型提供商" if is_edit else "添加模型提供商", header)
         title_lbl.setObjectName("settingsSectionLabel")
         hbox.addWidget(title_lbl, 1)
         close_btn = QPushButton("×", header)
         close_btn.setObjectName("settingsClose")
-        close_btn.setFixedSize(28, 28)
+        set_ui_size(close_btn, 28)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setToolTip("关闭 · Esc")
         close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -673,7 +674,7 @@ class ProvidersBridgeMixin:
 
         host = QWidget()
         host_layout = QVBoxLayout(host)
-        host_layout.setContentsMargins(14, 10, 14, 14)
+        host_layout.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(14))
         host_layout.setSpacing(0)
         scroll.setWidget(host)
 

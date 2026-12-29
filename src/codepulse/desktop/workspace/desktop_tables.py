@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import QMimeData, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import (
-    QBrush, QColor, QFontMetricsF, QPainter, QPainterPath, QTextBlockFormat, QTextCharFormat,
+    QBrush, QColor, QFont, QFontMetricsF, QPainter, QTextBlockFormat, QTextCharFormat,
     QTextCursor, QTextFormat, QTextLength, QTextTable,
 )
 from shiboken6 import isValid
@@ -17,7 +17,7 @@ from shiboken6 import isValid
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import BUNDLED_FAMILY, text_brush
 
-_ROUNDED_TABLE = QTextFormat.Property.UserProperty + 38
+_STYLED_TABLE = QTextFormat.Property.UserProperty + 38
 _TABLE_KIND = QTextFormat.Property.UserProperty + 39
 _BASE_PADDING = QTextFormat.Property.UserProperty + 40
 _INDEX_TEXT_WIDTH = QTextFormat.Property.UserProperty + 41
@@ -26,6 +26,8 @@ TABLE_CELL_BLOCK = QTextFormat.Property.UserProperty + 43
 _COLUMN_MAX_WIDTHS = QTextFormat.Property.UserProperty + 44
 _EXTRA_RIGHT_COLUMNS = QTextFormat.Property.UserProperty + 45
 _EXPLICIT_ALIGNMENTS = QTextFormat.Property.UserProperty + 46
+_PROSE_WIDTHS = QTextFormat.Property.UserProperty + 47
+_PROSE_INSETS = QTextFormat.Property.UserProperty + 48
 _INDEX_HEADERS = {'#', '序号', '编号', '序', 'no', 'no.', 'index'}
 _NUMBER = re.compile(
     r'[¥￥$€£]?[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*'
@@ -45,6 +47,7 @@ class TableProfile:
     weights: tuple[float, ...]
     index_text_width: float = 0
     max_widths: tuple[float, ...] = ()
+    prose_widths: tuple[tuple[float, ...], ...] = ()
 
 
 def cell_text(cell):
@@ -76,8 +79,8 @@ def _cell_line_width(cell, metrics):
                     if part:
                         line_w += fm.horizontalAdvance(part)
                 if cf.fontFixedPitch() and text.strip():
-                    # Inline code pills paint a horizontal backdrop (~5.5px per side).
-                    line_w += 12.0
+                    # Inline code pills paint a generous horizontal capsule (~6.8px per side).
+                    line_w += 15.0
             it += 1
         best = max(best, line_w)
         if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
@@ -92,12 +95,14 @@ def table_profile(table, metrics):
     numeric = []
     weights = []
     max_widths = []
+    column_widths = []
     for column, values in enumerate(columns):
         populated = [value for value in values[1:] if value not in {'', '-', '—', '–', 'N/A'}]
         if populated and sum(map(is_quantity, populated)) / len(populated) >= .8:
             numeric.append(column)
         advances = [_cell_line_width(table.cellAt(row, column), metrics) for row in range(table.rows())]
         max_widths.append(max(advances, default=0.0))
+        column_widths.append(tuple(advances))
         lengths = sorted(advances)
         typical = lengths[min(len(lengths) - 1, round((len(lengths) - 1) * .8))]
         weights.append(math.sqrt(max(metrics.height() * 3, min(typical, metrics.height() * 28))))
@@ -126,7 +131,12 @@ def table_profile(table, metrics):
             first = min(.22, max(.13, weights[0] / sum(weights)))
             rest = sum(weights[1:])
             weights = [first] + [(1 - first) * weight / rest for weight in weights[1:]]
-    return TableProfile(kind, tuple(numeric), tuple(weights), index_text_width, tuple(max_widths))
+    # Reuse measured advances for small prose tables. Keep large reports on
+    # the linear allocation path and avoid caching their cells in the document.
+    prose = (kind in ('comparison', 'description') and len(columns) <= 6 and table.rows() <= 40
+             and any(re.search(r'[一-鿿]', value) for values in columns for value in values))
+    return TableProfile(kind, tuple(numeric), tuple(weights), index_text_width, tuple(max_widths),
+                        tuple(column_widths) if prose else ())
 
 
 def _extra_right_padding(h_padding):
@@ -181,8 +191,76 @@ def _resolve_column_alignments(table, profile, explicit):
     return tuple(alignments), extra_right
 
 
+def _balance_prose_columns(alloc, wrapping, widths, padding, em):
+    """Try one small width transfer to avoid short last lines in prose cells."""
+    def cost(column, change):
+        room = max(1, alloc[column] + change - 2 * padding - 1)
+        score = 0
+        for advance in widths[column]:
+            if advance > room:
+                wraps = math.ceil(advance / room) - 1
+                score += wraps + .5 * (advance - wraps * room < 2 * em)
+        return score
+
+    baseline = {col: cost(col, 0) for col in wrapping}
+    best, transfer = 0, None
+    for delta in (em * .5, em, em * 1.5):
+        savings = {col: baseline[col] - cost(col, delta) for col in wrapping}
+        for donor in wrapping:
+            if alloc[donor] - delta < 2 * padding + 8 * em:
+                continue
+            loss = cost(donor, -delta) - baseline[donor]
+            for receiver in wrapping:
+                if receiver == donor:
+                    continue
+                gain = savings[receiver] - loss
+                if gain > best:
+                    best, transfer = gain, (donor, receiver, delta)
+    if transfer:
+        donor, receiver, delta = transfer
+        alloc[donor] -= delta
+        alloc[receiver] += delta
+
+
+def _prose_insets(table, widths, constraints, inner, padding, em, alignments):
+    """Avoid wrapping a single CJK character without inserting spaces or line breaks."""
+    insets = []
+    for col, advances in enumerate(widths):
+        left = padding if col else min(5, padding)
+        room = round(inner * constraints[col].rawValue() / 100) - left - padding
+        if room < 3.5 * em or alignments[col] == 'center':
+            continue
+        for row, advance in enumerate(advances[1:], 1):
+            # CJK line breaks leave up to one unused glyph per full line.
+            # Inline code measurements also reserve both sides of the pill.
+            full = max(1, math.floor(room / em)) * em
+            lines = 2 if advance > room * 1.9 else 1
+            overflow = advance - (room if lines == 1 else full * lines)
+            if not 0 < overflow <= 1.75 * em:
+                continue
+            cell = table.cellAt(row, col)
+            if not re.search(r'[一-鿿]{2}$', cell_text(cell)):
+                continue
+            if lines == 1 and overflow > em:
+                first = cell.firstCursorPosition().block().begin().fragment()
+                if not first.charFormat().fontFixedPitch():
+                    continue
+            # Recover a few pixels when a line almost fits. Otherwise leave
+            # a short phrase on line two and avoid creating a third line.
+            need = math.ceil(overflow) + 1
+            if need <= padding - 4:
+                inset = -need
+            else:
+                inset = min(round(1.5 * em / lines), math.floor(room - advance / (lines + 1) - em * .5))
+                if inset < em * .5:
+                    continue
+            insets.append((row, col, inset))
+    return tuple(insets)
+
+
 def _column_constraints(
     weights, index_text_width, width, padding, max_widths=None, extra_right_columns=(), kind=None,
+    prose_widths=(), em=0,
 ):
     n = len(weights)
     if n <= 0:
@@ -248,6 +326,8 @@ def _column_constraints(
             rem_weight = sum(weights[col] for col in remaining)
             for col in remaining:
                 alloc[col] = budget * weights[col] / rem_weight if rem_weight > 0 else budget / len(remaining)
+            if prose_widths and len(remaining) > 1 and not extra_set:
+                _balance_prose_columns(alloc, remaining, prose_widths, padding, em)
 
     px_widths = [max(1.0, alloc[col]) for col in range(n)]
     total_px = sum(px_widths)
@@ -324,9 +404,19 @@ def style_tables(document, font, width=None):
     """Keep Qt's text layout, selection and wrapping; replace its default grid."""
     metrics = QFontMetricsF(font)
     base_px = font.pixelSize() if font.pixelSize() > 0 else max(12, round(metrics.height() * .7))
-    header_px = max(11, round(base_px * .93))
-    header_weight = 700 if font.family() == BUNDLED_FAMILY else 600
-    header_ink = text_brush(theme.token_color('ink_soft'))
+    # A secondary reading scale, independent of the number of columns and
+    # viewport. Explicit code spans retain their own monospace metrics.
+    cell_px = max(12, round(base_px * .90))
+    cell_font = QFont(font)
+    cell_font.setPixelSize(cell_px)
+    cell_metrics = QFontMetricsF(cell_font)
+    body_style = QTextCharFormat()
+    body_style.setProperty(QTextFormat.Property.FontPixelSize, cell_px)
+    # Windows NotoSansSC-VF renders weight 600 as Thin (100); always pin native Bold (700).
+    header_style = QTextCharFormat(body_style)
+    header_style.setForeground(text_brush(theme.token_color('ink_soft')))
+    header_style.setFontStyleName('')
+    header_style.setFontWeight(700)
     align_map = {
         'left': Qt.AlignmentFlag.AlignLeft,
         'center': Qt.AlignmentFlag.AlignHCenter,
@@ -334,38 +424,49 @@ def style_tables(document, font, width=None):
     }
     target_width = float(width) if (width is not None and width > 0) else document.textWidth()
     for table in tables(document):
-        profile = table_profile(table, metrics)
+        profile = table_profile(table, cell_metrics)
         fmt = table.format()
         stored_explicit = fmt.property(_EXPLICIT_ALIGNMENTS)
-        if fmt.property(_ROUNDED_TABLE) and stored_explicit and len(stored_explicit) == table.columns():
+        if fmt.property(_STYLED_TABLE) and stored_explicit and len(stored_explicit) == table.columns():
             explicit = tuple(stored_explicit)
         else:
             explicit = _detect_explicit_alignments(table)
         col_alignments, extra_right_columns = _resolve_column_alignments(table, profile, explicit)
         extra_right_set = set(extra_right_columns)
-        fmt.setProperty(_ROUNDED_TABLE, True)
+        fmt.setProperty(_STYLED_TABLE, True)
         fmt.setProperty(_TABLE_KIND, profile.kind)
         fmt.setProperty(_INDEX_TEXT_WIDTH, profile.index_text_width)
         fmt.setProperty(_COLUMN_WEIGHTS, profile.weights)
         fmt.setProperty(_COLUMN_MAX_WIDTHS, profile.max_widths)
+        fmt.setProperty(_PROSE_WIDTHS, profile.prose_widths)
+        fmt.setProperty(_PROSE_INSETS, ())
         fmt.setProperty(_EXTRA_RIGHT_COLUMNS, extra_right_columns)
         fmt.setProperty(_EXPLICIT_ALIGNMENTS, explicit)
         # CJK faces already include more leading in the line box. Keep the
         # surrounding padding tied to the chosen size across font changes.
-        padding = max(11, round(base_px * .72))
+        base_padding = max(11, round(base_px * .82))
+        padding = base_padding
         h_padding = _horizontal_padding(padding)
+        inner_width = target_width - document.documentMargin() * 2 if target_width > 0 else 640
+        if target_width > 0:
+            room = target_width / max(1, table.columns())
+            padding = max(4, min(base_padding, round((room - metrics.height() * 3) / 2)))
+            h_padding = _horizontal_padding(padding)
+            if profile.max_widths and profile.kind in ('comparison', 'description'):
+                spare = (inner_width - sum(profile.max_widths)) / len(profile.max_widths) - 4
+                gutter = max(5, min(round(base_padding * .75), round(room / 14)))
+                h_padding = min(h_padding, max(gutter, math.floor(spare / 2)))
         extra_right = _extra_right_padding(h_padding)
-        fmt.setProperty(_BASE_PADDING, padding)
+        fmt.setProperty(_BASE_PADDING, base_padding)
         fmt.setBorder(0)
         fmt.setCellSpacing(0)
         fmt.setCellPadding(padding)
         fmt.setTopMargin(max(14, round(metrics.height() * .75)))
         fmt.setBottomMargin(max(10, round(metrics.height() * .5)))
         fmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, 100))
-        inner_width = target_width - document.documentMargin() * 2 if target_width > 0 else 640
         fmt.setColumnWidthConstraints(_column_constraints(
             profile.weights, profile.index_text_width, inner_width if inner_width > 0 else 640, h_padding,
-            profile.max_widths, extra_right_columns, profile.kind))
+            profile.max_widths, extra_right_columns, profile.kind, profile.prose_widths, cell_px))
         fmt.setHeaderRowCount(1)
         fmt.setBackground(QBrush(Qt.BrushStyle.NoBrush))
         table.setFormat(fmt)
@@ -378,7 +479,7 @@ def style_tables(document, font, width=None):
                 cell_fmt.setVerticalAlignment(QTextCharFormat.VerticalAlignment.AlignMiddle)
                 cell_fmt.setTopPadding(padding)
                 cell_fmt.setBottomPadding(padding)
-                cell_fmt.setLeftPadding(h_padding)
+                cell_fmt.setLeftPadding(min(5, h_padding) if column == 0 and not profile.index_text_width else h_padding)
                 cell_fmt.setRightPadding(h_padding + (extra_right if column in extra_right_set else 0))
                 cell.setFormat(cell_fmt)
                 target_align = align_map[col_alignments[column]]
@@ -390,34 +491,30 @@ def style_tables(document, font, width=None):
                     layout.setBottomMargin(0)
                     # MinimumHeight places extra leading strictly above glyphs, pushing
                     # short labels toward the bottom border of each row.
-                    layout.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
+                    if row and (len(block.text()) >= 18 or '\u2028' in block.text()):
+                        layout.setLineHeight(116, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+                    else:
+                        layout.setLineHeight(100, QTextBlockFormat.LineHeightTypes.SingleHeight.value)
                     layout.setNonBreakableLines(False)
                     layout.setProperty(TABLE_CELL_BLOCK, True)
                     v_align = layout.alignment() & Qt.AlignmentFlag.AlignVertical_Mask
                     layout.setAlignment(target_align | v_align)
                     cursor.setBlockFormat(layout)
-                    if row == 0:
-                        runs = []
-                        it = block.begin()
-                        while not it.atEnd():
-                            frag = it.fragment()
-                            if frag.isValid():
-                                cf = frag.charFormat()
-                                if not cf.isAnchor() and not cf.fontFixedPitch():
-                                    runs.append((frag.position(), frag.length()))
-                            it += 1
-                        if runs:
-                            hc = QTextCursor(document)
-                            hfmt = QTextCharFormat()
-                            hfmt.setForeground(header_ink)
-                            hfmt.setFontWeight(header_weight)
-                            hfmt.clearProperty(QTextFormat.Property.FontSizeAdjustment)
-                            hfmt.clearProperty(QTextFormat.Property.FontPointSize)
-                            hfmt.setProperty(QTextFormat.Property.FontPixelSize, header_px)
-                            for pos, length in runs:
-                                hc.setPosition(pos)
-                                hc.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
-                                hc.mergeCharFormat(hfmt)
+                    # Merge only size/heading attributes. Preserve anchors, emphasis
+                    # and the special spacing used by monospace code runs.
+                    runs = []
+                    it = block.begin()
+                    while not it.atEnd():
+                        frag = it.fragment()
+                        if frag.isValid() and not frag.charFormat().fontFixedPitch():
+                            style = body_style if row or frag.charFormat().isAnchor() else header_style
+                            runs.append((frag.position(), frag.length(), style))
+                        it += 1
+                    span = QTextCursor(block)
+                    for pos, length, style in runs:
+                        span.setPosition(pos)
+                        span.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
+                        span.mergeCharFormat(style)
                     if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
                         break
     if target_width > 0:
@@ -440,38 +537,66 @@ def reflow_tables(document, width, font):
     em = QFontMetricsF(font).height()
     for table in tables(document):
         fmt = table.format()
-        if not fmt.property(_ROUNDED_TABLE):
+        if not fmt.property(_STYLED_TABLE):
             continue
         base = fmt.property(_BASE_PADDING)
         room = width / max(1, table.columns())
         padding = max(4, min(base, round((room - em * 3) / 2)))
         h_padding = _horizontal_padding(padding)
+        max_widths = fmt.property(_COLUMN_MAX_WIDTHS)
+        if max_widths and fmt.property(_TABLE_KIND) in ('comparison', 'description'):
+            # Reclaim horizontal space before wrapping prose. Keep vertical
+            # breathing room even when the window is too narrow for one line.
+            inner = width - document.documentMargin() * 2
+            spare = (inner - sum(max_widths)) / len(max_widths) - 4
+            gutter = max(5, min(round(base * .75), round(room / 14)))
+            h_padding = min(h_padding, max(gutter, math.floor(spare / 2)))
         extra_right_columns = tuple(fmt.property(_EXTRA_RIGHT_COLUMNS) or ())
         extra_right_set = set(extra_right_columns)
         extra_right = _extra_right_padding(h_padding)
-        changed = fmt.cellPadding() != padding
-        if changed:
-            fmt.setCellPadding(padding)
-            for row in range(table.rows()):
-                for column in range(table.columns()):
-                    _apply_cell_padding(
-                        table.cellAt(row, column),
-                        padding,
-                        h_padding,
-                        h_padding + (extra_right if column in extra_right_set else 0),
-                    )
-        max_widths = fmt.property(_COLUMN_MAX_WIDTHS)
+        right_mismatch = any(
+            table.cellAt(0, col).format().toTableCellFormat().rightPadding()
+            != h_padding + (extra_right if col in extra_right_set else 0)
+            for col in range(table.columns())
+        )
+        changed = fmt.cellPadding() != padding or right_mismatch
+        repad = changed
+        insets = ()
+        alignments = fmt.property(_EXPLICIT_ALIGNMENTS)
         if fmt.property(_INDEX_TEXT_WIDTH) or max_widths:
+            inner = width - document.documentMargin() * 2
+            prose = fmt.property(_PROSE_WIDTHS)
+            base_px = font.pixelSize() if font.pixelSize() > 0 else max(12, round(QFontMetricsF(font).height() * .7))
+            cell_px = max(12, round(base_px * .90))
             constraints = _column_constraints(
                 fmt.property(_COLUMN_WEIGHTS), fmt.property(_INDEX_TEXT_WIDTH),
-                width - document.documentMargin() * 2, h_padding,
-                max_widths, extra_right_columns, fmt.property(_TABLE_KIND))
+                inner, h_padding, max_widths, extra_right_columns, fmt.property(_TABLE_KIND), prose, cell_px)
             existing = fmt.columnWidthConstraints()
             if (len(existing) != len(constraints)
                     or any(abs(a.rawValue() - b.rawValue()) * max(1.0, width) / 100.0 >= 1.0
                            for a, b in zip(existing, constraints))):
                 fmt.setColumnWidthConstraints(constraints)
                 changed = True
+            if prose and not extra_right_columns:
+                insets = _prose_insets(table, prose, fmt.columnWidthConstraints(), inner,
+                                       h_padding, cell_px, alignments)
+        if repad or insets != (fmt.property(_PROSE_INSETS) or ()):
+            fmt.setCellPadding(padding)
+            fmt.setProperty(_PROSE_INSETS, insets)
+            adjust = {(i, j): delta for i, j, delta in insets}
+            for row in range(table.rows()):
+                for column in range(table.columns()):
+                    delta = adjust.get((row, column), 0)
+                    left = min(5, h_padding) if column == 0 and not fmt.property(_INDEX_TEXT_WIDTH) else h_padding
+                    right = h_padding + (extra_right if column in extra_right_set else 0)
+                    if delta and alignments[column] == 'right':
+                        left += delta
+                    else:
+                        right += delta
+                    _apply_cell_padding(
+                        table.cellAt(row, column), padding, left, right,
+                    )
+            changed = True
         if changed:
             table.setFormat(fmt)
     document._codepulse_reflow_key = (document.revision(), width, font.key())
@@ -505,7 +630,7 @@ def table_geometry(document, table):
     content_height = frame.height() - table.format().topMargin() - table.format().bottomMargin()
     right = max(right, xs[0] + frame.width())
     # Qt rounds percentage column widths individually, so their sum can exceed
-    # the text column by a pixel. Keep the outer stroke inside that column.
+    # the text column by a pixel. Keep the horizontal separators inside that column.
     if document.textWidth() > 0:
         right = min(right, document.textWidth() - document.documentMargin())
     return QRectF(xs[0], ys[0], max(0, right - xs[0]),
@@ -553,7 +678,7 @@ class _TablePaintGeometry(QObject):
         if self.frames is None:
             frames = []
             for table in tables(document):
-                if table.format().property(_ROUNDED_TABLE):
+                if table.format().property(_STYLED_TABLE):
                     fmt = table.format()
                     pad = fmt.cellPadding() + 4
                     rows = table.rows()
@@ -629,30 +754,20 @@ def paint_tables(browser, painter, clip=None):
         if not rect.intersects(clip):
             continue
         card_rect, ratio = theme._snapped_surface_rect(painter, rect)
-        path = QPainterPath()
-        radius = min(10.0, card_rect.width() / 2.0, card_rect.height() / 2.0)
-        path.addRoundedRect(card_rect, radius, radius)
         painter.save()
-        painter.setClipPath(path)
+        # The rectangular background is already device-aligned. Subpixel
+        # coverage otherwise varies by one alpha level with scroll position.
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         body_token = 'table_bg' if theme.animation_enabled() else 'canvas'
-        painter.fillPath(path, theme.token_color(body_token))
-        header_bottom = rows[0] + offset.y() if rows else card_rect.bottom()
-        if theme.animation_enabled():
-            header_fill = theme.token_color('table_header')
-        else:
-            header_fill = QColor(theme.token_color('sheet_alt'))
-            header_fill.setAlpha(140 if theme.is_dark() else 190)
-        painter.fillRect(QRectF(card_rect.left(), card_rect.top(), card_rect.width(), header_bottom - card_rect.top()), header_fill)
+        painter.fillRect(card_rect, theme.token_color(body_token))
         hairline = 1.0 / ratio
         header_rule = QColor(theme.token_color('border'))
-        header_rule.setAlpha(230 if theme.animation_enabled() else 235)
+        header_rule.setAlpha(215 if theme.animation_enabled() else 220)
         row_rule = QColor(theme.token_color('border'))
-        row_rule.setAlpha(195)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        row_rule.setAlpha(180 if theme.is_dark() else 145)
         painter.setPen(Qt.PenStyle.NoPen)
         for index, y in enumerate(rows):
             rule_y = round((y + offset.y()) * ratio) / ratio
             painter.fillRect(QRectF(card_rect.left(), rule_y, card_rect.width(), hairline),
                              header_rule if index == 0 else row_rule)
         painter.restore()
-        theme.paint_outline(painter, rect, 10, "border")

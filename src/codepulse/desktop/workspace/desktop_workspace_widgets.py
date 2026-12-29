@@ -4,9 +4,9 @@ from math import ceil
 import re
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QRadialGradient, QShortcut, QTextCursor, QTextOption
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QFontMetricsF, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen, QShortcut, QTextOption
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem, QPlainTextDocumentLayout,
+    QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem, QPlainTextDocumentLayout,
     QPlainTextEdit, QPushButton, QSizePolicy, QStyledItemDelegate, QStyle, QStyleOptionViewItem, QTreeView, QVBoxLayout,
     QWidget,
 )
@@ -16,7 +16,7 @@ from codepulse.desktop.workspace.desktop_file_preview import NumberedCode
 from codepulse.desktop.theme.desktop_ui import KeyboardFocusMixin, SectionHeading, draw_chevron, enable_item_view_hover, navigation_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealListWidget, RevealScrollAreaMixin
 from codepulse.desktop.theme.desktop_typography import (
-    apply_font_weight, apply_workspace_code_font, draw_sidebar_text, draw_text_centred, text_font,
+    apply_font_weight, apply_workspace_code_font, draw_sidebar_text, draw_text_centred, text_font, ui_px,
 )
 from codepulse.desktop.theme import desktop_theme as theme
 
@@ -59,8 +59,6 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
         self._line_kinds = []
         self._inline_ranges = {}
         self._unpaired_emphasis = set()
-        self.document().setDocumentLayout(_DiffDocumentLayout(self.document(), self))
-        self.highlighter.setDocument(self.document())
         self.highlighter.visible_blocks = (0, 0)
         self.apply_code_preferences()
         self.blockCountChanged.connect(self._sync_lines)
@@ -93,6 +91,10 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             self._diff_numbers = []
             self.line_numbers = range(1, self.blockCount() + 1)
         layout = self.document().documentLayout()
+        # 普通代码沿用 Qt 原生布局，避免滚动和改宽时每次测行高都回调 Python。
+        if self._diff_bands and not isinstance(layout, _DiffDocumentLayout):
+            layout = _DiffDocumentLayout(self.document(), self)
+            self.document().setDocumentLayout(layout)
         if isinstance(layout, _DiffDocumentLayout):
             layout._extra_pad = (self.DIFF_ROW_PAD_TOP + self.DIFF_ROW_PAD_BOTTOM) if self._diff_bands else 0.0
         size = self.DIFF_FONT_SIZE if self._diff_bands else self.CODE_FONT_SIZE
@@ -286,41 +288,34 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             paint_left_bar = self.DIFF_CODE_LEFT_PAD == 0
             width = bounds.width()
             with QPainter(viewport) as painter:
-                block = self.firstVisibleBlock()
                 run_fill = None
                 run_top = 0.0
                 run_bottom = 0.0
                 pending_inline = []
                 pending_bars = []
-                while block.isValid():
-                    if block.isVisible():
-                        band = self.blockBoundingGeometry(block).translated(self.contentOffset())
-                        if band.top() > clip_bottom:
-                            break
-                        if band.bottom() >= clip_top:
-                            y0 = round(band.top() * dpr) / dpr
-                            y1 = round(band.bottom() * dpr) / dpr
-                            h = y1 - y0
-                            if h > 0.0:
-                                num = block.blockNumber()
-                                fill, bar = self.diff_row_band(block.text(), num)
-                                if fill is run_fill and fill is not None and abs(y0 - run_bottom) <= 1.0 / dpr:
-                                    run_bottom = y1
-                                else:
-                                    if run_fill is not None and run_bottom > run_top:
-                                        self._fill_diff_rect(
-                                            painter, QRectF(0.0, run_top, width, run_bottom - run_top),
-                                            run_fill, corner,
-                                        )
-                                    run_fill = fill
-                                    run_top = y0
-                                    run_bottom = y1
-                                inline = inline_map.get(num)
-                                if inline:
-                                    pending_inline.append((block, QRectF(0.0, y0, width, h), num, inline))
-                                if paint_left_bar and bar is not None:
-                                    pending_bars.append((y0, h, bar))
-                    block = block.next()
+                for block, top, bottom in self.visible_block_spans(clip_top, clip_bottom):
+                    y0 = round(top * dpr) / dpr
+                    y1 = round(bottom * dpr) / dpr
+                    h = y1 - y0
+                    if h > 0.0:
+                        num = block.blockNumber()
+                        fill, bar = self.diff_row_band(block.text(), num)
+                        if fill is run_fill and fill is not None and abs(y0 - run_bottom) <= 1.0 / dpr:
+                            run_bottom = y1
+                        else:
+                            if run_fill is not None and run_bottom > run_top:
+                                self._fill_diff_rect(
+                                    painter, QRectF(0.0, run_top, width, run_bottom - run_top),
+                                    run_fill, corner,
+                                )
+                            run_fill = fill
+                            run_top = y0
+                            run_bottom = y1
+                        inline = inline_map.get(num)
+                        if inline:
+                            pending_inline.append((block, QRectF(0.0, y0, width, h), num, inline))
+                        if paint_left_bar and bar is not None:
+                            pending_bars.append((y0, h, bar))
                 if run_fill is not None and run_bottom > run_top:
                     self._fill_diff_rect(
                         painter, QRectF(0.0, run_top, width, run_bottom - run_top),
@@ -398,24 +393,19 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             return
         self._refreshing_colors = True
         try:
-            block = self.firstVisibleBlock()
             # Allow a little overscan; actual colors are refreshed on scroll.
-            first = block.blockNumber()
+            first = self.firstVisibleBlock().blockNumber()
             count = max(1, self.viewport().height() // max(1, self.fontMetrics().lineSpacing())) + 4
             self.highlighter.visible_blocks = (first, first + count)
             needs_rehighlight = getattr(self.highlighter, 'needs_rehighlight', None)
             mark_rehighlighted = getattr(self.highlighter, 'mark_rehighlighted', None)
             theme_state = int(theme.is_dark())
-            while block.isValid():
-                area = self.blockBoundingGeometry(block).translated(self.contentOffset())
-                if area.top() > self.viewport().height():
-                    break
+            for block, _, _ in self.visible_block_spans(0, self.viewport().height()):
                 due = needs_rehighlight(block) if callable(needs_rehighlight) else block.userState() != theme_state
                 if due:
                     self.highlighter.rehighlightBlock(block)
                     if callable(mark_rehighlighted):
                         mark_rehighlighted(block)
-                block = block.next()
         finally:
             self._refreshing_colors = False
 
@@ -438,31 +428,14 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             self._sync_gutter_metrics()
 
     def _diff_gutter_digits(self):
-        """diff 行号栏当前要预留几位数字。
-
-        只按**视口里看得见的行号**取最大位数，而不是整份补丁的最大行号：
-        一份 1200 行的新增文件按 4 位预留时栏宽 52px，滚在第 23 行看到的
-        两位数就缩在右缘，左边空出 22px 一整条黑带（用户截图里那栏）。
-        滚进 3/4 位数区域（或换文件）时由 `_sync_diff_gutter` 重算一次。
-        """
-        highest = 0
-        numbers = self.line_numbers
-        height = self.viewport().height()
-        block = self.firstVisibleBlock()
-        while block.isValid():
-            if block.isVisible():
-                band = self.blockBoundingGeometry(block).translated(self.contentOffset())
-                if band.top() > height:
-                    break
-                if band.bottom() >= 0:
-                    index = block.blockNumber()
-                    number = numbers[index] if index < len(numbers) else None
-                    if number is not None and number > highest:
-                        highest = number
-            block = block.next()
-        if not highest:
-            highest = max((n for n in numbers if n is not None), default=1)
-        return max(2, len(str(highest)))
+        """diff 行号栏按整份补丁的最大行号定宽，避免滚动跨 99↔100 / 999↔1000 时整页横跳。"""
+        cached = getattr(self, '_diff_max_digits', None)
+        if cached is not None:
+            return cached
+        highest = max((n for n in self.line_numbers if n is not None), default=1)
+        digits = max(2, len(str(highest)))
+        self._diff_max_digits = digits
+        return digits
 
     def _sync_gutter_metrics(self):
         if getattr(self, '_diff_bands', False):
@@ -495,8 +468,10 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
             if len(numbers) < count:
                 numbers.extend([None] * (count - len(numbers)))
             self.line_numbers = numbers
+            self._diff_max_digits = max(2, len(str(max((n for n in numbers if n is not None), default=1))))
         else:
             self.line_numbers = range(1, self.blockCount() + 1)
+            self._diff_max_digits = None
         self._sync_gutter_metrics()
 
     def set_patch(self, patch):
@@ -554,6 +529,7 @@ class WorkspaceCode(RevealScrollAreaMixin, NumberedCode):
                 block.setVisible(False)
                 doc.markContentsDirty(block.position(), max(1, block.length()))
         self.line_numbers = numbers
+        self._diff_max_digits = max(2, len(str(max((n for n in numbers if n is not None), default=1))))
         self._sync_gutter_metrics()
 
 
@@ -633,6 +609,10 @@ class CrispTextLabel(QLabel):
 class _WorkspaceTreeDelegate(QStyledItemDelegate):
     """Render tree labels via alpha compositing so Windows keeps grayscale AA."""
 
+    def __init__(self, parent=None, *, row_height=27):
+        super().__init__(parent)
+        self._row_height = row_height
+
     def _resolved_font(self, option):
         widget = option.widget
         if widget is not None:
@@ -646,6 +626,19 @@ class _WorkspaceTreeDelegate(QStyledItemDelegate):
         font = self._resolved_font(option)
         option.font = font
         option.fontMetrics = QFontMetrics(font)
+
+    def sizeHint(self, option, index):
+        hint = super().sizeHint(option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        min_height = max(ui_px(self._row_height), opt.fontMetrics.height() + 8)
+        hint.setHeight(max(hint.height(), min_height))
+        return hint
+
+    def refresh_typography(self):
+        parent = self.parent()
+        if parent is not None and hasattr(parent, 'viewport'):
+            parent.viewport().update()
 
     def paint(self, painter, option, index):
         opt = QStyleOptionViewItem(option)
@@ -676,7 +669,7 @@ class _WorkspaceTreeDelegate(QStyledItemDelegate):
 
 
 class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, row_height=27):
         super().__init__(parent)
         self.setDragEnabled(True)
         self.setDragDropMode(QTreeView.DragDropMode.DragOnly)
@@ -685,7 +678,7 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
         self._hover_row_index = None
         enable_item_view_hover(self)
         self.setFont(navigation_font(13, 500))
-        self.setItemDelegate(_WorkspaceTreeDelegate(self))
+        self.setItemDelegate(_WorkspaceTreeDelegate(self, row_height=row_height))
 
     def _repaint_hover_row(self, index):
         if index is None or not index.isValid():
@@ -731,13 +724,10 @@ class WorkspaceTree(_NoFocusRing, RevealScrollAreaMixin, QTreeView):
         )
         hovered = not selected and self._hover_row_index is not None and index == self._hover_row_index
         if selected or hovered:
-            row_rect = QRectF(option.rect)
-            fill = theme.token_color('selected' if selected else 'hover')
+            row_rect = theme.sidebar_row_area(option.rect)
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(fill)
-            painter.drawRoundedRect(row_rect, 3.0, 3.0)
+            theme.paint_sidebar_row_background(painter, row_rect, selected=selected)
             painter.restore()
         opt = QStyleOptionViewItem(option)
         opt.state &= ~QStyle.StateFlag.State_HasFocus
@@ -765,38 +755,54 @@ class WorkspaceResults(_NoFocusRing, RevealListWidget):
 
 
 class ArtifactChipDelegate(QStyledItemDelegate):
-    """产物条目常驻浅底色与细描边，悬停/选中时加深，宽度与工作台动作卡一致。"""
+    """产物条目使用主题原生中性底色与细描边，悬停/选中加深，右侧附缓存文件大小。"""
+
+    ROW_HEIGHT = 34
 
     def sizeHint(self, option, index):
-        return QSize(0, 32)
+        return QSize(0, self.ROW_HEIGHT)
 
     def paint(self, painter, option, index):
         from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
         painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         row = option.rect.adjusted(0, 1, 0, -1)
-        font = workbench_ui_font(12.5)
-        painter.setFont(font)
-        metrics = painter.fontMetrics()
-        available = max(24, row.width() - 48)
-        text = metrics.elidedText(index.data() or '', Qt.TextElideMode.ElideMiddle, available)
-        chip = row
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        rest_fill = 'field'
-        fill_token = 'selected' if selected else ('hover' if hovered else rest_fill)
+        fill_token = 'selected' if selected else ('hover' if hovered else 'field')
         border_token = 'artifact_border_hover' if (selected or hovered) else 'artifact_border'
-        theme.paint_surface(painter, QRectF(chip), 8, fill=fill_token, border=border_token)
+        theme.paint_surface(painter, QRectF(row), 8, fill=fill_token, border=border_token)
+
         decoration = index.data(Qt.ItemDataRole.DecorationRole)
         path = index.data(Qt.ItemDataRole.UserRole)
+        icon_rect = QRect(row.x() + 10, row.center().y() - 9, 18, 18)
         if path is not None:
-            paint_icon(painter, file_icon_kind(path), theme.token('muted'),
-                       QRect(chip.x() + 8, row.center().y() - 10, 20, 20))
+            paint_icon(painter, file_icon_kind(path), theme.token('ink_soft' if (selected or hovered) else 'muted'), icon_rect)
         elif isinstance(decoration, QIcon):
-            decoration.paint(painter, QRect(chip.x() + 8, row.center().y() - 10, 20, 20))
+            decoration.paint(painter, icon_rect)
+
+        size_label = str(index.data(Qt.ItemDataRole.UserRole + 1) or '')
+        size_w = 0.0
+        if size_label and row.width() > 210:
+            size_font = workbench_ui_font(11.0, 400)
+            size_w = QFontMetricsF(size_font).horizontalAdvance(size_label)
+            painter.setFont(size_font)
+            painter.setPen(theme.token_color('muted'))
+            draw_text_centred(
+                painter,
+                QRectF(row.right() - 12 - size_w - 2, row.top(), size_w + 4, row.height()),
+                size_label,
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+            )
+
+        right_pad = 12 + (int(size_w) + 12 if size_w > 0.0 else 0)
+        available = max(24, row.width() - 36 - right_pad)
+        font = workbench_ui_font(12.5, 500)
+        painter.setFont(font)
+        text = painter.fontMetrics().elidedText(index.data() or '', Qt.TextElideMode.ElideMiddle, available)
         painter.setPen(theme.token_color('ink'))
-        draw_text_centred(painter, chip.adjusted(36, 0, -12, 0), text)
+        draw_text_centred(painter, row.adjusted(36, 0, -right_pad, 0), text)
         painter.restore()
 
 
@@ -807,13 +813,21 @@ def workbench_ui_font(size=12.5, weight=500):
 
 
 class WorkbenchChangeDelegate(QStyledItemDelegate):
-    """One row per file, with the directory sharing the filename's baseline."""
+    """One row per file with unified UI typography, optional inline stats, and soft status badge."""
 
     ROW_HEIGHT = 29
     _COMPACT_ICONS = {'python': 'change_python', 'markdown_color': 'change_markdown'}
-    _STATUS_COLORS = {
-        False: {'A': QColor('#008f44'), 'M': QColor('#f0b100'), 'D': QColor('#cf222e')},
-        True: {'A': QColor('#3fb950'), 'M': QColor('#e2b340'), 'D': QColor('#f85149')},
+    _STATUS_PALETTE = {
+        False: {
+            'A': (QColor('#008a42'), QColor(0, 174, 84, 28)),
+            'M': (QColor('#9a6700'), QColor(180, 118, 0, 26)),
+            'D': (QColor('#cf222e'), QColor(223, 38, 38, 26)),
+        },
+        True: {
+            'A': (QColor('#4ade80'), QColor(63, 185, 80, 38)),
+            'M': (QColor('#e5b94c'), QColor(226, 179, 64, 38)),
+            'D': (QColor('#f87171'), QColor(248, 81, 73, 38)),
+        },
     }
 
     def __init__(self, parent=None):
@@ -826,69 +840,111 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
     def _update_fonts(self):
         if self._fonts_ready:
             return
-        families = tuple(dict.fromkeys((UI_FONT_STACK[0], 'Segoe UI', 'Microsoft YaHei UI', *UI_FONT_STACK)))
+        from codepulse.font_catalog import WORKSPACE_MONO_FONT_STACK
+        families = tuple(dict.fromkeys((UI_FONT_STACK[0], 'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei UI', *UI_FONT_STACK)))
         # Keep the change list locked to the diff pane's fixed IDE density
-        # (WorkspaceCode sets ABSOLUTE_TEXT in diff mode), so larger chat font
-        # settings do not make filenames tower over the 12px diff code beside them.
-        self._name_font = text_font(14, family=families[0], families=families, scaled=False)
-        self._dir_font = text_font(12, family=families[0], families=families, scaled=False)
-        self._status_font = text_font(12, family=families[0], families=families, scaled=False)
-        self._status_font.setWeight(QFont.Weight.Bold)
-        self._name_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, .12)
-        self._dir_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, .08)
-        for font in (self._name_font, self._dir_font, self._status_font):
+        # (WorkspaceCode sets ABSOLUTE_TEXT in diff mode), sharing Inter + Noto Sans SC
+        # with the diff header beside it so filenames match across the splitter.
+        self._name_font = text_font(13, family=families[0], families=families, scaled=False)
+        apply_font_weight(self._name_font, 500)
+        self._dir_font = text_font(11.5, family=families[0], families=families, scaled=False)
+        mono_head = WORKSPACE_MONO_FONT_STACK[0]
+        self._status_font = text_font(10.5, family=mono_head, families=WORKSPACE_MONO_FONT_STACK, scaled=False)
+        apply_font_weight(self._status_font, 700)
+        self._stats_font = text_font(11, family=mono_head, families=WORKSPACE_MONO_FONT_STACK, scaled=False)
+        apply_font_weight(self._stats_font, 500)
+        try:
+            self._stats_font.setFeature(self._stats_font.Tag.fromString('tnum'), 1)
+        except Exception:
+            pass
+        for font in (self._name_font, self._dir_font, self._status_font, self._stats_font):
             font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         self._name_metrics = QFontMetricsF(self._name_font)
         self._dir_metrics = QFontMetricsF(self._dir_font)
+        self._stats_metrics = QFontMetricsF(self._stats_font)
         self._fonts_ready = True
 
     def sizeHint(self, option, index):
         return QSize(0, self.ROW_HEIGHT)
 
     def paint(self, painter, option, index):
+        from codepulse.desktop.workspace.desktop_diff import ADDED_COLOR, REMOVED_COLOR
         from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
 
         self._update_fonts()
         row = QRectF(option.rect)
         dark = theme.is_dark()
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         painter.save()
         painter.setClipRect(row, Qt.ClipOperation.IntersectClip)
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            role = 'selected' if option.state & QStyle.StateFlag.State_Selected else 'hover'
-            theme.paint_surface(painter, row.adjusted(4, 1, -4, -1), 4, fill=theme.token_color(role), border=None)
+        if selected or hovered:
+            role = 'selected' if selected else 'hover'
+            card = row.adjusted(6.0, 1.0, -6.0, -1.0)
+            border = QColor(255, 255, 255, 16) if (dark and selected) else None
+            theme.paint_surface(painter, card, 7.0, fill=theme.token_color(role), border=border)
 
         raw_path = str(index.data() or '').replace('\\', '/')
         directory, _, name = raw_path.rpartition('/')
-        icon_size = 18
-        icon_rect = QRect(round(row.left()) + 15, round(row.center().y() - icon_size / 2),
+        icon_size = 16
+        icon_rect = QRect(round(row.left()) + 14, round(row.center().y() - icon_size / 2),
                           icon_size, icon_size)
         kind = file_icon_kind(name)
         paint_icon(painter, self._COMPACT_ICONS.get(kind, kind), theme.token('muted'), icon_rect)
 
         data = index.data(Qt.ItemDataRole.UserRole)
         status = data[0] if data else 'M'
-        colors = self._STATUS_COLORS[dark]
-        status_width = 16
-        status_rect = QRectF(row.right() - 14 - status_width, row.y(), status_width, row.height())
-        painter.setFont(self._status_font)
-        painter.setPen(colors.get(status, colors['M']))
-        draw_sidebar_text(painter, status_rect, status, _ALIGN_CENTER_SINGLE)
+        added = int(data[1] or 0) if data and len(data) > 1 else 0
+        removed = int(data[2] or 0) if data and len(data) > 2 else 0
 
-        left = row.left() + 38
-        right = status_rect.left() - 6
-        available = max(0, right - left)
+        palette = self._STATUS_PALETTE[dark]
+        badge_ink, badge_bg = palette.get(status, palette['M'])
+        badge_size = 17.0
+        badge_rect = QRectF(row.right() - 12.0 - badge_size, row.center().y() - badge_size * 0.5, badge_size, badge_size)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(badge_bg)
+        painter.drawRoundedRect(badge_rect, 4.5, 4.5)
+        painter.setFont(self._status_font)
+        painter.setPen(badge_ink)
+        draw_sidebar_text(painter, badge_rect, status, _ALIGN_CENTER_SINGLE)
+
+        left = row.left() + 36.0
+        right = badge_rect.left() - 6.0
+
+        # Show compact per-file +/- counters before the status badge when they fit
+        # without squeezing the filename itself.
+        stat_parts = []
+        if added > 0:
+            stat_parts.append((f'+{added}', theme.color(ADDED_COLOR)))
+        if removed > 0:
+            stat_parts.append((f'-{removed}', theme.color(REMOVED_COLOR)))
+        full_name_w = ceil(self._name_metrics.horizontalAdvance(name)) + 1
+        if stat_parts and row.width() >= 210:
+            stats_w = sum(self._stats_metrics.horizontalAdvance(t) for t, _ in stat_parts) + (5.0 if len(stat_parts) == 2 else 0.0)
+            if right - left - (stats_w + 8.0) >= full_name_w:
+                sx = right - stats_w
+                painter.setFont(self._stats_font)
+                for idx_part, (part_text, part_color) in enumerate(stat_parts):
+                    pw = self._stats_metrics.horizontalAdvance(part_text)
+                    painter.setPen(part_color)
+                    draw_sidebar_text(painter, QRectF(sx, row.y(), pw + 1.0, row.height()), part_text, _ALIGN_LEFT_SINGLE)
+                    sx += pw + (5.0 if idx_part == 0 else 0.0)
+                right = right - stats_w - 8.0
+
+        available = max(0.0, right - left)
         title = self._name_metrics.elidedText(name, Qt.TextElideMode.ElideMiddle, int(available))
         name_width = min(available, ceil(self._name_metrics.horizontalAdvance(title)) + 1)
         painter.setFont(self._name_font)
-        painter.setPen(theme.token_color('ink'))
+        painter.setPen(theme.token_color('ink' if (selected or hovered) else 'ink_soft'))
         draw_sidebar_text(painter, QRectF(left, row.y(), name_width, row.height()), title, _ALIGN_LEFT_SINGLE)
 
-        dir_left = left + name_width + 7
+        dir_left = left + name_width + 6.0
         dir_width = right - dir_left
         if directory and directory != '.' and dir_width > self._dir_metrics.horizontalAdvance('…'):
             label = self._dir_metrics.elidedText(directory, Qt.TextElideMode.ElideLeft, int(dir_width))
-            # Align the smaller text to the same baseline as the filename.
+            # Align the smaller directory text to the same visual baseline as the filename.
             baseline_shift = ((self._name_metrics.ascent() - self._name_metrics.descent())
                               - (self._dir_metrics.ascent() - self._dir_metrics.descent())) / 2
             painter.setFont(self._dir_font)
@@ -898,24 +954,13 @@ class WorkbenchChangeDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-_WORKBENCH_ACTION_META: dict[str, tuple[str, str, str]] = {
-    'browser': ('本地预览与网页调试', '#6da3ff', '#2563eb'),
-    'folder': ('浏览项目目录与文件', '#7dd3fc', '#0284c7'),
-    'history': ('会话与 Git 变更差异', '#e5a93c', '#c7753d'),
-    'terminal': ('命令执行与持久终端', '#3ddc84', '#16a34a'),
-}
-
-
 class WorkbenchAction(KeyboardFocusMixin, QPushButton):
-    """CodePulse 工作台模块化能力卡片：无图标底框、常态极简中性、悬停点亮语义微光。"""
+    """极简无边框单行入口：单色线框图标 + 标题，悬停呈现柔和中性灰底。"""
 
-    HEIGHT = 94
-    RADIUS = 12.0
-    PAD_X = 16
-    PAD_TOP = 15
-    GLYPH = 18
+    HEIGHT = 36
+    GLYPH = 16
 
-    def __init__(self, label, kind, pixmap_factory, parent=None, *, subtitle: str = ''):
+    def __init__(self, label, kind, pixmap_factory, parent=None, *, owner=None):
         super().__init__(label, parent)
         self.setObjectName('workbenchAction')
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -924,10 +969,7 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(label)
         self.kind = kind
-        meta = _WORKBENCH_ACTION_META.get(kind, ('', '#6da3ff', '#2563eb'))
-        self.subtitle = subtitle or meta[0]
-        self._accent_dark = meta[1]
-        self._accent_light = meta[2]
+        self._owner = owner
         self._factory = pixmap_factory
         self._glyph = None
         self._hovered = False
@@ -942,29 +984,20 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
     def _is_active(self):
         return self._hovered or self.underMouse() or self.isDown() or self.paints_keyboard_focus()
 
-    def _repaint_row(self):
-        self.update()
-        parent = self.parentWidget()
-        if parent is not None:
-            parent.update()
-            grandparent = parent.parentWidget()
-            if grandparent is not None:
-                grandparent.update()
-
     def enterEvent(self, event):
         self._hovered = True
-        self._repaint_row()
+        self.update()
         super().enterEvent(event)
 
     def mouseMoveEvent(self, event):
         if not self._hovered and self.rect().contains(event.position().toPoint()):
             self._hovered = True
-            self._repaint_row()
+            self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
         self._hovered = False
-        self._repaint_row()
+        self.update()
         super().leaveEvent(event)
 
     def hideEvent(self, event):
@@ -976,251 +1009,72 @@ class WorkbenchAction(KeyboardFocusMixin, QPushButton):
         if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
             if not self._hovered:
                 self._hovered = True
-                self._repaint_row()
+                self.update()
         elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate):
             if self._hovered:
                 self._hovered = False
-                self._repaint_row()
+                self.update()
         return super().event(event)
 
     def focusInEvent(self, event):
-        self._repaint_row()
+        self.update()
         super().focusInEvent(event)
 
     def focusOutEvent(self, event):
-        self._repaint_row()
+        self.update()
         super().focusOutEvent(event)
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
-        self._repaint_row()
+        self.update()
 
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
-        self._repaint_row()
-
-    def _accent_color(self) -> QColor:
-        return QColor(self._accent_dark if theme.is_dark() else self._accent_light)
-
-    @staticmethod
-    def _paint_corner_arrow(painter: QPainter, cx: float, cy: float, color: QColor) -> None:
-        """Draw a crisp vector north-east launch arrow aligned to the icon row."""
-        pen = QPen(color, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        painter.save()
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        # 8.5px diagonal shaft + crisp arrowhead inside an ~11px box
-        x0, y0 = cx - 3.6, cy + 3.6
-        x1, y1 = cx + 3.6, cy - 3.6
-        painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
-        painter.drawLine(QPointF(x1 - 4.4, y1), QPointF(x1, y1))
-        painter.drawLine(QPointF(x1, y1), QPointF(x1, y1 + 4.4))
-        painter.restore()
+        self.update()
 
     def paintEvent(self, event):
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
 
         active = self._is_active()
         pressed = self.isDown()
-        dark = theme.is_dark()
-        animated = theme.animation_enabled()
-        rect = QRectF(self.rect())
-        pad_x = 13.0 if rect.width() < 176.0 else float(self.PAD_X)
-        accent = self._accent_color()
-
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            if animated:
-                theme.paint_animation_surface(self, painter, self.rect(), int(self.RADIUS), hover=active)
-            else:
-                if dark:
-                    if pressed:
-                        fill, border = QColor('#191c26'), QColor('#3c4154')
-                    elif active:
-                        fill, border = QColor('#151822'), QColor('#323748')
-                    else:
-                        fill, border = QColor('#101116'), QColor('#20222c')
-                else:
-                    if pressed:
-                        fill, border = QColor('#f1f3f7'), QColor('#bfc6d4')
-                    elif active:
-                        fill, border = QColor('#ffffff'), QColor('#ced4df')
-                    else:
-                        fill, border = QColor('#fafafb'), QColor('#e6e8ee')
-                theme.paint_surface(painter, rect, self.RADIUS, fill=fill, border=border)
-
-                if active:
-                    inner = rect.adjusted(1.0, 1.0, -1.0, -1.0)
-                    clip = QPainterPath()
-                    clip.addRoundedRect(inner, self.RADIUS - 1.0, self.RADIUS - 1.0)
-                    painter.save()
-                    painter.setClipPath(clip)
-                    # Subtle ambient glow anchored behind the top-left icon.
-                    glow_cx = pad_x + self.GLYPH * 0.5
-                    glow_cy = float(self.PAD_TOP) + self.GLYPH * 0.5
-                    glow = QRadialGradient(glow_cx, glow_cy, 96.0)
-                    c_start = QColor(accent)
-                    c_start.setAlpha(28 if dark else 18)
-                    c_end = QColor(accent)
-                    c_end.setAlpha(0)
-                    glow.setColorAt(0.0, c_start)
-                    glow.setColorAt(1.0, c_end)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(glow)
-                    painter.drawRect(inner)
-                    # Delicate 1-physical-pixel pulse highlight along the flat top inner edge.
-                    dpr = painter.device().devicePixelRatioF() or 1.0
-                    edge_left = inner.left() + self.RADIUS
-                    edge_w = max(0.0, inner.width() * 0.64)
-                    edge_grad = QLinearGradient(edge_left, inner.top(), edge_left + edge_w, inner.top())
-                    e0, e1, e2 = QColor(accent), QColor(accent), QColor(accent)
-                    e0.setAlpha(0)
-                    e1.setAlpha(105 if dark else 80)
-                    e2.setAlpha(0)
-                    edge_grad.setColorAt(0.0, e0)
-                    edge_grad.setColorAt(0.28, e1)
-                    edge_grad.setColorAt(1.0, e2)
-                    painter.fillRect(QRectF(edge_left, inner.top(), edge_w, 1.0 / dpr), edge_grad)
-                    painter.restore()
-
-            # Borderless vector glyph: calm monochrome at rest, semantic accent on hover/focus.
-            if active:
-                glyph_color = accent.name()
-            elif dark or animated:
-                glyph_color = theme.token('ink_soft')
-            else:
-                glyph_color = '#4b4e57'
-            icon_rect = QRectF(pad_x, float(self.PAD_TOP), float(self.GLYPH), float(self.GLYPH))
-            paint_icon(painter, self.kind, glyph_color, icon_rect)
-
-            # Top-right subtle launch arrow.
-            arrow_dx = 1.2 if active else 0.0
-            arrow_dy = -1.2 if active else 0.0
-            if active:
-                arrow_color = QColor(accent)
-                arrow_color.setAlpha(215 if dark else 200)
-            else:
-                arrow_color = QColor(255, 255, 255, 44) if dark else QColor(24, 24, 27, 46)
-            self._paint_corner_arrow(
-                painter,
-                rect.right() - pad_x - 5.0 + arrow_dx,
-                float(self.PAD_TOP) + self.GLYPH * 0.5 + arrow_dy,
-                arrow_color,
-            )
-
-            # Title & subtitle stacked cleanly below the icon row.
-            text_w = max(24.0, rect.width() - pad_x * 2.0)
-            title_font = workbench_ui_font(13.5, 500)
-            title_text = QFontMetricsF(title_font).elidedText(self.text(), Qt.TextElideMode.ElideRight, text_w)
-            painter.setFont(title_font)
-            painter.setPen(theme.token_color('ink'))
-            draw_text_centred(
-                painter,
-                QRectF(pad_x, 46.0, text_w, 20.0),
-                title_text,
-            )
-
-            if self.subtitle:
-                sub_font = workbench_ui_font(11.5, 400)
-                sub_text = QFontMetricsF(sub_font).elidedText(self.subtitle, Qt.TextElideMode.ElideRight, text_w)
-                painter.setFont(sub_font)
-                sub_color = QColor(theme.token_color('ink_soft' if active else 'muted'))
-                if active:
-                    sub_color.setAlpha(205 if dark else 195)
-                painter.setPen(sub_color)
-                draw_text_centred(
-                    painter,
-                    QRectF(pad_x, 67.0, text_w, 16.0),
-                    sub_text,
-                )
-
-
-class _WorkbenchHomeHeader(QWidget):
-    """Minimal CodePulse workbench identity strip above the 2x2 Bento grid."""
-
-    HEIGHT = 24
-
-    def __init__(self, owner, parent=None):
-        super().__init__(parent)
-        self.owner = owner
-        self.setObjectName('workbenchHomeHeader')
-        self.setFixedHeight(self.HEIGHT)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-
-    def _project_name(self) -> str:
-        root = getattr(self.owner, '_root', None)
-        if root is not None:
-            name = getattr(root, 'name', '') or str(root)
-            if name:
-                return str(name)
-        host = getattr(self.owner, 'host', None)
-        project = getattr(host, 'project', None) if host is not None else None
-        if project is not None:
-            name = getattr(project, 'name', '') or str(project)
-            if name:
-                return str(name)
-        return ''
-
-    def paintEvent(self, event):
-        dark = theme.is_dark()
         rect = QRectF(self.rect())
         cy = rect.center().y()
-        x = 2.0
+        pad_x = 14.0
+        radius = rect.height() / 2.0
 
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            # Signature CodePulse heartbeat wave glyph.
-            pulse_color = QColor('#6da3ff' if dark else '#2563eb')
-            pulse_pen = QPen(pulse_color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pulse_pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            wave = QPainterPath()
-            wave.moveTo(x + 0.5, cy)
-            wave.lineTo(x + 3.8, cy)
-            wave.lineTo(x + 6.0, cy - 4.8)
-            wave.lineTo(x + 8.8, cy + 4.8)
-            wave.lineTo(x + 11.2, cy)
-            wave.lineTo(x + 14.8, cy)
-            painter.drawPath(wave)
 
-            title_font = workbench_ui_font(12.5, 600)
-            title = '工作台'
-            title_w = QFontMetricsF(title_font).horizontalAdvance(title)
-            title_x = x + 21.0
+            if active:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(theme.token_color('selected' if pressed else 'hover'))
+                painter.drawRoundedRect(rect, radius, radius)
+
+            icon_rect = QRectF(pad_x, cy - self.GLYPH * 0.5, float(self.GLYPH), float(self.GLYPH))
+            paint_icon(painter, self.kind, theme.token('ink' if active else 'muted'), icon_rect)
+
+            chev_x = rect.right() - pad_x - 3.0
+            if active:
+                draw_chevron(painter, QPointF(chev_x, cy), direction='right', size=3.0, color=theme.token('muted'))
+
+            title_left = icon_rect.right() + 12.0
+            title_avail = max(24.0, (chev_x - 10.0) - title_left)
+            title_font = workbench_ui_font(13.5, 500)
+            title_elided = QFontMetricsF(title_font).elidedText(self.text(), Qt.TextElideMode.ElideRight, title_avail)
             painter.setFont(title_font)
             painter.setPen(theme.token_color('ink'))
-            draw_text_centred(painter, QRectF(title_x, 0.0, title_w + 4.0, rect.height()), title)
-
-            project_name = self._project_name()
-            if project_name:
-                meta_font = workbench_ui_font(11.5, 400)
-                fm = QFontMetricsF(meta_font)
-                right_edge = rect.right() - 2.0
-                left_limit = title_x + title_w + 18.0
-                max_text_w = right_edge - left_limit - 12.0
-                if max_text_w > 24.0:
-                    elided = fm.elidedText(project_name, Qt.TextElideMode.ElideMiddle, max_text_w)
-                    text_w = fm.horizontalAdvance(elided)
-                    text_x = right_edge - text_w
-                    dot_x = text_x - 8.5
-                    dot_color = QColor('#3ddc84' if dark else '#22c55e')
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(dot_color)
-                    painter.drawEllipse(QPointF(dot_x, cy), 2.6, 2.6)
-                    painter.setFont(meta_font)
-                    painter.setPen(theme.token_color('muted'))
-                    draw_text_centred(painter, QRectF(text_x, 0.0, text_w + 2.0, rect.height()), elided)
+            draw_text_centred(painter, QRectF(title_left, rect.top(), title_avail, rect.height()), title_elided)
 
 
 class WorkbenchBlock(QFrame):
-    """2×2 独立能力卡片网格容器：透明无外框，由每张卡片各自承载冷黑曜石/纯白纸面。"""
+    """开放式无框单列入口容器。"""
 
     def paintEvent(self, event):
         super().paintEvent(event)
 
 
 class WorkbenchHome(QFrame):
-    """CodePulse 工作台首页：顶部脉冲眉标 + 2×2 模块化 Bento 卡片矩阵 + 会话产物列表。"""
+    """CodePulse 工作台首页：极简 4 行无框单列入口 + 会话产物。"""
 
     ACTIONS = (
         ('browser', '打开浏览器', 'open_in_browser'),
@@ -1228,38 +1082,36 @@ class WorkbenchHome(QFrame):
         ('history', '查看变更', 'show_changes'),
         ('terminal', '打开终端', 'open_terminal'),
     )
-    WIDTH = 428
+    WIDTH = 340
 
     def __init__(self, owner, pixmap_factory):
         super().__init__()
         self.setObjectName('workbenchHome')
         self.owner = owner
+        # 保留隐藏占位以兼容外部对 home.header.update() 的调用。
+        self.header = QWidget(self)
+        self.header.setObjectName('workbenchHomeHeader')
+        self.header.hide()
         outer = QVBoxLayout(self)
         self.outer = outer
         outer.setContentsMargins(20, 24, 20, 24)
         outer.setSpacing(0)
         outer.addStretch(1)
-        self.header = _WorkbenchHomeHeader(owner, self)
-        outer.addWidget(self.header, 0, Qt.AlignmentFlag.AlignHCenter)
-        outer.addSpacing(12)
         self.block = WorkbenchBlock()
         self.block.setObjectName('workbenchActions')
-        grid = QGridLayout(self.block)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(10)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
+        rows = QVBoxLayout(self.block)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(4)
         self.actions = []
-        for index, (kind, label, method) in enumerate(self.ACTIONS):
-            card = WorkbenchAction(label, kind, pixmap_factory)
-            card.clicked.connect(getattr(owner, method))
-            grid.addWidget(card, index // 2, index % 2)
-            self.actions.append(card)
+        for kind, label, method in self.ACTIONS:
+            row = WorkbenchAction(label, kind, pixmap_factory, owner=owner)
+            row.clicked.connect(getattr(owner, method))
+            rows.addWidget(row)
+            self.actions.append(row)
         outer.addWidget(self.block, 0, Qt.AlignmentFlag.AlignHCenter)
         self.artifact_section = QWidget()
         artifacts = QVBoxLayout(self.artifact_section)
-        artifacts.setContentsMargins(0, 18, 0, 0)
+        artifacts.setContentsMargins(12, 24, 12, 0)
         artifacts.setSpacing(8)
         self.artifact_heading = SectionHeading()
         self.artifact_heading.setObjectName('workbenchArtifactHeading')
@@ -1273,8 +1125,8 @@ class WorkbenchHome(QFrame):
         self.artifact_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.artifact_list.setCursor(Qt.CursorShape.PointingHandCursor)
         self.artifact_list.setItemDelegate(ArtifactChipDelegate(self.artifact_list))
-        self.artifact_list.setIconSize(QSize(20, 20))
-        self.artifact_list.setSpacing(5)
+        self.artifact_list.setIconSize(QSize(18, 18))
+        self.artifact_list.setSpacing(4)
         self.artifact_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.artifact_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.artifact_list.itemClicked.connect(self._open_artifact)
@@ -1295,7 +1147,8 @@ class WorkbenchHome(QFrame):
     def showEvent(self, event):
         super().showEvent(event)
         self._reset_artifact_state()
-        self.header.update()
+        for row in self.actions:
+            row.update()
 
     def hideEvent(self, event):
         self._reset_artifact_state()
@@ -1322,51 +1175,34 @@ class WorkbenchHome(QFrame):
         self.artifact_paths = paths
         self.artifact_list.clear()
         for path in paths:
+            size_text = file_size(path)
             item = QListWidgetItem(icon(artifact_icon(path), theme.token('muted'), self.devicePixelRatioF(), 20), path.name)
-            item.setSizeHint(QSize(0, 32))
+            item.setSizeHint(QSize(0, ArtifactChipDelegate.ROW_HEIGHT))
             item.setData(Qt.ItemDataRole.UserRole, path)
-            item.setToolTip(f'{path.name} · {file_size(path)}')
+            item.setData(Qt.ItemDataRole.UserRole + 1, size_text)
+            item.setToolTip(f'{path.name} · {size_text}')
             self.artifact_list.addItem(item)
-        self.artifact_list.setFixedHeight(min(230, max(40, len(paths) * 42)))
+        row_spacing = self.artifact_list.spacing()
+        list_h = len(paths) * (ArtifactChipDelegate.ROW_HEIGHT + row_spacing * 2) + 4
+        self.artifact_list.setFixedHeight(min(240, max(44, list_h)))
         self.artifact_section.setVisible(bool(paths))
         self._toggle_artifacts(self.artifact_heading.isChecked())
         self._size_columns()
 
     def _size_columns(self):
-        width = max(220, min(520 if self.artifact_paths else self.WIDTH, self.width() - 40))
-        self.header.setFixedWidth(width)
+        width = max(220, min(420 if self.artifact_paths else self.WIDTH, self.width() - 40))
         self.block.setFixedWidth(width)
         self.artifact_section.setFixedWidth(width)
 
     def sync_theme(self):
-        self.header.update()
         for row in self.actions:
             row.sync_theme()
         self.artifact_list.viewport().update()
+        self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._size_columns()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        if theme.animation_enabled() or theme.is_dark() or not self.block.isVisible():
-            return
-        if getattr(self.window(), '_wallpaper_effects_active', False):
-            return
-        block_origin = self.block.pos()
-        with QPainter(self) as painter:
-            for card in self.actions:
-                if not card.isVisible():
-                    continue
-                rect = QRectF(card.geometry()).translated(block_origin.x(), block_origin.y() + 1.5)
-                if not event.rect().intersects(rect.adjusted(-12.0, -12.0, 12.0, 12.0).toAlignedRect()):
-                    continue
-                theme.paint_gaussian_shadow_layers(
-                    painter, rect, WorkbenchAction.RADIUS,
-                    6.0, 11.0 if card._is_active() else 7.0,
-                    dy=0.8, sigma=2.2, steps=16,
-                )
 
 
 class WorkbenchEmptyIllustration(QWidget):
@@ -1493,15 +1329,19 @@ class CodeFind(QWidget):
         editor = self.owner.active_editor()
         if editor is None:
             return
-        if text and not editor.find(text):
-            cursor = editor.textCursor()
-            cursor.movePosition(QTextCursor.MoveOperation.Start)
-            editor.setTextCursor(cursor)
-            editor.find(text)
+        if not text:
+            return
+        start = editor.textCursor().selectionEnd()
+        document = editor.document()
+        match = document.find(text, start)
+        if match.isNull() and start:
+            match = document.find(text, 0)
+        if not match.isNull():
+            editor.setTextCursor(match)
 
 
 class _ScopeSegmentButton(QPushButton):
-    """Pill segment painted with grayscale AA text so HiDPI and Windows ClearType stay crisp."""
+    """Concentric capsule segment button aligned with CodePulse's usage-page segmented track."""
 
     def __init__(self, text: str, parent=None):
         super().__init__(text, parent)
@@ -1509,7 +1349,7 @@ class _ScopeSegmentButton(QPushButton):
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setFont(navigation_font(12.5, 500))
+        self.setFont(navigation_font(12, 500))
         self.setFixedHeight(22)
 
     def set_standalone(self, standalone: bool):
@@ -1522,7 +1362,7 @@ class _ScopeSegmentButton(QPushButton):
 
     def sizeHint(self):
         fm = QFontMetricsF(self.font())
-        pad = 6 if self._standalone else 22
+        pad = 4 if self._standalone else 20
         return QSize(round(fm.horizontalAdvance(self.text())) + pad, 22)
 
     def paintEvent(self, event):
@@ -1535,30 +1375,39 @@ class _ScopeSegmentButton(QPushButton):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if not self._standalone:
+                r = rect.height() * 0.5
                 if checked:
+                    pill_rect = rect.adjusted(0.5, 0.5, -0.5, -0.5)
                     if dark:
-                        fill = theme.token_color('sidebar_action_hover')
-                        border = theme.token_color('border_strong')
+                        fill = QColor('#262933')
+                        edge = QColor(255, 255, 255, 22)
                     else:
                         fill = QColor('#ffffff')
-                        border = QColor(0, 0, 0, 22)
-                    theme.paint_surface(painter, rect, 6.0, fill=fill, border=border)
-                elif pressed or hovered:
+                        edge = QColor(0, 0, 0, 20)
+                    painter.setBrush(fill)
+                    painter.setPen(QPen(edge, 1.0))
+                    painter.drawRoundedRect(pill_rect, r - 0.5, r - 0.5)
+                elif hovered or pressed:
+                    tint = (
+                        QColor(255, 255, 255, 18 if pressed else 11)
+                        if dark
+                        else QColor(0, 0, 0, 14 if pressed else 8)
+                    )
                     painter.setPen(Qt.PenStyle.NoPen)
-                    if dark:
-                        painter.setBrush(theme.token_color('selected' if pressed else 'hover'))
-                    else:
-                        alpha = 18 if pressed else 10
-                        painter.setBrush(QColor(0, 0, 0, alpha))
-                    painter.drawRoundedRect(rect, 6.0, 6.0)
-            if self._standalone or checked or hovered or pressed:
+                    painter.setBrush(tint)
+                    painter.drawRoundedRect(rect, r, r)
+
+            if self._standalone or checked:
                 ink = theme.token_color('ink')
+            elif hovered or pressed:
+                ink = theme.token_color('ink_soft')
             elif not enabled:
                 ink = QColor(255, 255, 255, 72) if dark else QColor(0, 0, 0, 72)
             else:
                 ink = theme.token_color('muted')
+
             font = QFont(self.font())
-            apply_font_weight(font, 600 if (checked or self._standalone) else 500)
+            apply_font_weight(font, 500)
             painter.setFont(font)
             painter.setPen(ink)
             align = (
@@ -1566,11 +1415,11 @@ class _ScopeSegmentButton(QPushButton):
                 if self._standalone else
                 (Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine)
             )
-            draw_sidebar_text(painter, rect, self.text(), align)
+            draw_sidebar_text(painter, rect.adjusted(0.0, -0.5, 0.0, -0.5), self.text(), align)
 
 
 class ChangeScopeSegmentBar(QFrame):
-    """Crisp segmented pill switcher for Changes scope (本会话 / 未提交 / 本轮)."""
+    """Concentric pill segmented switcher for Changes scope (本会话 / 未提交 / 本轮)."""
 
     _SEGMENTS = (
         ('session', '本会话', '本会话变更'),
@@ -1654,6 +1503,7 @@ class ChangeScopeSegmentBar(QFrame):
         margins = (3, 3, 3, 3) if segmented else (0, 3, 0, 3)
         if self._row.contentsMargins().left() != margins[0]:
             self._row.setContentsMargins(*margins)
+        self._row.setSpacing(2 if segmented else 0)
         for btn in self.buttons.values():
             btn.set_standalone(not segmented)
         self.updateGeometry()
@@ -1672,15 +1522,19 @@ class ChangeScopeSegmentBar(QFrame):
     def paintEvent(self, event):
         if not self._segmented:
             return
-        dark = theme.is_dark()
-        fill = theme.token_color('sidebar') if dark else QColor('#f2f2f2')
-        border = theme.token_color('sidebar_border') if dark else QColor('#e4e4e4')
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            theme.paint_surface(painter, QRectF(self.rect()), 8.0, fill=fill, border=border)
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            r = rect.height() * 0.5
+            if theme.is_dark():
+                fill, border = QColor('#131419'), QColor('#262933')
+            else:
+                fill, border = QColor('#f2f3f5'), QColor('#e4e5e8')
+            painter.setBrush(fill)
+            painter.setPen(QPen(border, 1.0))
+            painter.drawRoundedRect(rect, r, r)
 
     def sync_theme(self):
-        # Outer capsule is self-painted so QSS borders never steal vertical pixels from inner buttons.
         theme.style_widget(self, 'QFrame#workspaceScopeBar { background: transparent; border: 0; }')
         for btn in self.buttons.values():
             btn.update()

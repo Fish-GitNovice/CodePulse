@@ -29,6 +29,7 @@ from codepulse.desktop.plugins.registry import (
 )
 from codepulse.desktop.settings.desktop_plugin_catalog import PluginCatalog
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_scaling import (
     hold_typography,
     mark_deferred_typography,
@@ -130,15 +131,16 @@ class _RegistryManagerDialog(QDialog):
         self._on_remove = on_remove
         self._on_refresh = on_refresh
         self.setWindowTitle("插件市场源管理")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(ui_px(520))
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
+        layout.setSpacing(ui_px(12))
         hint = QLabel("订阅远程 marketplace.json 地址（如 GitHub Raw URL），发现并一键更新社区插件。")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
         add_row = QHBoxLayout()
+        add_row.setSpacing(ui_px(8))
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("https://raw.githubusercontent.com/.../marketplace.json")
         add_btn = QPushButton("添加并拉取")
@@ -148,10 +150,11 @@ class _RegistryManagerDialog(QDialog):
         layout.addLayout(add_row)
 
         self.list_widget = QListWidget()
-        self.list_widget.setMinimumHeight(140)
+        self.list_widget.setMinimumHeight(ui_px(140))
         layout.addWidget(self.list_widget)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(ui_px(8))
         remove_btn = QPushButton("移除选中")
         remove_btn.clicked.connect(self._handle_remove)
         refresh_btn = QPushButton("刷新全部市场源")
@@ -240,7 +243,7 @@ class PluginsPage(QWidget):
             self.timer.setInterval(1000)
             self.timer.timeout.connect(self.refresh)
             self.refresh()
-            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
         mark_deferred_typography(self)
 
     def _run_async(self, busy_message: str, worker_fn, on_success, on_error=None):
@@ -307,16 +310,16 @@ class PluginsPage(QWidget):
         try:
             theme.refresh_widgets(self)
             self.catalog._refresh_theme_palette()
-            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
             self.update()
         finally:
             self._refreshing_theme = False
 
     def showEvent(self, event):
-        super().showEvent(event)
         sync_deferred_typography_on_show(self)
-        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.animation_enabled()):
+        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.overlay_revision()):
             self._refresh_theme_palette()
+        super().showEvent(event)
         if self._skip_next_show_refresh:
             self._skip_next_show_refresh = False
         else:

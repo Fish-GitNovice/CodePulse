@@ -104,7 +104,7 @@ class _PathLabel(QLabel):
         self.setTextFormat(Qt.TextFormat.PlainText)
         # 水平方向不参与尺寸协商：路径再长也不许把弹窗撑宽，交给 resizeEvent 省略。
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(ui_px(PATH_HEIGHT))
+        self.setFixedHeight(max(ui_px(PATH_HEIGHT), self.fontMetrics().height()))
         self.setText(self._full)
 
     def resizeEvent(self, event):
@@ -190,9 +190,10 @@ class PermissionConfigDialog(GlassDialog):
         # 量出来的行高多出 8px——刚好把面板撑出一条滚动条。
         self.details.document().setDocumentMargin(0)
         self._apply_code_leading(self.details.document())
+        code_pad = ui_px(CODE_PADDING)
         theme.style_widget(self.details,
             "QTextEdit { background:@field; color:@ink; border:1px solid @border;"
-            f" border-radius:{CODE_RADIUS}px; padding:{CODE_PADDING}px;"
+            f" border-radius:{CODE_RADIUS}px; padding:{code_pad}px;"
             f" font-family:{font_css(MONO_STACK)}; font-size:{CODE_SIZE}px;"
             " font-weight:500; }")
         layout.addSpacing(ui_px(PATH_TO_CODE))
@@ -304,8 +305,9 @@ class PermissionConfigDialog(GlassDialog):
         padding 不跟字号缩放）。高度必须是行高的整数倍：差 1px，面板底部就会露出
         下一行的一条缝，看着像排版漏了半行。
         """
+        code_pad = ui_px(CODE_PADDING)
         line = self._code_line_height(self.details.font())
-        self.details.setFixedHeight(round(line * lines) + 2 * (CODE_PADDING + 1))
+        self.details.setFixedHeight(round(line * lines) + 2 * (code_pad + 1))
 
     def _dialog_width(self) -> int:
         return responsive_dialog_width(self, ui_px(DIALOG_WIDTH), min_floor=ui_px(260))
@@ -321,6 +323,12 @@ class PermissionConfigDialog(GlassDialog):
         width = self._dialog_width()
         self.setFixedWidth(width)
         self.close_button.setFixedSize(ui_px(CLOSE_SIZE), ui_px(CLOSE_SIZE))
+        code_pad = ui_px(CODE_PADDING)
+        theme.style_widget(self.details,
+            "QTextEdit { background:@field; color:@ink; border:1px solid @border;"
+            f" border-radius:{CODE_RADIUS}px; padding:{code_pad}px;"
+            f" font-family:{font_css(MONO_STACK)}; font-size:{CODE_SIZE}px;"
+            " font-weight:500; }")
         # 单行路径的高度至少容得下自己的字形：某些等宽字在 11px 档比 15px 的行高更高。
         self.path_label.setFixedHeight(
             max(ui_px(PATH_HEIGHT), self.path_label.fontMetrics().height()))

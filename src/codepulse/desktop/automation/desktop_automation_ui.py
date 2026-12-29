@@ -528,7 +528,7 @@ class TaskCard(QFrame):
         footer.addWidget(receipt, 1)
 
         self.run_btn = button('立即执行', lambda: self.on_run_now(self.task_id), 'taskCardAction')
-        self.run_btn.setFont(usage_ui_font(11.5, 500))
+        self.run_btn.setFont(usage_ui_font(12, 500))
         footer.addWidget(self.run_btn)
 
         self.detail_btn = button('详情 ›', lambda: self.on_open(self.task_id), 'taskCardLinkBtn')
@@ -1192,6 +1192,8 @@ class TaskForm(QWidget):
 
         self.when = TaskDateTimeEdit(QDateTime.currentDateTime().addSecs(3600))
         self.when.setDisplayFormat('yyyy-MM-dd HH:mm')
+        self._date_range = self.when.minimumDateTime(), self.when.maximumDateTime()
+        self._loaded_times = {}
         self.when.setCalendarPopup(True)
         self.when.setAccessibleName('执行时间')
 
@@ -1441,6 +1443,9 @@ class TaskForm(QWidget):
         key = self.trigger.currentData()
         self.timing.setCurrentIndex(1 if key == 'interval' else 2 if key == 'cron' else 0)
         self.when.setDisplayFormat('HH:mm' if key == 'daily' else 'yyyy-MM-dd HH:mm')
+        # Time-only mode restricts the range to one day. Restore it before setting dates.
+        if key != 'daily':
+            self.when.setDateTimeRange(*self._date_range)
         self.expiry.setEnabled(key != 'date')
         self.sync_expiry()
 
@@ -1449,6 +1454,7 @@ class TaskForm(QWidget):
 
     def reset(self, template=None):
         self.task_timezone = None
+        self._loaded_times.clear()
         self.heading.setText('新建定时任务')
         self.save_button.setText('创建')
         self.name.clear()
@@ -1498,6 +1504,9 @@ class TaskForm(QWidget):
         if spec.get('end_at'):
             self.expiry.setCurrentIndex(self.expiry.findData('until'))
             self.end_at.setDateTime(self.wall_time(spec['end_at'], spec['timezone']))
+        for field, widget in (('run_at', self.when), ('end_at', self.end_at)):
+            if spec.get(field) and (field != 'run_at' or trigger == 'date'):
+                self._loaded_times[field] = (widget.dateTime(), spec[field])
         policy = spec.get('execution', spec.get('_execution', {}))
         self.permission.setCurrentIndex(max(0, self.permission.findData(policy.get('permission_mode', 'default'))))
         from codepulse.model_scope import validate_execution_source
@@ -1518,6 +1527,13 @@ class TaskForm(QWidget):
     def wall_time(value, zone):
         stamp = datetime.fromisoformat(value).astimezone(ZoneInfo(zone))
         return QDateTime(stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second)
+
+    def _timestamp(self, field, widget):
+        stamp = widget.dateTime()
+        original = self._loaded_times.get(field)
+        if original and original[0] == stamp:
+            return original[1]
+        return stamp.toString('yyyy-MM-ddTHH:mm:00')
 
     def arguments(self):
         from tzlocal import get_localzone_name
@@ -1540,12 +1556,28 @@ class TaskForm(QWidget):
                     + (str(stamp.date().dayOfWeek() - 1) if key == 'weekly' else '*'))
             values.update(trigger='cron', cron=cron)
         else:
-            values.update(trigger='date', run_at=self.when.dateTime().toString('yyyy-MM-ddTHH:mm:00'))
+            values.update(trigger='date', run_at=self._timestamp('run_at', self.when))
         if key != 'date' and self.expiry.currentData() == 'until':
-            values['end_at'] = self.end_at.dateTime().toString('yyyy-MM-ddTHH:mm:00')
+            values['end_at'] = self._timestamp('end_at', self.end_at)
         validate('schedule', values)
         normalize_spec(values)
         return values
+
+
+def status_pill_qss(bg_token: str = 'hover', fg_token: str = 'ink_soft') -> str:
+    """Shared QSS for automation status pills across hub and detail header."""
+    return (
+        f'QLabel#hubStatusPill {{ background:@{bg_token}; color:@{fg_token};'
+        ' border-radius:10px; padding:3px 10px; font-size:12px; font-weight:500; }'
+    )
+
+
+TASK_CARD_ACTION_QSS = (
+    'QPushButton#taskCardAction { background:transparent; color:@ink_soft; border:1px solid @border_strong;'
+    ' border-radius:8px; padding:4px 12px; font-size:12px; font-weight:500; }'
+    'QPushButton#taskCardAction:hover { background:@hover; border-color:@focus; color:@ink; }'
+    'QPushButton#taskCardAction:disabled { color:@muted; }'
+)
 
 
 def style_workspace(page):
@@ -1568,8 +1600,8 @@ def style_workspace(page):
         'QLabel#taskMuted, QLabel#taskEmptyHint { color:@muted; font-size:11.5px; font-weight:400; }'
         'QLabel#taskFaint { color:@faint; font-size:11.5px; font-weight:400; }'
         'QLabel#taskError { color:@danger; font-weight:400; }'
-        'QLabel#hubStatusPill { background:@hover; color:@ink_soft; border-radius:10px; padding:2px 10px 4px 10px; font-size:11.5px; font-weight:400; }'
-        f'QLineEdit#hubSearch {{ color:@ink; background:{"#131418" if dark else "#ffffff"}; border:1px solid {"#252832" if dark else "#dfe3eb"};'
+        + status_pill_qss('hover', 'ink_soft') +
+        f'QLineEdit#hubSearch {{ color:@ink; background:{"#131418" if dark else "#ffffff"}; border:1px solid {"#252832" if dark else "#e2e2e2"};'
         ' border-radius:16px; padding:4px 12px; font-size:12px; font-weight:400; }'
         'QLineEdit#hubSearch:focus { border-color:@focus; }'
         'QPushButton { background:transparent; color:@ink_soft; border:1px solid @border_strong;'
@@ -1587,8 +1619,7 @@ def style_workspace(page):
         'QPushButton#hubGhostToggle:checked { background:@selected; color:@ink; border-color:@focus; }'
         'QPushButton#taskCardIconBtn { border:0; border-radius:7px; padding:0; color:@muted; font-size:16px; }'
         'QPushButton#taskCardIconBtn:hover { background:@hover; color:@ink; }'
-        'QPushButton#taskCardAction { border:1px solid @border_strong; border-radius:8px; padding:3px 10px 5px 10px; font-size:12px; color:@ink_soft; }'
-        'QPushButton#taskCardAction:hover { background:@hover; border-color:@focus; color:@ink; }'
+        + TASK_CARD_ACTION_QSS +
         'QPushButton#taskCardLinkBtn { border:0; border-radius:8px; padding:3px 8px 5px 8px; color:@ink_soft; font-size:12px; }'
         'QPushButton#taskCardLinkBtn:hover { background:@hover; color:@ink; }'
         f'QPushButton#taskPrimary {{ background:{cta_bg}; color:{cta_fg}; border-color:{cta_bg};'

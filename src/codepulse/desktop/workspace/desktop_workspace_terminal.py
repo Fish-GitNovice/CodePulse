@@ -21,7 +21,7 @@ from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_menu import rounded_menu
-from codepulse.desktop.theme.desktop_typography import apply_workspace_code_font, draw_text_centred, ui_px, workspace_mono_font
+from codepulse.desktop.theme.desktop_typography import apply_workspace_code_font, draw_text_centred, set_ui_height, ui_px, workspace_mono_font
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollAreaMixin
 
 
@@ -600,7 +600,7 @@ class _TerminalHeaderBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName('workspaceTerminalBar')
-        self.setFixedHeight(38)
+        set_ui_height(self, 38)
 
     def paintEvent(self, event):
         from codepulse.desktop.theme.desktop_ui import draw_hairline
@@ -618,7 +618,7 @@ class _TerminalSurfaceFrame(QFrame):
             if theme.animation_enabled():
                 fill = theme.token_color('table_bg')
             elif theme.is_dark():
-                fill = QColor('#0d0f14')
+                fill = theme.token_color('canvas')
             else:
                 fill = theme.token_color('sheet_alt')
             theme.paint_surface(painter, QRectF(self.rect()), 12, fill=fill, border='border')

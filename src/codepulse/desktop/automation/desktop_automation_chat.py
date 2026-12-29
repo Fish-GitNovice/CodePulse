@@ -12,12 +12,14 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.automation.desktop_automation_ui import (
-    TaskIcon, button, format_next_time, format_recurrence,
+    TASK_CARD_ACTION_QSS, TaskIcon, button, format_next_time, format_recurrence, status_pill_qss,
 )
 from codepulse.desktop.chat.desktop_chat import ChatTranscript
 from codepulse.desktop.chat.desktop_model_picker import ModelReasoningSelector
+from codepulse.desktop.desktop_glass_build import COMPOSER_WIDTH
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, text_font, ui_px
 from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.glass import LiquidPanel, PromptEdit, button as chat_button, label
@@ -109,7 +111,7 @@ class TaskConversation(QWidget):
             self._menu_actions.append(control)
 
         self.more = button('⋯', self._show_actions, 'taskCardIconBtn')
-        self.more.setFixedSize(ui_px(28), ui_px(28))
+        set_ui_size(self.more, 28)
         self.more.setAccessibleName('任务操作')
         self.more.popup_toggle = PopupToggle.attach(
             self.more, lambda: popup_open(self._action_popup), self._dismiss_actions)
@@ -122,7 +124,7 @@ class TaskConversation(QWidget):
         outer.addStretch(1)
         self.transcript = self.scroll = ChatTranscript()
         self.transcript.project = host.project
-        self.transcript.setMaximumWidth(820)
+        self.transcript.setMaximumWidth(COMPOSER_WIDTH)
         self.transcript.setMinimumWidth(0)
         self.transcript.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.transcript.apply_appearance(getattr(host, 'preferences', None) or Preferences())
@@ -164,7 +166,7 @@ class TaskConversation(QWidget):
         bottom.addStretch(1)
         composer = self.composer = LiquidPanel(radius=22, strength=.8)
         composer.setObjectName('composer')
-        composer.setMaximumWidth(738)
+        composer.setMaximumWidth(COMPOSER_WIDTH)
         composer.setMinimumWidth(0)
         composer.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         compose = QVBoxLayout(composer)
@@ -172,8 +174,6 @@ class TaskConversation(QWidget):
         compose.setSpacing(7)
         self.input = PromptEdit()
         self.input.setObjectName('promptInput')
-        self.input.setFont(text_font(15))
-        theme.style_widget(self.input, 'QPlainTextEdit { background:transparent; color:@ink; border:0; padding:0; }')
         self.input.setPlaceholderText('补充任务要求，发送后保存到此任务…')
         self.input.setAccessibleName('补充任务要求')
         self.input.setTabChangesFocus(True)
@@ -189,7 +189,10 @@ class TaskConversation(QWidget):
         self.permission = GlassSelector("工具权限")
         self.permission.setProperty("composerFlat", True)
         self.permission.setProperty("hideArrow", True)
-        self.permission.setFont(text_font(15))
+        self.permission.setFont(typography.control_font(12.5))
+        perm_policy = self.permission.sizePolicy()
+        perm_policy.setRetainSizeWhenHidden(True)
+        self.permission.setSizePolicy(perm_policy)
         for title, mode, description, icon in PERMISSION_CHOICES:
             self.permission.addItem(title, mode, description, icon, PERMISSION_SHORT_TITLES[mode])
         self.permission.currentIndexChanged.connect(self._permission_picked)
@@ -198,7 +201,7 @@ class TaskConversation(QWidget):
 
         self.model = ModelReasoningSelector()
         self.model.setProperty("composerFlat", True)
-        self.model.setFont(text_font(15))
+        self.model.setFont(typography.control_font(12.5))
         self.model.currentIndexChanged.connect(self.model_changed)
         toolbar.addWidget(self.model)
 
@@ -220,22 +223,12 @@ class TaskConversation(QWidget):
     def _style_open_button(self):
         theme.style_widget(self.card_title, 'color:@ink; background:transparent; border:0;')
         theme.style_widget(self.next_run, 'color:@muted; background:transparent; border:0;')
-        theme.style_widget(
-            self.open_button,
-            'QPushButton#taskCardAction { background:transparent; color:@ink_soft; border:1px solid @border_strong;'
-            ' border-radius:8px; padding:5px 12px; font-size:12px; }'
-            'QPushButton#taskCardAction:hover { background:@hover; border-color:@focus; color:@ink; }'
-            'QPushButton#taskCardAction:disabled { color:@muted; }',
-        )
+        theme.style_widget(self.open_button, TASK_CARD_ACTION_QSS)
 
     def refresh_theme(self):
         self._style_open_button()
         tone = getattr(self, '_state_pill_tone', ('hover', 'ink_soft'))
-        theme.style_widget(
-            self.state_pill,
-            f'QLabel#hubStatusPill {{ background:@{tone[0]}; color:@{tone[1]};'
-            ' border-radius:10px; padding:3px 10px; font-size:12px; }',
-        )
+        theme.style_widget(self.state_pill, status_pill_qss(tone[0], tone[1]))
         prefs = (getattr(self.host, '_appearance_preferences', None)
                  or getattr(self.host, 'preferences', None) or Preferences())
         self.apply_appearance(prefs, None, live=False)
@@ -365,11 +358,7 @@ class TaskConversation(QWidget):
                 'missed': ('danger_soft', 'danger'), 'expired': ('warning_soft', 'warning'),
                 'completed': ('positive_soft', 'positive')}.get(task['state'], ('hover', 'ink_soft'))
         self._state_pill_tone = tone
-        theme.style_widget(
-            self.state_pill,
-            f'QLabel#hubStatusPill {{ background:@{tone[0]}; color:@{tone[1]};'
-            ' border-radius:10px; padding:3px 10px; font-size:12px; }',
-        )
+        theme.style_widget(self.state_pill, status_pill_qss(tone[0], tone[1]))
         self.toggle_button.setText('恢复' if task['state'] == 'paused' else '暂停')
 
         key = repr((task_id, spec, task['state'], task.get('next_run_time'),

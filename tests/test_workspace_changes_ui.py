@@ -26,6 +26,54 @@ def test_workspace_tree_and_workbench_font_use_rounded_medium_grayscale_strategy
         assert QFontInfo(font).family() == LATIN_FONT_FAMILY
 
 
+def test_workspace_file_tree_scales_once_across_ui_font_sizes(window, qapp):
+    from dataclasses import replace
+    from PySide6.QtWidgets import QStyleOptionViewItem
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    workspace = window.file_workspace
+    workspace.set_open(True)
+    workspace.pages.setCurrentWidget(workspace.workspace_page)
+    qapp.processEvents()
+    wp = workspace.workspace_page
+    original = window.preferences
+    heights = {}
+    try:
+        for ui_size in (13, 14, 16, 18, 14):
+            window._apply_appearance(replace(original, ui_font_size=ui_size), fields={'ui_font_size'})
+            workspace.apply_palette()
+            qapp.processEvents()
+            expected = typography.ui_px(13)
+            assert wp.project_title.font().pixelSize() == expected
+            assert wp.tree.font().pixelSize() == expected
+            assert workspace.tree.font().pixelSize() == expected
+            opt = QStyleOptionViewItem()
+            opt.widget = wp.tree
+            assert wp.tree.itemDelegate()._resolved_font(opt).pixelSize() == expected
+            root_idx = wp.tree.rootIndex()
+            if wp.file_model.rowCount(root_idx) > 0:
+                heights[ui_size] = wp.tree.sizeHintForIndex(wp.file_model.index(0, 0, root_idx)).height()
+        if {13, 14, 18}.issubset(heights):
+            assert heights[13] <= heights[14] < heights[18]
+            assert heights[14] == 30
+        workspace.set_open(False)
+        qapp.processEvents()
+        window._apply_appearance(replace(original, ui_font_size=18), fields={'ui_font_size'})
+        qapp.processEvents()
+        window._apply_appearance(replace(original, ui_font_size=13), fields={'ui_font_size'})
+        qapp.processEvents()
+        workspace.set_open(True)
+        workspace.pages.setCurrentWidget(wp)
+        qapp.processEvents()
+        assert wp.project_title.font().pixelSize() == typography.ui_px(13) == 12
+        assert wp.tree.font().pixelSize() == typography.ui_px(13) == 12
+        assert workspace.tree.font().pixelSize() == typography.ui_px(13) == 12
+    finally:
+        window._apply_appearance(original, fields={'ui_font_size'})
+        workspace.apply_palette()
+        qapp.processEvents()
+
+
 def test_workspace_code_diff_bands_hide_markers_while_preserving_raw_patch():
     patch = (
         '--- a/src/demo.py\n'

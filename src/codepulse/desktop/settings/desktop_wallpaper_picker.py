@@ -37,7 +37,7 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
     strip.setObjectName("wallpaperActions")
     strip_row = QHBoxLayout(strip)
     strip_row.setContentsMargins(0, 0, 0, 0)
-    strip_row.setSpacing(6)
+    strip_row.setSpacing(ui_px(6))
     name_label = _text_label(_current_name(window, state["selection"]), muted=True, size=12)
     name_label.setObjectName("wallpaperCurrentName")
     name_label.setVisible(False)
@@ -123,6 +123,9 @@ def build_wallpaper_section(parent, *, option, window, builder, commit,
     adjust = button("调整", adjust, "settingsWallpaperAdjust", width=ui_px(54))
     clear = button("移除", clear, "settingsWallpaperClear", width=ui_px(54))
     for control in (adjust, clear):
+        _ctrl_sp = control.sizePolicy()
+        _ctrl_sp.setRetainSizeWhenHidden(True)
+        control.setSizePolicy(_ctrl_sp)
         strip_row.addWidget(control)
     wallpaper_row = option(parent, "当前壁纸", strip, "窗口底层壁纸，随玻璃透明度透出")
 

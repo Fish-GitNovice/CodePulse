@@ -6,7 +6,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPainter
+from PySide6.QtGui import QColor, QDesktopServices, QFontMetricsF, QPainter
 from PySide6.QtWidgets import QApplication, QGridLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from codepulse.artifacts import (
@@ -15,6 +15,7 @@ from codepulse.artifacts import (
     resolve_artifact_source, verification_note,
 )
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_popup import POPUP_MARGIN, PopupToggle, popup_open
 from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.theme.desktop_typography import control_font, draw_text_centred, ui_px
@@ -134,7 +135,7 @@ class _ArtifactMoreButton(QPushButton):
             ratio = painter.device().devicePixelRatioF() or 1.0
             cx = round((self.width() / 2.0) * ratio) / ratio
             cy = round((self.height() / 2.0) * ratio) / ratio
-            dot_r = max(0.95, ui_px(1.1))
+            dot_r = max(0.95, 1.1 * typography.ui_scale())
             step = ui_px(4.2)
             for dx in (-step, 0.0, step):
                 painter.drawEllipse(QPointF(cx + dx, cy), dot_r, dot_r)
@@ -211,7 +212,7 @@ class ArtifactCard(QPushButton):
         self.more_button.setFixedSize(pill_h, pill_h)
         more_px = ui_px(15)
         dpr = self.devicePixelRatioF()
-        key = (theme.current(), theme.animation_enabled(), more_px, dpr)
+        key = (theme.current(), theme.overlay_revision(), more_px, dpr)
         if key != self._controls_key:
             self._controls_key = key
             self.more_button.setIcon(icon('more', theme.token('muted'), dpr, more_px))
@@ -328,29 +329,31 @@ class ArtifactCard(QPushButton):
             icon_size = ui_px(20)
             paint_icon(painter, artifact_icon(self.path), theme.token('muted'),
                        QRect(ui_px(14), (self.height() - icon_size) // 2, icon_size, icon_size))
-            more_space = self.more_button.width() + ui_px(16) if not self.more_button.isHidden() else ui_px(14)
-            reserved_right = more_space
+            reserved_right = self.more_button.width() + ui_px(16)
             text_left = ui_px(42)
             avail_width = max(0, self.width() - text_left - reserved_right)
             name_font = control_font(14)
             size_font = control_font(13)
-            painter.setFont(size_font)
-            size_metrics = painter.fontMetrics()
+            size_metrics = QFontMetricsF(size_font)
             size_w = size_metrics.horizontalAdvance(self.size_text)
-            painter.setFont(name_font)
-            name_metrics = painter.fontMetrics()
+            name_metrics = QFontMetricsF(name_font)
             show_size = avail_width >= size_w + ui_px(48)
             gap = ui_px(8)
             name_max = max(0, avail_width - size_w - gap) if show_size else avail_width
             label = name_metrics.elidedText(self.path.name, Qt.TextElideMode.ElideMiddle, name_max)
             label_w = min(name_max, name_metrics.horizontalAdvance(label))
+            painter.setFont(name_font)
             painter.setPen(theme.token_color('ink'))
-            draw_text_centred(painter, QRect(text_left, 0, max(0, label_w + 2), self.height()), label)
+            draw_text_centred(painter, QRect(text_left, 0, max(0, round(label_w) + 2), self.height()), label)
             if show_size:
                 size_x = text_left + label_w + gap
+                name_shift = typography._shift_for_text(name_font, label)
+                baseline_y = (self.height() / 2.0
+                              + (name_metrics.ascent() - name_metrics.descent()) / 2.0
+                              - name_shift)
                 painter.setFont(size_font)
                 painter.setPen(theme.token_color('muted'))
-                draw_text_centred(painter, QRect(size_x, 0, size_w + 2, self.height()), self.size_text)
+                painter.drawText(QPointF(size_x, baseline_y), self.size_text)
 
     def set_note(self, note):
         if note == self.note:

@@ -448,7 +448,7 @@ class ProviderEditor:
         # 只换密码掩码字符，**不换字体族**：整格换成等宽字体后，占位提示里的
         # 中文会掉进等宽字体的 CJK 回退，同一张表单里出现两套字形。
         # 掩码圆点在 CJK 正文字体里偏大，用 U+2022 的小圆点代替。
-        self._api_key.setStyleSheet('QLineEdit { lineedit-password-character: 8226; }')
+        theme.style_widget(self._api_key, 'QLineEdit { lineedit-password-character: 8226; }')
         self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._api_key.setMinimumWidth(0)
         self._api_key.setMinimumHeight(38)
@@ -475,6 +475,9 @@ class ProviderEditor:
         # 一个空框，然后去猜为什么连不上。
         self._key_hint = note("")
         self._key_hint.setObjectName("providerKeyHint")
+        _hint_sp = self._key_hint.sizePolicy()
+        _hint_sp.setRetainSizeWhenHidden(True)
+        self._key_hint.setSizePolicy(_hint_sp)
         self._key_group.layout().addWidget(self._key_hint)
 
         # 不校验密钥的端点（Ollama / 自托管 / 回环地址）不摆一个空输入框让人困惑，
@@ -1181,8 +1184,10 @@ class ProviderEditor:
         self._api_key.setToolTip(message)
         if hasattr(self, "_key_hint"):
             self._key_hint.setText(hint)
-            theme.style_widget(self._key_hint,
-                               "font-size:13px; color:" + ("@warning;" if warning else "@muted;"))
+            theme.style_widget(
+                self._key_hint,
+                "font-size:14px; font-weight:400; color:" + ("@warning;" if warning else "@muted;"),
+            )
             self._key_hint.setVisible(bool(hint))
 
     def _invalidate_catalog(self, *_):
@@ -1419,8 +1424,8 @@ class ProviderEditor:
         outer.addWidget(detail)
         more.toggled.connect(lambda checked, box=detail, button=more, name=model:
                              self._toggle_model_detail(checked, box, button, name))
-        from codepulse.desktop.settings.desktop_settings_style import bind_crisp_surfaces
-        bind_crisp_surfaces(row)
+        from codepulse.desktop.settings.desktop_settings_style import finish_surface
+        finish_surface(row)
         return row
 
     # ── 每个模型的容量 ────────────────────────────────────

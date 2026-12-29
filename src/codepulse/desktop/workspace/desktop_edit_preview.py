@@ -169,7 +169,7 @@ class EditCode(NumberedCode):
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.document().setDocumentMargin(0)
-        install_reveal_scrollbars(self, width=12, handle_width=7, always_visible_vertical=True)
+        install_reveal_scrollbars(self, width=14, handle_width=9, always_visible_vertical=True)
         self.verticalScrollBar().valueChanged.connect(self.refresh_colors)
 
     def paintEvent(self, event):
@@ -356,4 +356,5 @@ class FileEditPreview(QFrame):
         apply_tool_detail_style(self)
         if self.layout() is not None:
             self.layout().setContentsMargins(6, 3, 4, 4)
+        self.code.sync_snapshot_metrics()
 

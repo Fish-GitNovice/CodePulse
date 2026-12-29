@@ -89,6 +89,13 @@ for line in sys.stdin:
     return tmp_path
 
 
+def _projected_weather_payload(block):
+    prefix = '<untrusted-data source="mcp__weather__get_weather" trust="data-only">\n'
+    suffix = '\n</untrusted-data>'
+    assert not block.is_error and block.content.startswith(prefix) and block.content.endswith(suffix)
+    return json.loads(block.content[len(prefix):-len(suffix)])
+
+
 @pytest.mark.parametrize('tool_loading', ['full', 'adaptive'])
 def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_project, monkeypatch, tool_loading):
     monkeypatch.setenv('CODEPULSE_TOOL_LOADING', tool_loading)
@@ -115,9 +122,7 @@ def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_
                 yield StreamEnd(stop_reason="tool_calls")
             else:
                 result = request.messages[-1].tool_results[0]
-                assert not result.is_error
-                # 成功结果直接是 MCP 工具自己的负载（无 JSON 包装）
-                payload = json.loads(result.content)
+                payload = _projected_weather_payload(result)
                 assert payload["city"] == "玉林"
                 assert Path(payload["cwd"]) == root
                 yield TextDelta("天气工具已返回数据")
@@ -137,6 +142,9 @@ def test_desktop_worker_exposes_mcp_calls_with_permissions_and_saves(configured_
     assert approvals[0].category == "mcp_server"
     assert approvals[1].tool_name == "mcp__weather__get_weather"
     assert worker.conversation.history[-1].content == "天气工具已返回数据"
+    stored = next(block for m in worker.conversation.history for block in m.tool_results
+                  if block.tool_use_id == "weather-call")
+    assert json.loads(stored.content)["city"] == "玉林"
     assert events[-1] == ("finished",) and worker.loop is None
     assert not load_trust()  # A one-time connection must not persist trust.
 
@@ -576,8 +584,7 @@ def test_discover_tools_prewarms_lazy_mcp_server_in_background(configured_projec
                 yield StreamEnd(stop_reason="tool_calls")
             else:
                 result = request.messages[-1].tool_results[0]
-                assert not result.is_error
-                assert json.loads(result.content)["city"] == "桂林"
+                assert _projected_weather_payload(result)["city"] == "桂林"
                 yield TextDelta("懒加载预热完成")
                 yield StreamEnd()
 

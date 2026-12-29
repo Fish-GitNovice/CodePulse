@@ -313,6 +313,65 @@ def _open_preview(window, mp4, name):
     return preview
 
 
+@pytest.mark.parametrize('fps', [24, 30, 60])
+def test_video_drag_preserves_frame_cadence_without_decoding_every_60hz_frame(qapp, monkeypatch, fps):
+    from types import SimpleNamespace
+    from PySide6.QtGui import QImage
+    from codepulse.desktop.workspace import desktop_video
+
+    surface = desktop_video.VideoSurface(None)
+    frame = SimpleNamespace(isValid=lambda: True, toImage=lambda: QImage(8, 8, QImage.Format.Format_RGB32))
+    times = []
+    surface.frameReady.connect(lambda: times.append(now))
+    monkeypatch.setattr(desktop_video, 'time', SimpleNamespace(monotonic=lambda: now))
+    try:
+        surface.set_live_resize(True)
+        for index in range(fps):
+            now = 1.0 + index / fps + (index % 2) * 0.001
+            surface._frame(frame)
+        assert len(times) == min(fps, 30)
+        surface.set_live_resize(False)
+        surface._frame(frame)
+        assert len(times) == min(fps, 30) + 1
+    finally:
+        surface.deleteLater()
+
+
+def test_splitter_drag_keeps_mp4_playing_and_fits_last_width(window, mp4):
+    from PySide6.QtCore import QPoint, Qt
+    from test_workspace_drag_frames import pointer_move
+
+    window.resize(1600, 960)
+    preview = _open_preview(window, mp4, 'drag.mp4')
+    splitter = window.workspace_splitter
+    edge = window.file_workspace.divider
+    start = edge.mapToGlobal(edge.rect().center())
+    initial = splitter.sizes()[0]
+    frames = []
+    preview.video.frameReady.connect(lambda: frames.append(preview.video._live_resize))
+    try:
+        QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+        try:
+            pointer_move(edge, start + QPoint(-60, 0))
+            wait_for(lambda: preview.video._live_resize)
+            preview.play_button.click()
+            for delta in (-80, -110, -40, 40, 80):
+                pointer_move(edge, start + QPoint(delta, 0))
+                QTest.qWait(25)
+            wait_for(lambda: any(frames))
+            assert (preview.player.position() > 0
+                    or preview.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+            pointer_move(edge, start + QPoint(30, 0))
+        finally:
+            QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+        assert not preview.video._live_resize
+        assert splitter.sizes()[0] == initial + 30
+        assert preview._layout_signature[:2] == (preview.width(), preview.height())
+        assert preview.rect().contains(preview.video.geometry())
+    finally:
+        preview.player.setSource(QUrl())
+
+
 def test_timeline_click_jumps_and_drag_scrubs(window, mp4):
     """点轨道中点直接跳到该时刻；按住拖动是连续刮擦，松手后播放器停在落点。"""
     from PySide6.QtCore import QPoint, Qt

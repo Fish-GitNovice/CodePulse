@@ -233,15 +233,15 @@ def test_task_scope_ergonomics_env_opt_out_and_session_unlock(
     assert engine.check("write", {"path": str(tmp_path / "a.py"), "content": "x"}).effect == "allow"
 
 
-def test_desktop_permissions_restores_restrained_accept_edits() -> None:
+def test_desktop_permissions_keeps_two_modes_and_falls_back_accept_edits() -> None:
     from codepulse.desktop.chat import desktop_permissions as dp
 
     modes = [item[1] for item in dp.PERMISSION_CHOICES]
-    assert modes == ["default", "acceptEdits", "bypassPermissions"]
-    assert not dp.LEGACY_PERMISSION_MODES
-    assert dp.desktop_permission_mode("acceptEdits") == "acceptEdits"
-    assert dp.legacy_permission_notice("acceptEdits") == ""
-    assert "acceptEdits" in dp.PERMISSION_HINTS
+    assert modes == ["default", "bypassPermissions"]
+    assert "acceptEdits" in dp.LEGACY_PERMISSION_MODES
+    assert dp.desktop_permission_mode("acceptEdits") == "default"
+    assert "允许编辑" in dp.legacy_permission_notice("acceptEdits")
+    assert "acceptEdits" not in dp.PERMISSION_HINTS
 
 
 # ───────────────────────── 3.3 POSIX sandbox net policy & hook wrapping ─────────────────────────

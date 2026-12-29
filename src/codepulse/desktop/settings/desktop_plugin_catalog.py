@@ -93,9 +93,9 @@ class _InstallMenuButton(UsagePillButton):
                 border = QColor('#363a47') if active else QColor('#252832')
                 col = theme.token_color('ink' if active else 'ink_soft') if self.isEnabled() else theme.token_color('faint')
             else:
-                fill = QColor('#f1f3f7') if active else QColor('#ffffff')
-                border = QColor('#cbd1dc') if active else QColor('#dfe3eb')
-                col = (QColor('#18181b') if active else QColor('#3f4451')) if self.isEnabled() else theme.token_color('faint')
+                fill = QColor('#f3f3f3') if active else QColor('#ffffff')
+                border = QColor('#d6d6d6') if active else QColor('#e2e2e2')
+                col = (QColor('#18181b') if active else QColor('#4e5054')) if self.isEnabled() else theme.token_color('faint')
             p.setBrush(fill)
             p.setPen(QPen(border, 1.0))
             p.drawRoundedRect(rect, r, r)
@@ -204,7 +204,7 @@ class _SpotlightRow(QFrame):
         title_row.setSpacing(ui_px(7))
         name_lbl = QLabel(entry.name, inner)
         name_lbl.setObjectName('pluginName')
-        name_lbl.setFont(usage_ui_font(13, 500))
+        name_lbl.setFont(usage_ui_font(13.5, 500))
         title_row.addWidget(name_lbl, 0)
         if entry.version:
             ver_lbl = QLabel(f'v{entry.version}', inner)
@@ -315,7 +315,7 @@ class _PluginSearchInput(QLineEdit):
             ' font-size:12px; font-weight:400; }',
         )
         self._apply_placeholder_palette()
-        self._appearance = (theme.is_dark(), theme.animation_enabled(), theme.token('muted'), round(dpr, 2))
+        self._appearance = (theme.is_dark(), theme.overlay_revision(), theme.token('muted'), round(dpr, 2))
         self.update()
 
     def showEvent(self, event) -> None:
@@ -354,7 +354,7 @@ class _PluginSearchInput(QLineEdit):
         from codepulse.desktop.workspace.desktop_workspace import icon
 
         dpr = self.devicePixelRatioF() or 1.0
-        appearance = (theme.is_dark(), theme.animation_enabled(), theme.token('muted'), round(dpr, 2))
+        appearance = (theme.is_dark(), theme.overlay_revision(), theme.token('muted'), round(dpr, 2))
         if self._appearance != appearance:
             self._clear_action.setIcon(icon('close', theme.token('muted'), dpr, 13))
             self._appearance = appearance
@@ -375,7 +375,7 @@ class _PluginSearchInput(QLineEdit):
                 border = QColor(blue_accent())
                 border.setAlpha(125)
             else:
-                border = QColor('#cbd1dc' if hovered else '#dfe3eb')
+                border = QColor('#d6d6d6' if hovered else '#e2e2e2')
 
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -392,8 +392,8 @@ class _PluginSearchInput(QLineEdit):
             icon('search', icon_color, dpr, icon_size).paint(p, icon_left, icon_top, icon_size, icon_size)
 
             if not self.text() and self.placeholderText():
-                # Shift placeholder slightly past the caret when focused so '|' never collides with '搜'.
-                caret_gap = ui_px(4) if focused else 0
+                # Keep a constant gap past the caret so focusing never shifts the placeholder text.
+                caret_gap = ui_px(4)
                 text_left = float(self._left_text_pad() + caret_gap)
                 text_right = float(self.width() - self._right_text_pad())
                 text_rect = QRectF(text_left, 0.0, max(1.0, text_right - text_left), float(self.height()))
@@ -735,7 +735,7 @@ class PluginCatalog(QWidget):
         controls_row.setSpacing(ui_px(8))
 
         self.search = _PluginSearchInput(self.controls_widget)
-        self.search.setMinimumWidth(ui_px(150))
+        self.search.setMinimumWidth(ui_px(180))
         self.search.setMaximumWidth(ui_px(210))
         self.search.textChanged.connect(self._relayout)
         controls_row.addWidget(self.search, 1, Qt.AlignmentFlag.AlignVCenter)
@@ -1077,7 +1077,7 @@ class PluginCatalog(QWidget):
         for key, card in self.cards.items():
             card.set_enabled_state(bool(enabled.get(key, False)))
         self._sync_market_installed_flags()
-        appearance = (theme.is_dark(), theme.animation_enabled(), theme.token('muted'))
+        appearance = (theme.is_dark(), theme.overlay_revision(), theme.token('muted'))
         if self._appearance != appearance:
             self.search.apply_style()
             self._appearance = appearance
@@ -1106,7 +1106,7 @@ class PluginCatalog(QWidget):
         query = self.search.text().strip().casefold()
         in_market = self.market_tab.isChecked()
         width = self.content.width()
-        columns = 2 if width >= ui_px(740) else 1
+        columns = 2 if width >= ui_px(760) else 1
 
         if in_market:
             self.section_title.setText('发现市场')

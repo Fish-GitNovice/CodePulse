@@ -849,7 +849,7 @@ def test_document_scrollbars_match_transcript_geometry_hover_and_fade(window, qa
         assert isinstance(bar, RevealScrollBar)
         handle = bar.handle_rect()
         thickness = handle.width() if orientation == Qt.Orientation.Vertical else handle.height()
-        assert thickness == 5
+        assert thickness == RevealScrollBar.HANDLE_WIDTH
         assert (bar.width() if orientation == Qt.Orientation.Vertical else bar.height()) == (
             window.transcript.verticalScrollBar().width() if orientation == Qt.Orientation.Vertical
             else RevealScrollBar.HORIZONTAL_HEIGHT)
@@ -988,17 +988,18 @@ def test_document_preview_background_matches_workspace_canvas(window, qapp):
         scale = pixels.devicePixelRatio()
         return pixels.pixelColor(round(point.x() * scale), round(point.y() * scale))
 
+    from codepulse.desktop.workspace.desktop_workspace_palette import workspace_bg_token
     for appearance in ('dark', 'light', 'dark'):
         window.apply_theme(appearance)
         qapp.processEvents()
         # Sample empty document space, away from text, borders and scrollbars.
-        assert preview_background() == theme.token_color('canvas')
+        assert preview_background() == theme.token_color(workspace_bg_token())
 
     workspace.set_open(False)
     window.apply_theme('light')
     workspace.set_open(True)
     qapp.processEvents()
-    assert preview_background() == theme.token_color('canvas')
+    assert preview_background() == theme.token_color(workspace_bg_token())
 
 
 def test_html_preview_runs_scripts_inside_the_panel(window, qapp):
@@ -1337,7 +1338,8 @@ def test_markdown_code_card_has_balanced_padding_and_subtle_corners(window, qapp
         def color_at(x, y):
             return image.pixelColor(round(x * ratio), round(y * ratio))
 
-        assert color_at(area.left(), area.top()) == theme.token_color('canvas')
+        from codepulse.desktop.workspace.desktop_workspace_palette import workspace_bg_token
+        assert color_at(area.left(), area.top()) == theme.token_color(workspace_bg_token())
         assert color_at(area.left() + 6, area.top() + 6) == theme.token_color('field')
         # Syntax colours vary by theme. Check both ends of the painted text
         # against the field, independently of glyph ascenders and descenders.
@@ -1873,27 +1875,35 @@ def test_tree_branch_keeps_selection_color_and_visible_expansion_arrow(window, m
 
     hover_at(branch)
 
-    def check_row(index, expected):
+    from codepulse.desktop.workspace.desktop_workspace_palette import workspace_bg_token
+    bg_color = theme.token_color(workspace_bg_token())
+
+    def check_row(index, expected, *, check_pill_corner=False):
         row = tree.visualRect(index)
         # 抓 viewport，不抓 window：这个窗口是半透明的顶层窗口，`window.grab()`
         # 会在绘制**之前**把子控件的 WA_UnderMouse 清掉，`::item:hover` 就永远
         # 拍不出来，hover 断言必然假失败。抓 leaf 子控件没有这个副作用。
         shot = tree.viewport().grab().toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-        # 行没上色时 viewport 这一格是透明的（底色其实由面板画），补一层 canvas，
+        # 行没上色时 viewport 这一格是透明的（底色其实由面板画），补一层工作台底色，
         # 才是屏幕上看到的样子。
         image = QImage(shot.size(), QImage.Format.Format_ARGB32_Premultiplied)
         image.setDevicePixelRatio(shot.devicePixelRatio())
-        image.fill(theme.token_color('canvas'))
+        image.fill(bg_color)
         painter = QPainter(image)
         painter.drawImage(0, 0, shot)
         painter.end()
         ratio = shot.devicePixelRatio()
-        for x in (2, row.left()-tree.indentation()+2, row.left()+2):
-            assert image.pixelColor(round(x*ratio), round((row.top()+3)*ratio)) == expected
+        mid_y = round(row.center().y() * ratio)
+        # Sample along the row midline so oval pill corners do not interfere;
+        # the outer corner itself must show the rounded-off workspace background.
+        for x in (4, row.left() - tree.indentation() + 4, row.left() + 2):
+            assert image.pixelColor(round(x * ratio), mid_y) == expected
+        if check_pill_corner:
+            assert image.pixelColor(round(2 * ratio), round((row.top() + 2) * ratio)) == bg_color
         return image, ratio
 
-    selected = theme.token_color('selected')
-    image, ratio = check_row(index, selected)
+    selected = theme.token_color('sidebar_selected' if theme.is_dark() else 'session_selected')
+    image, ratio = check_row(index, selected, check_pill_corner=True)
 
     def arrow_pixels(image, ratio, background=selected):
         return [(x, y) for x in range(-6, 7) for y in range(-6, 7)
@@ -1904,24 +1914,24 @@ def test_tree_branch_keeps_selection_color_and_visible_expansion_arrow(window, m
     QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=branch)
     QApplication.processEvents()
     assert tree.isExpanded(index)
-    image, ratio = check_row(index, selected)
+    image, ratio = check_row(index, selected, check_pill_corner=True)
     opened = arrow_pixels(image, ratio)
     assert opened and opened != closed
     leaf = page.file_model.index(str(path))
     tree.setCurrentIndex(leaf)
     row = tree.visualRect(leaf)
     hover_at(QPoint(row.left()-tree.indentation()//2, row.center().y()))
-    check_row(leaf, selected)
+    check_row(leaf, selected, check_pill_corner=True)
     tree.clearSelection()
     hover_at(branch)
     # Hovering only the arrow highlights the whole row evenly: no separate
     # rectangular swatch around the branch, and nothing left behind on leave.
-    hover = theme.token_color('hover')
-    image, ratio = check_row(index, hover)
+    hover = theme.token_color('sidebar_hover')
+    image, ratio = check_row(index, hover, check_pill_corner=True)
     assert arrow_pixels(image, ratio, hover)
     hover_at(corner)
-    image, ratio = check_row(index, theme.token_color('canvas'))
-    assert arrow_pixels(image, ratio, theme.token_color('canvas'))
+    image, ratio = check_row(index, bg_color)
+    assert arrow_pixels(image, ratio, bg_color)
 
 
 def test_workspace_has_one_collapse_entry_without_directory_toggle(window):

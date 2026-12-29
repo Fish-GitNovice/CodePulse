@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, ui_px
 from codepulse.desktop.theme.desktop_ui import ui_font
 from codepulse.glass.dialog import GlassDialog
 from codepulse.provider_catalog import model_selector_labels
@@ -25,8 +25,9 @@ def _note(text, size=13, muted=True):
     label = QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
+    label.setProperty("preserveTypography", True)
     label.setFont(ui_font(size, 400))
-    theme.style_widget(label, f"font-size:{size}px; color:" + ("@muted;" if muted else "@ink;"))
+    theme.style_widget(label, f"font-size:{size}px; font-weight:400; color:" + ("@muted;" if muted else "@ink;"))
     return label
 
 
@@ -47,14 +48,17 @@ class ModelPickerDialog(GlassDialog):
 
         header = QHBoxLayout()
         caption = QLabel(title)
-        caption.setFont(ui_font(15, 600))
+        caption.setProperty("settingsPageHeading", True)
+        caption.setProperty("settingsWeight", 700)
+        caption.setProperty("preserveTypography", True)
+        caption.setFont(ui_font(15, 700))
         theme.style_widget(caption, "color:@ink; font-size:15px; font-weight:700;")
         header.addWidget(caption)
         header.addStretch()
         close = QPushButton("×")
         close.setObjectName("settingsClose")
         close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setFixedSize(30, 30)
+        set_ui_size(close, 30)
         close.setAccessibleName("关闭")
         close.clicked.connect(self.reject)
         header.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
@@ -63,7 +67,7 @@ class ModelPickerDialog(GlassDialog):
         layout.addWidget(_note("勾选要添加的模型。"))
 
         controls = QHBoxLayout()
-        controls.setSpacing(12)
+        controls.setSpacing(ui_px(12))
         self._search = QLineEdit()
         self._search.setObjectName("modelPickerSearch")
         self._search.setPlaceholderText("搜索模型")
@@ -96,18 +100,18 @@ class ModelPickerDialog(GlassDialog):
         layout.addWidget(self._status)
 
         footer = QHBoxLayout()
-        footer.setSpacing(10)
+        footer.setSpacing(ui_px(10))
         footer.addStretch()
         cancel = QPushButton("取消")
         cancel.setObjectName("providerAction")
         cancel.setCursor(Qt.CursorShape.PointingHandCursor)
-        cancel.setMinimumHeight(34)
+        set_ui_height(cancel, 34)
         cancel.clicked.connect(self.reject)
         footer.addWidget(cancel)
         self._accept_button = QPushButton("添加所选")
         self._accept_button.setObjectName("providerPrimary")
         self._accept_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._accept_button.setMinimumHeight(34)
+        set_ui_height(self._accept_button, 34)
         self._accept_button.clicked.connect(self._accept)
         footer.addWidget(self._accept_button)
         layout.addLayout(footer)

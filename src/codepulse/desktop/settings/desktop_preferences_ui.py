@@ -206,8 +206,8 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     navigation.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
     navigation.setFixedWidth(ui_px(NAV_SIDEBAR_WIDTH))
     nav = QVBoxLayout(navigation)
-    nav.setContentsMargins(14, 10, 14, 14)
-    nav.setSpacing(6)
+    nav.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(14))
+    nav.setSpacing(ui_px(6))
     search = QLineEdit()
     search.setObjectName("settingsSearch")
     search.setPlaceholderText("查找选项")
@@ -227,15 +227,6 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     category_defs = CATEGORY_DEFS
     category_index = {name: index for index, (name, _title, _symbol) in enumerate(category_defs)}
     category_items = tuple((title, symbol) for _name, title, symbol in category_defs)
-    for title, _symbol in category_items:
-        item = QListWidgetItem(title)
-        item.setSizeHint(QSize(NAV_ITEM_WIDTH, ui_px(NAV_ROW_HEIGHT)))
-        categories.addItem(item)
-    # ── 两种导航形态 ──────────────────────────────────────────────────
-    # 竖排（常规）：左侧 204px 简洁纯文字分类条（带轻量分组标题）。
-    # 横排（窄窗）：顶部一行文字标签，搜索框按剩余宽度决定去留。
-    # 判断依据是**面板宽度**：面板尺寸已经按可视区域钳过，它窄就说明真的没地方了。
-    nav_mode = {"compact": None, "search": None}
 
     def header_extra(row):
         """分组首行额外占用的高度（标题区）；其余行是 0。"""
@@ -243,6 +234,16 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             return 0
         gap = NAV_HEADER_FIRST_GAP if row == 0 else NAV_HEADER_GAP
         return ui_px(gap + NAV_HEADER_HEIGHT)
+
+    for row_idx, (title, _symbol) in enumerate(category_items):
+        item = QListWidgetItem(title)
+        item.setSizeHint(QSize(ui_px(NAV_ITEM_WIDTH), ui_px(NAV_ROW_HEIGHT) + header_extra(row_idx)))
+        categories.addItem(item)
+    # ── 两种导航形态 ──────────────────────────────────────────────────
+    # 竖排（常规）：左侧 204px 简洁纯文字分类条（带轻量分组标题）。
+    # 横排（窄窗）：顶部一行文字标签，搜索框按剩余宽度决定去留。
+    # 判断依据是**面板宽度**：面板尺寸已经按可视区域钳过，它窄就说明真的没地方了。
+    nav_mode = {"compact": None, "search": None}
 
     def nav_item_size(compact, title="", row=0):
         if compact:
@@ -361,8 +362,8 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             categories.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             categories.setFixedHeight(ui_px(COMPACT_ROW_HEIGHT))
         else:
-            nav.setContentsMargins(14, 10, 14, 14)
-            nav.setSpacing(6)
+            nav.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(14))
+            nav.setSpacing(ui_px(6))
             navigation.setMinimumHeight(0)
             navigation.setMaximumHeight(UNBOUNDED)
             navigation.setFixedWidth(ui_px(NAV_SIDEBAR_WIDTH))
@@ -431,9 +432,12 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             self._timer.timeout.connect(apply_responsive_nav)
 
         def eventFilter(self, watched, event):
-            if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            kind = event.type()
+            if kind == QEvent.Type.Show:
                 apply_responsive_nav()
                 self._timer.start()
+            elif kind == QEvent.Type.Resize:
+                apply_responsive_nav()
             return False
 
     _nav_watcher = _NavResizeWatcher(root)
@@ -441,7 +445,18 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     root._nav_resize_watcher = _nav_watcher
 
     def refresh_typography():
-        apply_nav_metrics(bool(nav_mode["compact"]))
+        compact = bool(nav_mode["compact"])
+        if compact:
+            nav.setContentsMargins(ui_px(10), ui_px(COMPACT_MARGIN_Y),
+                                   ui_px(10), ui_px(COMPACT_MARGIN_Y))
+            nav.setSpacing(ui_px(8))
+            search.setFixedWidth(ui_px(COMPACT_SEARCH_WIDTH))
+            sync_compact_nav_height()
+        else:
+            nav.setContentsMargins(ui_px(14), ui_px(10), ui_px(14), ui_px(14))
+            nav.setSpacing(ui_px(6))
+            navigation.setFixedWidth(ui_px(NAV_SIDEBAR_WIDTH))
+        apply_nav_metrics(compact)
     root.refresh_typography = refresh_typography
 
     def refresh_icons():
@@ -465,7 +480,8 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         copy.setSpacing(6)
         caption = QLabel(title)
         caption.setProperty('settingsPageHeading', True)
-        caption.setFont(ui_font(21, 600))
+        caption.setProperty('settingsWeight', 700)
+        caption.setFont(ui_font(21, 700))
         theme.style_widget(caption, "font-size:21px; font-weight:700; color:@ink;")
         caption.setProperty("preserveTypography", True)
         copy.addWidget(caption)
@@ -799,7 +815,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         font_family.addItem(current.chat_font_family, current.chat_font_family)
         family_index = font_family.count() - 1
     font_family.setCurrentIndex(max(0, family_index))
-    font_family.setMinimumWidth(180)
+    font_family.setMinimumWidth(ui_px(180))
     font_family_row = option(typography_section, "正文字体", font_family, "对话消息与输入框使用的文字字体")
     font_family_row.search_text += " 字体 font family"
 
@@ -1199,7 +1215,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         col_eff.addWidget(note("执行动作", 12))
         perm_rule_effect = SegmentedChoice((("允许", "allow"), ("拦截", "deny")), "allow", parent=top_row)
         perm_rule_effect.setObjectName("settingsPermRuleEffect")
-        perm_rule_effect.setFixedHeight(ui_px(36))
+        perm_rule_effect.setFixedHeight(ui_px(34))
         col_eff.addWidget(perm_rule_effect)
 
         col_tool = QVBoxLayout()
@@ -1216,7 +1232,7 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
             ("网页抓取 web_fetch", "web_fetch"),
         ):
             perm_rule_tool.addItem(label_text, tool_id)
-        perm_rule_tool.setFixedHeight(ui_px(36))
+        perm_rule_tool.setFixedHeight(ui_px(34))
         theme.style_widget(
             perm_rule_tool,
             "QComboBox { background:@wash; color:@ink; border:1px solid @line;"
@@ -1267,6 +1283,9 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
         err_label = QLabel("", dlg)
         err_label.setFont(ui_font(12, 400))
         theme.style_widget(err_label, "color:@danger_ink; font-size:12px; background:transparent;")
+        _err_sp = err_label.sizePolicy()
+        _err_sp.setRetainSizeWhenHidden(True)
+        err_label.setSizePolicy(_err_sp)
         err_label.setVisible(False)
         dlg.add_body(err_label)
 
@@ -1802,11 +1821,15 @@ def _build_settings_inner(builder, SettingsPage, finish_surface, built):
     feedback_timer.setInterval(8000)
     feedback_timer.timeout.connect(dismiss_feedback)
     root.show_save_error = show_feedback
+    _footer_sp = footer.sizePolicy()
+    _footer_sp.setRetainSizeWhenHidden(True)
+    footer.setSizePolicy(_footer_sp)
     footer.setVisible(False)
     outer.addWidget(footer)
 
     def _focus_search():
         if not search.isVisible():
+            nav_mode["search"] = True
             search.setVisible(True)
         search.setFocus()
         search.selectAll()

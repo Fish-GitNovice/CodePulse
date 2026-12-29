@@ -26,8 +26,8 @@ from codepulse.desktop.theme.desktop_scaling import ABSOLUTE_TEXT
 from codepulse.desktop.theme.desktop_scrollbars import RevealListWidget, RevealPlainTextEdit, RevealScrollArea
 from codepulse.desktop.theme.desktop_typography import set_ui_height, set_ui_size, text_font, workspace_mono_font
 from codepulse.desktop.theme.desktop_ui import navigation_font
-from codepulse.desktop.workspace.desktop_diff import DiffStatsLabel
-from codepulse.desktop.workspace.desktop_workspace_palette import build_workspace_stylesheet
+from codepulse.desktop.workspace.desktop_diff import DiffRatioBar, DiffStatsLabel
+from codepulse.desktop.workspace.desktop_workspace_palette import build_workspace_stylesheet, workspace_bg_token
 from codepulse.desktop.workspace.desktop_workspace_panes import (
     CanvasPane,
     CanvasSplitter,
@@ -84,7 +84,7 @@ class _WorkspaceSetupMixin:
     def _build_header_bar(self, outer: QVBoxLayout) -> None:
         """构建工作台顶栏、页签栏与右侧操作按钮。"""
         from codepulse.desktop.shell.desktop_shell import WORKSPACE_HEADER_HEIGHT
-        self.header = _PaneHeaderBar(height=None, token='hairline', dark_alpha=150, light_alpha=95, bg_token='topbar')
+        self.header = _PaneHeaderBar(height=None, token='hairline', dark_alpha=150, light_alpha=95, bg_token=workspace_bg_token)
         self.header.setObjectName("workspaceHeader")
         set_ui_height(self.header, WORKSPACE_HEADER_HEIGHT)
         row = QHBoxLayout(self.header)
@@ -250,14 +250,16 @@ class _WorkspaceSetupMixin:
 
     def _build_viewer_header(self, view: QVBoxLayout) -> QHBoxLayout:
         """构建文件查看器顶部标题栏与工具按钮。"""
-        self.viewer_bar = _PaneHeaderBar(self.viewer, height=None)
+        self.viewer_bar = _PaneHeaderBar(
+            self.viewer, height=None, token='hairline', dark_alpha=150, light_alpha=110
+        )
         self.viewer_bar.setObjectName("workspaceViewerBar")
-        set_ui_height(self.viewer_bar, 36)
+        set_ui_height(self.viewer_bar, 28)
         toolbar = QHBoxLayout(self.viewer_bar)
-        toolbar.setContentsMargins(14, 4, 12, 4)
+        toolbar.setContentsMargins(12, 0, 8, 0)
         toolbar.setSpacing(6)
         self._viewer_file_icon = QLabel(self.viewer_bar)
-        self._viewer_file_icon.setFixedSize(16, 16)
+        set_ui_size(self._viewer_file_icon, 14)
         self._viewer_file_icon.hide()
         toolbar.addWidget(self._viewer_file_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         self.viewer_name = QLabel("文件预览")
@@ -301,7 +303,13 @@ class _WorkspaceSetupMixin:
         set_ui_size(self.attach_button, 26)
         self.attach_button.setAccessibleName('加入对话')
         secondary.addWidget(self.attach_button, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.viewer_refresh_button = self._tool('refresh', '刷新', self.refresh_preview, toolbar, scaled=True)
+        actions_row = QHBoxLayout()
+        actions_row.setContentsMargins(0, 0, 0, 0)
+        actions_row.setSpacing(2)
+        self.viewer_refresh_button = self._tool(
+            'refresh', '刷新', self.refresh_preview, actions_row,
+            scaled=True, size=22, radius=11, icon_size=18,
+        )
         self.viewer_refresh_button.setObjectName('workspaceRefresh')
         self.viewer_refresh_button.setEnabled(False)
         self.find_button = self._tool('search', '查找 · Ctrl+F', lambda: self.code_find.open(), secondary, scaled=True)
@@ -317,8 +325,15 @@ class _WorkspaceSetupMixin:
         secondary.addWidget(self.zoom_label)
         self.zoom_in = self._tool("plus", "放大图片", lambda: self.alter_zoom(25), secondary, scaled=True)
         self.fit_button = self._tool("fit", "适应窗口", self.toggle_fit, secondary, scaled=True)
-        self.save_button = self._tool("save", "另存为", self.save_image, toolbar, scaled=True)
-        self.more_button = self._tool('more', '更多', self._file_menu, toolbar, scaled=True)
+        self.save_button = self._tool(
+            "save", "另存为", self.save_image, actions_row,
+            scaled=True, size=22, radius=11, icon_size=16,
+        )
+        self.more_button = self._tool(
+            'more', '更多', self._file_menu, actions_row,
+            scaled=True, size=22, radius=11, icon_size=16,
+        )
+        toolbar.addLayout(actions_row)
         # ⋯ 是开关不是单向触发：再点一次收起交给 PopupToggle（它认 press 和 dblclick，
         # 判开关统一走 popup_open）。只挂一次，弹层每次重建不用重挂。
         self.file_menu_popup = None
@@ -400,29 +415,44 @@ class _WorkspaceSetupMixin:
         """构建变更页顶部范围分段栏、统计胶囊与提交按钮。"""
         self.change_totals = DiffStatsLabel('暂无文件改动')
         self.change_totals.setObjectName('workspaceChangeTotals')
-        self.change_totals.setFont(navigation_font(12.5, 500))
-        self.change_totals.setFixedHeight(28)
+        totals_font = workspace_mono_font(12, scaled=False)
+        typography.apply_font_weight(totals_font, 500)
+        self.change_totals.setFont(totals_font)
+        set_ui_height(self.change_totals, 28)
         self.change_totals.setMinimumWidth(0)
         self.change_totals.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
-        self._change_topbar = _PaneHeaderBar(self.changes_page, height=44)
+        self._change_topbar = _PaneHeaderBar(
+            self.changes_page,
+            height=None,
+            on_resize=self._changes._sync_topbar_density,
+        )
         self._change_topbar.setObjectName('workspaceChangeTopBar')
+        set_ui_height(self._change_topbar, 42)
         top_row = QHBoxLayout(self._change_topbar)
         top_row.setContentsMargins(12, 0, 10, 0)
-        top_row.setSpacing(8)
+        top_row.setSpacing(10)
         self.change_scope_bar = ChangeScopeSegmentBar(self.set_change_scope, self._change_topbar)
         top_row.addWidget(self.change_scope_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._change_stats_divider = QFrame(self._change_topbar)
+        self._change_stats_divider.setObjectName('workspaceChangeDivider')
+        self._change_stats_divider.setFixedSize(1, 14)
+        self._change_stats_divider.hide()
+        top_row.addWidget(self._change_stats_divider, 0, Qt.AlignmentFlag.AlignVCenter)
         summary_group = QHBoxLayout()
-        summary_group.setContentsMargins(2, 0, 0, 0)
-        summary_group.setSpacing(6)
+        summary_group.setContentsMargins(0, 0, 0, 0)
+        summary_group.setSpacing(7)
         self._change_files_pill = CrispTextLabel('', self._change_topbar, role='muted')
         self._change_files_pill.setObjectName('workspaceChangeFilesPill')
-        self._change_files_pill.setFont(navigation_font(12.5, 500))
-        self._change_files_pill.setFixedHeight(28)
+        self._change_files_pill.setFont(navigation_font(12, 500))
+        set_ui_height(self._change_files_pill, 28)
         self._change_files_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._change_files_pill.hide()
         summary_group.addWidget(self._change_files_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         summary_group.addWidget(self.change_totals, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._change_ratio_bar = DiffRatioBar(self._change_topbar, width=32, height=4)
+        self._change_ratio_bar.hide()
+        summary_group.addWidget(self._change_ratio_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         top_row.addLayout(summary_group)
         top_row.addStretch(1)
         from codepulse.desktop.workspace.desktop_commit_dialog import CommitSplitButton
@@ -437,15 +467,17 @@ class _WorkspaceSetupMixin:
         top_row.addWidget(self.change_commit_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self._change_topbar_divider = QFrame(self._change_topbar)
         self._change_topbar_divider.setObjectName('workspaceChangeDivider')
-        self._change_topbar_divider.setFixedSize(1, 16)
+        self._change_topbar_divider.setFixedSize(1, 14)
         top_row.addWidget(self._change_topbar_divider, 0, Qt.AlignmentFlag.AlignVCenter)
         tools_row = QHBoxLayout()
         tools_row.setContentsMargins(0, 0, 0, 0)
         tools_row.setSpacing(2)
-        self.change_filter_button = self._tool('search', '筛选变更', self._toggle_change_filter, tools_row)
+        self.change_filter_button = self._tool('search', '筛选变更', self._toggle_change_filter, tools_row,
+                                               size=28, radius=14, icon_size=15)
         self.change_filter_button.setObjectName('workspaceChangeFilterBtn')
         self.change_filter_button.setCheckable(True)
-        self.change_refresh_button = self._tool('refresh', '刷新变更', self.refresh, tools_row)
+        self.change_refresh_button = self._tool('refresh', '刷新变更', self.refresh, tools_row,
+                                                size=28, radius=14, icon_size=15)
         top_row.addLayout(tools_row)
         change_layout.addWidget(self._change_topbar)
 
@@ -528,9 +560,15 @@ class _WorkspaceSetupMixin:
 
     def _build_changes_diff_header(self) -> None:
         """构建当前选中变更文件的折叠标题条与二次操作动作。"""
+        from codepulse.font_catalog import UI_FONT_STACK
+        self._change_file_chevron = _AccordionChevron(True)
         self.change_actions = _ChangeAccordionHeader(
-            self._toggle_active_diff, self.change_detail_body, on_resize=self._elide_change_header
+            self._toggle_active_diff,
+            self.change_detail_body,
+            on_resize=self._elide_change_header,
+            on_hover=self._change_file_chevron.set_hovered,
         )
+        self._change_file_chevron.setParent(self.change_actions)
         self.change_actions.setObjectName('workspaceChangeToolbar')
         self.change_actions.setProperty(ABSOLUTE_TEXT, True)
         change_actions = QHBoxLayout(self.change_actions)
@@ -542,8 +580,10 @@ class _WorkspaceSetupMixin:
         self._change_file_title = CrispTextLabel('', self.change_actions)
         self._change_file_title.setObjectName('workspaceChangeFileTitle')
         self._change_file_title.setProperty(ABSOLUTE_TEXT, True)
-        header_families = ('Google Sans Code', 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', 'Resource Han Rounded CN')
-        header_title_font = text_font(14, family=header_families[0], families=header_families, scaled=False)
+        # Keep the diff header filename on the exact same Inter + Noto Sans SC stack
+        # as WorkbenchChangeDelegate so both sides of the splitter read as one UI.
+        header_families = tuple(dict.fromkeys((UI_FONT_STACK[0], 'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei UI', *UI_FONT_STACK)))
+        header_title_font = text_font(13, family=header_families[0], families=header_families, scaled=False)
         typography.apply_font_weight(header_title_font, 500)
         header_title_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         self._change_file_title.setFont(header_title_font)
@@ -555,7 +595,7 @@ class _WorkspaceSetupMixin:
         )
         self._change_file_dir.setObjectName('workspaceChangeFileDir')
         self._change_file_dir.setProperty(ABSOLUTE_TEXT, True)
-        header_dir_font = text_font(12, family=header_families[0], families=header_families, scaled=False)
+        header_dir_font = text_font(11.5, family=header_families[0], families=header_families, scaled=False)
         header_dir_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         self._change_file_dir.setFont(header_dir_font)
         self._change_file_dir.setMinimumWidth(0)
@@ -566,12 +606,12 @@ class _WorkspaceSetupMixin:
         self._change_file_stats.setObjectName('workspaceChangeFileStats')
         self._change_file_stats.setProperty(ABSOLUTE_TEXT, True)
         header_stats_font = workspace_mono_font(12, scaled=False)
+        typography.apply_font_weight(header_stats_font, 500)
         header_stats_font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         self._change_file_stats.setFont(header_stats_font)
         self._change_file_stats.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         change_actions.addWidget(self._change_file_stats, 0, Qt.AlignmentFlag.AlignVCenter)
         change_actions.addSpacing(4)
-        self._change_file_chevron = _AccordionChevron(True, self.change_actions)
         change_actions.addWidget(self._change_file_chevron, 0, Qt.AlignmentFlag.AlignVCenter)
         from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
         mark_hover_passthrough(
@@ -674,14 +714,17 @@ class _WorkspaceSetupMixin:
         self._palette_pending = False
         self.dark = theme.is_dark()
         self._animation_palette = theme.animation_enabled()
+        self._overlay_revision = theme.overlay_revision()
         nav_px = typography.ui_px(13)
         scaled_r26 = max(13, typography.ui_px(26) // 2)
+        scaled_r22 = max(10, typography.ui_px(22) // 2)
         dpr = round(float(self.devicePixelRatioF() or 1.0), 3)
         palette_key = (
             self.dark,
-            self._animation_palette,
+            self._overlay_revision,
             nav_px,
             scaled_r26,
+            scaled_r22,
             typography.font_css(),
             theme.current(),
             dpr,
@@ -696,8 +739,9 @@ class _WorkspaceSetupMixin:
         qss, ink, muted, ui_sans_css, code_mono_css = build_workspace_stylesheet(
             dark=self.dark,
             animation_palette=self._animation_palette,
-            nav_px=nav_px,
+            nav_px=13,
             scaled_r26=scaled_r26,
+            scaled_r22=scaled_r22,
         )
         theme.apply_stylesheet(self, qss)
         self._sync_palette_children(ink, muted, ui_sans_css, code_mono_css)
@@ -714,9 +758,9 @@ class _WorkspaceSetupMixin:
         self.diff.viewport().update()
         self.change_actions.setStyleSheet(
             f"#workspaceChangeToolbar {{ padding:0; }}"
-            f"#workspaceChangeFileTitle {{ color:{ink}; font-family:{ui_sans_css}; font-size:14px; font-weight:500; }}"
-            f"#workspaceChangeFileDir {{ color:{muted}; font-family:{ui_sans_css}; font-size:12px; font-weight:400; }}"
-            f"#workspaceChangeFileStats {{ font-family:{code_mono_css}; font-size:12px; font-weight:400; }}"
+            f"#workspaceChangeFileTitle {{ color:{ink}; font-family:{ui_sans_css}; font-size:13px; font-weight:500; }}"
+            f"#workspaceChangeFileDir {{ color:{muted}; font-family:{ui_sans_css}; font-size:11.5px; font-weight:400; }}"
+            f"#workspaceChangeFileStats {{ font-family:{code_mono_css}; font-size:12px; font-weight:500; }}"
         )
         self.change_actions.update()
         self.change_splitter._grip.update()

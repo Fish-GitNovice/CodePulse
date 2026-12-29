@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.font_catalog import UI_FONT_STACK_CSS, WORKSPACE_MONO_FONT_STACK_CSS
+
+
+def workspace_bg_token() -> str:
+    """Return the right workspace background token (matches chat layout canvas)."""
+    return "canvas"
 
 
 def build_workspace_stylesheet(
@@ -11,8 +17,11 @@ def build_workspace_stylesheet(
     animation_palette: bool,
     nav_px: int,
     scaled_r26: int,
+    scaled_r22: int | None = None,
 ) -> tuple[str, str, str, str, str]:
     """根据当前主题与缩放参数生成工作台样式表，返回 `(qss, ink, muted, ui_sans_css, code_mono_css)`。"""
+    if scaled_r22 is None:
+        scaled_r22 = max(10, ui_px(22) // 2)
     elevated, ink, muted, border, hover = (
         theme.token(key) for key in ("field", "ink", "muted", "border", "hover")
     )
@@ -48,7 +57,7 @@ def build_workspace_stylesheet(
             #fileWorkspace #workspaceProjectMark:hover {{ background:{hover}; }}
             #fileWorkspace #workspaceExplorerToggle:checked {{ background:{selection}; color:{ink}; }}
             #fileWorkspace #workspaceTitle {{ font-weight:700; padding:0 5px; }}
-            #fileWorkspace #workspaceFileTitle {{ font-weight:500; font-size:12.5px; color:{ink}; }}
+            #fileWorkspace #workspaceFileTitle {{ font-weight:500; font-size:12px; color:{ink}; }}
             #fileWorkspace #workbenchActions {{ background:transparent; }}
             #fileWorkspace QPushButton#workbenchAction {{ background:transparent; border:0; padding:0; }}
             #fileWorkspace #workspaceBrowserBar, #fileWorkspace #workspaceTerminalBar {{ border:0; }}
@@ -73,6 +82,8 @@ def build_workspace_stylesheet(
             #fileWorkspace #workspaceChangeFileStats {{ font-family:{code_mono_css}; }}
             #fileWorkspace QPushButton {{ padding:3px; border-radius:6px; color:{muted}; }}
             #fileWorkspace QPushButton[circleTool="true"] {{ padding:0; border-radius:14px; }}
+            #fileWorkspace QPushButton[circleTool="true"][circleSize="22"] {{ border-radius:11px; }}
+            #fileWorkspace QPushButton[circleTool="true"][circleSize="22"][circleScaled="true"] {{ border-radius:{scaled_r22}px; }}
             #fileWorkspace QPushButton[circleTool="true"][circleSize="26"] {{ border-radius:13px; }}
             #fileWorkspace QPushButton[circleTool="true"][circleSize="26"][circleScaled="true"] {{ border-radius:{scaled_r26}px; }}
             #fileWorkspace QPushButton:hover {{ background:{hover}; color:{ink}; }}
@@ -89,7 +100,8 @@ def build_workspace_stylesheet(
             #fileWorkspace QLineEdit {{ background:{elevated}; border:1px solid {border}; border-radius:5px; padding:6px; }}
             #fileWorkspace QLineEdit:focus {{ background:{hover}; }}
             #fileWorkspace QTreeView, #fileWorkspace QListWidget {{ background:transparent; outline:0; }}
-            #fileWorkspace QTreeView::item, #fileWorkspace QListWidget::item {{ height:27px; border-radius:5px; padding-right:4px; }}
+            #fileWorkspace QTreeView::item {{ border-radius:5px; padding-right:4px; }}
+            #fileWorkspace QListWidget::item {{ height:{ui_px(27)}px; border-radius:5px; padding-right:4px; }}
             #fileWorkspace QTreeView::item:hover:!selected, #fileWorkspace QListWidget::item:hover:!selected {{ background:{hover}; }}
             #fileWorkspace QTreeView::item:selected, #fileWorkspace QListWidget::item:selected {{ background:{selection}; color:{ink}; }}
             #fileWorkspace QTreeView::branch {{ image:none; }}
@@ -113,7 +125,7 @@ def build_workspace_stylesheet(
             #fileWorkspace QTabBar#workspaceChangeSource::tab:disabled {{ color:{theme.token('faint')}; }}
             #fileWorkspace #workspaceChanges > QLabel#workspaceMuted {{ padding:9px 0 10px; font-size:12px; color:{muted}; }}
             #fileWorkspace #workspaceEmptyTitle {{ color:{muted}; font-size:13px; font-weight:400; }}
-            #fileWorkspace #workspaceChangedFiles {{ border:0; background:transparent; padding:4px 0; }}
+            #fileWorkspace #workspaceChangedFiles {{ border:0; background:transparent; padding:3px 0 4px 0; }}
             #fileWorkspace #workspaceChangedFiles::item,
             #fileWorkspace #workspaceChangedFiles::item:hover:!selected,
             #fileWorkspace #workspaceChangedFiles::item:selected {{ background:transparent; border:0; padding:0; margin:0; }}
@@ -123,14 +135,16 @@ def build_workspace_stylesheet(
             #fileWorkspace #workbenchArtifacts::item:selected {{ background:transparent; border:0; padding:0; margin:0; }}
             #fileWorkspace QAbstractScrollArea::corner {{ background:transparent; border:0; }}
             #fileWorkspace QTabBar#workbenchTabs::tab {{ padding:0 12px; border-radius:14px; color:{ink}; }}
-            #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{selection if animation_palette else '#29292e' if dark else selection}; font-weight:700; }}
+            #fileWorkspace QTabBar#workbenchTabs::tab:selected {{ background:{selection if animation_palette else '#29292e' if dark else selection}; font-weight:500; }}
             #fileWorkspace #workspaceBrowserTitle {{ font-size:13px; font-weight:400; color:{muted}; }}
             #fileWorkspace #workspaceBrowserHint {{ font-size:12.5px; color:{muted}; }}
             #fileWorkspace #workspaceBrowserProgress {{ border:0; background:transparent; }}
             #fileWorkspace #workspaceBrowserProgress::chunk {{ background:{muted}; }}
+            #fileWorkspace QTreeView#workspaceFileTree,
+            #fileWorkspace QTreeView#workspaceFileTree::item,
             #fileWorkspace QTreeView#workspaceFullTree,
             #fileWorkspace QTreeView#workspaceFullTree::item {{ font-family:{ui_sans_css}; font-size:{nav_px}px; font-weight:500; }}
-            #fileWorkspace #workspaceFullTree::item {{ height:30px; font-size:{nav_px}px; padding-left:2px; background:transparent; border:0; }}
+            #fileWorkspace #workspaceFullTree::item {{ padding-left:2px; background:transparent; border:0; }}
             #fileWorkspace #workspaceFullTree::item:hover:!selected,
             #fileWorkspace #workspaceFullTree::item:selected,
             #fileWorkspace #workspaceFullTree::branch,
@@ -147,9 +161,9 @@ def build_workspace_stylesheet(
             #fileWorkspace #workspaceChangeSidebar {{ border:0; background:transparent; }}
             #fileWorkspace #workspaceChangeDivider {{ background:{divider}; }}
             #fileWorkspace #workspaceChangeFilesPill {{ color:{muted}; background:transparent; border:0; padding:0; font-size:12px; font-weight:500; }}
-            #fileWorkspace QPushButton#workspaceChangeFilterBtn:checked {{ background:{'rgba(74, 144, 226, 0.22)' if dark else 'rgba(47, 117, 195, 0.13)'}; color:{'#79b8ff' if dark else '#2f75c3'}; }}
+            #fileWorkspace QPushButton#workspaceChangeFilterBtn:checked {{ background:{selection}; color:{ink}; }}
             #fileWorkspace #workspaceCommitBtn {{ background:transparent; border:0; padding:0; }}
-            #fileWorkspace #workspaceChangeTotals {{ color:{ink}; font-size:12px; font-weight:500; padding:0; }}
+            #fileWorkspace #workspaceChangeTotals {{ color:{ink}; font-family:{code_mono_css}; font-size:12px; font-weight:500; padding:0; }}
             #fileWorkspace #workspaceChangePrompt {{ color:{theme.token('muted')}; font-size:13px; padding:24px; }}
             #fileWorkspace #workspaceChangeToolbar {{ padding:0; }}
             #fileWorkspace QPlainTextEdit#workspaceDiff {{ border:0; border-radius:0; padding:0; }}

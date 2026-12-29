@@ -29,25 +29,50 @@ _COMMIT_DIVIDER = QColor(0, 0, 0, 22)
 
 
 def _pill_half_path(rect: QRectF, *, side: str) -> QPainterPath:
-    r = rect.height() / 2.0
+    r = min(rect.width(), rect.height() / 2.0)
     path = QPainterPath()
     if side == 'left':
         path.moveTo(rect.left() + r, rect.top())
         path.lineTo(rect.right(), rect.top())
         path.lineTo(rect.right(), rect.bottom())
         path.lineTo(rect.left() + r, rect.bottom())
-        path.arcTo(QRectF(rect.left(), rect.top(), 2 * r, rect.height()), 270, -180)
+        path.arcTo(QRectF(rect.left(), rect.top(), 2.0 * r, rect.height()), 270.0, -180.0)
     else:
         path.moveTo(rect.left(), rect.top())
         path.lineTo(rect.right() - r, rect.top())
-        path.arcTo(QRectF(rect.right() - 2 * r, rect.top(), 2 * r, rect.height()), 90, -180)
+        path.arcTo(QRectF(rect.right() - 2.0 * r, rect.top(), 2.0 * r, rect.height()), 90.0, -180.0)
         path.lineTo(rect.left(), rect.bottom())
     path.closeSubpath()
     return path
 
 
+def _mono_cta_colors(*, hovered: bool = False, pressed: bool = False, enabled: bool = True):
+    dark = theme.is_dark()
+    if not enabled:
+        return theme.token_color('selected'), theme.token_color('faint'), QColor(0, 0, 0, 0)
+    if dark:
+        if pressed:
+            fill = QColor('#d8d9de')
+        elif hovered:
+            fill = QColor('#ffffff')
+        else:
+            fill = QColor('#f0f0f2')
+        ink = QColor('#111216')
+        divider = QColor(0, 0, 0, 40)
+    else:
+        if pressed:
+            fill = QColor('#0e0f11')
+        elif hovered:
+            fill = QColor('#2d3036')
+        else:
+            fill = QColor('#1a1c1f')
+        ink = QColor('#ffffff')
+        divider = QColor(255, 255, 255, 56)
+    return fill, ink, divider
+
+
 class _PillTextButton(QPushButton):
-    """Primary pill half rendered with grayscale AA so white-on-blue text stays fringe-free."""
+    """Primary monochrome pill button half rendered with grayscale AA text."""
 
     def __init__(self, text: str, parent=None):
         super().__init__(text, parent)
@@ -61,19 +86,24 @@ class _PillTextButton(QPushButton):
 
     def paintEvent(self, event):
         rect = QRectF(self.rect())
+        fill, ink, _ = _mono_cta_colors(
+            hovered=self.underMouse(),
+            pressed=self.isDown(),
+            enabled=self.isEnabled(),
+        )
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if self.isDown() or self.underMouse():
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(_COMMIT_BLUE_PRESSED if self.isDown() else _COMMIT_BLUE_HOVER))
+                painter.setBrush(fill)
                 if self._full_pill:
                     radius = rect.height() / 2.0
                     painter.drawRoundedRect(rect, radius, radius)
                 else:
                     painter.drawPath(_pill_half_path(rect, side='left'))
             painter.setFont(self.font())
-            painter.setPen(QColor('#ffffff' if self.isEnabled() else '#c4d9f2'))
-            text_rect = rect if self._full_pill else rect.adjusted(2, 0, 0, 0)
+            painter.setPen(ink)
+            text_rect = rect if self._full_pill else rect.adjusted(2.0, 0.0, 0.0, 0.0)
             draw_sidebar_text(
                 painter,
                 text_rect,
@@ -83,42 +113,47 @@ class _PillTextButton(QPushButton):
 
 
 class _PillChevronButton(QPushButton):
-    """Right dropdown half of the blue split commit pill."""
+    """Right dropdown half of the monochrome split commit pill."""
 
     def paintEvent(self, event):
         rect = QRectF(self.rect())
+        fill, ink, divider = _mono_cta_colors(
+            hovered=self.underMouse(),
+            pressed=self.isDown(),
+            enabled=self.isEnabled(),
+        )
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if self.isDown() or self.underMouse():
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(_COMMIT_BLUE_PRESSED if self.isDown() else _COMMIT_BLUE_HOVER))
+                painter.setBrush(fill)
                 painter.drawPath(_pill_half_path(rect, side='right'))
-            painter.fillRect(QRectF(0.0, 0.0, 1.0, rect.height()), _COMMIT_DIVIDER)
+            painter.fillRect(QRectF(0.0, 7.0, 1.0, max(0.0, rect.height() - 14.0)), divider)
             draw_chevron(
                 painter,
-                QPointF(rect.center().x() - 0.5, rect.center().y()),
+                QPointF(rect.center().x() - 1.0, rect.center().y()),
                 direction='down',
-                size=3.2,
-                color='#ffffff',
+                size=2.9,
+                color=ink,
             )
 
 
 class CommitSplitButton(QFrame):
-    """Split blue capsule button (`提交 | ⌄`) matching Figure 1."""
+    """High-contrast monochrome split pill (`提交 | ⌄`) aligned with CodePulse's minimal chrome."""
 
     def __init__(self, on_commit, on_menu, parent=None):
         super().__init__(parent)
         self.setObjectName('workspaceCommitBtn')
-        set_ui_height(self, 26)
+        set_ui_height(self, 28)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
 
         self.primary_button = _PillTextButton('提交', self)
-        self.primary_button.setFont(navigation_font(12.5, 400))
+        self.primary_button.setFont(navigation_font(12, 500))
         self.primary_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.primary_button.setToolTip('提交更改')
-        self.primary_button.setFixedWidth(ui_px(45))
+        self.primary_button.setFixedWidth(ui_px(48))
         self.primary_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self.primary_button.clicked.connect(on_commit)
         row.addWidget(self.primary_button)
@@ -126,7 +161,7 @@ class CommitSplitButton(QFrame):
         self.dropdown_button = _PillChevronButton('', self)
         self.dropdown_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.dropdown_button.setToolTip('更多操作')
-        self.dropdown_button.setFixedWidth(ui_px(26))
+        self.dropdown_button.setFixedWidth(ui_px(24))
         self.dropdown_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
         self.dropdown_button.clicked.connect(on_menu)
         row.addWidget(self.dropdown_button)
@@ -139,17 +174,18 @@ class CommitSplitButton(QFrame):
         self._dropdown_visible = visible
         self.dropdown_button.setVisible(visible)
         self.primary_button.set_full_pill(not visible)
-        self.primary_button.setFixedWidth(ui_px(45) if visible else ui_px(56))
+        self.primary_button.setFixedWidth(ui_px(48) if visible else ui_px(58))
         self.updateGeometry()
         self.update()
 
     def paintEvent(self, event):
         rect = QRectF(self.rect())
         radius = rect.height() / 2.0
+        fill, _, _ = _mono_cta_colors(enabled=self.isEnabled())
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(_COMMIT_BLUE))
+            painter.setBrush(fill)
             painter.drawRoundedRect(rect, radius, radius)
 
     def click(self):
@@ -257,7 +293,7 @@ class CommitDialog(GlassDialog):
         head.setSpacing(8)
         self.title_label = QLabel('追加提交' if self._amend else '提交更改', self)
         self.title_label.setObjectName('commitDialogTitle')
-        self.title_label.setFont(navigation_font(15, 600))
+        self.title_label.setFont(navigation_font(15, 500))
         head.addWidget(self.title_label, 1)
         self.close_button = QPushButton(self)
         self.close_button.setObjectName('commitDialogClose')
@@ -338,7 +374,7 @@ class CommitDialog(GlassDialog):
 
         self.submit_button = QPushButton('追加提交' if self._amend else '提交', self)
         self.submit_button.setObjectName('commitSubmitBtn')
-        self.submit_button.setFont(navigation_font(12.5, 600))
+        self.submit_button.setFont(navigation_font(12.5, 500))
         self.submit_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.submit_button.setToolTip('提交 · Ctrl+Enter')
         set_ui_height(self.submit_button, 32)
@@ -394,11 +430,11 @@ class CommitDialog(GlassDialog):
                 border:1px solid {field_focus};
             }}
             #commitDialog QPushButton#commitCancelBtn {{
-                background:{cancel_bg}; color:{ink_soft}; border:1px solid {pill_border}; border-radius:9px; padding:0 14px 2px 14px;
+                background:{cancel_bg}; color:{ink_soft}; border:1px solid {pill_border}; border-radius:9px; padding:0 14px;
             }}
             #commitDialog QPushButton#commitCancelBtn:hover {{ background:{cancel_hover}; color:{ink}; }}
             #commitDialog QPushButton#commitSubmitBtn {{
-                background:{_COMMIT_BLUE}; color:#ffffff; border:0; border-radius:9px; padding:0 16px 2px 16px; font-weight:500;
+                background:{_COMMIT_BLUE}; color:#ffffff; border:0; border-radius:9px; padding:0 16px; font-weight:500;
             }}
             #commitDialog QPushButton#commitSubmitBtn:hover {{ background:{_COMMIT_BLUE_HOVER}; }}
             #commitDialog QPushButton#commitSubmitBtn:pressed {{ background:{_COMMIT_BLUE_PRESSED}; }}

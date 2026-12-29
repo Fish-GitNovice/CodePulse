@@ -149,7 +149,6 @@ class LineNumbers(QWidget):
             band_lookup = getattr(editor, 'diff_row_band', None) if diff_bands else None
             painter.setFont(gutter_font)
             painter.setPen(muted_color)
-            block = editor.firstVisibleBlock()
             run_fill = None
             run_bar = None
             run_top = 0.0
@@ -157,43 +156,37 @@ class LineNumbers(QWidget):
             clip_top = event.rect().top()
             clip_bottom = event.rect().bottom()
             eps = 1.0 / dpr
-            while block.isValid():
-                if block.isVisible():
-                    band = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
-                    if band.top() > clip_bottom:
-                        break
-                    if band.bottom() >= clip_top:
-                        index = block.blockNumber()
-                        if band_lookup is not None and pad_after_stripe > 0:
-                            fill, bar = band_lookup(block.text(), index)
-                            if (
-                                inline_ranges
-                                and index in inline_ranges
-                                and inline_ranges[index]
-                                and inline_ranges[index][0][0] == 0
-                            ):
-                                emph_pal = pal or {}
-                                kind = line_kinds[index] if index < len(line_kinds) else ''
-                                if kind == '+' and 'added_emph' in emph_pal:
-                                    fill = emph_pal['added_emph']
-                                elif kind == '-' and 'removed_emph' in emph_pal:
-                                    fill = emph_pal['removed_emph']
-                            y0 = round(band.top() * dpr) / dpr
-                            y1 = round(band.bottom() * dpr) / dpr
-                            if y1 > y0:
-                                if fill is run_fill and bar is run_bar and abs(y0 - run_bottom) <= eps:
-                                    run_bottom = y1
-                                else:
-                                    if run_bottom > run_top:
-                                        if run_fill is not None:
-                                            painter.fillRect(QRectF(stripe_x, run_top, pad_after_stripe, run_bottom - run_top), run_fill)
-                                        if run_bar is not None:
-                                            painter.fillRect(QRectF(stripe_x, run_top, 2.0, run_bottom - run_top), run_bar)
-                                    run_fill, run_bar, run_top, run_bottom = fill, bar, y0, y1
-                        number = line_numbers[index] if index < len(line_numbers) else None
-                        if number is not None:
-                            self._draw_number(painter, block, number, band.top(), stripe_x - inset, gutter_metrics)
-                block = block.next()
+            for block, top, bottom in editor.visible_block_spans(clip_top, clip_bottom):
+                index = block.blockNumber()
+                if band_lookup is not None and pad_after_stripe > 0:
+                    fill, bar = band_lookup(block.text(), index)
+                    if (
+                        inline_ranges
+                        and index in inline_ranges
+                        and inline_ranges[index]
+                        and inline_ranges[index][0][0] == 0
+                    ):
+                        emph_pal = pal or {}
+                        kind = line_kinds[index] if index < len(line_kinds) else ''
+                        if kind == '+' and 'added_emph' in emph_pal:
+                            fill = emph_pal['added_emph']
+                        elif kind == '-' and 'removed_emph' in emph_pal:
+                            fill = emph_pal['removed_emph']
+                    y0 = round(top * dpr) / dpr
+                    y1 = round(bottom * dpr) / dpr
+                    if y1 > y0:
+                        if fill is run_fill and bar is run_bar and abs(y0 - run_bottom) <= eps:
+                            run_bottom = y1
+                        else:
+                            if run_bottom > run_top:
+                                if run_fill is not None:
+                                    painter.fillRect(QRectF(stripe_x, run_top, pad_after_stripe, run_bottom - run_top), run_fill)
+                                if run_bar is not None:
+                                    painter.fillRect(QRectF(stripe_x, run_top, 2.0, run_bottom - run_top), run_bar)
+                            run_fill, run_bar, run_top, run_bottom = fill, bar, y0, y1
+                number = line_numbers[index] if index < len(line_numbers) else None
+                if number is not None:
+                    self._draw_number(painter, block, number, top, stripe_x - inset, gutter_metrics)
             if run_bottom > run_top:
                 if run_fill is not None:
                     painter.fillRect(QRectF(stripe_x, run_top, pad_after_stripe, run_bottom - run_top), run_fill)
@@ -217,6 +210,20 @@ class NumberedCode(ContainWheelMixin, QPlainTextEdit):
         self.highlighter = CodeHighlighter(self.document())
         self.updateRequest.connect(lambda *_: self.gutter.update())
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(' ') * 4)
+
+    def visible_block_spans(self, clip_top, clip_bottom):
+        """按视口坐标顺序返回可见块及上下沿，保留折行、Diff 内边距和部分滚出的首行。"""
+        block = self.firstVisibleBlock()
+        # 逐块调用 blockBoundingGeometry 会反复累加从首个可见块到该块的高度。
+        # 从同一个原点往下走一遍即可；只在绘制时按设备像素取整。
+        top = self.contentOffset().y()
+        while block.isValid() and top <= clip_bottom:
+            if block.isVisible():
+                bottom = top + self.blockBoundingRect(block).height()
+                if bottom >= clip_top:
+                    yield block, top, bottom
+                top = bottom
+            block = block.next()
 
     def place_gutter(self):
         """把行号栏挂在**视口**的左上角，而不是编辑器原点。
@@ -244,8 +251,27 @@ class NumberedCode(ContainWheelMixin, QPlainTextEdit):
         self.gutter_width = max(48, self.fontMetrics().horizontalAdvance('9') * digits + 22)
         self.setViewportMargins(self.gutter_width, 0, 0, 0)
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(' ') * 4)
-        height = min(self.max_height, max(self.fontMetrics().lineSpacing() + 12, len(self.line_numbers) * self.fontMetrics().lineSpacing() + 12))
-        self.setFixedHeight(height + self.horizontalScrollBar().sizeHint().height())
+        document = self.document()
+        layout = document.documentLayout()
+        doc_margin = document.documentMargin()
+        extra = max(12.0, doc_margin * 2.0 + 4.0)
+        total = 0.0
+        block = document.firstBlock()
+        while block.isValid() and total < self.max_height:
+            if block.isVisible():
+                layout.ensureBlockLayout(block)
+                total += self.blockBoundingRect(block).height()
+            block = block.next()
+        min_height = self.fontMetrics().lineSpacing() + extra
+        height = min(self.max_height, max(round(min_height), round(total + extra)))
+        hbar = self.horizontalScrollBar()
+        hbar_height = (
+            0
+            if (getattr(hbar, '_overlay', False)
+                or self.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            else (hbar.height() if hbar.isVisible() else hbar.sizeHint().height())
+        )
+        self.setFixedHeight(height + hbar_height)
         self.place_gutter()
 
     def resizeEvent(self, event):

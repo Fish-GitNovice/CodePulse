@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from codepulse import quota_feature, userdirs
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_menu import MENU_SHADOW_RING, RoundedMenu
 from codepulse.desktop.theme.desktop_popup import paint_popup_shadow
 from codepulse.desktop.settings.quota_picker import QuotaPicker, candidate_description, quota_button
@@ -592,6 +593,9 @@ class QuotaLoginDialog(QDialog):
     """Isolated WebEngine dialog that passively discovers balance/voucher APIs while signing in."""
 
     completed = Signal(str)
+    _STATUS_STYLE_DEFAULT = "color:#a4b1c6;font-size:12px;font-weight:400;"
+    _STATUS_STYLE_WARN = "color:#fbbf24;font-size:12px;font-weight:400;"
+    _STATUS_STYLE_OK = "color:#4ade80;font-size:12px;font-weight:500;"
 
     def __init__(
         self,
@@ -644,32 +648,33 @@ class QuotaLoginDialog(QDialog):
         self.setWindowTitle(f"控制台额度 · {provider_name}")
         screen = self.screen()
         area = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 860)
-        self.resize(min(1220, area.width() - 48), min(810, area.height() - 72))
+        self.resize(min(ui_px(1220), area.width() - ui_px(48)), min(ui_px(810), area.height() - ui_px(72)))
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        self.setStyleSheet("QDialog { background:#0b0e14; }")
+        # 固定深色控制台弹窗：light=True 防止深色主题反转器篡改字面色值。
+        theme.style_widget(self, "QDialog { background:#0b0e14; }", light=True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
         bar = QWidget(self)
         bar.setObjectName("quotaLoginBar")
-        bar.setStyleSheet("#quotaLoginBar {background:#10131b;border-bottom:1px solid #292f3a;}")
+        theme.style_widget(bar, "#quotaLoginBar {background:#10131b;border-bottom:1px solid #292f3a;}", light=True)
         bar_layout = QHBoxLayout(bar)
-        bar_layout.setContentsMargins(16, 12, 16, 12)
-        bar_layout.setSpacing(8)
+        bar_layout.setContentsMargins(ui_px(16), ui_px(12), ui_px(16), ui_px(12))
+        bar_layout.setSpacing(ui_px(8))
         info = QVBoxLayout()
-        info.setSpacing(3)
+        info.setSpacing(ui_px(3))
         title = QLabel()
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setText(provider_name[:24] + ("…" if len(provider_name) > 24 else ""))
         title.setToolTip(f"{provider_name} · {profile_cfg.label}")
-        title.setStyleSheet("font-weight:700;font-size:14px;color:#f0f4fd;")
-        title.setMinimumWidth(60)
+        theme.style_widget(title, "font-weight:700;font-size:14px;color:#f0f4fd;", light=True)
+        title.setMinimumWidth(ui_px(60))
         info.addWidget(title)
         self._status_lbl = QLabel("登录后，打开账户余额、密钥或套餐页面。")
         self._status_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self._status_lbl.setWordWrap(True)
-        self._status_lbl.setStyleSheet("color:#a4b1c6;font-size:12px;")
+        theme.style_widget(self._status_lbl, self._STATUS_STYLE_DEFAULT, light=True)
         info.addWidget(self._status_lbl)
         bar_layout.addLayout(info, 1)
         home = quota_button("额度页")
@@ -683,13 +688,15 @@ class QuotaLoginDialog(QDialog):
             )
             bar_layout.addWidget(btn_voucher)
         more = quota_button("更多", role="tab")
-        menu_pad = MENU_SHADOW_RING + 5
+        menu_pad = MENU_SHADOW_RING + ui_px(5)
         self._menu = _QuotaMenu(more)
-        self._menu.setStyleSheet(
+        theme.style_widget(
+            self._menu,
             f"QMenu{{background:transparent;color:#e5eaf3;border:none;padding:{menu_pad}px;}}"
-            "QMenu::item{font-size:13px;padding:8px 20px;border-radius:6px;}"
+            f"QMenu::item{{font-size:13px;padding:{ui_px(8)}px {ui_px(20)}px;border-radius:{ui_px(6)}px;}}"
             "QMenu::item:selected{background:#2c3c57;color:white;}"
-            "QMenu::separator{height:1px;background:#343946;margin:4px 8px;}"
+            f"QMenu::separator{{height:1px;background:#343946;margin:{ui_px(4)}px {ui_px(8)}px;}}",
+            light=True,
         )
         self._manual_action = self._menu.addAction("手动录入额度", self._open_manual)
         self._menu.addAction("复制诊断结构", self._on_export_schema_clicked)
@@ -701,6 +708,9 @@ class QuotaLoginDialog(QDialog):
         self._clear_timer.setSingleShot(True)
         self._clear_timer.timeout.connect(self._reset_clear)
         self._choose = quota_button("选择额度")
+        _choose_sp = self._choose.sizePolicy()
+        _choose_sp.setRetainSizeWhenHidden(True)
+        self._choose.setSizePolicy(_choose_sp)
         self._choose.clicked.connect(self._on_primary_clicked)
         bar_layout.addWidget(self._choose)
         if self._is_auto_cookie:
@@ -719,6 +729,9 @@ class QuotaLoginDialog(QDialog):
                 self._sync_button.clicked.connect(self._toggle_scnet)
                 bar_layout.addWidget(self._sync_button)
                 self._background = quota_button("转到后台")
+                _bg_sp = self._background.sizePolicy()
+                _bg_sp.setRetainSizeWhenHidden(True)
+                self._background.setSizePolicy(_bg_sp)
                 self._background.clicked.connect(self.reject)
                 self._background.hide()
                 bar_layout.addWidget(self._background)
@@ -726,14 +739,14 @@ class QuotaLoginDialog(QDialog):
             bar_layout.addWidget(self._auto_button)
         root.addWidget(bar)
         canvas = QWidget(self)
-        canvas.setStyleSheet("QWidget#quotaCanvas {background:#0c0e14;}")
+        theme.style_widget(canvas, "QWidget#quotaCanvas {background:#0c0e14;}", light=True)
         canvas.setObjectName("quotaCanvas")
         body = QGridLayout(canvas)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
         root.addWidget(canvas, 1)
         self._picker = QuotaPicker(model, canvas)
-        self._picker.setFixedWidth(424)
+        self._picker.setFixedWidth(ui_px(424))
         self._picker.hide()
         self._picker.selected.connect(self._on_candidate_picked)
         self._picker.input.textChanged.connect(self._validate_manual)
@@ -788,8 +801,8 @@ class QuotaLoginDialog(QDialog):
         self._web_view.loadFinished.connect(self._sync_load_finished)
         self._web_view.load(QUrl(profile_cfg.login_url))
         body.addWidget(self._web_view, 0, 0, 3, 3)
-        body.setRowMinimumHeight(0, 16)
-        body.setColumnMinimumWidth(2, 16)
+        body.setRowMinimumHeight(0, ui_px(16))
+        body.setColumnMinimumWidth(2, ui_px(16))
         body.setRowStretch(2, 1)
         body.setColumnStretch(0, 1)
         body.addWidget(self._picker, 1, 1, Qt.AlignmentFlag.AlignRight)
@@ -958,13 +971,21 @@ class QuotaLoginDialog(QDialog):
         self._collapse_picker()
         self._reset_clear()
 
+    def _set_status(self, text: str, tone: str = "default") -> None:
+        style = {
+            "warn": self._STATUS_STYLE_WARN,
+            "ok": self._STATUS_STYLE_OK,
+        }.get(tone, self._STATUS_STYLE_DEFAULT)
+        self._status_lbl.setText(text)
+        theme.style_widget(self._status_lbl, style, light=True)
+
     def _read_failed(self) -> None:
         if self._closing or not self._reading:
             return
         self._page_epoch += 1
         self._set_reading(False)
         self._collapse_picker()
-        self._status_lbl.setText("页面识别未完成，请重试或从「更多」手动录入。")
+        self._set_status("页面识别未完成，请重试或从「更多」手动录入。")
 
     def _run_page_script(self, script: str, callback: Callable[[Any], None]) -> None:
         epoch = self._page_epoch
@@ -989,8 +1010,7 @@ class QuotaLoginDialog(QDialog):
         self._sync_wait = 30
         self._background.show()
         self._sync_button.setText("停止同步")
-        self._status_lbl.setText("正在恢复套餐同步…" if self._plan_sync else "正在恢复免费额度同步…")
-        self._web_view.resize(1150, 720)
+        self._set_status("正在恢复套餐同步…" if self._plan_sync else "正在恢复免费额度同步…")
 
     def _restore_step(self) -> None:
         self._sync_wait -= 1
@@ -1064,13 +1084,13 @@ class QuotaLoginDialog(QDialog):
         self._auto_opened = True
         if issue == "login":
             self._auto_button.setText("登录后恢复")
-            self._status_lbl.setText("请在官网完成登录或验证，再点击「登录后恢复」。")
+            self._set_status("请在官网完成登录或验证，再点击「登录后恢复」。")
         else:
             delay = _SCNET_RETRY_MS[self._sync_failures]
             self._sync_failures = min(self._sync_failures + 1, len(_SCNET_RETRY_MS) - 1)
             self._sync_timer.start(delay)
             self._auto_button.setText("立即重试")
-            self._status_lbl.setText("额度页暂不可用。转到后台后自动重试，保留上次余额。")
+            self._set_status("额度页暂不可用。转到后台后自动重试，保留上次余额。")
         self._publish_scnet_issue(issue)
         if not self.isVisible():
             self._set_web_lifecycle(active=False)
@@ -1109,7 +1129,7 @@ class QuotaLoginDialog(QDialog):
         self._sync_timer.stop()
         self._auto_opened = True
         self._sync_button.setText("定时同步")
-        self._status_lbl.setText(message)
+        self._set_status(message)
         if not self.isVisible():
             self.close()
 
@@ -1117,7 +1137,7 @@ class QuotaLoginDialog(QDialog):
         if self._closing or self._reading:
             return
         if self._sync_url or self._restoring or self._sync_pause:
-            self._status_lbl.setText("请先停止当前同步，再切换额度来源。")
+            self._set_status("请先停止当前同步，再切换额度来源。")
             return
         self._page_epoch += 1
         self._collapse_picker()
@@ -1126,14 +1146,14 @@ class QuotaLoginDialog(QDialog):
         self._switch_source.setText("切换到免费额度" if self._plan_sync else "切换到 Token Plan")
         label = "Token Plan" if self._plan_sync else "免费额度"
         self._auto_button.setToolTip(f"读取{label}")
-        self._status_lbl.setText(f"请打开「{label}」，点击自动查询保存，或开启定时同步。")
+        self._set_status(f"请打开「{label}」，点击自动查询保存，或开启定时同步。")
 
     def _toggle_scnet(self) -> None:
         if self._sync_url or self._restoring or self._sync_pause:
             old = scnet_page_snapshot(self._provider_id)
             stopped = dict(old, resumeSync=False, checkingAfterCall=False, syncIssue="")
             if old and not update_scnet_page_snapshot(self._provider_id, old, stopped):
-                self._status_lbl.setText("设置已更改，请再次点击停止。")
+                self._set_status("设置已更改，请再次点击停止。")
                 return
             self._stop_scnet("已停止同步，保留上次额度。")
             invalidate_quota_cache(self._provider_id)
@@ -1268,12 +1288,12 @@ class QuotaLoginDialog(QDialog):
             return
         self._auto_opened = True
         if once:
-            self._status_lbl.setText(time.strftime("%H:%M:%S 已更新套餐余额"))
+            self._set_status(time.strftime("%H:%M:%S 已更新套餐余额"))
         else:
             self._sync_failures = 0
             self._sync_timer.start(_SCNET_RECHECK_MS if self._check_until else _SCNET_NORMAL_MS)
             self._background.show()
-            self._status_lbl.setText(time.strftime(
+            self._set_status(time.strftime(
                 "%H:%M:%S 调用后核对中 · 官网余额暂未变化" if self._check_until else
                 "%H:%M:%S 已同步 · 调用后自动核对，平时每分钟更新"))
             if not self.isVisible():
@@ -1390,19 +1410,19 @@ class QuotaLoginDialog(QDialog):
             return
         if self._profile_cfg.adapter == "scnet_cookie":
             if not self._picker.isVisible() and not self._auto_opened and not self._restoring:
-                self._status_lbl.setText("打开「Token Plan」查看套餐，点击「自动查询」更新余额。" if self._plan_sync else
-                                         "打开「免费额度」页，等列表显示后点击「选择额度」或「自动查询」。")
+                self._set_status("打开「Token Plan」查看套餐，点击「自动查询」更新余额。" if self._plan_sync else
+                                 "打开「免费额度」页，等列表显示后点击「选择额度」或「自动查询」。")
             return
         count = len(self._api_candidates)
         if count:
-            self._status_lbl.setText("已找到额度，请核对后确认。" if self._picker.isVisible() else "已找到额度，点击「选择额度」查看。")
+            self._set_status("已找到额度，请核对后确认。" if self._picker.isVisible() else "已找到额度，点击「选择额度」查看。")
             if not self._auto_opened and not self._is_auto_cookie:
                 self._auto_opened = True
                 self._on_primary_clicked()
         elif self._is_auto_cookie and self._captured_cookies:
-            self._status_lbl.setText("登录成功后可自动查询，也可在费用页选择具体额度。")
+            self._set_status("登录成功后可自动查询，也可在费用页选择具体额度。")
         else:
-            self._status_lbl.setText("登录后打开费用或套餐页，再点击「选择额度」。")
+            self._set_status("登录后打开费用或套餐页，再点击「选择额度」。")
 
     def _open_manual(self) -> None:
         if self._closing or self._reading:
@@ -1411,13 +1431,13 @@ class QuotaLoginDialog(QDialog):
         self._picker.show()
         self._picker.raise_()
         self._picker.manual.setChecked(True)
-        self._status_lbl.setText("只保存本次输入的数值。")
+        self._set_status("只保存本次输入的数值。")
         self._picker.input.setFocus()
 
     def _confirm_clear(self) -> None:
         if not self._clear_pending:
             self._clear_pending = True
-            self._status_lbl.setText("将清除当前提供商的登录记录和已选额度。再次点击确认。")
+            self._set_status("将清除当前提供商的登录记录和已选额度。再次点击确认。")
             self._clear_button.setText("确认清除")
             self._clear_timer.start(5000)
             return
@@ -1472,8 +1492,7 @@ class QuotaLoginDialog(QDialog):
                 max_endpoints=12,
             )
             if not cleaned:
-                self._status_lbl.setText("⚠ 暂未捕获到相关接口，先点开免费额度/代金券页再点「复制结构」")
-                self._status_lbl.setStyleSheet("color:#fbbf24; font-size:12.5px;")
+                self._set_status("⚠ 暂未捕获到相关接口，先点开免费额度/代金券页再点「复制结构」", tone="warn")
                 return
             blob = json.dumps(
                 {"provider": self._provider_name, "endpoints": cleaned},
@@ -1485,10 +1504,10 @@ class QuotaLoginDialog(QDialog):
             clipboard = QApplication.clipboard()
             if clipboard is not None:
                 clipboard.setText(blob)
-            self._status_lbl.setText(
-                f"✓ 已复制 {len(cleaned)} 个脱敏接口结构（无 Cookie/密钥），直接粘贴发我即可"
+            self._set_status(
+                f"✓ 已复制 {len(cleaned)} 个脱敏接口结构（无 Cookie/密钥），直接粘贴发我即可",
+                tone="ok",
             )
-            self._status_lbl.setStyleSheet("color:#4ade80; font-size:12.5px; font-weight:500;")
 
         self._run_page_script(_DRAIN_CAPTURES_JS, lambda raw: self._ingest_captures(raw, then=_after_drain))
 
@@ -1503,26 +1522,26 @@ class QuotaLoginDialog(QDialog):
                 return
             if self._sync_url:
                 self._sync_timer.stop()
-                self._status_lbl.setText("正在刷新额度…")
+                self._set_status("正在刷新额度…")
                 self._reload_scnet()
                 return
             if self._plan_sync:
                 url = self._web_view.url()
                 if url.scheme() != "https" or url.host() != "www.scnet.cn":
-                    self._status_lbl.setText("请先打开 SCNet 的 Token Plan 页面。")
+                    self._set_status("请先打开 SCNet 的 Token Plan 页面。")
                     return
                 self._set_reading(True)
-                self._status_lbl.setText("正在核对套餐余额…")
+                self._set_status("正在核对套餐余额…")
                 self._run_page_script(_SCNET_PLAN_JS, lambda raw: self._sync_scnet(raw, once=True))
                 return
             self._set_reading(True)
-            self._status_lbl.setText("正在核对免费额度表格…")
+            self._set_status("正在核对免费额度表格…")
             self._run_page_script(_DRAIN_CAPTURES_JS, lambda data: self._ingest_captures(
                 data, then=lambda: self._run_page_script(_SCNET_TABLE_JS, self._finish_scnet_table),
             ))
             return
         if not self._captured_cookies:
-            self._status_lbl.setText("请先在控制台完成登录。")
+            self._set_status("请先在控制台完成登录。")
             return
         self._set_reading(True)
 
@@ -1541,7 +1560,7 @@ class QuotaLoginDialog(QDialog):
         self._collapse_picker()
         snapshot = _scnet_table_snapshot(raw)
         if snapshot is None:
-            self._status_lbl.setText("请打开「免费额度」，清除筛选并等全部可用记录显示后重试。")
+            self._set_status("请打开「免费额度」，清除筛选并等全部可用记录显示后重试。")
             return
         if preview:
             self._choose.setText("重新识别")
@@ -1558,14 +1577,14 @@ class QuotaLoginDialog(QDialog):
             ])
             self._picker.show()
             self._picker.raise_()
-            self._status_lbl.setText("为此提供商选一条额度。其他记录会保留在明细里。")
+            self._set_status("为此提供商选一条额度。其他记录会保留在明细里。")
             return
         previous = scnet_page_snapshot(self._provider_id)
         if "selectedRecord" in previous:
             rows = snapshot["quotaRecords"]
             idx = _match_scnet_grant(previous, rows)
             if idx is None:
-                self._status_lbl.setText("原额度已失效或有重复记录，请点击「选择额度」重新确认。")
+                self._set_status("原额度已失效或有重复记录，请点击「选择额度」重新确认。")
                 return
             amount = rows[idx]["remaining"]
             snapshot = dict(previous, quotaRecords=rows, selectedRecord=idx, amount=amount,
@@ -1579,7 +1598,7 @@ class QuotaLoginDialog(QDialog):
         self._set_reading(True)
         self._auto_opened = True
         self._choose.setText("识别中…")
-        self._status_lbl.setText("正在整理当前页面的额度…")
+        self._set_status("正在整理当前页面的额度…")
 
         def after_drain() -> None:
             if self._profile_cfg.adapter == "scnet_cookie":
@@ -1621,7 +1640,7 @@ class QuotaLoginDialog(QDialog):
         ])
         self._picker.show()
         self._picker.raise_()
-        self._status_lbl.setText("请核对额度。切换页面后可重新识别。")
+        self._set_status("请核对额度。切换页面后可重新识别。")
 
     def _on_candidate_picked(self, candidate: dict[str, Any] | None) -> None:
         self._selected = candidate

@@ -1379,22 +1379,16 @@ class ChromiumFreeze(QObject):
 class _DeferredWebResize(QObject):
     """Coordinates live splitter drag and expand transitions for QWebEngineView hosts.
 
-    Resizing `QQuickWidget` / Three.js WebGL render targets on every 16ms drag frame stalls
-    the UI thread (30-160ms/frame) and leaves newly grown RHI texture strips zero-filled with
-    alpha=0, leaking the desktop through translucent windows. Holding view geometry behind an
-    opaque `LiveResizeFrame` during active drags and waiting for an opaque Quick framebuffer
-    before revealing after a sync or expand eliminates both desktop leaks and drag FBO thrash.
+    During continuous movement keep the live viewport at its last size. The opaque
+    parent clips or fills the difference. Only expand transitions use a frozen frame.
     """
 
     SETTLE_WAIT_MS = 90
-    SHRINK_CATCHUP_MS = 100
-    CATCHUP_INTERVAL_MS = 180
     READY_POLL_MS = 56
     READY_CAP_MS = 450
 
     def __init__(self, owner, freeze, get_view, set_hold, sync_geometry):
         super().__init__(owner)
-        self._owner = owner
         self._freeze = freeze
         self._get_view = get_view
         self._set_hold = set_hold
@@ -1402,9 +1396,6 @@ class _DeferredWebResize(QObject):
         self._holding = False
         self._dragging = False
         self._awaiting_ready = False
-        self._keep_holding_after = False
-        self._resync_after_commit = False
-        self._last_catchup_at = 0.0
         self._await_started = 0.0
         self._last_fb_check = 0.0
         self._wait_paint_seq = 0
@@ -1429,7 +1420,6 @@ class _DeferredWebResize(QObject):
             return False
         self._ready_timer.stop()
         self._awaiting_ready = False
-        self._resync_after_commit = False
         self._watch_qqw_paint(None)
         self._freeze.end()
         # Do not pin a static LiveResizeFrame over live playback during drag:
@@ -1439,62 +1429,40 @@ class _DeferredWebResize(QObject):
         self._dragging = True
         self._holding = True
         self._set_hold(True)
-        self._last_catchup_at = time.monotonic()
-        self._settle_timer.start(self.SETTLE_WAIT_MS)
+        self._settle_timer.stop()
         return True
 
     def note_resize(self, width, height):
-        if not self._dragging and not self._awaiting_ready:
-            return
-        self._target_size = (width, height)
+        if self._awaiting_ready:
+            self._target_size = (width, height)
         if not self._dragging:
             return
-        if self._awaiting_ready:
-            self._resync_after_commit = True
-            return
-        view = self._get_view()
-        shrinking = (view is not None and width <= view.width() and height <= view.height())
-        interval_ms = self.SHRINK_CATCHUP_MS if shrinking else self.CATCHUP_INTERVAL_MS
-        elapsed_ms = (time.monotonic() - self._last_catchup_at) * 1000.0
-        if elapsed_ms >= interval_ms:
-            # Schedule outside resizeEvent so drag geometry paints immediately at 60fps
-            # while responsive HTML content still compresses periodically while shrinking.
-            if not self._settle_timer.isActive() or self._settle_timer.remainingTime() > 0:
-                self._settle_timer.start(0)
-        else:
-            self._settle_timer.start(self.SETTLE_WAIT_MS)
-
-    def _begin_commit_overlay(self):
-        view = self._get_view()
-        if view is None or not view.isVisible():
-            return False
-        if not self._freeze._active:
-            return self._freeze.begin(pinned=True)
-        return True
+        # 只在指针停顿后跟进一次。持续移动中周期性改宽会反复重建
+        # Chromium 的渲染目标，即使投递到下一轮事件循环也会卡住鼠标。
+        self._settle_timer.start(self.SETTLE_WAIT_MS)
 
     def _sync_once_during_drag(self):
         if not self._dragging:
             return
-        self._last_catchup_at = time.monotonic()
         view = self._get_view()
         if view is None or not view.isVisible():
-            return
-        if view.size() == self._owner.size():
             return
         # Keep WebGL/video playback live and unblocked during active drag:
         # never pin a static LiveResizeFrame or stall the GUI thread with grabFramebuffer().
         # HtmlPreview/BrowserPages opaque canvas backing + clearColor cover any uncovered edge.
         self._holding = False
         self._set_hold(False)
-        self._sync_geometry()
-        self._holding = True
-        self._set_hold(True)
+        try:
+            self._sync_geometry()
+        finally:
+            if self._dragging:
+                self._holding = True
+                self._set_hold(True)
 
     def end_drag(self):
         was_dragging = self._dragging
         self._dragging = False
         self._settle_timer.stop()
-        self._resync_after_commit = False
         if not was_dragging and self._awaiting_ready:
             return
         view = self._get_view()
@@ -1504,8 +1472,8 @@ class _DeferredWebResize(QObject):
         self._holding = False
         self._set_hold(False)
         self._watch_qqw_paint(None)
-        if view.size() != self._owner.size():
-            self._sync_geometry()
+        # 浏览器工具栏或 HTML 提示条会占高度，由各自的布局判断是否真的需要改宽。
+        self._sync_geometry()
         self._freeze.end()
 
     def begin_expand(self):
@@ -1533,7 +1501,7 @@ class _DeferredWebResize(QObject):
         self._sync_geometry()
         guard = getattr(view, '_backdrop_guard', None)
         self._wait_paint_seq = guard.paint_seq if guard is not None else 0
-        self._await_ready(keep_holding_after=False)
+        self._await_ready()
 
     def cancel(self):
         self._dragging = False
@@ -1542,7 +1510,6 @@ class _DeferredWebResize(QObject):
 
     def _abort_hold(self):
         self._awaiting_ready = False
-        self._resync_after_commit = False
         self._ready_timer.stop()
         self._watch_qqw_paint(None)
         if self._holding:
@@ -1557,7 +1524,7 @@ class _DeferredWebResize(QObject):
         if guard is not None:
             guard.watch_paint(callback)
 
-    def _await_ready(self, *, keep_holding_after: bool):
+    def _await_ready(self):
         view = self._get_view()
         qqw = _quick_widget(view)
         if qqw is None:
@@ -1566,7 +1533,6 @@ class _DeferredWebResize(QObject):
         now = time.monotonic()
         self._target_size = (view.width(), view.height())
         self._awaiting_ready = True
-        self._keep_holding_after = keep_holding_after
         self._await_started = now
         self._last_fb_check = 0.0
         self._ready_deadline = now + (self.READY_CAP_MS / 1000.0)
@@ -1624,12 +1590,6 @@ class _DeferredWebResize(QObject):
         self._ready_timer.stop()
         self._watch_qqw_paint(None)
         self._freeze.end()
-        if self._dragging and self._keep_holding_after:
-            self._holding = True
-            self._set_hold(True)
-            if self._resync_after_commit:
-                self._resync_after_commit = False
-                self._settle_timer.start(self.SETTLE_WAIT_MS)
 
 
 def local_file_path(raw, root):
@@ -2647,7 +2607,7 @@ class HtmlPreview(QWidget):
             _set_page_lifecycle(self.view, active=False)
 
     def begin_live_resize(self):
-        """分隔条拖动开始：把 Chromium 冻成一张位图并暂停每帧 RHI 纹理重建。"""
+        """拖动中保留实时画面，停顿或松手时再更新网页视口。"""
         return self._web_resize.begin_drag()
 
     def end_live_resize(self):
@@ -2902,7 +2862,7 @@ class WorkspaceBrowser(QWidget):
         return _set_web_zoom(self.view, 1.0) if delta is None else _step_web_zoom(self.view, delta)
 
     def begin_live_resize(self):
-        """分隔条拖动开始：冻住网页画面并延后每帧 RHI 纹理重建。"""
+        """拖动中保留实时画面，停顿或松手时再更新网页视口。"""
         return self._web_resize.begin_drag()
 
     def end_live_resize(self):

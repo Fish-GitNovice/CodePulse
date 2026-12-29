@@ -1,7 +1,10 @@
 """Bounded filesystem reads for the embedded workspace (run off the GUI thread)."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import difflib
+import json
+import re
 import os
 from pathlib import Path
 import threading
@@ -161,14 +164,115 @@ def search_files(root, query, cancelled):
     return sorted(found, key=lambda p: p.as_posix().casefold()), state["truncated"]
 
 
+PREVIEW_LINES = 4000
+PATCH_LIMIT = 32 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeRow:
+    """One immutable change. Existing preview consumers unpack the four display fields."""
+    name: str
+    added: int
+    removed: int
+    preview: str
+    status: str
+    patch: str
+    baseline: str = ''
+    stamp: tuple | None = None
+    original_path: str = ''
+    backup: str | None = None
+
+    def __getitem__(self, index):
+        return (self.name, self.added, self.removed, self.preview)[index]
+
+    def __iter__(self):
+        return iter((self.name, self.added, self.removed, self.preview))
+
+    def __len__(self):
+        return 4
+
+
+def _preview(text):
+    lines = text.removesuffix('\n').split('\n', PREVIEW_LINES)
+    if len(lines) > PREVIEW_LINES:
+        lines = lines[:PREVIEW_LINES - 1] + ['… 仅截断预览，复制和导出包含完整补丁']
+    return '\n'.join(lines)
+
+
+def _patch_path(path):
+    if any(c in path for c in '"\\\t\r\n'):
+        return json.dumps(path, ensure_ascii=False)
+    return path
+
+
+def _lines(text):
+    # Only LF delimits Git patch lines. Keep CR bytes and a missing final LF.
+    if not text:
+        return []
+    parts = text.split('\n')
+    return [line + '\n' for line in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def read_change_text(path):
+    """Read exact UTF-8 content. Callers decide whether a missing path is expected."""
+    if path is None:
+        return None
+    with win_long_path(path).open('rb') as stream:
+        raw = stream.read(TEXT_LIMIT + 1)
+    if len(raw) > TEXT_LIMIT or b'\0' in raw or raw.count(b'\n') > 30_000:
+        raise ValueError("无法完整预览大文件或二进制文件")
+    return raw.decode('utf-8')
+
+
+def text_change(name, before, after, *, baseline='', stamp=None, backup=None, executable=False):
+    """None means absent. An empty string represents a real, zero-byte file."""
+    name = Path(name).as_posix()
+    status = 'A' if before is None else 'D' if after is None else 'M'
+    left, right = _patch_path('a/' + name), _patch_path('b/' + name)
+    header = f'diff --git {left} {right}\n'
+    if status == 'A':
+        header += 'new file mode ' + ('100755\n' if executable else '100644\n')
+    elif status == 'D':
+        header += 'deleted file mode 100644\n'
+    old, new = _lines(before), _lines(after)
+    diff = list(difflib.unified_diff(old, new, fromfile=left if before is not None else '/dev/null',
+                                     tofile=right if after is not None else '/dev/null'))
+    added = sum(line.startswith('+') for line in diff[2:])
+    removed = sum(line.startswith('-') for line in diff[2:])
+    body = ''.join(line if line.endswith('\n') else line + '\n\\ No newline at end of file\n'
+                   for line in diff)
+    patch = header + body if diff or status != 'M' else ''
+    display = body or (f'--- {left if before is not None else "/dev/null"}\n'
+                       f'+++ {right if after is not None else "/dev/null"}')
+    if (old != new and len(old) == len(new)
+            and all(a.removesuffix('\n').removesuffix('\r') == b.removesuffix('\n').removesuffix('\r')
+                    for a, b in zip(old, new))):
+        display = '仅换行符或文件末尾换行发生变化\n' + display
+    return ChangeRow(name, added, removed, _preview(display), status, patch, baseline, stamp, backup=backup)
+
+
+def _checkpoint_baseline(checkpoint):
+    if checkpoint.stat().st_size > 32_000_000:
+        raise ValueError("检查点索引过大，请从本轮变更卡查看变更")
+    data = json.loads(checkpoint.read_text(encoding='utf-8'))
+    snapshots = data.get('snapshots', [])
+    first = snapshots[0] if snapshots else {}
+    backups = first.get('backups', {}) if snapshots else data.get('tracked', {})
+    if not isinstance(backups, dict):
+        raise ValueError("检查点格式无效")
+    label = str(first.get('label') or '').strip()
+    baseline = '最早保留的检查点' if snapshots else '当前保留的文件备份'
+    if label:
+        baseline += f'「{label}」'
+    return backups, baseline
+
+
 def session_changes(project, session_id, cancelled, cache=None):
     """Compare tracked files with the earliest retained checkpoint, without loading messages."""
     if not session_id:
         return [], 0
     # Loading FileHistory also deserializes all checkpoint messages. Only its
     # backup envelope is needed here, so read the bounded checkpoint index.
-    import json
-    import re
     from codepulse.sessions import get_session_file_path
 
     directory = get_session_file_path(project, session_id).parent / "file-history"
@@ -176,29 +280,27 @@ def session_changes(project, session_id, cancelled, cache=None):
     io_checkpoint = win_long_path(checkpoint)
     if not io_checkpoint.exists():
         return [], 0
-    if io_checkpoint.stat().st_size > 32_000_000:
-        raise ValueError("检查点索引过大，请从本轮变更卡查看变更")
     stamp = file_stamp(checkpoint)
     if cache is not None and cache.get("index_stamp") == stamp:
-        backups = cache["backups"]
+        backups, baseline = cache["backups"], cache["baseline"]
     else:
-        data = json.loads(io_checkpoint.read_text(encoding="utf-8"))
-        snapshots = data.get("snapshots", [])
-        backups = snapshots[0].get("backups", {}) if snapshots else data.get("tracked", {})
-    if not isinstance(backups, dict):
-        raise ValueError("检查点格式无效")
+        backups, baseline = _checkpoint_baseline(io_checkpoint)
     root = Path(project).resolve()
     rows, omitted = [], 0
     previous = cache.get("files", {}) if cache is not None else {}
     updated = {}
+    budget = PATCH_LIMIT
     for index, (name, backup) in enumerate(backups.items()):
         if cancelled.is_set():
             return [], 0
-        if index >= 500:
+        if index >= 500 or budget <= 0:
             omitted += len(backups) - index
             break
         try:
+            name = Path(name).as_posix()
             path = (root / name).resolve()
+            if path != root / name:
+                raise ValueError("不能跟随链接恢复文件")
             if not path.is_relative_to(root) or path.is_relative_to(root / ".codepulse" / "sessions"):
                 raise ValueError("项目之外的路径")
             source = None
@@ -206,87 +308,85 @@ def session_changes(project, session_id, cancelled, cache=None):
                 if not isinstance(backup, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", backup):
                     raise ValueError("备份名称无效")
                 source = directory / backup
-            fingerprint = (file_stamp(path), file_stamp(source) if source is not None else None, backup)
+            fingerprint = (file_stamp(path), file_stamp(source) if source is not None else None, backup, baseline)
             old = previous.get(name)
             if old is not None and old[0] == fingerprint:
                 updated[name] = old
                 if old[1] is not None:
                     rows.append(old[1])
+                    budget -= len(old[1].patch.encode("utf-8"))
                 continue
-            before = ""
-            if source is not None:
-                io_source = win_long_path(source)
-                if io_source.stat().st_size > TEXT_LIMIT:
-                    raise ValueError("备份过大")
-                before = io_source.read_text(encoding="utf-8")
-            after = ""
-            io_path = win_long_path(path)
-            if io_path.exists():
-                if io_path.stat().st_size > TEXT_LIMIT:
-                    raise ValueError("文件过大")
-                after = io_path.read_text(encoding="utf-8")
-            if "\0" in before or "\0" in after:
-                raise ValueError("二进制文件")
+            before = read_change_text(source)
+            try:
+                after = read_change_text(path)
+            except FileNotFoundError:
+                after = None
+            if file_stamp(path) != fingerprint[0]:
+                raise ValueError("文件读取期间已更改")
             if before == after:
                 updated[name] = (fingerprint, None)
                 continue
-            # Bound line count as well as bytes: difflib on huge files can be slow.
-            if before.count("\n") + after.count("\n") > 30_000:
+            if (before or '').count('\n') + (after or '').count('\n') > 30_000:
                 raise ValueError("文本行数过多")
-            diff = list(difflib.unified_diff(before.splitlines(), after.splitlines(),
-                                            fromfile="a/" + name, tofile="b/" + name, lineterm=""))
-            added = sum(line.startswith("+") for line in diff[2:])
-            removed = sum(line.startswith("-") for line in diff[2:])
-            row = (name, added, removed, "\n".join(diff[:4000]))
+            row = text_change(name, before, after, baseline=baseline, stamp=fingerprint[0], backup=backup)
+            budget -= len(row.patch.encode("utf-8"))
             rows.append(row)
             updated[name] = (fingerprint, row)
         except (OSError, UnicodeError, ValueError):
             omitted += 1
     if cache is not None and not cancelled.is_set():
-        cache.update(index_stamp=stamp, backups=backups, files=updated)
+        cache.update(index_stamp=stamp, backups=backups, files=updated, baseline=baseline)
     return rows, omitted
 
 
-def _parse_git_diff_sections(raw_patch: str) -> tuple[list[tuple[str, int, int, str]], int]:
-    """Split `git diff` output into normalized `(path, added, removed, patch)` rows."""
-    import re
+def _parse_git_diff_sections(raw: bytes, root: Path, head: str, *, truncated=False):
+    """Pair Git's NUL-delimited raw records with patches from the same diff."""
     from codepulse.git_runtime import is_internal_path
 
-    if not raw_patch.strip():
-        return [], 0
-    rows: list[tuple[str, int, int, str]] = []
-    omitted = 0
-    sections = re.split(r'(?=^diff --git )', raw_patch, flags=re.MULTILINE)
-    for section in sections:
-        text = section.strip('\n')
-        if not text:
-            continue
-        lines = text.splitlines()
-        if not lines or not lines[0].startswith('diff --git '):
-            continue
-        b_match = re.match(r'^diff --git a/.+? b/(.+)$', lines[0])
-        rel_path = b_match.group(1) if b_match else ''
-        for line in lines[1:8]:
-            if line.startswith('+++ b/'):
-                rel_path = line[6:]
-                break
-            if line.startswith('rename to '):
-                rel_path = line[10:]
-                break
-        if not rel_path or is_internal_path(rel_path):
-            continue
-        if any(line.startswith(('GIT binary patch', 'Binary files ')) for line in lines[1:10]):
+    if not raw:
+        return [], int(truncated)
+    records, separator, patches = raw.partition(b'\0\0')
+    if not separator:
+        return [], 1
+    fields = iter(records.split(b'\0'))
+    changes = []
+    try:
+        for meta in fields:
+            kind = meta.rsplit(b' ', 1)[-1][:1].decode('ascii')
+            name = next(fields)
+            original = b''
+            if kind in ('R', 'C'):
+                original, name = name, next(fields)
+            changes.append((kind, name, original, meta))
+    except (StopIteration, UnicodeError):
+        return [], 1
+
+    sections = re.split(rb'(?m)(?=^diff --git )', patches)[1:]
+    if truncated and sections:
+        sections.pop()  # A partial hunk must never be exported.
+    if len(sections) > len(changes) or (not truncated and len(sections) != len(changes)):
+        return [], max(1, len(changes))
+    rows, omitted = [], len(changes) - len(sections)
+    for (kind, name_bytes, original_bytes, meta), section in zip(changes, sections):
+        try:
+            name, original = name_bytes.decode(), original_bytes.decode()
+            patch = section.decode()
+        except UnicodeError:
             omitted += 1
             continue
-        hunk_start = next((idx for idx, line in enumerate(lines) if line.startswith('@@ ')), None)
-        if hunk_start is None:
+        if is_internal_path(name) or is_internal_path(original):
             continue
-        body_lines = lines[hunk_start:]
-        added = sum(1 for line in body_lines if line.startswith('+') and not line.startswith('+++ '))
-        removed = sum(1 for line in body_lines if line.startswith('-') and not line.startswith('--- '))
-        header = [f'--- a/{rel_path}', f'+++ b/{rel_path}']
-        patch = '\n'.join(header + body_lines[:3998])
-        rows.append((rel_path, added, removed, patch))
+        if (kind not in ('A', 'D', 'M', 'R', 'C') or b'160000' in meta.split()[:2]
+                or meta.startswith(b':160000') or re.search(r'(?m)^(GIT binary patch|Binary files )', patch)):
+            omitted += 1
+            continue
+        # A rename, empty file or mode change can have zero hunks.
+        body = patch.partition('\n@@ ')[2]
+        added = body.count('\n+')
+        removed = body.count('\n-')
+        display = patch[patch.index('\n--- ') + 1:] if '\n--- ' in patch else patch
+        rows.append(ChangeRow(name, added, removed, _preview(display), kind, patch,
+                              head, file_stamp(root / name), original))
     return rows, omitted
 
 
@@ -306,10 +406,40 @@ def find_git_root(project) -> Path | None:
     return None
 
 
+async def _git_diff_rows(service, repo, root, head, paths):
+    """Read patch and machine-readable identity in one request, scoped to the selected paths."""
+    from codepulse.git_runtime import GitError
+
+    args = ['diff', head, '--raw', '-z', '--patch', '--find-renames',
+            '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative',
+            '--src-prefix=a/', '--dst-prefix=b/', '--submodule=short']
+    if root != repo:
+        args.append('--relative=' + root.relative_to(repo).as_posix() + '/')
+    res = await service.call(repo, *args, '--', *paths, limit=PATCH_LIMIT)
+    if res.timed_out or res.exit_code != 0:
+        raise GitError('git_error', '无法读取 Git 文件变更，请刷新重试')
+    return _parse_git_diff_sections(res.stdout, root, head, truncated=res.stdout_truncated)
+
+
+def _working_addition(root, name, head):
+    target = root / name
+    if target.resolve() != target or not target.is_relative_to(root):
+        raise ValueError('路径超出工作区')
+    io_target = win_long_path(target)
+    stamp = file_stamp(target)
+    if not io_target.is_file() or stamp is None or stamp[1] > TEXT_LIMIT:
+        raise ValueError('无法完整读取新增文件')
+    content = read_change_text(target)
+    if file_stamp(target) != stamp:
+        raise ValueError('文件读取期间已更改')
+    return text_change(name, None, content, baseline=head, stamp=stamp,
+                       executable=os.name != 'nt' and bool(io_target.stat().st_mode & 0o111))
+
+
 def git_uncommitted_changes(project, cancelled, *, include_menu=False):
     """Collect staged, unstaged, and untracked Git workspace changes against HEAD."""
     import asyncio
-    from codepulse.git_runtime import GitError, GitRepository, _decode
+    from codepulse.git_runtime import GitError, GitRepository, is_internal_path
     from codepulse.permission.sandbox import PathSandbox
 
     root = Path(project).resolve()
@@ -335,70 +465,39 @@ def git_uncommitted_changes(project, cancelled, *, include_menu=False):
         if root != repo and root.is_relative_to(repo):
             rel = root.relative_to(repo).as_posix()
             sub_prefix = f'{rel}/'
-            path_scope = ('--', rel)
-        has_head = bool(state.get('head'))
-        diff_args = (
-            ['diff', 'HEAD', '--no-ext-diff', '--no-textconv', '--no-color', *path_scope]
-            if has_head else
-            ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', *path_scope]
-        )
+            path_scope = (rel,)
+        head = state.get('head', '')
         rows, omitted = [], 0
-        # Untracked files are read below. Git's diff would be empty.
-        if state['staged_count'] or state['unstaged_count'] or state['conflict_count']:
-            res = await service.call(repo, *diff_args, limit=2 * 1024 * 1024)
+        if head and (state['staged_count'] or state['unstaged_count'] or state['conflict_count']):
+            rows, omitted = await _git_diff_rows(service, repo, root, head, path_scope)
             if cancelled.is_set():
                 return empty
-            rows, omitted = _parse_git_diff_sections(_decode(res.stdout))
-            if res.stdout_truncated:
-                omitted += 1
         omitted += int(state.get('omitted_files') or 0)
-        if sub_prefix:
-            trimmed = []
-            for row_name, added, removed, patch in rows:
-                local_name = row_name[len(sub_prefix):] if row_name.startswith(sub_prefix) else row_name
-                trimmed.append((local_name, added, removed, patch))
-            rows = trimmed
-        seen = {row[0] for row in rows}
+        seen = {row.name for row in rows}
+        budget = PATCH_LIMIT - sum(len(row.patch.encode()) for row in rows)
         for entry in state.get('files', []):
             if cancelled.is_set():
                 return empty
             raw_name = str(entry.get('path') or '')
-            if sub_prefix:
-                if not raw_name.startswith(sub_prefix):
-                    continue
-                name = raw_name[len(sub_prefix):]
-            else:
-                name = raw_name
-            if not name or name in seen:
+            if not raw_name.startswith(sub_prefix):
                 continue
-            is_untracked = entry.get('index') == '?'
-            is_unborn_unstaged = not has_head and entry.get('worktree') != '.'
-            if not (is_untracked or is_unborn_unstaged):
+            name = raw_name[len(sub_prefix):]
+            if not name or name in seen or is_internal_path(name):
                 continue
-            target = (repo / raw_name).resolve()
-            io_target = win_long_path(target)
-            if not target.is_relative_to(repo) or not io_target.is_file():
+            # Without HEAD every working file is new, including files edited
+            # after staging. Reading --cached here would display an older copy.
+            if head and entry.get('index') != '?':
                 continue
-            try:
-                if io_target.stat().st_size > TEXT_LIMIT:
-                    omitted += 1
-                    continue
-                content = io_target.read_text(encoding='utf-8')
-                if '\0' in content or content.count('\n') > 30_000:
-                    omitted += 1
-                    continue
-            except (OSError, UnicodeError):
+            if budget <= 0:
                 omitted += 1
                 continue
-            if content == '':
-                patch_text = f'--- a/{name}\n+++ b/{name}'
-                added = 0
-            else:
-                lines = content.splitlines()
-                added = len(lines)
-                header = [f'--- a/{name}', f'+++ b/{name}', f'@@ -0,0 +1,{added} @@']
-                patch_text = '\n'.join(header + ['+' + line for line in lines[:3997]])
-            rows.append((name, added, 0, patch_text))
+            try:
+                row = _working_addition(root, name, head)
+            except (OSError, ValueError):
+                omitted += 1
+                continue
+            budget -= len(row.patch.encode())
+            rows.append(row)
             seen.add(name)
         rows.sort(key=lambda item: item[0].casefold())
         if include_menu:
@@ -415,57 +514,95 @@ def git_uncommitted_changes(project, cancelled, *, include_menu=False):
     return asyncio.run(collect())
 
 
-def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'session') -> str:
+def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'session',
+                        expected: ChangeRow | None = None) -> str:
     """Restore a single modified/added/deleted file back to its baseline."""
     import asyncio
-    import json
-    import re
     from codepulse.git_runtime import GitError, GitRepository
+    from codepulse.mutations import atomic_write_bytes, file_lock
     from codepulse.permission.sandbox import PathSandbox
     from codepulse.sessions import get_session_file_path
 
     root = Path(project).resolve()
-    norm = str(rel_path).replace('\\', '/').lstrip('/')
-    target = (root / norm).resolve()
-    if not target.is_relative_to(root) or target.is_relative_to(root / '.codepulse'):
-        raise ValueError('无法撤销受保护路径的更改')
+
+    def safe_target(name):
+        path = root / name
+        if (not name or Path(name).is_absolute() or path == root or path.resolve() != path
+                or not path.is_relative_to(root) or path.is_relative_to(root / '.codepulse')
+                or path.is_relative_to(root / '.git') or path.is_symlink()):
+            raise ValueError('无法撤销受保护路径的更改')
+        return path
+
+    norm = Path(rel_path).as_posix()
+    target = safe_target(norm)
+    stale = '文件或基线已变更，请刷新后重新确认撤销'
+
+    def verify_target():
+        safe_target(norm)
+        if expected is not None and (expected.name != norm or expected.stamp != file_stamp(target)):
+            raise ValueError(stale)
 
     if scope == 'git':
-        enclosing_repo = find_git_root(root)
-        sandbox_root = enclosing_repo if (enclosing_repo is not None and root.is_relative_to(enclosing_repo)) else root
+        sandbox_root = find_git_root(root) or root
 
         async def restore_git():
             service = GitRepository(root, PathSandbox(sandbox_root))
             repo = await service.root('.')
-            repo_rel = target.relative_to(repo).as_posix() if target.is_relative_to(repo) else norm
+            repo_rel = target.relative_to(repo).as_posix()
             state = await service.status(repo)
-            entry = next((item for item in state.get('files', []) if item.get('path') == repo_rel), None)
-            if entry is not None and entry.get('index') == '?':
-                io_target = win_long_path(target)
-                if io_target.is_file() or io_target.is_symlink():
-                    io_target.unlink()
+            entry = next((item for item in state['files'] if item['path'] == repo_rel), None)
+            head = state.get('head', '')
+            if entry is None or (expected is not None and expected.baseline != head):
+                raise ValueError(stale)
+            verify_target()
+            io_target = win_long_path(target)
+            stamp = file_stamp(target)
+            if expected is not None and (not head or entry['index'] == '?'):
+                if expected != _working_addition(root, norm, head):
+                    raise ValueError(stale)
+            if entry['index'] == '?':
+                if not io_target.is_file() or (expected is not None and expected.status != 'A'):
+                    raise ValueError(stale)
+                io_target.unlink()
                 return f'已移除未跟踪文件 {norm}'
-            if state.get('head'):
+            if head:
+                paths = [repo_rel]
+                original = entry.get('original_path') if entry['index'] == 'R' else None
+                if expected is not None and expected.status == 'R':
+                    original = safe_target(expected.original_path).relative_to(repo).as_posix()
+                if original:
+                    old = safe_target((repo / original).relative_to(root).as_posix())
+                    if old.exists():
+                        raise ValueError('重命名前的路径已被占用，已停止撤销')
+                    paths.append(original)
+                if expected is not None:
+                    current, omitted = await _git_diff_rows(service, repo, root, head, paths)
+                    if omitted or current != [expected]:
+                        raise ValueError(stale)
                 res = await service.call(
-                    repo, 'restore', '--source=HEAD', '--staged', '--worktree', '--', repo_rel, read_only=False,
+                    repo, 'restore', '--source=' + head, '--staged', '--worktree', '--', *paths, read_only=False,
                 )
             else:
                 res = await service.call(repo, 'rm', '--cached', '-f', '--', repo_rel, read_only=False)
-                io_target = win_long_path(target)
-                if io_target.is_file():
-                    io_target.unlink()
-            if res.exit_code != 0:
+            if res.timed_out or res.exit_code != 0:
                 detail = (res.stderr or res.stdout or b'').decode('utf-8', 'replace').strip()
                 raise GitError('git_error', detail or f'撤销 {norm} 失败')
+            if not head:
+                verify_target()
+                if file_stamp(target) != stamp:
+                    raise ValueError(stale)
+                if io_target.is_file():
+                    io_target.unlink()
             return f'已撤销 {norm} 的 Git 更改'
 
-        return asyncio.run(restore_git())
+        with file_lock(target):
+            verify_target()
+            return asyncio.run(restore_git())
 
     if not session_id:
         raise ValueError('当前会话没有可恢复的检查点')
     import hashlib
     from codepulse.artifacts import find_foreign_file_owner
-    from codepulse.mutations import atomic_write_bytes, file_lock
     from codepulse.tool.base import MAX_EDIT_BYTES
 
     directory = get_session_file_path(project, session_id).parent / 'file-history'
@@ -473,28 +610,28 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
     io_checkpoint = win_long_path(checkpoint)
     if not io_checkpoint.exists():
         raise ValueError('当前会话没有可恢复的检查点')
-    data = json.loads(io_checkpoint.read_text(encoding='utf-8'))
-    snapshots = data.get('snapshots', [])
-    backups = snapshots[0].get('backups', {}) if snapshots else data.get('tracked', {})
-    backup_found = False
-    backup = None
-    if isinstance(backups, dict):
-        if norm in backups:
-            backup_found, backup = True, backups[norm]
-        else:
-            for key, value in backups.items():
-                if isinstance(key, str) and key.replace('\\', '/').lstrip('/') == norm:
-                    backup_found, backup = True, value
-                    break
-    if not backup_found:
-        raise ValueError(f'{norm} 没有可恢复的会话检查点')
     with file_lock(target):
+        verify_target()
+        backups, baseline = _checkpoint_baseline(io_checkpoint)
+        for key, backup in backups.items():
+            if Path(key).as_posix() == norm:
+                break
+        else:
+            raise ValueError(f'{norm} 没有可恢复的会话检查点')
+        if expected is not None and (expected.backup != backup or expected.baseline != baseline):
+            raise ValueError(stale)
         io_target = win_long_path(target)
         if io_target.exists():
             foreign = find_foreign_file_owner(root, target, session_id)
             if foreign is not None:
                 owner = str(foreign.get('session_id') or '')
                 raise ValueError(f'{norm} 已被其他会话（{owner}）修改或交付，已阻止撤销以避免误删新内容')
+        if expected is not None:
+            # Metadata alone misses same-size edits with a restored timestamp.
+            current = read_change_text(target) if io_target.exists() else None
+            prior = read_change_text(directory / backup) if backup is not None else None
+            if text_change(norm, prior, current).patch != expected.patch:
+                raise ValueError(stale)
         if backup is None:
             if io_target.is_file() or io_target.is_symlink():
                 io_target.unlink()
@@ -510,4 +647,4 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
         if len(content) > MAX_EDIT_BYTES or hashlib.sha256(content).hexdigest() + '.bak' != backup:
             raise ValueError('检查点备份文件校验失败')
         atomic_write_bytes(target, content)
-    return f'已将 {norm} 恢复到会话初始状态'
+    return f'已将 {norm} 恢复到{baseline}'

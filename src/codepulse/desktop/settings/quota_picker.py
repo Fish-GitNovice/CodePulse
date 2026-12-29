@@ -12,26 +12,31 @@ from PySide6.QtWidgets import (
     QPushButton, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
+from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
+
 
 def quota_button(text: str, *, role: str = "normal") -> QPushButton:
     button = QPushButton(text)
     button.setAutoDefault(False)
     button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.setFixedHeight(32)
+    set_ui_height(button, 32)
     bg, fg, border, hover = {
         "primary": ("#96baff", "#0e1b32", "#96baff", "#b0cdff"),
         "danger": ("transparent", "#ffa2a2", "#503039", "#3a2229"),
         "normal": ("#1c2029", "#dce0ea", "#343a48", "#292f3b"),
         "tab": ("transparent", "#aeb7c8", "transparent", "#242935"),
     }[role]
-    button.setStyleSheet(
+    theme.style_widget(
+        button,
         f"QPushButton {{background:{bg};color:{fg};border:1px solid {border};"
-        "border-radius:8px;padding:0 11px;font-size:12px;font-weight:700;}"
+        f"border-radius:{ui_px(8)}px;padding:0 {ui_px(11)}px;font-size:12px;font-weight:700;}}"
         f"QPushButton:hover {{background:{hover};}}"
         "QPushButton:checked {color:#c0d7ff;background:#22334f;border-color:#345583;}"
         "QPushButton:focus {border-color:#729fea;}"
         "QPushButton:pressed {background:#384d72;color:white;}"
-        "QPushButton:disabled {background:#20242d;color:#778195;border-color:#292e38;}"
+        "QPushButton:disabled {background:#20242d;color:#778195;border-color:#292e38;}",
+        light=True,
     )
     return button
 
@@ -39,7 +44,7 @@ def quota_button(text: str, *, role: str = "normal") -> QPushButton:
 def _label(text: str, color: str = "#aab4c7") -> QLabel:
     label = QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
-    label.setStyleSheet(f"color:{color};font-size:12px;background:transparent;")
+    theme.style_widget(label, f"color:{color};font-size:12px;background:transparent;", light=True)
     label.setWordWrap(True)
     return label
 
@@ -197,7 +202,7 @@ class _RecordDelegate(QStyledItemDelegate):
         )}
 
     def sizeHint(self, option, index: QModelIndex) -> QSize:
-        return QSize(100, 65)
+        return QSize(ui_px(100), ui_px(65))
 
     def paint(self, painter: QPainter, option, index: QModelIndex) -> None:
         title, subtitle, state, icon, amount = index.data(Qt.ItemDataRole.UserRole)
@@ -256,27 +261,29 @@ class QuotaPicker(QWidget):
         self._search_text: list[str] = []
         self.setObjectName("quotaPicker")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(
-            "#quotaPicker {background:#101217;border:1px solid #323946;border-radius:15px;}"
+        theme.style_widget(
+            self,
+            f"#quotaPicker {{background:#101217;border:1px solid #323946;border-radius:{ui_px(15)}px;}}"
             "QLineEdit {background:#181b22;color:#f1f4fa;border:1px solid #2c313c;"
-            "border-radius:8px;padding:8px 10px;font-size:13px;selection-background-color:#315580;}"
+            f"border-radius:{ui_px(8)}px;padding:{ui_px(8)}px {ui_px(10)}px;font-size:13px;selection-background-color:#315580;}}"
             "QLineEdit:focus{border-color:#779fe6;}"
             "QListWidget {background:transparent;border:none;outline:none;}"
             "QScrollBar:vertical {background:transparent;width:8px;margin:2px 0;padding:0;border:none;}"
             "QScrollBar::handle:vertical {background:#414a5b;border-radius:3px;min-height:26px;margin:0 1px;border:none;}"
             "QScrollBar::handle:vertical:hover {background:#59647a;}"
             "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;border:none;}"
-            "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}"
+            "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {background:transparent;}",
+            light=True,
         )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 19, 20, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(ui_px(20), ui_px(19), ui_px(20), ui_px(18))
+        layout.setSpacing(ui_px(10))
         heading = QHBoxLayout()
         title = _label("选择额度")
-        title.setStyleSheet("font-size:16px;font-weight:700;color:#f1f4fa;")
+        theme.style_widget(title, "font-size:16px;font-weight:700;color:#f1f4fa;background:transparent;", light=True)
         heading.addWidget(title, 1)
         self.cancel = quota_button("", role="tab")
-        self.cancel.setFixedWidth(34)
+        self.cancel.setFixedWidth(ui_px(34))
         self.cancel.setIcon(_glyph("close", "#b2bed0"))
         self.cancel.setAccessibleName("收起额度选择")
         self.cancel.setToolTip("收起")
@@ -284,7 +291,7 @@ class QuotaPicker(QWidget):
         layout.addLayout(heading)
         self._partial = False
         self.context = _label(f"模型   {model}" if model else "当前提供商未指定模型", "#9eaec7")
-        self.context.setMaximumHeight(38)
+        self.context.setMaximumHeight(ui_px(38))
         self.context.setMinimumWidth(1)
         self.context.setToolTip(model)
         layout.addWidget(self.context)
@@ -296,10 +303,10 @@ class QuotaPicker(QWidget):
         layout.addWidget(self.search)
         segment = QWidget()
         segment.setObjectName("quotaTabs")
-        segment.setStyleSheet("#quotaTabs { background:#1a1d25; border-radius:9px; }")
+        theme.style_widget(segment, f"#quotaTabs {{ background:#1a1d25; border-radius:{ui_px(9)}px; }}", light=True)
         tabs = QHBoxLayout(segment)
-        tabs.setContentsMargins(3, 3, 3, 3)
-        tabs.setSpacing(2)
+        tabs.setContentsMargins(ui_px(3), ui_px(3), ui_px(3), ui_px(3))
+        tabs.setSpacing(ui_px(2))
         self.group = QButtonGroup(self)
         for name in ("全部", "账户", "密钥", "套餐与券"):
             tab = quota_button(name, role="tab")
@@ -313,7 +320,7 @@ class QuotaPicker(QWidget):
         tools = QHBoxLayout()
         tools.addWidget(self.summary, 1)
         self.matched = quota_button("只看匹配", role="tab")
-        self.matched.setFixedHeight(26)
+        set_ui_height(self.matched, 26)
         self.matched.setCheckable(True)
         self.matched.toggled.connect(self._filter_changed)
         tools.addWidget(self.matched)
@@ -323,7 +330,7 @@ class QuotaPicker(QWidget):
         self.expand.toggled.connect(self._filter_changed)
         self.empty = _label("", "#a3afc3")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty.setMinimumHeight(68)
+        self.empty.setMinimumHeight(ui_px(68))
         self.empty.hide()
         layout.addWidget(self.empty, 1)
         self.list = QListWidget()
@@ -333,24 +340,24 @@ class QuotaPicker(QWidget):
         self.list.setItemDelegate(_RecordDelegate(self.list))
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
-        self.list.setMinimumHeight(68)
+        self.list.setMinimumHeight(ui_px(68))
         self.list.setUniformItemSizes(True)
         self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
         layout.addWidget(self.list, 1)
         layout.addWidget(self.expand)
         divider = QWidget()
         divider.setFixedHeight(1)
-        divider.setStyleSheet("background:#2a2e37;")
+        theme.style_widget(divider, "background:#2a2e37;", light=True)
         layout.addWidget(divider)
         self.manual_space = QWidget()
         self.manual_space.hide()
         layout.addWidget(self.manual_space, 1)
         self.help = _label("")
-        self.help.setMaximumHeight(76)
+        self.help.setMaximumHeight(ui_px(76))
         layout.addWidget(self.help)
         self.manual = quota_button("返回列表")
         self.manual.setIcon(_glyph("edit", "#b2bed0"))
-        self.manual.setFixedHeight(39)
+        set_ui_height(self.manual, 39)
         self.manual.setCheckable(True)
         self.manual.hide()
         self.manual_title = _label("录入当前额度", "#e2e8f3")
@@ -366,7 +373,7 @@ class QuotaPicker(QWidget):
         self.error.hide()
         layout.insertWidget(layout.indexOf(self.manual_space), self.error)
         self.save = quota_button("确认使用", role="primary")
-        self.save.setFixedHeight(39)
+        set_ui_height(self.save, 39)
         self.save.setEnabled(False)
         actions = QHBoxLayout()
         actions.addWidget(self.manual)
@@ -471,14 +478,14 @@ class QuotaPicker(QWidget):
 
     def fit_panel(self) -> None:
         """Keep the confirmation button close to the list, scrolling only the records."""
-        height = 310 if self.manual.isChecked() else (
-            714 if self.expand.isChecked() else 247 + max(1, len(self.visible_records)) * 65
+        height = ui_px(310) if self.manual.isChecked() else (
+            ui_px(714) if self.expand.isChecked() else ui_px(247) + max(1, len(self.visible_records)) * ui_px(65)
         )
         area = self.parentWidget()
         if area is not None:
-            height = min(height, max(260, area.height() - 32))
+            height = min(height, max(ui_px(260), area.height() - ui_px(32)))
         self.setMaximumHeight(height)
-        self.setMinimumHeight(min(height, 410 if self.expand.isChecked() else 270))
+        self.setMinimumHeight(min(height, ui_px(410) if self.expand.isChecked() else ui_px(270)))
 
     def _manual_changed(self, on: bool) -> None:
         self._sync_mode()

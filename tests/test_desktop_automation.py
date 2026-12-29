@@ -1251,3 +1251,102 @@ def test_automation_page_preloads_saved_tasks_snapshot_and_shows_loading_fallbac
         page2.deleteLater()
         owner.deleteLater()
         app.processEvents()
+
+@pytest.mark.parametrize("length,tool_count", [(511, 29), (512, 30), (513, 31), (800, 40)])
+def test_card_edit_loads_complete_definition_and_preserves_schedule(
+    task_workspace, tmp_path, monkeypatch, length, tool_count
+):
+    from codepulse.automation.server import AutomationService
+
+    app, page, _ = task_workspace
+    service = AutomationService(tmp_path / "service")
+    service.scheduler.start(paused=True)
+    monkeypatch.setattr(desktop_automation, "call", lambda m, p, args=None: service.dispatch(m, p, args or {}))
+    try:
+        task = service.dispatch("schedule", tmp_path, dict(
+            action="create", kind="agent", name="任务", prompt="文" * length, notifications="none",
+            timezone="Asia/Shanghai", trigger="date", run_at="2091-08-01T13:45:59+08:00",
+            _execution={"allowed_tools": [f"tool{i}" for i in range(tool_count)], "mcp_tool_scope": "servers"},
+        ))["task"]
+        page.refresh()
+        wait_for(app, lambda: not page.jobs)
+        assert task["id"] not in page.details
+        assert len(page.data["tasks"][0]["spec"]["prompt"]) == min(length, 512)
+        page.edit_task(task["id"])
+        wait_for(app, lambda: not page.jobs)
+        assert page.form.prompt.toPlainText() == task["spec"]["prompt"]
+        assert page.form.when.dateTime().toString("yyyy-MM-dd HH:mm:ss") == "2091-08-01 13:45:59"
+        page.form.name.setText("改名")
+        page.form.save_button.click()
+        wait_for(app, lambda: not page.jobs)
+        saved = service.store.get(task["id"])["spec"]
+        assert saved == dict(task["spec"], name="改名", revision=saved["revision"])
+        assert saved["revision"] != task["spec"]["revision"]
+        with pytest.raises(ValueError, match="重新打开"):
+            service.dispatch("schedule", tmp_path, dict(action="update", task_id=task["id"], name="旧版",
+                                                       _expected_revision=task["spec"]["revision"]))
+        assert service.store.get(task["id"])["spec"] == saved
+    finally:
+        service.close()
+
+
+def test_weekly_day_changes_after_daily_mode(task_workspace):
+    _, page, _ = task_workspace
+    page.new_task()
+    form = page.form
+    form.name.setText("每周")
+    form.prompt.setPlainText("提醒")
+    for key in ("weekly", "daily", "date", "daily", "weekly"):
+        form.trigger.setCurrentIndex(form.trigger.findData(key))
+    for day in range(7):
+        stamp = QDateTime(2091, 8, 1 + day, 11, 25, 0)
+        form.when.setDateTime(stamp)
+        assert form.arguments()["cron"] == f"25 11 * * {stamp.date().dayOfWeek() - 1}"
+
+
+def test_preview_cannot_be_saved_when_detail_request_fails(task_workspace, monkeypatch):
+    app, page, _ = task_workspace
+    create_from_template(app, page)
+    task_id = page.current_task_id
+    page.back_to_hub()
+    page.details.clear()
+    preview = dict(page.data["tasks"][0], prompt_truncated=True)
+    calls = []
+
+    def preview_only(method, project, arguments):
+        calls.append((method, arguments))
+        return {"tasks": [preview], "runs": []}
+
+    monkeypatch.setattr(desktop_automation, "call", preview_only)
+    page.edit_task(task_id)
+    wait_for(app, lambda: not page.jobs)
+    assert calls == [("schedule_list", {"task_id": task_id})]
+    assert not page.creating and page.editing_id is None
+    assert "完整任务" in page.status.text()
+
+
+def test_interval_action_keeps_precision_and_expiry_when_form_hidden(task_workspace, tmp_path, monkeypatch):
+    from codepulse.automation.server import AutomationService
+
+    app, page, _ = task_workspace
+    service = AutomationService(tmp_path / "service")
+    service.scheduler.start(paused=True)
+    monkeypatch.setattr(desktop_automation, "call", lambda m, p, args=None: service.dispatch(m, p, args or {}))
+    try:
+        task = service.dispatch("schedule", tmp_path, dict(
+            action="create", kind="reminder", name="定时提醒", prompt="  前后空格  ", notifications="none",
+            timezone="Asia/Shanghai", trigger="interval", seconds=95, end_at="2091-08-01T13:45:59+08:00",
+        ))["task"]
+        page.refresh()
+        wait_for(app, lambda: not page.jobs)
+        page.open_task(task["id"])
+        wait_for(app, lambda: not page.jobs)
+        page.edit_task(task["id"])
+        page.form.hide()
+        page.form.name.setText("只改名")
+        page.create_task()
+        wait_for(app, lambda: not page.jobs)
+        saved = service.store.get(task["id"])["spec"]
+        assert saved == dict(task["spec"], name="只改名", revision=saved["revision"])
+    finally:
+        service.close()

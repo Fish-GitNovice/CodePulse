@@ -1,7 +1,7 @@
 """工具页：常用能力开关与默认收起的内置工具细项，共用一份保存状态。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt
+from PySide6.QtCore import QPointF, QSignalBlocker, Qt
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
@@ -78,10 +78,11 @@ class CapabilitySwitch(SettingsSwitch):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
+            track_rect, track_r, knob_y, knob_r, _off_x, _on_x, mid_x = self.switch_geometry()
             painter.setBrush(theme.token_color('border_strong'))
-            painter.drawRoundedRect(QRectF(1, 3, 40, 20), 10, 10)
+            painter.drawRoundedRect(track_rect, track_r, track_r)
             painter.setBrush(theme.token_color('ink'))
-            painter.drawEllipse(QPointF(21, 13), 7, 7)
+            painter.drawEllipse(QPointF(mid_x, knob_y), knob_r, knob_r)
 
 
 class BuiltinToolsSection:

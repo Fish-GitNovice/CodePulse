@@ -40,6 +40,7 @@ from codepulse.desktop.workspace.desktop_workspace_widgets import (
 from codepulse.desktop.workspace.desktop_workspace_data import (
     read_preview,
 )
+from codepulse.desktop.workspace.desktop_workspace_palette import workspace_bg_token
 
 _DEFAULT_READ_PREVIEW = read_preview
 _NEVER_CANCEL = threading.Event()
@@ -218,8 +219,8 @@ ICONS = {
     "command_line": '<path d="m4 6 6 6-6 6m8 0h8"/>',
     "edit_file": '<path d="M11 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v2M12 3v5h5"/>'
                  '<path d="m13 17 6-6 3 3-6 6-4 1z"/>',
-    "brain": '<path d="M12 5a3.5 3.5 0 0 0-7 0v1a4 4 0 0 0-2 6 4 4 0 0 0 2 6 3.5 3.5 0 0 0 7 0V5Z'
-             'M12 5a3.5 3.5 0 0 1 7 0v1a4 4 0 0 1 2 6 4 4 0 0 1-2 6 3.5 3.5 0 0 1-7 0M5 6l2 2m12-2-2 2M8 14q4 0 4-4 0 4 4 4"/>',
+    "brain": '<path d="M12 3a6.5 6.5 0 0 0-3.9 11.7c.7.52 1.2 1.28 1.32 2.1h5.16c.12-.82.62-1.58 1.32-2.1A6.5 6.5 0 0 0 12 3Z"/>'
+             '<path d="M9.7 19h4.6M10.6 21.3h2.8"/>',
     "terminal": '<rect x="3" y="4.2" width="18" height="15.6" rx="3"/>'
                 '<path d="m7.2 9.6 2.6 2.6-2.6 2.6M12.8 15h4"/>',
     "tab": '<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="4.4"/><path d="M8.6 12h6.8M12 8.6v6.8"/>',
@@ -320,7 +321,7 @@ class WorkspaceEdge(QWidget):
     child pages, so draw the line in a thin overlay above the panel content.
 
     拖动期间**真的**逐帧改宽度：`WorkspaceSplitter.request_resize` 把同一帧里的
-    多次指针事件合并成一次几何提交（单发 16ms 定时器），松手时再同步提交最后
+    多次指针事件合并成一次几何提交（拖动时按 16ms 节拍取最新位置），松手时再同步提交最后
     那个位置。2026-11-16 曾改成"拖动中铺一张位图快照、松手才落位"，2026-11-17
     用户录屏否掉了这条路——快照只平移像素，面板内容和会话文字都不跟随，读起来
     就是"界面没有实时变化，松手才跳一下"。现在的取舍是几何必须真跟随；会话侧
@@ -1105,19 +1106,26 @@ class _PaneHeaderBar(QWidget):
     """Uniform workbench pane header with a refined 1-physical-pixel hairline."""
 
     def __init__(self, parent=None, *, height=42, token='sidebar_border',
-                 dark_alpha=175, light_alpha=190, bg_token=None):
+                 dark_alpha=175, light_alpha=190, bg_token=None, on_resize=None):
         super().__init__(parent)
         self._hairline_token = token
         self._dark_alpha = dark_alpha
         self._light_alpha = light_alpha
         self._bg_token = bg_token
+        self._on_resize = on_resize
         if height is not None:
             self.setFixedHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._on_resize is not None:
+            self._on_resize()
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
             if self._bg_token and not theme.animation_enabled():
-                painter.fillRect(event.rect(), theme.token_color(self._bg_token))
+                token = self._bg_token() if callable(self._bg_token) else self._bg_token
+                painter.fillRect(event.rect(), theme.token_color(token))
             ratio = painter.device().devicePixelRatioF() or 1.0
             color = QColor(theme.token_color(self._hairline_token))
             color.setAlpha(self._dark_alpha if theme.is_dark() else self._light_alpha)
@@ -1203,7 +1211,7 @@ class _FilterCapsule(QFrame):
         self.clear_button.setVisible(bool(text))
 
     def _font_spec(self) -> tuple[QFont, str]:
-        families = tuple(dict.fromkeys(('Google Sans Code', 'Segoe UI', 'Microsoft YaHei UI', *UI_FONT_STACK)))
+        families = tuple(dict.fromkeys(('Google Sans Code', 'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei UI', *UI_FONT_STACK)))
         font = text_font(12, family=families[0], families=families, scaled=self._scaled)
         typography.apply_font_weight(font, 400)
         font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
@@ -1524,6 +1532,7 @@ class _ChangesPromptPage(QWidget):
         self.header_title.setObjectName('workspaceFilesTitle')
         head.addWidget(self.header_title, 1)
         self.refresh_button = owner._tool('refresh', '刷新变更', owner.refresh, head)
+        self.header.hide()
         layout.addWidget(self.header)
 
         center = QWidget(self)
@@ -1595,7 +1604,7 @@ class WorkspaceFiles(QWidget):
         self.file_model.setReadOnly(True)
         self.file_model.setFilter(QDir.Filter.AllEntries | QDir.Filter.NoDotAndDotDot | QDir.Filter.Hidden)
         self.file_model.setOption(QFileSystemModel.Option.DontUseCustomDirectoryIcons, True)
-        self.tree = WorkspaceTree()
+        self.tree = WorkspaceTree(row_height=30)
         self.tree.setObjectName('workspaceFullTree')
         self.tree.setModel(self.file_model)
         self.tree.setHeaderHidden(True)
@@ -1727,7 +1736,7 @@ class _TabEdgeFadeOverlay(QWidget):
         if w <= 2 or h <= 2:
             return
         fade_w = min(typography.ui_px(24), max(12, w // 5))
-        bg = QColor(theme.token_color('topbar'))
+        bg = QColor(theme.token_color(workspace_bg_token()))
         animated = theme.animation_enabled()
         sep = QColor(theme.token_color('border_strong' if theme.is_dark() else 'border'))
         sep.setAlpha(175 if theme.is_dark() else 205)
@@ -2016,10 +2025,11 @@ class WorkbenchTabs(QTabBar):
 
     def tabSizeHint(self, index):
         from codepulse.desktop.theme.desktop_typography import ui_px
-        # 按各自标题字数自适应，保持完整可读宽度而不被压缩裁字；悬停时由 × 叠在右侧并
-        # 渐隐文字尾端，长标题上限 156px，超出视口宽度时由外层视口平滑横向滚动。
+        # 按各自标题字数自适应，保持完整可读宽度而不被压缩裁字；预留右侧关闭按钮槽位
+        # 避免悬停时文字右边界骤退 14px，长标题上限 156px，超出视口宽度时平滑横向滚动。
         text_w = QFontMetricsF(workbench_ui_font(12.5)).horizontalAdvance(self.tabText(index))
-        natural = math.ceil(27 + text_w + 15)
+        right_reserve = ui_px(25)
+        natural = math.ceil(ui_px(27) + text_w + right_reserve)
         return QSize(max(ui_px(64), min(natural, ui_px(156))), ui_px(28))
 
     def paintEvent(self, event):
@@ -2061,11 +2071,12 @@ class WorkbenchTabs(QTabBar):
                             painter, QRectF(rect.center().x() - 8, rect.center().y() - 8, 16, 16).toRect()
                         )
                     continue
-                self.tabIcon(index).paint(painter, QRectF(rect.left() + 7, rect.center().y() - 8, 16, 16).toRect())
+                self.tabIcon(index).paint(painter, QRectF(rect.left() + typography.ui_px(7), rect.center().y() - 8, 16, 16).toRect())
                 painter.setFont(font)
                 painter.setPen(theme.token_color('ink' if selected else 'ink_soft'))
-                text_left = rect.left() + 27
-                text_right = rect.right() - (23 if show_close else 9)
+                text_left = rect.left() + typography.ui_px(27)
+                close_pad = typography.ui_px(23 if close is not None else 9)
+                text_right = rect.right() - close_pad
                 text_rect = QRectF(text_left, rect.top(), max(0.0, text_right - text_left), rect.height())
                 if text_rect.width() < typography.ui_px(8):
                     continue
@@ -2158,7 +2169,7 @@ class DiffHighlighter(QSyntaxHighlighter):
     def _sync_paint_state(self):
         # 块状态存三引号字符串跨越行（0/1/2），不能像 CodeHighlighter 那样拿 userState
         # 当主题戳；改用「主题 + 行类型批次」为键记录已经着过色的块，滚动时只补新入屏的块。
-        key = (theme.current(), theme.animation_enabled(), self._kinds_seq)
+        key = (theme.current(), theme.overlay_revision(), self._kinds_seq)
         if self._paint_key != key:
             self._paint_key = key
             self._painted_blocks.clear()
@@ -2210,7 +2221,7 @@ class DiffHighlighter(QSyntaxHighlighter):
             code_offset = 1
 
         if self.band_mode:
-            band_theme = mode, theme.animation_enabled()
+            band_theme = mode, theme.overlay_revision()
             if getattr(self, '_band_format_theme', None) != band_theme:
                 self._band_formats = _diff_band_token_formats()
                 self._band_format_theme = band_theme
@@ -2267,11 +2278,18 @@ class _AccordionChevron(QWidget):
     def __init__(self, expanded=False, parent=None):
         super().__init__(parent)
         self._expanded = expanded
+        self._hovered = False
         self.setFixedSize(16, 16)
 
     def set_expanded(self, expanded):
         if self._expanded != expanded:
             self._expanded = expanded
+            self.update()
+
+    def set_hovered(self, hovered):
+        hovered = bool(hovered)
+        if self._hovered != hovered:
+            self._hovered = hovered
             self.update()
 
     def paintEvent(self, event):
@@ -2282,21 +2300,30 @@ class _AccordionChevron(QWidget):
                 QPointF(self.width() / 2.0, self.height() / 2.0),
                 direction='down' if self._expanded else 'right',
                 size=3.1,
-                color=theme.token('muted'),
+                color=theme.token('ink' if self._hovered else 'muted'),
             )
 
 
 class _ChangeAccordionHeader(QFrame):
-    def __init__(self, on_click, parent=None, *, on_resize=None):
+    def __init__(self, on_click, parent=None, *, on_resize=None, on_hover=None):
         super().__init__(parent)
         self._on_click = on_click
         self._on_resize = on_resize
+        self._on_hover = on_hover
         self._hovered = False
         self.setFixedHeight(34)
         self.setMinimumWidth(0)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _set_hovered(self, hovered):
+        hovered = bool(hovered)
+        if self._hovered != hovered:
+            self._hovered = hovered
+            if self._on_hover is not None:
+                self._on_hover(hovered)
+            self.update()
 
     def minimumSizeHint(self):
         return QSize(0, 34)
@@ -2307,33 +2334,28 @@ class _ChangeAccordionHeader(QFrame):
             self._on_resize()
 
     def enterEvent(self, event):
-        self._hovered = True
-        self.update()
+        self._set_hovered(True)
         super().enterEvent(event)
 
     def mouseMoveEvent(self, event):
         if not self._hovered and self.rect().contains(event.position().toPoint()):
-            self._hovered = True
-            self.update()
+            self._set_hovered(True)
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
+        self._set_hovered(False)
         super().leaveEvent(event)
 
     def hideEvent(self, event):
-        self._hovered = False
+        self._set_hovered(False)
         super().hideEvent(event)
 
     def event(self, event):
         kind = event.type()
         if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._hovered:
-            self._hovered = True
-            self.update()
+            self._set_hovered(True)
         elif kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and self._hovered:
-            self._hovered = False
-            self.update()
+            self._set_hovered(False)
         return super().event(event)
 
     def mouseReleaseEvent(self, event):
@@ -2346,7 +2368,10 @@ class _ChangeAccordionHeader(QFrame):
     def paintEvent(self, event):
         with QPainter(self) as painter:
             if self._hovered:
-                painter.fillRect(self.rect(), theme.token_color('hover'))
+                fill = theme.token_color('hover')
+            else:
+                fill = QColor(255, 255, 255, 8) if theme.is_dark() else QColor(0, 0, 0, 6)
+            painter.fillRect(self.rect(), fill)
             color = QColor(theme.token_color('sidebar_border'))
             color.setAlpha(155 if theme.is_dark() else 180)
             draw_hairline(painter, 0, self.height() - 1, self.width(), color=color)
@@ -2421,6 +2446,8 @@ class WorkspaceHandle(QSplitterHandle):
 class WorkspaceSplitter(QSplitter):
     """Right-hand width is remembered separately from temporary small-window clamps."""
 
+    _FRAME_MS = 16
+
     def __init__(self, host):
         super().__init__(Qt.Orientation.Horizontal)
         self.host = host
@@ -2431,13 +2458,11 @@ class WorkspaceSplitter(QSplitter):
         self._live_drag = False
         self._flushing_resize = False
         self._live_resize_target = None
-        # 这次拖动里预览区是否已经冻成位图（第一次真改宽时才冻，见 `_freeze_panel`）。
+        # 预览页在首次改宽时进入轻量模式，网页和视频仍然播放。
         self._live_frozen = False
         self._resize_timer = QTimer(self)
         self._resize_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._resize_timer.setSingleShot(True)
-        self._resize_timer.setInterval(16)
-        self._resize_timer.timeout.connect(self.flush_resize)
+        self._resize_timer.timeout.connect(self._resize_tick)
         self._last_flush_at = 0.0
         self.setChildrenCollapsible(False)
         # Qt extends the grab area across the adjoining panes for thin handles.
@@ -2556,8 +2581,8 @@ class WorkspaceSplitter(QSplitter):
             self.remember_width(self.sizes()[1])
 
     def _freeze_panel(self):
-        """第一次真的改宽时才冻画面：只按一下分隔条不该让页面闪一下。"""
-        if self._live_frozen:
+        """第一次真的改宽时才通知预览页，单击分隔条不影响播放。"""
+        if not self._live_drag or self._live_frozen:
             return
         panel = self.widget(1)
         hook = getattr(panel, 'begin_live_resize', None)
@@ -2581,20 +2606,34 @@ class WorkspaceSplitter(QSplitter):
         self._pending_position = int(position)
         if not self._resize_timer.isActive():
             elapsed_ms = (time.monotonic() - self._last_flush_at) * 1000.0
-            self._resize_timer.start(max(0, round(16 - elapsed_ms)))
+            self._resize_timer.start(max(0, round(self._FRAME_MS - elapsed_ms)))
+
+    def _resize_tick(self):
+        # 首次移动立即响应，随后保持固定节拍。每帧绘制完再等下一次鼠标
+        # 事件启动定时器，会让耗时较长的媒体帧拖慢后续帧。
+        if self._pending_position is None:
+            self._resize_timer.stop()
+            return
+        if self._resize_timer.interval() != self._FRAME_MS:
+            self._resize_timer.start(self._FRAME_MS)
+        self._commit_resize()
 
     def flush_resize(self):
         self._resize_timer.stop()
-        self._last_flush_at = time.monotonic()
+        self._commit_resize()
+
+    def _commit_resize(self):
         position, self._pending_position = self._pending_position, None
         if (position is not None and self.count() > 1 and not self.widget(1).isHidden()
                 and not getattr(self.widget(1), 'expanded', False)):
             minimum, maximum = self.drag_range()
             position = max(minimum, min(position, maximum))
-            if position != self.sizes()[0]:
-                before = self.sizes()[0]
-                # 第一帧真改宽之前就把画面冻住：这一帧开始就不该再等 Chromium
-                # 出一张和新宽度对得上的图。
+            before = self.sizes()[0]
+            if position != before:
+                # 只有真正改宽才占用一帧。拖到边界后反向移动，或刚松手又
+                # 按下时，不应因一次空提交再等一个定时器周期。
+                self._last_flush_at = time.monotonic()
+                # 在 moveSplitter 触发子控件的 resizeEvent 之前就让网页持住视口。
                 self._freeze_panel()
                 panel = self.widget(1)
                 body = getattr(panel, 'body', None)
@@ -2698,7 +2737,7 @@ class CanvasPane(QWidget):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
-            painter.fillRect(event.rect(), theme.token_color('canvas'))
+            painter.fillRect(event.rect(), theme.token_color(workspace_bg_token()))
         super().paintEvent(event)
 
     def resizeEvent(self, event):
@@ -2719,7 +2758,7 @@ class CanvasSplitter(QSplitter):
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
-            painter.fillRect(event.rect(), theme.token_color('canvas'))
+            painter.fillRect(event.rect(), theme.token_color(workspace_bg_token()))
         super().paintEvent(event)
 
     def resizeEvent(self, event):

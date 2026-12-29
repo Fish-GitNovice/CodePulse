@@ -28,7 +28,7 @@ from codepulse.desktop.settings.desktop_mcp import (
     probe_mcp_server, refresh_window_mcp)
 from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, SettingsSwitch, StatusBadge
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron, ui_font
-from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.mcp.trust import remember_trust
 
 # 分组展示顺序：自带 → 项目级 → 用户级；每组只在实际有成员时渲染。
@@ -283,6 +283,9 @@ class McpServerRow(SettingRow):
         detail_layout.addLayout(actions)
         self._probe_note = _text_label("", size=12, muted=True, wrap=True, selectable=True)
         self._probe_note.setObjectName(f"mcpProbe_{row['name']}")
+        _probe_sp = self._probe_note.sizePolicy()
+        _probe_sp.setRetainSizeWhenHidden(True)
+        self._probe_note.setSizePolicy(_probe_sp)
         self._probe_note.hide()
         detail_layout.addWidget(self._probe_note)
         self._detail.setVisible(False)
@@ -400,7 +403,7 @@ class McpAddForm(QFrame):
         self.kv = QPlainTextEdit()
         self.kv.setObjectName("mcpAddKv")
         self.kv.setPlaceholderText("环境变量（每行 KEY=VALUE，可留空）")
-        self.kv.setFixedHeight(64)
+        set_ui_height(self.kv, 64)
         kv_caption = add_group("环境变量（可选）", self.kv)
 
         self.error = QLabel()
@@ -408,6 +411,9 @@ class McpAddForm(QFrame):
         self.error.setWordWrap(True)
         self.error.setFont(ui_font(12, 400))
         self.error.setProperty("preserveTypography", True)
+        _err_sp = self.error.sizePolicy()
+        _err_sp.setRetainSizeWhenHidden(True)
+        self.error.setSizePolicy(_err_sp)
         self.error.hide()
         layout.addWidget(self.error)
 

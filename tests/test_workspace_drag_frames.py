@@ -67,6 +67,134 @@ def test_pointer_burst_commits_one_final_width_per_frame(window, monkeypatch):
     assert splitter.preferred_width == workspace.width()
 
 
+def test_stationary_drag_does_not_delay_the_next_frame(window):
+    splitter, _ = open_workspace(window)
+    splitter.begin_live_drag()
+    try:
+        floor, _ = splitter.drag_range()
+        splitter.request_resize(floor)
+        splitter.flush_resize()
+        last_move = splitter._last_flush_at
+        splitter.request_resize(floor - 10)
+        splitter.flush_resize()
+        splitter.flush_resize()
+        assert splitter._last_flush_at == last_move
+    finally:
+        splitter.finish_live_drag()
+
+
+def test_drag_reuses_frame_timer_until_idle_and_stops_on_release(window):
+    splitter, workspace = open_workspace(window)
+    edge = workspace.divider
+    initial = splitter.sizes()[0]
+    QTest.mousePress(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    timer = splitter._resize_timer
+    try:
+        splitter.request_resize(initial - 20)
+        splitter._resize_tick()
+        assert timer.isActive() and not timer.isSingleShot()
+        assert timer.interval() == splitter._FRAME_MS
+        assert splitter.sizes()[0] == initial - 20
+        for offset in (40, 60, 80):
+            splitter.request_resize(initial - offset)
+        splitter._resize_tick()
+        assert splitter.sizes()[0] == initial - 80
+        assert timer.isActive()
+        splitter._resize_tick()
+        assert not timer.isActive()
+        splitter.request_resize(initial - 100)
+        assert timer.isActive()
+    finally:
+        QTest.mouseRelease(edge, Qt.MouseButton.LeftButton, pos=edge.rect().center())
+    assert splitter.sizes()[0] == initial - 100
+    assert not timer.isActive()
+
+
+def test_drag_paints_only_visible_part_of_long_reply(window, monkeypatch):
+    splitter, _ = open_workspace(window)
+    window._set_chat_mode(True)
+    window._start_message('assistant', '这段回复需要滚动才能读完。' * 210)
+    settle(window)
+    transcript = window.transcript
+    body = transcript.messages[-1].body
+    assert body.height() > transcript.viewport().height()
+    assert body._cached_browser_pixmap() is not None
+    heights = []
+    paint = body._paint_layers_onto
+
+    def record(painter, rect, **kwargs):
+        heights.append(rect.height())
+        return paint(painter, rect, **kwargs)
+
+    monkeypatch.setattr(body, '_paint_layers_onto', record)
+    splitter.begin_live_drag()
+    try:
+        splitter.request_resize(splitter.sizes()[0] - 80)
+        splitter.flush_resize()
+        assert heights and max(heights) <= transcript.viewport().height() + 2
+        assert body._cached_browser_pixmap() is None
+    finally:
+        splitter.finish_live_drag()
+    assert body._cached_browser_pixmap() is not None
+
+
+@pytest.mark.parametrize('diff', [False, True])
+def test_gutter_measures_visible_blocks_once_after_wrap_and_scroll(app, monkeypatch, diff):
+    from codepulse.desktop.workspace.desktop_workspace_widgets import WorkspaceCode
+
+    editor = WorkspaceCode()
+    try:
+        editor.set_diff_bands(diff)
+        editor.resize(370, 480)
+        editor.setPlainText(('长行 ' * 42 + '\nshort\n') * 60)
+        editor.show()
+        app.processEvents()
+        editor.verticalScrollBar().setValue(1)
+        app.processEvents()
+        height = editor.viewport().height()
+        expected = []
+        block = editor.firstVisibleBlock()
+        while block.isValid():
+            rect = editor.blockBoundingGeometry(block).translated(editor.contentOffset())
+            if rect.top() > height:
+                break
+            expected.append((block.blockNumber(), rect.top(), rect.bottom()))
+            block = block.next()
+        assert len(expected) > 2 and expected[0][1] < 0
+        calls = []
+        measure = editor.blockBoundingRect
+
+        def counted(block):
+            calls.append(block.blockNumber())
+            return measure(block)
+
+        monkeypatch.setattr(editor, 'blockBoundingRect', counted)
+        actual = [(b.blockNumber(), y, end) for b, y, end in editor.visible_block_spans(0, height)]
+        assert actual == expected
+        assert calls == [number for number, _, _ in expected]
+    finally:
+        editor.close()
+        editor.deleteLater()
+
+
+def test_snap_to_expanded_exits_preview_resize_mode(window, tmp_path):
+    splitter, workspace = open_workspace(window)
+    path = tmp_path / 'example.py'
+    path.write_text('print(123)', encoding='utf-8')
+    workspace.open_file(path)
+    settle(window)
+    splitter.begin_live_drag()
+    try:
+        splitter.request_resize(splitter.sizes()[0] - 80)
+        splitter.flush_resize()
+        assert workspace.text._live_resize
+        workspace.toggle_expanded()
+    finally:
+        splitter.finish_live_drag()
+    assert not workspace._live_resizing
+    assert not workspace.text._live_resize
+
+
 def test_every_drag_frame_resizes_the_panel_for_real(window, monkeypatch):
     """拖动期间面板**逐帧**真的改宽度，不是松手才落位。
 

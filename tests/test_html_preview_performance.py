@@ -422,6 +422,58 @@ def test_normal_theme_settings_use_minimal_splash_not_animated_reveal(app, tmp_p
         splash.close()
 
 
+@pytest.mark.parametrize("browser_tab", [False, True], ids=["html", "browser"])
+def test_continuous_drag_defers_web_view_resize_until_pause_or_release(
+        window, app, tmp_path, browser_tab, monkeypatch):
+    from codepulse.desktop.workspace import desktop_workspace_browser as browser_mod
+    from test_workspace_drag_frames import open_workspace
+
+    splitter, workspace = open_workspace(window)
+    path = tmp_path / "resize.html"
+    path.write_text("<title>resize ready</title><p>Testing viewport resize</p>", encoding="utf-8")
+    if browser_tab:
+        workspace.open_in_browser()
+        page = workspace.browser_page
+        page.open_path(path)
+        container = page.pages
+    else:
+        workspace.open_file(path)
+        assert _wait_until(app, lambda: workspace._html_preview_page is not None)
+        page = workspace._html_preview_page
+        container = page
+    assert _wait_until(app, lambda: page.view is not None and page.view.isVisible()
+                       and page.view.title() == "resize ready" and not page.view.page().isLoading())
+    assert page.view.size() == container.size()
+
+    # 模拟超过旧版 100/180ms 阈值的连续拖动。只检查是否安排了延迟提交，
+    # 避免在慢机器上把一次很长的绘制误判为指针停顿。
+    now = 1.0
+    monkeypatch.setattr(browser_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    initial = splitter.sizes()[0]
+    original_width = page.view.width()
+    splitter.begin_live_drag()
+    try:
+        for offset in (-20, -100, 90, 60, -80):
+            now += 0.25
+            splitter.request_resize(initial + offset)
+            splitter.flush_resize()
+            timer = page._web_resize._settle_timer
+            assert timer.isActive() and timer.interval() == page._web_resize.SETTLE_WAIT_MS
+            assert container.width() == original_width - offset
+            assert page.view.isVisible() and page.view.width() == original_width
+            assert not page.freeze._active
+        assert _wait_until(app, lambda: page.view.size() == container.size())
+        assert page._web_resize.holding
+        splitter.request_resize(initial + 40)
+        splitter.flush_resize()
+        assert page.view.width() != container.width()
+    finally:
+        splitter.finish_live_drag()
+    assert page.view.size() == container.size()
+    assert not page._web_resize.holding
+    assert not page._web_resize._settle_timer.isActive()
+
+
 def test_drag_keeps_html_preview_live_without_freeze_overlay_or_grab(window, tmp_path, monkeypatch):
     """Dragging the workspace splitter must not freeze live HTML behind LiveResizeFrame or grabFramebuffer."""
 

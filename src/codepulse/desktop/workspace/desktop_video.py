@@ -5,7 +5,7 @@ import time
 from PySide6.QtCore import (QEasingCurve, QElapsedTimer, QEvent, QPoint, QPropertyAnimation, Property,
                             QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QLinearGradient, QPainter, QPainterPath, QPixmap
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
+from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle,
                                QStyleOptionSlider, QVBoxLayout, QWidget)
 
@@ -38,6 +38,7 @@ def _outline_color():
 class VideoSurface(QWidget):
     frameReady = Signal()
     clicked = Signal()
+    _DRAG_FRAME_INTERVAL = 1.0 / 30
     # 画面四角做圆角；控制条盖在底部，它的渐变要用同半径裁掉底角。
     CORNER_RADIUS = 12
 
@@ -46,7 +47,7 @@ class VideoSurface(QWidget):
         self.image = QImage()
         self.outline = _outline_color()
         self._live_resize = False
-        self._last_decode_at = 0.0
+        self._next_decode_at = 0.0
         self._clip_cache = None
         self._scaled_cache = None
         self.sink = QVideoSink(self)
@@ -57,6 +58,7 @@ class VideoSurface(QWidget):
         if active == self._live_resize:
             return
         self._live_resize = active
+        self._next_decode_at = 0.0
         if not active:
             self._scaled_cache = None
             self.update()
@@ -67,9 +69,12 @@ class VideoSurface(QWidget):
             return
         if self._live_resize:
             now = time.monotonic()
-            if (now - self._last_decode_at) < 0.04:
+            if now < self._next_decode_at:
                 return
-            self._last_decode_at = now
+            # 以目标节拍限流，给解码回调留四分之一帧的抖动余量。直接从每次
+            # 到达时间再等 40ms 会把 30fps 的源固定丢成 15fps。
+            interval = self._DRAG_FRAME_INTERVAL
+            self._next_decode_at = max(self._next_decode_at + interval, now + interval * .75)
         image = frame.toImage()
         if not image.isNull():
             self._scaled_cache = None
@@ -114,15 +119,17 @@ class VideoSurface(QWidget):
             path = self._rounded_path()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setClipPath(path)
-            painter.fillRect(self.rect(), QColor("#111111"))
-            if not self.image.isNull():
-                if self._live_resize:
-                    # Direct fast blit avoids per-step QImage.scaled / QPixmap allocations on drag.
-                    size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-                    target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
-                                    size.width(), size.height())
-                    painter.drawImage(target, self.image)
-                else:
+            if self._live_resize and not self.image.isNull():
+                # 不透明画面铺满时不必先把整块涂黑；保留透明帧和黑边的底色。
+                size = self.image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                if size != self.size() or self.image.hasAlphaChannel():
+                    painter.fillRect(self.rect(), QColor("#111111"))
+                target = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
+                                size.width(), size.height())
+                painter.drawImage(target, self.image)
+            else:
+                painter.fillRect(self.rect(), QColor("#111111"))
+                if not self.image.isNull():
                     pix = self._scaled_pixmap(dpr)
                     if pix is not None:
                         logical_w = pix.width() / dpr
@@ -396,6 +403,7 @@ class VideoPreview(QWidget):
         self._layout_signature = None
         self._live_resize = False
         self._overlays_raised = False
+        self._meta_size = QSize()
         self.video = VideoSurface(self)
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -459,6 +467,7 @@ class VideoPreview(QWidget):
         self.player.positionChanged.connect(self._position)
         self.player.playbackStateChanged.connect(self._state)
         self.player.seekableChanged.connect(self.position.setEnabled)
+        self.player.metaDataChanged.connect(self._on_metadata_changed)
         self.player.errorOccurred.connect(self._error)
         self._seek_clock = QElapsedTimer()
         self._seek_clock.start()
@@ -595,6 +604,7 @@ class VideoPreview(QWidget):
         self._finish_poster()
         self.player.stop()
         self.path = Path(path).resolve()
+        self._meta_size = QSize()
         self.video.image = QImage()
         self.video.update()
         self.status.clear()
@@ -708,6 +718,15 @@ class VideoPreview(QWidget):
         self.status.setText("无法解码视频，请打开文件夹后用系统播放器打开。")
         self.status.show()
 
+    def _on_metadata_changed(self):
+        meta = self.player.metaData()
+        res = meta.value(QMediaMetaData.Key.Resolution)
+        if isinstance(res, QSize) and res.width() > 0 and res.height() > 0:
+            if res != self._meta_size:
+                self._meta_size = res
+                if self.video.image.isNull():
+                    self._layout_video()
+
     def _layout_video(self):
         """按可用区等比适配，卡片居中、四周留白与图片页一致。
 
@@ -715,8 +734,12 @@ class VideoPreview(QWidget):
         面板边缘——切到图片页（左右各 24 留白）时整块画面会"跳"一下。
         """
         image = self.video.image
-        img_w = image.width() if not image.isNull() else 0
-        img_h = image.height() if not image.isNull() else 0
+        if not image.isNull():
+            img_w, img_h = image.width(), image.height()
+        elif self._meta_size.width() > 0 and self._meta_size.height() > 0:
+            img_w, img_h = self._meta_size.width(), self._meta_size.height()
+        else:
+            img_w, img_h = 0, 0
         self._layout_signature = (self.width(), self.height(), img_w, img_h)
         ratio = img_h / img_w if img_w else 9 / 16
         margin = STAGE_MARGIN

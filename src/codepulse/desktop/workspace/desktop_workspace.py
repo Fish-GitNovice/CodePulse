@@ -33,6 +33,7 @@ from codepulse.desktop.workspace.desktop_workspace_data import (
     INLINE_VIDEO_SUFFIXES, WorkspaceJob, file_stamp, find_git_root,
     read_preview, search_files,
 )
+from codepulse.desktop.workspace.desktop_workspace_palette import workspace_bg_token
 from codepulse.desktop.workspace.desktop_workspace_changes import WorkspaceChangesController
 from codepulse.desktop.workspace.desktop_workspace_panes import (
     CHAT_MIN_WIDTH as CHAT_MIN_WIDTH,
@@ -183,6 +184,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         self.canvas.customContextMenuRequested.connect(self._show_image_context_menu)
         self._palette_pending = True
         self._animation_palette = theme.animation_enabled()
+        self._overlay_revision = theme.overlay_revision()
         self.canvas.dark = self.dark
         self.diff_highlighter.dark = self.dark
         self.file_model.dark = self.dark
@@ -238,7 +240,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 else:
                     # 没采到壁纸（动画主题但特效未激活的过渡态）：先铺一层不透明底，
                     # 再叠那层半透明染色。只铺染色的话底下是通明的，一样漏桌面。
-                    painter.fillRect(self.rect(), theme.token_color("canvas"))
+                    painter.fillRect(self.rect(), theme.token_color(workspace_bg_token()))
                     theme.paint_surface(painter, QRectF(self.rect()), 0,
                                         fill=theme.animation_surface_color(), border=None)
                 # 轮廓单独画：左上角圆角（对话列那侧），其余三角直角。走
@@ -253,8 +255,9 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                                      sample_ground=False)
                 return
             header_height = self.header.height() if self.header.isVisible() else 0
-            header_bg = theme.token_color("topbar")
-            body_bg = theme.token_color("canvas")
+            bg_color = theme.token_color(workspace_bg_token())
+            header_bg = bg_color
+            body_bg = bg_color
             if window_corner_radius(self) == 0:
                 if header_bg == body_bg or header_height <= 0:
                     painter.fillRect(event.rect(), body_bg)
@@ -432,7 +435,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
     def sync_theme(self, *, yield_ms=None, update_widgets=True):
         if (not getattr(self, "_palette_pending", False)
                 and self.dark == theme.is_dark()
-                and getattr(self, '_animation_palette', None) == theme.animation_enabled()):
+                and getattr(self, '_overlay_revision', None) == theme.overlay_revision()):
             return
         # 面板不可见时整份重贴纯属白烧：apply_palette 是一次全子树样式重抛光
         # （实测 ~75ms），聊天模式下面板本来就藏在屏幕外，用户一步都看不到。
@@ -491,7 +494,8 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
 
     def toggle_expanded(self):
         self.host.workspace_splitter.cancel_resize()
-        self.host.workspace_splitter._live_frozen = False
+        # 拖到边界吸附时也要退出轻量模式，否则松手后着色和文件刷新会一直暂停。
+        self.host.workspace_splitter._thaw_panel()
         page = self.pages.currentWidget()
         begin_expand = getattr(page, 'begin_expand_transition', None)
         finish_expand = getattr(page, 'finish_expand_transition', None)
@@ -518,7 +522,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             motion.note_live_media_changed()
 
     def begin_live_resize(self):
-        """分隔条拖动开始：当前页进入轻量拖动模式（网页冻帧、代码与变更延迟重排/着色）。"""
+        """分隔条拖动开始：网页延迟改宽，代码与变更延迟重排和着色。"""
         self._live_resizing = True
         page = self.pages.currentWidget()
         if page is self.changes_page:
@@ -579,14 +583,14 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         on_chat = self.host.main_stack.currentWidget() is self.host.chat_panel
         show_button = on_chat and (not visible)
         # 已经一致就别动：`setVisible` 会触发一次布局，顶栏每 500ms 同步一次。
-        if button.isHidden() == (not show_button):
-            return
-        button.setVisible(show_button)
+        if button.isHidden() != (not show_button):
+            button.setVisible(show_button)
         topbar = getattr(self.host, "topbar", None)
         top_layout = topbar.layout() if topbar is not None else None
         if top_layout is not None:
-            # 面板收起且按钮可见时留 3px 边距以对齐窗口控制按钮；展开或非对话页改回 8px。
-            right_margin = 3 if show_button else 8
+            # 仅在对话页且右侧栏展开时（顶栏止于分栏线）留 8px 边距避让分隔条；
+            # 右侧栏收起及非对话页（顶栏贴齐主卡右上圆角）统一留 3px，使最右图标与窗口 × 逐列对齐。
+            right_margin = 8 if (on_chat and visible) else 3
             margins = top_layout.contentsMargins()
             if margins.right() != right_margin:
                 top_layout.setContentsMargins(margins.left(), margins.top(), right_margin, margins.bottom())
@@ -1287,7 +1291,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             if error:
                 self.host._set_status(f'撤销更改失败：{error}', timeout_ms=4000)
                 return
-            self.host._set_status(str(result or '已撤销文件更改'), timeout_ms=2600)
+            self._changes.restored(result)
             if self._tab_kind(self.tabs.currentIndex()) == self.TAB_FILE and self.active_path is not None:
                 self._preview_cache_pop(self.active_path)
                 self._load_preview(self.active_path, force_reload=True)
@@ -1532,11 +1536,17 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
             kind == "text" and getattr(self, "_textual_document", False))
         self.save_button.setVisible(self.active_path is not None and useful)
 
-    def _update_file_title(self):
+    def _update_file_title(self, *, resizing=False):
         if self.active_path is not None:
+            # 面板和标题会先后收到 Resize。拖动同一文件时只需重新省略名称，
+            # 不必两次查找目录、生成图标和修改标签布局。
+            previous = getattr(self, '_elided_title_key', None)
+            if resizing and self._live_resizing and previous and previous[0] == self.active_path:
+                self._elide_file_title(previous[1])
+                return
             self._viewer_file_icon.setPixmap(
                 icon_pixmap(file_icon_kind(self.active_path), theme.token('ink_soft'),
-                            self.devicePixelRatioF(), size=15)
+                            self.devicePixelRatioF(), size=typography.ui_px(14))
             )
             self._viewer_file_icon.setVisible(self.viewer_name.isVisible())
             root = self._root or (Path(self.host.project).resolve() if getattr(self.host, 'project', None) else None)
@@ -1547,18 +1557,30 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                 dir_text = ''
             self._viewer_file_dir.setText(dir_text)
             self._viewer_file_dir.setVisible(self.viewer_name.isVisible() and bool(dir_text))
-            available = max(24, self.viewer_name.parentWidget().width() - (80 if dir_text else 0))
-            key = (self.active_path, dir_text, available)
-            if getattr(self, '_elided_title_key', None) == key:
-                return
-            self._elided_title_key = key
-            self.viewer_name.setText(self.viewer_name.fontMetrics().elidedText(
-                self.active_path.name, Qt.TextElideMode.ElideMiddle, available))
+            self._elide_file_title(dir_text)
         else:
             self._elided_title_key = None
             self._viewer_file_icon.hide()
             self._viewer_file_dir.setText('')
             self._viewer_file_dir.hide()
+
+    def _elide_file_title(self, dir_text):
+        parent_w = self.viewer_name.parentWidget().width()
+        if dir_text:
+            actual_dir_w = self._viewer_file_dir.width()
+            natural_dir_w = self._viewer_file_dir.fontMetrics().horizontalAdvance(dir_text)
+            dir_w = min(actual_dir_w, natural_dir_w) if actual_dir_w > 0 else natural_dir_w
+            # Keep a reasonable floor for the filename when the directory path is long.
+            dir_reserve = min(dir_w + 6, max(0, parent_w - 80))
+        else:
+            dir_reserve = 0
+        available = max(24, parent_w - dir_reserve)
+        key = (self.active_path, dir_text, available)
+        if getattr(self, '_elided_title_key', None) == key:
+            return
+        self._elided_title_key = key
+        self.viewer_name.setText(self.viewer_name.fontMetrics().elidedText(
+            self.active_path.name, Qt.TextElideMode.ElideMiddle, available))
 
     def build_file_menu(self):
         """文件预览的 ⋯ 菜单。
@@ -1833,7 +1855,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
                             self.tabs.update(self.tabs.tabRect(idx))
         if watched is self.viewer_name:
             if kind == QEvent.Type.Resize:
-                self._update_file_title()
+                self._update_file_title(resizing=True)
             return super().eventFilter(watched, event)
         if watched is self.image_scroll.viewport():
             if kind == QEvent.Type.Resize:
@@ -1851,7 +1873,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         # 闪一帧。refresh_widgets 以 self 为根时不会跳过自己。
         if (getattr(self, "_palette_pending", False)
                 or self.dark != theme.is_dark()
-                or getattr(self, '_animation_palette', None) != theme.animation_enabled()):
+                or getattr(self, '_overlay_revision', None) != theme.overlay_revision()):
             theme.refresh_widgets(self)
             self.apply_palette()
         elif self.devicePixelRatioF() != getattr(self, '_icon_dpr', None):
@@ -1878,7 +1900,7 @@ class FileWorkspace(_WorkspaceSetupMixin, _WorkspaceTabsMixin, QWidget):
         self._fit_divider()
         self._sync_explorer()
         if not self._showing_changes:
-            self._update_file_title()
+            self._update_file_title(resizing=True)
         show_file_title = (
             self._tab_kind(self.tabs.currentIndex()) == self.TAB_FILE
             and (self.active_path is None or self.active_path.suffix.lower() not in INLINE_VIDEO_SUFFIXES)

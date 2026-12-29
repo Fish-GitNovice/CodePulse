@@ -10,8 +10,9 @@ from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
 
 from codepulse.automation.client import call, ensure_service
+from codepulse.automation.outcomes import RESUMABLE, RUN_STATES
 from codepulse.automation.paths import automation_home
-from codepulse.automation.store import Store, run_artifacts
+from codepulse.automation.store import Store, run_artifacts, task_preview
 from codepulse.desktop.automation.desktop_automation_chat import TaskConversation
 from codepulse.desktop.automation.desktop_automation_ui import (
     TaskForm, TaskHub, scroll_page, style_workspace, suspend_updates,
@@ -25,9 +26,6 @@ from codepulse.glass.surface import window_corner_radius, window_surface_path
 
 
 STATES = {'active': '已启用', 'paused': '已暂停', 'completed': '已完成', 'missed': '已错过', 'expired': '已到期'}
-RUN_STATES = {'running': '执行中', 'completed': '已完成', 'partial': '部分完成', 'failed': '失败',
-              'needs_attention': '需要处理', 'missed': '已错过', 'interrupted': '已中断',
-              'skipped': '已跳过', 'timeout': '超时'}
 
 
 def _project_has_saved_tasks(project) -> bool:
@@ -59,19 +57,7 @@ def _load_saved_tasks_snapshot(project) -> dict | None:
             tasks = Store._decode_rows(task_rows)
             if not tasks:
                 return None
-            for task in tasks:
-                task['next_run_time'] = None
-                prompt = str(task['spec'].get('prompt') or '')
-                task['prompt_truncated'] = len(prompt) > 512
-                task['spec']['prompt'] = prompt[:512]
-                policy = task['spec'].get('execution')
-                if isinstance(policy, dict):
-                    names = policy.get('allowed_tools')
-                    if isinstance(names, list):
-                        task['tool_count'] = len(names)
-                        task['tools_truncated'] = len(names) > 30
-                        if names:
-                            policy['allowed_tools'] = names[:30]
+            tasks = [task_preview(dict(task, next_run_time=None)) for task in tasks]
             run_rows = db.execute(
                 'SELECT * FROM runs WHERE project=? ORDER BY started DESC LIMIT 30',
                 (resolved,),
@@ -80,6 +66,10 @@ def _load_saved_tasks_snapshot(project) -> dict | None:
             return {'status': 'ok', 'tasks': tasks, 'runs': runs}
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
+
+
+def _complete_task(task):
+    return bool(task and not any(task.get(k) for k in ('is_preview', 'prompt_truncated', 'tools_truncated')))
 
 
 class AutomationPage(QWidget):
@@ -109,6 +99,7 @@ class AutomationPage(QWidget):
         self.creating = False
         self.editing_id = None
         self.current_task_id = None
+        self._pending_edit = None
         self.deleting_id = None
         self.followup_pending = None
         self.pending_selection = None
@@ -180,7 +171,7 @@ class AutomationPage(QWidget):
             self.content.addWidget(self.form_scroll)
 
             style_workspace(self)
-            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
             if saved_snapshot is not None:
                 self.data = saved_snapshot
                 self.render_list()
@@ -197,7 +188,7 @@ class AutomationPage(QWidget):
             theme.refresh_widgets(self)
             self.hub.refresh_theme()
             self.detail.refresh_theme()
-            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
             self._appearance_pending = False
         finally:
             self._refreshing_theme = False
@@ -205,7 +196,7 @@ class AutomationPage(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         sync_deferred_typography_on_show(self)
-        key = (theme.is_dark(), theme.animation_enabled())
+        key = (theme.is_dark(), theme.overlay_revision())
         if getattr(self, '_rendered_theme_key', None) != key:
             self._refresh_theme_palette()
         elif getattr(self, '_appearance_pending', False):
@@ -259,6 +250,7 @@ class AutomationPage(QWidget):
         self.show_result()
 
     def open_task(self, task_id):
+        self._pending_edit = None
         if not self._find_task(task_id):
             return
         self.creating = False
@@ -268,12 +260,14 @@ class AutomationPage(QWidget):
         self.show_result()
 
     def back_to_hub(self):
+        self._pending_edit = None
         self.creating = False
         self.editing_id = None
         self.current_task_id = None
         self.show_result()
 
     def new_task(self, template=None):
+        self._pending_edit = None
         if isinstance(template, bool):
             template = None
         self.creating = True
@@ -293,14 +287,29 @@ class AutomationPage(QWidget):
         if isinstance(task_id, bool):
             task_id = None
         target_id = task_id or self.selected_id()
-        task = self.details.get(target_id) or self._find_task(target_id)
-        if not task or self._is_mutating():
+        if self._is_mutating() or not self._find_task(target_id):
+            return
+        task = self.details.get(target_id)
+        if not _complete_task(task):
+            self._pending_edit = target_id
+            # List entries (including disk snapshots) are display projections only.
+            def fetch():
+                result = call('schedule_list', self.project, {'task_id': target_id})
+                item = next((t for t in result['tasks'] if t['id'] == target_id), None)
+                if not _complete_task(item):
+                    raise ValueError('无法读取完整任务，请刷新重试')
+                return item
+
+            self.submit('load_edit', fetch)
             return
         self.creating = True
         self.editing_id = task['id']
         self.current_task_id = task['id']
         self.editing_spec = deepcopy(task['spec'])
         self.form.load_task(task, self.host)
+        self._loaded_prompt = self.form.prompt.toPlainText()
+        self._loaded_name = self.form.name.text()
+        self._loaded_model = (self.form.model.currentIndex(), self.form.effort.currentData())
         self.content.setCurrentWidget(self.form_scroll)
         self.form_scroll.verticalScrollBar().setValue(0)
 
@@ -315,6 +324,8 @@ class AutomationPage(QWidget):
             self.show_error('任务内容不能超过 16000 个字符，请在任务设置中精简后再保存。')
             return
         arguments = {'action': 'update', 'task_id': task['id'], 'prompt': prompt}
+        if 'revision' in spec:
+            arguments['_expected_revision'] = spec['revision']
         policy = dict(spec.get('execution', {}))
         if spec['kind'] == 'agent' and (choice := self.detail.model.currentData()):
             choice = tuple(choice)
@@ -358,13 +369,26 @@ class AutomationPage(QWidget):
         if self.editing_id:
             original = self.editing_spec
             arguments.update(action='update', task_id=self.editing_id, timezone=original['timezone'])
-            if not self.form.end_at.isVisible():
+            if 'revision' in original:
+                arguments['_expected_revision'] = original['revision']
+            if self.form.prompt.toPlainText() == self._loaded_prompt:
+                arguments.pop('prompt')
+            if self.form.name.text() == self._loaded_name:
+                arguments.pop('name')
+            if 'end_at' not in arguments:
                 arguments['end_at'] = None
             if arguments['kind'] == 'agent':
                 policy = arguments['_execution']
                 saved_policy = original.get('execution', {})
-                policy['allowed_tools'] = saved_policy.get('allowed_tools', [])
-                if self.form.model.currentData() is None:
+                for key in ('allowed_tools', 'mcp_servers', 'mcp_tool_scope'):
+                    if key in saved_policy:
+                        policy[key] = saved_policy[key]
+                    else:
+                        policy.pop(key, None)
+                if (arguments['kind'] == original.get('kind')
+                        and self._loaded_model == (self.form.model.currentIndex(), self.form.effort.currentData())):
+                    arguments['_execution'] = {**saved_policy, 'permission_mode': policy['permission_mode']}
+                elif self.form.model.currentData() is None:
                     for key in ('model_scope', 'model_config_path'):
                         policy.pop(key, None)
                     policy.update({key: value for key, value in saved_policy.items()
@@ -374,13 +398,19 @@ class AutomationPage(QWidget):
                     and arguments['seconds'] == original['seconds'] // 60 * 60):
                 arguments.pop('trigger')
                 arguments.pop('seconds')
+            # Avoid rewriting ignored fields, such as seconds or model settings not exposed in the UI.
+            for key in ('timezone', 'end_at', 'kind', 'cron', 'run_at', 'trigger'):
+                if key in arguments and arguments[key] == original.get(key):
+                    arguments.pop(key)
+            if '_expected_revision' in arguments and arguments.get('_execution') == original.get('execution'):
+                arguments.pop('_execution', None)
         self.form.error.clear()
         self.submit('edit' if self.editing_id else 'create', lambda: call('schedule', self.project, arguments))
 
     def _is_mutating(self):
         if self._queued_submission is not None:
             return True
-        return any(kind in {'create', 'edit', 'mutate', 'followup', 'permission'}
+        return any(kind in {'create', 'edit', 'mutate', 'followup', 'permission', 'load_edit'}
                    for kind in self.job_kinds.values())
 
     def sync_controls(self):
@@ -393,9 +423,7 @@ class AutomationPage(QWidget):
             if task and action == 'continue_run':
                 runs = self.detail_runs.get(task['id'],
                                             [run for run in self.data.get('runs', []) if run['task_id'] == task['id']])
-                allowed = allowed and bool(runs) and runs[0]['status'] in {
-                    'interrupted', 'timeout', 'partial', 'needs_attention', 'failed'
-                }
+                allowed = allowed and bool(runs) and runs[0]['status'] in RESUMABLE
             control.setEnabled(allowed)
         self.form.set_busy(busy)
         self.detail.busy = busy or self.selected_id() not in self.details
@@ -421,11 +449,13 @@ class AutomationPage(QWidget):
             return
         policy['permission_mode'] = mode
         arguments = {'action': 'update', 'task_id': task['id'], '_execution': policy}
+        if 'revision' in task['spec']:
+            arguments['_expected_revision'] = task['spec']['revision']
         self.submit('permission', lambda: call('schedule', self.project, arguments))
 
     def submit(self, kind, function):
         if self.jobs:
-            if kind in {'create', 'edit', 'mutate', 'followup', 'permission'} and not self._is_mutating():
+            if kind in {'create', 'edit', 'mutate', 'followup', 'permission', 'load_edit'} and not self._is_mutating():
                 self._queued_submission = (kind, function)
                 self.sync_controls()
             return
@@ -488,6 +518,8 @@ class AutomationPage(QWidget):
             self.show_error(error)
             if kind in {'create', 'edit'}:
                 self.form.error.setText(error)
+            if kind == 'load_edit':
+                self._pending_edit = None
             if kind == 'mutate':
                 self.deleting_id = None
                 self.render_list()
@@ -548,9 +580,17 @@ class AutomationPage(QWidget):
                         self.detail.input.clear()
                 self.followup_pending = None
             self.refresh()
+        elif kind == 'load_edit':
+            if self._pending_edit == data['id']:
+                self._pending_edit = None
+                self.details[data['id']] = data
+                self.edit_task(data['id'])
         elif kind == 'detail':
             if data['tasks']:
                 task = data['tasks'][0]
+                if not _complete_task(task):
+                    self.show_error('任务详情不完整，请刷新后重试')
+                    return
                 self.details[task['id']] = task
                 self.detail_runs[task['id']] = data['runs']
             self.show_result()

@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 import time
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtWidgets import QApplication, QFileDialog, QListWidgetItem
 from shiboken6 import isValid
 
@@ -14,6 +14,7 @@ from codepulse.desktop.theme.desktop_tooltip import anchored_position
 from codepulse.desktop.workspace.desktop_diff import format_diff_stats
 from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
 from codepulse.desktop.workspace.desktop_workspace_data import (
+    ChangeRow,
     find_git_root,
     git_uncommitted_changes,
     restore_change_file,
@@ -40,27 +41,77 @@ class WorkspaceChangesController:
             return ''
         return str(state.get('branch') or '')
 
+    def _sync_topbar_density(self):
+        if not isValid(self._ws) or not isValid(getattr(self._ws, '_change_topbar', None)):
+            return
+        if not self._ws.change_rows:
+            return
+        bar_w = self._ws._change_topbar.width()
+        has_ratio = (self._ws._change_ratio_bar._added + self._ws._change_ratio_bar._removed) > 0
+        if bar_w <= 0 or not self._ws._change_topbar.isVisible():
+            self._ws._change_stats_divider.setVisible(True)
+            self._ws._change_files_pill.setVisible(True)
+            self._ws.change_totals.setVisible(True)
+            self._ws._change_ratio_bar.setVisible(has_ratio)
+            return
+        scope_w = self._ws.change_scope_bar.sizeHint().width()
+        commit_w = self._ws.change_commit_button.sizeHint().width()
+        # margins (12+10) + scope/stats gap (10) + commit divider (1) + tools (28+2+28)
+        # + right-side spacing (10+10) + min stretch breathing room (12).
+        fixed = 22 + scope_w + 10 + commit_w + 1 + 58 + 20 + 12
+        avail = bar_w - fixed
+        div_w = 1 + 10
+        files_w = self._ws._change_files_pill.sizeHint().width() + 7
+        totals_w = self._ws.change_totals.sizeHint().width()
+        ratio_w = (self._ws._change_ratio_bar.width() + 7) if has_ratio else 0
+        # Reserve an extra 8px so metrics never crowd adjacent controls or ellipsize.
+        show_totals = avail >= (div_w + totals_w + 8)
+        show_files = show_totals and avail >= (div_w + files_w + totals_w + 8)
+        show_ratio = has_ratio and show_files and avail >= (div_w + files_w + totals_w + ratio_w + 8)
+        for widget, want in (
+            (self._ws._change_stats_divider, show_totals),
+            (self._ws.change_totals, show_totals),
+            (self._ws._change_files_pill, show_files),
+            (self._ws._change_ratio_bar, show_ratio),
+        ):
+            if widget.isVisible() != want:
+                widget.setVisible(want)
+
     def _sync_change_totals_and_pill(self, rows):
         count = len(rows) if rows else 0
         if not count:
             self._ws._change_files_pill.setText('')
             self._ws.change_totals.setText('暂无文件改动')
+            self._ws._change_ratio_bar.set_counts(0, 0)
+            self._ws._change_ratio_bar.hide()
+            self._ws._change_stats_divider.hide()
             return
         self._ws._change_files_pill.setText(f'{count} 文件')
         added = sum(row[1] for row in rows)
         removed = sum(row[2] for row in rows)
         stats = format_diff_stats(added, removed)
         self._ws.change_totals.setText(stats if stats else '0 行')
+        self._ws._change_ratio_bar.set_counts(added, removed)
+        self._ws._change_stats_divider.show()
+        self._sync_topbar_density()
 
     def _apply_change_rows(self, scope: str, rows, omitted: int):
         if scope == 'turn':
+            omitted += sum(isinstance(row, ChangeRow) and row.status == '?' for row in rows)
             caption = self._ws._turn_title
         elif scope == 'git':
             branch = self._active_git_branch()
             caption = f'Git 工作区未提交更改 · 相对 {branch} HEAD' if branch else 'Git 工作区未提交更改 · 相对当前 HEAD'
         else:
             caption = '本会话的文件变更 · 相对最早保留的检查点'
-        self._ws.changes_caption.setText(caption + (f"\n{omitted} 个大文件、二进制或不可读文件未计入" if omitted else ""))
+        if rows and isinstance(rows[0], ChangeRow):
+            if scope == 'git' and not rows[0].baseline:
+                caption = 'Git 工作区未提交更改 · 尚无首次提交，相对空目录'
+            elif scope == 'session':
+                caption = '本会话的文件变更 · 相对' + rows[0].baseline
+        omitted_changed = getattr(self._ws, '_change_omitted', 0) != omitted
+        self._ws._change_omitted = omitted
+        self._ws.changes_caption.setText(caption + (f"\n有 {omitted} 项未能完整读取，已停用整组补丁导出" if omitted else ""))
         if rows:
             stats_summary = format_diff_stats(sum(r[1] for r in rows), sum(r[2] for r in rows), file_count=len(rows))
             base_tip = {'session': '本会话', 'git': 'Git', 'turn': self._ws._turn_title or '本轮'}.get(scope, '')
@@ -73,7 +124,7 @@ class WorkspaceChangesController:
         scope_changed = getattr(self._ws, '_rendered_scope', None) != scope
         self._ws._rendered_scope = scope
         if rows == self._ws.change_rows and not scope_changed:
-            if not self._ws.change_rows or self._ws.change_list.count() != len(rows):
+            if omitted_changed or not self._ws.change_rows or self._ws.change_list.count() != len(rows):
                 self._update_change_state()
             if scope != 'git' and (not self._ws._commit_menu_state
                                    or self._ws._commit_menu_state.get('root') != str(self._ws._root)):
@@ -88,10 +139,11 @@ class WorkspaceChangesController:
         try:
             self._ws.change_list.clear()
             self._set_change_title(len(rows))
-            for name, added, removed, _ in rows:
+            for row in rows:
+                name, added, removed, _ = row
                 item = QListWidgetItem(name)
                 item.setData(Qt.ItemDataRole.UserRole,
-                             ('M' if added and removed else 'A' if added else 'D', added, removed))
+                             (getattr(row, 'status', 'M'), added, removed))
                 item.setToolTip(str(Path(self._ws._root) / name) if getattr(self._ws, '_root', None) else name)
                 self._ws.change_list.addItem(item)
             if rows:
@@ -169,6 +221,8 @@ class WorkspaceChangesController:
             self._ws.change_commit_button.set_dropdown_visible(has_dropdown)
             if not has_dropdown:
                 self._close_commit_menu()
+        if hasattr(self._ws, '_change_ratio_bar') and self._ws.change_rows:
+            self._sync_topbar_density()
 
     def _remember_change_selection(self):
         if self._ws.change_list.currentItem() is not None:
@@ -424,6 +478,8 @@ class WorkspaceChangesController:
         self._ws.change_totals.setVisible(has_rows)
         self._sync_change_totals_and_pill(self._ws.change_rows if has_rows else [])
         self._sync_scope_bar()
+        if has_rows:
+            self._sync_topbar_density()
         if not has_rows and self._ws.change_filter.text():
             self._ws.change_filter.clear()
         if not has_rows:
@@ -436,13 +492,14 @@ class WorkspaceChangesController:
             '正在读取变更…' if loading else
             '无法读取变更\n' + error if error else
             '从左侧选择文件查看差异' if has_rows else
+            '部分文件未能完整读取，请检查变更范围' if getattr(self._ws, '_change_omitted', 0) else
             '暂无文件变更'
         )
-        self._ws.change_prompt.set_state(prompt_text, show_header=not has_rows, tool_tip=error)
+        self._ws.change_prompt.set_state(prompt_text, show_header=False, tool_tip=error)
         self._ws.change_source.setToolTip(self._ws.changes_caption.text())
         self._ws.open_changed.setEnabled(has_rows)
         self._ws.review_changed.setEnabled(has_rows)
-        self._ws.save_changes.setEnabled(has_rows)
+        self._ws.save_changes.setEnabled(has_rows and not getattr(self._ws, '_change_omitted', 0))
         self._ws.change_filter_button.setEnabled(has_rows)
         self._select_change(self._ws.change_list.currentRow() if has_rows else -1)
         if self._ws._showing_changes:
@@ -580,7 +637,7 @@ class WorkspaceChangesController:
         row = self._ws.change_list.currentRow() if index is None else index
         if not 0 <= row < len(self._ws.change_rows):
             return
-        patch = self._ws.change_rows[row][3]
+        patch = self._full_patch(self._ws.change_rows[row])
         if not patch:
             return
         QApplication.clipboard().setText(patch)
@@ -594,20 +651,41 @@ class WorkspaceChangesController:
         scope = self._ws._change_scope
         if scope not in ('session', 'git'):
             return
-        scope_hint = 'Git HEAD' if scope == 'git' else '会话初始检查点'
+        selected = self._ws.change_rows[row]
+        expected = selected if isinstance(selected, ChangeRow) else None
+        if scope == 'git':
+            scope_hint = 'Git HEAD' if expected is None or expected.baseline else '首次提交前的空目录'
+        else:
+            scope_hint = expected.baseline if expected else '最早保留的检查点'
+        action = f'将「{rel_path}」恢复到{scope_hint}状态？'
+        if expected and expected.status == 'A':
+            action = f'「{rel_path}」在{scope_hint}中不存在，撤销将删除该文件。'
+        elif expected and expected.status == 'R':
+            action = f'将「{rel_path}」恢复为{scope_hint}中的「{expected.original_path}」？'
         if hasattr(self._ws.host, '_confirm') and not self._ws.host._confirm(
             '撤销文件更改',
-            f'将「{rel_path}」恢复到{scope_hint}状态？未提交的修改将被丢弃。',
+            action + '未提交的修改将被丢弃。',
             '撤销更改',
         ):
             return
         root = Path(self._ws._root).resolve()
         controller = self._ws.host.session_controller
         session_id = getattr(controller.runtime, 'session_id', None) if controller is not None else None
-        self._ws._submit(
-            'restore',
-            lambda _cancel: restore_change_file(root, session_id, rel_path, scope=scope),
-        )
+
+        def restore(_cancel):
+            message = restore_change_file(root, session_id, rel_path, scope=scope, expected=expected)
+            return message, scope, expected
+
+        self._ws._submit('restore', restore)
+
+    def restored(self, result):
+        """Retire only the confirmed snapshot while the authoritative refresh runs."""
+        message, scope, expected = result
+        if (expected is not None and self._ws._change_scope == scope
+                and self._ws._rendered_scope == scope and expected in self._ws.change_rows):
+            remaining = [row for row in self._ws.change_rows if row != expected]
+            self._apply_change_rows(scope, remaining, self._ws._change_omitted)
+        self._ws.host._set_status(message, timeout_ms=2600)
 
     def _open_change_item(self, item):
         row = self._ws.change_list.row(item)
@@ -702,15 +780,30 @@ class WorkspaceChangesController:
             return 'Git 未提交'
         return '当前会话'
 
-    def _patch_text(self):
+    @staticmethod
+    def _full_patch(row):
+        if isinstance(row, ChangeRow):
+            return row.patch
+        text = row[3]
+        return text + '\n' if text and not text.endswith('\n') else text
+
+    def _patch_text(self, *, include_title=True):
         if not self._ws.change_rows:
             return ''
-        return (self._change_source_name() + '文件变更\n\n'
-                + '\n\n'.join(row[3] for row in self._ws.change_rows))
+        if getattr(self._ws, '_change_omitted', 0):
+            self._ws.host._set_status('部分变更无法完整读取，请刷新或单独复制可用的文件补丁', timeout_ms=4200)
+            return ''
+        content = ''.join(self._full_patch(row) for row in self._ws.change_rows)
+        if not content:
+            return ''
+        return (self._change_source_name() + '文件变更\n\n' if include_title else '') + content
 
     def export_patch(self):
         if not self._ws.change_rows or self._ws._root is None:
             self._ws.host._set_status('当前没有可另存的变更', timeout_ms=2200)
+            return
+        content = self._patch_text(include_title=False)
+        if not content:
             return
         name = {
             'session': 'session-changes.patch',
@@ -722,7 +815,8 @@ class WorkspaceChangesController:
         if not target:
             return
         try:
-            Path(target).write_text(self._patch_text(), encoding='utf-8')
+            from codepulse.mutations import atomic_write_bytes
+            atomic_write_bytes(Path(target), content.encode('utf-8'))
         except OSError as exc:
             self._ws.host._set_status('另存补丁失败：' + str(exc))
         else:
@@ -750,7 +844,7 @@ class WorkspaceChangesController:
             self._ws._change_file_dir.setVisible(bool(raw_dir))
             return
         stats_w = self._ws._change_file_stats.sizeHint().width() if self._ws._change_file_stats.text() else 0
-        reserve = 12 + 12 + 16 + stats_w + 28
+        reserve = 12 + 12 + 16 + 6 + stats_w + 10 + 16 + 4
         avail = max(40, bar_w - reserve)
         title_fm = self._ws._change_file_title.fontMetrics()
         full_title_w = title_fm.horizontalAdvance(raw_title)
@@ -806,7 +900,6 @@ class WorkspaceChangesController:
             self._ws._change_file_stats.setText(' '.join(parts))
             self._ws._change_file_stats.updateGeometry()
             self._elide_change_header()
-            QTimer.singleShot(0, self._ws, self._elide_change_header)
             if self._ws.diff.toPlainText() != patch:
                 self._ws.diff.set_patch(patch)
             expanded = bool(getattr(self._ws, '_active_diff_expanded', True))
