@@ -248,15 +248,15 @@ def video_duration(data, suffix):
                 if kind == b"mvhd":
                     movie = duration(a, b)
                 elif kind == b"trak":
-                    for field, a, b in boxes(a, b):
+                    for field, t_a, t_b in boxes(a, b):
                         if field != b"mdia":
                             continue
                         video, length = False, None
-                        for field, a, b in boxes(a, b):
-                            if field == b"mdhd":
-                                length = duration(a, b)
-                            elif field == b"hdlr" and b-a >= 12:
-                                video = data[a+8:a+12] == b"vide"
+                        for sub_field, m_a, m_b in boxes(t_a, t_b):
+                            if sub_field == b"mdhd":
+                                length = duration(m_a, m_b)
+                            elif sub_field == b"hdlr" and m_b - m_a >= 12:
+                                video = data[m_a + 8:m_a + 12] == b"vide"
                         if video and length is not None:
                             tracks.append(length)
             # A long audio track must not hide a prematurely truncated video.
@@ -284,12 +284,12 @@ def video_duration(data, suffix):
                 yield kind, pos, limit
                 start = limit
         try:
-            for kind, start, end in elements(0, len(data)):
+            for kind, seg_start, seg_end in elements(0, len(data)):
                 if kind == 0x18538067:  # Segment
-                    for kind, start, end in elements(start, end):
-                        if kind == 0x1549A966:  # Info
+                    for sub_kind, info_start, info_end in elements(seg_start, seg_end):
+                        if sub_kind == 0x1549A966:  # Info
                             scale, ticks = 1_000_000, None
-                            for field, a, b in elements(start, end):
+                            for field, a, b in elements(info_start, info_end):
                                 if field == 0x2AD7B1:
                                     scale = int.from_bytes(data[a:b], "big")
                                 elif field == 0x4489 and b-a in (4, 8):

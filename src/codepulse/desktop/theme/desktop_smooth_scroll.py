@@ -107,7 +107,8 @@ class SmoothWheelScroll(QObject):
         self.bar.sliderPressed.connect(self.stop)
         self.bar.valueChanged.connect(self.external_change)
         self.bar.rangeChanged.connect(self._clamp_target)
-        self.destroyed.connect(lambda _obj=None, hid=id(self): _release_scroll_gc_hold(hid))
+        hold_id = id(self)
+        self.destroyed.connect(lambda _obj=None, hid=hold_id: _release_scroll_gc_hold(hid))
 
     def _clamp_target(self, minimum: int, maximum: int) -> None:
         if not self.timer.isActive():

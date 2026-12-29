@@ -195,7 +195,7 @@ def test_store_pasted_image_prefers_copied_files_and_encodes_bitmaps(monkeypatch
     monkeypatch.setattr(clipboard_image, "clipboard_image_files", lambda: [original])
     assert clipboard_image.store_pasted_image(tmp_path / "attachments") == original
 
-    monkeypatch.setattr(clipboard_image, "clipboard_image_files", lambda: [])
+    monkeypatch.setattr(clipboard_image, "clipboard_image_files", list)
     monkeypatch.setattr(
         clipboard_image, "_clipboard_bitmap", lambda: Image.new("RGB", (4000, 3000), "red")
     )

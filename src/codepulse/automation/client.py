@@ -149,7 +149,7 @@ def ensure_service(*, home=None, cancel_event: threading.Event | None = None):
             except AutomationUnavailable:
                 if cancel_event is not None:
                     if cancel_event.wait(.1):
-                        raise AutomationUnavailable('自动化后台启动已取消')
+                        raise AutomationUnavailable('自动化后台启动已取消') from None
                 else:
                     time.sleep(.1)
             else:

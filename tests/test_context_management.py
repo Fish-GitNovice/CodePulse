@@ -263,7 +263,7 @@ def test_agent_automatic_status_is_separate_from_saved_reply_and_tool_defs_match
     runtime = new_session_runtime(tmp_path)
     registry = new_default_registry(tmp_path)
     conv = Conversation()
-    for i in range(20):
+    for _i in range(20):
         conv.add_user("u" * 6000)
         conv.add_assistant("a" * 6000)
     async def run():

@@ -123,7 +123,7 @@ def test_scattered_transient_errors_across_iterations_recover_independently(tmp_
     retry_notices = notices(events)
     assert len(retry_notices) == STREAM_MAX_RETRIES + 2
     assert all(
-        f"网络连接失败，" in item and f"自动重试（第 1/{STREAM_MAX_RETRIES} 次）…" in item
+        "网络连接失败，" in item and f"自动重试（第 1/{STREAM_MAX_RETRIES} 次）…" in item
         for item in retry_notices
     )
 
@@ -484,7 +484,7 @@ def test_openai_compat_reused_zero_index_with_null_id_followup():
             try:
                 return next(self._items)
             except StopIteration:
-                raise StopAsyncIteration
+                raise StopAsyncIteration from None
 
     class FakeClient:
         def __init__(self):
@@ -533,7 +533,7 @@ def test_openai_compat_third_tool_index1_without_id_does_not_collide_after_remap
         def __aiter__(self): return self
         async def __anext__(self):
             try: return next(self._items)
-            except StopIteration: raise StopAsyncIteration
+            except StopIteration: raise StopAsyncIteration from None
 
     class FakeClient:
         def __init__(self):

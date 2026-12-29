@@ -5,6 +5,7 @@ from collections import OrderedDict
 from hashlib import sha256
 from pathlib import Path
 import re
+from typing import Any
 
 from .budget import SCOPED_INSTRUCTION_BYTES, bounded_data_text, data_json
 from ..safe_paths import plain_child
@@ -13,12 +14,12 @@ _INCLUDE_DIRECTIVE_RE = re.compile(r"^\s*@(?:include\s|\.?[./\\])", re.M)
 
 
 class ScopedInstructions:
-    def __init__(self, root):
+    def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
-        self.entries = OrderedDict()
+        self.entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._confirmed: dict[str, str] = {}
         self.exposed: dict[str, str] = {}
-        self._load_cache: dict[str, tuple[tuple, tuple[str, str, str]]] = {}
+        self._load_cache: dict[str, tuple[tuple[Any, ...], tuple[str, str, str]]] = {}
 
     def trusted(self, entry: tuple[str, str, str]) -> bool:
         from ..memory.context_trust import approved
@@ -35,9 +36,9 @@ class ScopedInstructions:
         self.entries.clear()
         self.exposed.clear()
 
-    def _chain_fingerprint(self, directory: Path) -> tuple:
+    def _chain_fingerprint(self, directory: Path) -> tuple[Any, ...]:
         """对目录链上所有候选规范文件做轻量 stat 指纹，新增或修改立即失效。"""
-        stamps = []
+        stamps: list[tuple[int, int, int, bytes, bool] | None] = []
         cur = directory
         while cur != self.root and cur.is_relative_to(self.root):
             for name in ('CODEPULSE.md', 'AGENTS.md'):
@@ -53,7 +54,7 @@ class ScopedInstructions:
             cur = cur.parent
         return tuple(stamps)
 
-    def load(self, raw_path: str, *, strict: bool = True):
+    def load(self, raw_path: str, *, strict: bool = True) -> tuple[str, str, str] | None:
         from ..memory.instructions import load_instructions
         path = Path(raw_path)
         path = (path if path.is_absolute() else self.root / path).resolve()
@@ -84,7 +85,7 @@ class ScopedInstructions:
             self._load_cache[scope] = (fingerprint, entry)
         return entry
 
-    def observe(self, entry) -> bool:
+    def observe(self, entry: tuple[str, str, str] | None) -> bool:
         if entry is None:
             return False
         scope, text, digest = entry
@@ -104,13 +105,13 @@ class ScopedInstructions:
                 break
             removed, _ = self.entries.popitem(last=False)
             self.exposed.pop(removed, None)
-        return self.exposed.get(scope) != digest
+        return bool(self.exposed.get(scope) != digest)
 
     def reset_exposure(self) -> None:
         # A compacted history may no longer contain previously seen rules.
         self.exposed.clear()
 
-    def _records(self):
+    def _records(self) -> list[dict[str, str]]:
         return [{'directory': scope, 'instructions': text} for scope, (text, _) in self.entries.items()]
 
     def render(self) -> str:

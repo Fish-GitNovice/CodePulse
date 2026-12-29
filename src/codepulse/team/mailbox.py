@@ -43,9 +43,9 @@ def file_lock(path: Path, *, timeout: float = 5.0):
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
                 break
-            except OSError:
+            except OSError as exc:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"等待文件锁超时：{path.name}")
+                    raise TimeoutError(f"等待文件锁超时：{path.name}") from exc
                 time.sleep(0.01)
         if path.stat().st_size == 0:
             handle.write(b"0")

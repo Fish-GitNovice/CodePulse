@@ -237,7 +237,7 @@ class TeamManager:
             stamps = getattr(team, "_file_stamps", None)
             if stamps is None:
                 stamps = {}
-                setattr(team, "_file_stamps", stamps)
+                team._file_stamps = stamps
             cfg_path = team.directory / "config.json"
             try:
                 cfg_mtime = cfg_path.stat().st_mtime_ns

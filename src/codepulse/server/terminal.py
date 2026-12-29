@@ -288,6 +288,7 @@ class TerminalManager:
 
         if loop is None:
             loop = asyncio.get_running_loop()
+        proc: Any
         if os.name == "nt":
             argv = [shell_exe, *shell_args]
             proc = _WinPtyHostProxy(argv, cwd=cwd, env=env, rows=rows, cols=cols)
@@ -295,7 +296,8 @@ class TerminalManager:
         else:
             import pty
             import subprocess
-            master_fd, slave_fd = getattr(pty, "openpty")()
+            pty_mod: Any = pty
+            master_fd, slave_fd = pty_mod.openpty()
             try:
                 sub = subprocess.Popen(
                     [shell_exe, *shell_args],
@@ -508,13 +510,15 @@ class TerminalManager:
             import fcntl
             import struct
             import termios
+            fcntl_mod: Any = fcntl
+            termios_mod: Any = termios
             with session.fd_lock:
                 if session.fd_closed:
                     return False
                 _sub, master_fd = session.proc
-                getattr(fcntl, "ioctl")(
+                fcntl_mod.ioctl(
                     master_fd,
-                    getattr(termios, "TIOCSWINSZ"),
+                    termios_mod.TIOCSWINSZ,
                     struct.pack("HHHH", rows, cols, 0, 0),
                 )
             return True

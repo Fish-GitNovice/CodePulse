@@ -268,12 +268,13 @@ def forward_subagent_event(event: Event, queue: asyncio.Queue[Event]) -> None:
         context_used=event.context_used,
         context_size=event.context_size,
     )
+    q_any: Any = queue
     if tool is not None:
-        setattr(queue, "codepulse_last_activity", tool.name)
+        q_any.codepulse_last_activity = tool.name
     if event.context_used:
-        setattr(queue, "codepulse_context_used", int(event.context_used))
+        q_any.codepulse_context_used = int(event.context_used)
     if event.context_size:
-        setattr(queue, "codepulse_context_size", int(event.context_size))
+        q_any.codepulse_context_size = int(event.context_size)
     try:
         queue.put_nowait(payload)
     except asyncio.QueueFull:
@@ -288,4 +289,4 @@ def forward_subagent_event(event: Event, queue: asyncio.Queue[Event]) -> None:
             ("cache_write", "cache_write"),
         ):
             pending[target] = pending.get(target, 0) + getattr(payload, source)
-        setattr(queue, "codepulse_overflow", pending)
+        q_any.codepulse_overflow = pending

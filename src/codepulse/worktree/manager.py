@@ -412,12 +412,7 @@ class Manager:
             dirty_wt = [
                 entry for entry in wt_status.split("\0")
                 if entry and not (
-                    entry.startswith("?? .codepulse/sessions/")
-                    or entry.startswith("?? .codepulse/execution-history/")
-                    or entry.startswith("?? .codepulse/executions.sqlite3")
-                    or entry == "?? .codepulse/journal.gc.lock"
-                    or re.fullmatch(r"\?\? \.codepulse/[0-9a-f]{32}\.execution\.lock", entry)
-                    or re.fullmatch(r"\?\? \.codepulse/metrics/turns/[0-9a-f]{64}\.json", entry)
+                    entry.startswith(("?? .codepulse/sessions/", "?? .codepulse/execution-history/", "?? .codepulse/executions.sqlite3")) or entry == "?? .codepulse/journal.gc.lock" or re.fullmatch(r"\?\? \.codepulse/[0-9a-f]{32}\.execution\.lock", entry) or re.fullmatch(r"\?\? \.codepulse/metrics/turns/[0-9a-f]{64}\.json", entry)
                 )
             ]
             if dirty_wt:

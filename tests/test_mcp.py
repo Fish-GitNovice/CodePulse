@@ -840,7 +840,7 @@ def test_real_http_loopback_mcp_sse_image_and_404_reconnect():
             # tools/call after reconnect: respond over real SSE text/event-stream with PNG image
             sse = (
                 "event: message\n"
-                + "data: "
+                 "data: "
                 + json.dumps({
                     "jsonrpc": "2.0",
                     "id": mid,

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any, BinaryIO
 
 _FRAME_HEADER = struct.Struct(">BI")
 
@@ -50,7 +51,7 @@ def _kill_tree(pid: int) -> None:
         pass
 
 
-def _read_exact(stream, count: int) -> bytes | None:
+def _read_exact(stream: BinaryIO, count: int) -> bytes | None:
     chunks: list[bytes] = []
     remaining = count
     while remaining > 0:
@@ -62,7 +63,7 @@ def _read_exact(stream, count: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def _reply(payload: dict) -> None:
+def _reply(payload: dict[str, Any]) -> None:
     raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
     sys.stdout.buffer.write(raw)
     sys.stdout.buffer.flush()

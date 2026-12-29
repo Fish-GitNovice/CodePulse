@@ -369,7 +369,7 @@ def show_text_context_popup(editor, event, *, link=""):
         can_paste = bool(QApplication.clipboard().text()) if line_edit else editor.canPaste()
         actions.append(("粘贴", "Ctrl+V", editor.paste, can_paste))
     actions.append(("全选", "Ctrl+A", editor.selectAll, bool(text)))
-    for title, callback, enabled in getattr(editor, "message_actions", lambda: [])():
+    for title, callback, enabled in getattr(editor, "message_actions", list)():
         actions.append((title, "", callback, enabled))
     open_text_context_popup(editor, event, actions)
 

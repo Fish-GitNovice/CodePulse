@@ -117,7 +117,7 @@ def test_usage_normalizes_cache_without_double_counting(inclusive, expected):
     metered = MeteredProvider(provider, result)
     async def collect():
         for _ in range(2):
-            async for event in metered.stream(Request()):
+            async for _event in metered.stream(Request()):
                 pass
     asyncio.run(collect())
     assert result.input_tokens == expected

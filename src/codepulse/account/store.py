@@ -11,7 +11,7 @@ Design choice (mature desktop app model):
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .. import userdirs
 from .local_runner import ensure_local_service
@@ -65,7 +65,7 @@ class AccountStore:
         return self._manager
 
     @property
-    def last_storage_error(self):
+    def last_storage_error(self) -> Any:
         return self.storage.last_error
 
     def session(self) -> AuthSession | None:
@@ -122,7 +122,7 @@ class AccountStore:
             return
         ensure_local_service(self.config, self.account_dir)
 
-    def watch(self, callback: Callable[[], None]):
+    def watch(self, callback: Callable[[], None]) -> Any:
         return self.storage.watcher(callback).start()
 
     def close(self) -> None:

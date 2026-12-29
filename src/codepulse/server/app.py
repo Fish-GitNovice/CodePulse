@@ -158,7 +158,7 @@ def _read_ini_project_paths() -> list[Path]:
     in_projects = False
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
+        if not line or line.startswith(("#", ";")):
             continue
         if line.startswith("[") and line.endswith("]"):
             in_projects = line[1:-1].strip().lower() == "projects"
@@ -1035,11 +1035,13 @@ def create_app(state: ServerState) -> Starlette:
                 request.scope["cp_user_scope"] = scope
                 request.scope["cp_auth_verified"] = True
                 with bind_user_scope(scope):
-                    return await endpoint(request)
+                    resp: Response = await endpoint(request)
+                    return resp
             if not _auth_ok(request, state.token):
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
             request.scope["cp_auth_verified"] = True
-            return await endpoint(request)
+            resp = await endpoint(request)
+            return resp
 
         return _wrapped
 
@@ -1151,7 +1153,7 @@ def create_app(state: ServerState) -> Starlette:
         return JSONResponse({"providers": _provider_summary(project, user_config_file=scoped_cfg)})
 
     # ---------- Sessions ----------
-    def _session_info(meta):
+    def _session_info(meta: Any) -> dict[str, Any]:
         return {
             "session_id": meta.session_id,
             "title": redact(meta.title or meta.preview or "未命名会话")[0],

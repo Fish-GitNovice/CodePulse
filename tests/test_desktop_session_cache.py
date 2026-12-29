@@ -653,7 +653,7 @@ def test_failure_visibility_and_uncertain_status_survive_cold_session_reload(win
             for batch in row.activity.timeline.batches:
                 if not batch.button.expanded:
                     batch.button.click()
-        for i, (_, _, code, _, state, title) in enumerate(cases):
+        for i, (_, _, _code, _, state, title) in enumerate(cases):
             record = row.activity.records[str(i)]
             assert record.failed and record.state == state
             assert record.quiet_failure == (state == 'notice')

@@ -119,9 +119,10 @@ line-length = 120
 extend-exclude = [".venv", "build", "dist", ".codepulse", "evals/.selftest", "evals/.compare", "evals/.recheck-config"]
 
 [tool.ruff.lint]
-# 覆盖语法/未定义错误（E9/F63/F7/F82）、未用导入与变量（F401/F841）以及
-# 可变默认参数陷阱（B006）。刻意排除 F811（测试文件间导入 pytest fixture 的正常写法）。
-select = ["E9", "F63", "F7", "F82", "F401", "F841", "B006"]
+# 覆盖语法/全量 Pyflakes（F，排除测试 fixture 同名导入 F811）、flake8-bugbear 核心缺陷（B）、
+# flake8-pie（PIE）与隐式字符串拼接缺陷（ISC001-003）。
+select = ["E9", "F", "B", "PIE", "ISC001", "ISC002", "ISC003"]
+ignore = ["F811", "B023", "B905"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -136,6 +137,11 @@ files = [
     "src/codepulse/llm",
     "src/codepulse/stream",
     "src/codepulse/session",
+    "src/codepulse/prompt",
+    "src/codepulse/skills",
+    "src/codepulse/mcp",
+    "src/codepulse/server",
+    "src/codepulse/account",
     "src/codepulse/config.py",
     "src/codepulse/sessions.py",
     "src/codepulse/sessions_codec.py",

@@ -63,7 +63,7 @@ def trusted_mcp_config(config: MCPServerConfig, cwd: str | Path, *, trust_path: 
         return True
     if is_bundled_server(Path(root), config):
         return True
-    trust = load_trust(trust_path)
+    trust = load_trust(Path(trust_path) if trust_path is not None else None)
     return is_trusted(trust, root, config.name, server_fingerprint(config))
 
 # 确认框里对明显的凭据值做遮蔽；NODE_OPTIONS 这类能改变执行的变量照原样展示。

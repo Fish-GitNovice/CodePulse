@@ -812,7 +812,7 @@ class PermissionEngine:
             or norm.endswith("/..")
             or "/../" in norm
         )
-        is_abs = norm.startswith("/") or norm.startswith("~") or bool(re.match(r"^[A-Za-z]:/", norm))
+        is_abs = norm.startswith(("/", "~")) or bool(re.match(r"^[A-Za-z]:/", norm))
         if not has_parent_ref and not is_abs:
             return False
         # Strip trailing glob segments (e.g. `C:\Users\admin\*acme*` -> `C:\Users\admin`)
@@ -917,7 +917,7 @@ class PermissionEngine:
                                 i += 2
                                 matched_flag = True
                                 break
-                            if tl.startswith(fn + ":") or tl.startswith(fn + "="):
+                            if tl.startswith((fn + ":", fn + "=")):
                                 candidates.append(t.split(":" if tl.startswith(fn + ":") else "=", 1)[1])
                                 i += 1
                                 matched_flag = True

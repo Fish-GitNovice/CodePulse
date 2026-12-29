@@ -9,8 +9,10 @@
   对经过实测的 guided 请求，Agent 可将内置说明和能力边界附在稳定前缀后。
   外部工具描述、工作区环境和附件仍在动态尾部。
 """
+from collections.abc import Iterable
 from dataclasses import replace
 from functools import lru_cache
+from typing import Any
 
 from .modules import fixed_modules, render_tool_notes
 
@@ -19,7 +21,7 @@ from .modules import fixed_modules, render_tool_notes
 TOOL_SCOPED_MODULES = frozenset({"external_tools", "tools", "editing", "document_scope", "research"})
 
 
-def _project_modules(names: frozenset[str]) -> list:
+def _project_modules(names: frozenset[str]) -> list[Any]:
     """投影随工具集变化的四个模块；按结构条目过滤，不靠行首猜。"""
     network = bool(names & {"web_search", "web_fetch", "get_weather", "browser"}) or any(
         name.startswith(("mcp__", "browser_")) for name in names)
@@ -49,22 +51,22 @@ def _project_modules(names: frozenset[str]) -> list:
 
 
 @lru_cache(maxsize=4)
-def _core(profile: str):
+def _core(profile: str) -> str:
     from . import assemble_system
-    return assemble_system(fixed_modules())
+    return str(assemble_system(fixed_modules()))
 
 
 @lru_cache(maxsize=4)
-def _stable_core(profile: str):
+def _stable_core(profile: str) -> str:
     """工具集无关的稳定前缀：固定模块剔除全部随工具集变化的部分。"""
     from . import assemble_system
-    return assemble_system([m for m in fixed_modules() if m.name not in TOOL_SCOPED_MODULES])
+    return str(assemble_system([m for m in fixed_modules() if m.name not in TOOL_SCOPED_MODULES]))
 
 
 @lru_cache(maxsize=64)
 def _tool_guidance(profile: str, names: frozenset[str]) -> str:
     from . import assemble_system
-    return assemble_system(_project_modules(names))
+    return str(assemble_system(_project_modules(names)))
 
 
 def _active_profile() -> str:
@@ -89,6 +91,6 @@ def project_system_prompt(system: str) -> str:
     return _stable_core(profile) + system[len(core):]
 
 
-def render_tool_guidance(tool_names) -> str:
+def render_tool_guidance(tool_names: Iterable[str]) -> str:
     """仅按当前工具集选择本地内置说明，不插入外部工具描述。"""
     return _tool_guidance(_active_profile(), frozenset(tool_names))

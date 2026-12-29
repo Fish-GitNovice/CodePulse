@@ -618,7 +618,8 @@ class McpToolsSection:
         for frame in self._frames:
             finish_surface(frame)
         if scroll_area is not None and saved_scroll is not None:
-            def restore_scroll(v=saved_scroll, bar=scroll_area.verticalScrollBar()):
+            vbar = scroll_area.verticalScrollBar()
+            def restore_scroll(v=saved_scroll, bar=vbar):
                 from shiboken6 import isValid
                 if isValid(bar):
                     bar.setValue(min(v, bar.maximum()))

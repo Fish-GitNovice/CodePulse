@@ -1032,7 +1032,7 @@ class _AgentStreamMixin:
                     '按用户要求继续一个可验证的小步骤。长文件可分步写入，之后补全并验收。')
                 if self.context_manager.context_window > 0 and available < state.output_budget:
                     if available < ARTIFACT_OUTPUT_FLOOR:
-                        raise ContextCompactionError('上下文剩余空间不足，无法安全重试。')
+                        raise ContextCompactionError('上下文剩余空间不足，无法安全重试。') from None
                     state.output_budget = available
                     request.max_output_tokens = available
                 yield Event(reset_text=True)

@@ -1300,7 +1300,7 @@ class StreamRenderer(QObject):
             self.flush()
 
     def _finish_decoders(self):
-        for (key, stream), decoder in self.decoders.items():
+        for (key, _stream), decoder in self.decoders.items():
             tail = decoder.finish()
             if tail:
                 self.apply({'t': 'tool.update', 'id': key, 'output': tail})

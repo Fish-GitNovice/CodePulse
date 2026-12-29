@@ -42,8 +42,8 @@ def test_forward_event_forwards_start_end_and_context_occupancy():
     assert items[0].tool is not None and items[0].tool.phase is ToolPhase.START
     assert items[1].context_used == 40_000 and items[1].context_size == 160_000
     assert items[2].tool is not None and items[2].tool.phase is ToolPhase.END
-    assert getattr(q, "codepulse_context_used") == 40_000
-    assert getattr(q, "codepulse_context_size") == 160_000
+    assert q.codepulse_context_used == 40_000
+    assert q.codepulse_context_size == 160_000
 
 
 def test_task_manager_snapshots_subscribe_inline_and_persist(tmp_path):

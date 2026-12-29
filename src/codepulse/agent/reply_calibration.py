@@ -153,14 +153,14 @@ def _command_lines_stats(draft: str) -> tuple[int, int, int]:
         if not line:
             prev_cont = False
             continue
-        if line.startswith("#") or line.startswith("//"):
+        if line.startswith(("#", "//")):
             comments += 1
             continue
         if "  #" in line or "\t#" in line:
             comments += 1
         if not prev_cont:
             cmd_count += 1
-        prev_cont = line.endswith("\\") or line.endswith("`")
+        prev_cont = line.endswith(("\\", "`"))
     return cmd_count, comments, len(outside)
 
 

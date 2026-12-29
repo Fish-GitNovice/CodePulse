@@ -224,7 +224,7 @@ def test_schedule_delete_stops_running_concurrency_and_risk(tmp_path: Path) -> N
     svc.store = st
     svc.lock = threading.RLock()
     svc.workers = sw
-    svc.scheduler = SimpleNamespace(get_jobs=lambda: [], get_job=lambda _j: None, remove_job=lambda _j: None)
+    svc.scheduler = SimpleNamespace(get_jobs=list, get_job=lambda _j: None, remove_job=lambda _j: None)
 
     listed = svc.dispatch("schedule_list", str(proj), {})
     assert listed["tasks"][0]["risk_level"] == "high"
@@ -423,7 +423,7 @@ def test_execute_agent_max_tokens_budget_cancels_and_reports(tmp_path: Path, mon
          patch("codepulse.automation.runner._close_resources", side_effect=_fake_close_res), \
          patch("codepulse.execution.ExecutionJournal", return_value=SimpleNamespace(claim=lambda *_a, **_k: _FakeLease(), restore=lambda *_a, **_k: None)), \
          patch("codepulse.hook.load_with_pending", return_value=(None, [])), \
-         patch("codepulse.skills.load_catalog_with_pending", return_value=(SimpleNamespace(to_prompt_records=lambda: []), [])), \
+         patch("codepulse.skills.load_catalog_with_pending", return_value=(SimpleNamespace(to_prompt_records=list), [])), \
          patch("codepulse.memory.manager.MemoryManager", return_value=SimpleNamespace(build_system_reminder=lambda: "")), \
          patch("codepulse.memory.context_trust.prompt_instructions", return_value=""), \
          patch("codepulse.prompt.build_system_prompt", return_value=""), \

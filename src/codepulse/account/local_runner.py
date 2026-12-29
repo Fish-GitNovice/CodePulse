@@ -95,20 +95,29 @@ def ensure_local_service(config: AuthConfig, account_dir: Path, *, wait_seconds:
 
     env = filtered_environment()
     env.setdefault("PYTHONUTF8", "1")
-    kwargs: dict[str, object] = {
-        "stdin": subprocess.DEVNULL,
-        "env": env,
-        "close_fds": True,
-    }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0)
-    else:
-        kwargs["start_new_session"] = True
-
     try:
         _rotate_log_if_needed(log_path)
         with open(log_path, "ab") as log_file:
-            proc = subprocess.Popen(cmd, stdout=log_file, stderr=log_file, **kwargs)  # type: ignore[arg-type]
+            if sys.platform == "win32":
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=log_file,
+                    env=env,
+                    close_fds=True,
+                    creationflags=NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0),
+                )
+            else:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=log_file,
+                    env=env,
+                    close_fds=True,
+                    start_new_session=True,
+                )
     except OSError as exc:
         raise LocalServiceUnavailableError(f"无法启动本地登录服务：{exc}") from exc
 

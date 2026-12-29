@@ -313,7 +313,7 @@ def test_permission_config_dialog_reflows_with_current_scale(window, qapp, tmp_p
     from types import SimpleNamespace
     from codepulse.desktop.settings.desktop_permission_trust import DIALOG_WIDTH, PermissionConfigDialog
     window.resize(1440, 1000)
-    rules = SimpleNamespace(trust=SimpleNamespace(approvals=lambda: {}))
+    rules = SimpleNamespace(trust=SimpleNamespace(approvals=dict))
     policy = SimpleNamespace(path=tmp_path / "permissions.yaml", summary="确认额外目录权限", scope="project", pending=True)
     dialog = PermissionConfigDialog(window, rules, policy)
     dialog.ensurePolished()
@@ -333,7 +333,7 @@ def test_permission_config_dialog_fits_its_rule_box_to_the_rules(window, qapp, t
     from types import SimpleNamespace
     from codepulse.desktop.settings.desktop_permission_trust import CODE_SIZE, PermissionConfigDialog
 
-    rules = SimpleNamespace(trust=SimpleNamespace(approvals=lambda: {}))
+    rules = SimpleNamespace(trust=SimpleNamespace(approvals=dict))
 
     def build(summary):
         policy = SimpleNamespace(path=tmp_path / "permissions.local.yaml", summary=summary,

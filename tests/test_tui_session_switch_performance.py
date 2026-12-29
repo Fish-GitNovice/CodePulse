@@ -80,12 +80,12 @@ def test_resuming_a_long_session_replays_only_the_first_screen(monkeypatch, tmp_
             # 只回放一屏：至少 1 条、至多 INITIAL_HISTORY_RECORDS 条记录（块数还
             # 含头部与"已恢复"提示，所以按记录数判定而非块数）。
             assert 0 < app._history_start < len(app.conversation.history)
-            rendered_records = [b for b in blocks if b.startswith("› ") or b.startswith("• ")]
+            rendered_records = [b for b in blocks if b.startswith(("› ", "• "))]
             assert len(rendered_records) <= INITIAL_HISTORY_RECORDS
             # 最新一轮一定在屏内——恢复后用户要能接着聊。
             assert any(f"问题 {TURNS - 1}" in b for b in blocks)
             # 最早的一轮不落屏，它就是被分页隐藏的部分。
-            assert not any(f"问题 0\n" in b for b in blocks)
+            assert not any("问题 0\n" in b for b in blocks)
 
     asyncio.run(check())
 

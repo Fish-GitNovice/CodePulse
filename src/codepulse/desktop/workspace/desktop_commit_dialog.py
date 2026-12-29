@@ -539,7 +539,7 @@ class CommitDialog(GlassDialog):
                     raise
                 init_res = await execute_git('git_init', {'path': '.', 'branch': 'main'}, root, sandbox)
                 if init_res.get('exit_code', 1) != 0:
-                    raise GitError('git_error', init_res.get('stderr') or '初始化 Git 仓库失败')
+                    raise GitError('git_error', init_res.get('stderr') or '初始化 Git 仓库失败') from exc
                 repo = await service.root('.')
             service._exclude_internal_paths(repo)
             if include_unstaged:

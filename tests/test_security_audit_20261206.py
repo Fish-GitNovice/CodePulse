@@ -435,7 +435,7 @@ def test_documents_zip_bomb_xml_formula_and_sessions(tmp_path, monkeypatch):
             "ppt/presentation.xml",
             '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">&xxe;</p:presentation>',
         )
-    with pytest.raises(Exception):
+    with pytest.raises((ValueError, OSError, KeyError)):
         inspect_presentation(xxe_pptx)
 
     # Session path rejects symlinks/junctions pointing outside sessions_dir.

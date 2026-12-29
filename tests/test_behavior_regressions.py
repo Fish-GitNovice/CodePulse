@@ -313,7 +313,7 @@ def test_search(tmp_path, name, size):
         word = "广州探针" + name
         c.add_user(word)
         c.add_assistant("好的")
-        for i in range(10):
+        for _i in range(10):
             c.add_user("下一段")
             c.add_assistant("中" * (size // 10))
         sessions.save_session(str(tmp_path), name, c, title="旧名" + name)

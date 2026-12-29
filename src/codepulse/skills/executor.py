@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..agent import MAX_ITERATIONS
 from ..agent.launch import ForkLaunchOpts, launch_fork
@@ -33,7 +33,7 @@ FORK_RECENT_MESSAGES = 5
 FORK_TIMEOUT_SECONDS = 300.0
 
 
-def align_recent_messages(messages: list, count: int | None = None) -> list:
+def align_recent_messages(messages: list[Any], count: int | None = None) -> list[Any]:
     """Slice recent messages without breaking assistant tool_use / user tool_result pairs."""
     if not messages:
         return []
@@ -62,19 +62,19 @@ class Executor:
         self,
         catalog: Catalog,
         active: ActiveSkills,
-        registry,
+        registry: Any,
         config: ProviderConfig | None,
         system_builder: Callable[[], str],
         *,
-        permission_engine=None,
-        permission_prompt=None,
-        hook_engine=None,
+        permission_engine: Any = None,
+        permission_prompt: Any = None,
+        hook_engine: Any = None,
         version: str = "",
         max_iterations: int = MAX_ITERATIONS,
         provider_factory: Callable[[ProviderConfig], Provider] = new_provider,
         ready: Callable[[], bool] | None = None,
-        file_history=None,
-        make_checkpoint=None,
+        file_history: Any = None,
+        make_checkpoint: Any = None,
     ) -> None:
         self.catalog = catalog
         self.active = active
@@ -92,7 +92,7 @@ class Executor:
         self._make_checkpoint = make_checkpoint
 
     @staticmethod
-    def _resolve(value):
+    def _resolve(value: Any) -> Any:
         """宿主建好 Executor 之后才可能拥有引擎（桌面端权限/Hook 引擎按项目
         绑定与回合重建），所以允许传零参 callable，fork 启动时再解析。"""
         return value() if callable(value) else value
@@ -141,7 +141,7 @@ class Executor:
             conversation = Conversation()
             context_mode = skill.meta.fork_context
             deadline = time.monotonic() + FORK_TIMEOUT_SECONDS
-            events: asyncio.Queue = asyncio.Queue()
+            events: asyncio.Queue[Any] = asyncio.Queue()
             failure = ""
             final_text = ""
             try:
@@ -225,7 +225,9 @@ class Executor:
             if self._provider_factory is new_provider:
                 raise ValueError("尚未配置模型，请先在设置中添加模型与 API Key。")
             try:
-                return self._provider_factory(self.config)
+                factory: Any = self._provider_factory
+                provider: Provider = factory(self.config)
+                return provider
             except (AttributeError, TypeError) as exc:
                 raise ValueError("尚未配置模型，请先在设置中添加模型与 API Key。") from exc
         if not skill.meta.model:
@@ -233,7 +235,7 @@ class Executor:
         return self._provider_factory(replace(self.config, model=skill.meta.model))
 
 
-def _drain_usage(events: asyncio.Queue) -> tuple[int, int]:
+def _drain_usage(events: asyncio.Queue[Any]) -> tuple[int, int]:
     """子 Agent 的 token 用量记在主对话的累计值上（/status 可见）。"""
     input_tokens = output_tokens = 0
     while not events.empty():

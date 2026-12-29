@@ -752,7 +752,7 @@ def test_inline_code_pills_center_align_with_cjk_and_keep_symmetric_padding(wind
             return (luma > 120) if mode == "dark" else (luma < 140)
 
         bullet_x1 = max(1, int(pills[0].left() * scale) - 2)
-        bullet_ys = [y for y in range(ph) if any(is_ink(capture.pixelColor(x, y)) for x in range(0, bullet_x1))]
+        bullet_ys = [y for y in range(ph) if any(is_ink(capture.pixelColor(x, y)) for x in range(bullet_x1))]
         cjk_x0 = int(pills[-1].right() * scale) + 3
         cjk_ys = [y for y in range(ph) if any(is_ink(capture.pixelColor(x, y)) for x in range(cjk_x0, min(pw, cjk_x0 + int(160 * scale))))]
         assert bullet_ys and cjk_ys

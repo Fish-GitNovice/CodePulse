@@ -154,7 +154,7 @@ def _trim_replay_tool_event(item: events.ModelEvent):
                 new_result = copy.copy(tool.result)
                 new_result.content = trimmed_content
             try:
-                setattr(new_result, "truncated", True)
+                new_result.truncated = True
             except (AttributeError, TypeError):
                 pass
             changed = True

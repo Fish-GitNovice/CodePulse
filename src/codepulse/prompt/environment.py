@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Any
 from ..git_safety import git_executable, inspection_environment
 from ..shell_runtime import SHELL_NAMES, is_wsl_bash_stub, native_shell, which_shell
 
@@ -106,7 +107,7 @@ def _has_git_worktree(working_dir: str) -> bool:
         return True  # Let Git resolve unusual filesystem layouts itself.
 
 
-def _context_window_text(value) -> str:
+def _context_window_text(value: Any) -> str:
     """上下文窗口归一成 "262144 tokens"；未知或非法一律空串（整行省略）。"""
     if isinstance(value, bool):
         return ""
@@ -134,17 +135,28 @@ def gather_environment(version: str, model: str, cwd: str | Path | None = None, 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise subprocess.TimeoutExpired("git status", 2.0)
-            result = subprocess.run(
-                [git, "status", "--porcelain"],
-                env=env,
-                cwd=working_dir,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                timeout=remaining,
-                check=False,
-                # pythonw has no console to inherit; keep this per-turn probe hidden.
-                **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
-            )
+            if sys.platform == "win32":
+                result = subprocess.run(
+                    [git, "status", "--porcelain"],
+                    env=env,
+                    cwd=working_dir,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=remaining,
+                    check=False,
+                    # pythonw has no console to inherit; keep this per-turn probe hidden.
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            else:
+                result = subprocess.run(
+                    [git, "status", "--porcelain"],
+                    env=env,
+                    cwd=working_dir,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=remaining,
+                    check=False,
+                )
             if result.returncode == 0 and (not result.stdout or result.stdout.endswith(b"\n")):
                 # Porcelain quotes embedded newlines. Counting records as bytes
                 # avoids a locale-dependent decode and a second copy of every path.

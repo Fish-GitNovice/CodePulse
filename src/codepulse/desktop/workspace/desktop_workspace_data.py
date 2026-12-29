@@ -613,10 +613,14 @@ def restore_change_file(project, session_id, rel_path: str, *, scope: str = 'ses
     with file_lock(target):
         verify_target()
         backups, baseline = _checkpoint_baseline(io_checkpoint)
-        for key, backup in backups.items():
+        found = False
+        backup = None
+        for key, candidate in backups.items():
             if Path(key).as_posix() == norm:
+                backup = candidate
+                found = True
                 break
-        else:
+        if not found:
             raise ValueError(f'{norm} 没有可恢复的会话检查点')
         if expected is not None and (expected.backup != backup or expected.baseline != baseline):
             raise ValueError(stale)

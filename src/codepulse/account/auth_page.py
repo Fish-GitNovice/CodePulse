@@ -9,6 +9,7 @@ and the user's choice is remembered in ``localStorage``.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 AUTHORIZE_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN" data-theme="dark">
@@ -2401,7 +2402,7 @@ AUTHORIZE_HTML = r"""<!DOCTYPE html>
 """
 
 
-def render_authorize_page(context: dict) -> str:
+def render_authorize_page(context: dict[str, Any]) -> str:
     """Inject JSON context safely into the authorization HTML page."""
     safe_json = (
         json.dumps(context, ensure_ascii=False)

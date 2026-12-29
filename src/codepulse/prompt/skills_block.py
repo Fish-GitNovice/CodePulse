@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from typing import Any
 from .budget import ACTIVE_SKILL_BYTES, ACTIVE_SKILLS_BYTES, CATALOG_BYTES, data_json
 
 LOAD_SKILL_HINT = '使用实际工具 load_skill，参数 {"name": "<skill_name>"} 激活匹配的 Skill。'
@@ -17,9 +18,10 @@ SKILL_DATA_BOUNDARY = (
 )
 
 
-def render_skills_catalog(items: Iterable) -> str:
+def render_skills_catalog(items: Iterable[Any]) -> str:
     """第一阶段：Skill 名单（name + description）；空清单返回空串由装配器跳过。"""
-    records, omitted = [], 0
+    records: list[dict[str, str]] = []
+    omitted = 0
     budget = CATALOG_BYTES - 1800
     # Account for outer JSON array brackets `[]` plus comma separators incrementally.
     used_bytes = 2
@@ -42,7 +44,7 @@ def render_skills_catalog(items: Iterable) -> str:
             + data_json({'skills': records, 'omitted_due_to_budget': omitted}) + '\n' + LOAD_SKILL_HINT)
 
 
-def render_active_skills_block(entries: Iterable) -> str:
+def render_active_skills_block(entries: Iterable[Any]) -> str:
     """第二阶段：已激活 Skill 的完整 SOP，按激活顺序拼接。
 
     内置 Skill（source == "builtin"）在 slim/minimal 模式下直接以可读 Markdown

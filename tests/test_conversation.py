@@ -128,7 +128,7 @@ def test_units_hit_does_not_rescan_a_long_history():
     from time import perf_counter
 
     c = Conversation()
-    for index in range(400):
+    for _index in range(400):
         c.add_user("问题" * 50)
         c.add_assistant("回答" * 100)
     total = c.units()

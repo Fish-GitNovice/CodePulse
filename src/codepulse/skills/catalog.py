@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, List as _List, Protocol
 
 from .parser import parse_skill_dir, warn
 from .types import Skill, SkillSource
@@ -70,24 +70,24 @@ class Catalog:
         with self._lock:
             return self._by_name.get(name)
 
-    def list(self) -> list[Skill]:
+    def list(self) -> _List[Skill]:
         with self._lock:
             return [self._by_name[name] for name in sorted(self._by_name)]
 
-    def names(self) -> list[str]:
+    def names(self) -> _List[str]:
         with self._lock:
             return sorted(self._by_name)
 
-    def to_prompt_items(self) -> list[tuple[str, str]]:
+    def to_prompt_items(self) -> _List[tuple[str, str]]:
         """第一阶段注入用：只有名字和一句话描述，正文按需加载。"""
         return [(skill.meta.name, skill.meta.description) for skill in self.list()]
 
-    def to_prompt_records(self) -> list[dict[str, str]]:
+    def to_prompt_records(self) -> _List[dict[str, str]]:
         return [{'name': skill.meta.name, 'description': skill.meta.description,
                  'source': str(skill.source), 'path': str(Path(skill.source_dir) / 'SKILL.md')}
                 for skill in self.list()]
 
-    def replace_all(self, skills: list[Skill]) -> None:
+    def replace_all(self, skills: _List[Skill]) -> None:
         """Reload 的原子替换：构造好新集合后一次性换掉内部状态。"""
         with self._lock:
             self._by_name = {skill.meta.name: skill for skill in skills}
@@ -129,7 +129,7 @@ class Catalog:
         self.replace_all(kept)
         self.pending = pending
 
-    def validate_tools(self, registry: ToolLookup) -> list[ValidationIssue]:
+    def validate_tools(self, registry: ToolLookup) -> _List[ValidationIssue]:
         """fail-fast 依赖检查：allowed_tools 引用的工具必须已注册。"""
         issues: list[ValidationIssue] = []
         with self._lock:
@@ -173,10 +173,10 @@ def scan_skills(work_dir: str | Path, *, user_dir: Path | None = None,
 
 
 _DIR_SKILLS_LOCK = threading.RLock()
-_DIR_SKILLS_CACHE: dict[tuple[str, str, int], tuple[tuple, list[Skill]]] = {}
+_DIR_SKILLS_CACHE: dict[tuple[str, str, int], tuple[tuple[Any, ...], list[Skill]]] = {}
 
 
-def _dir_skills_stamp(base: Path) -> tuple | None:
+def _dir_skills_stamp(base: Path) -> tuple[Any, ...] | None:
     try:
         dir_st = base.stat()
     except OSError:

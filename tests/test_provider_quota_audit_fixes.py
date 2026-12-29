@@ -703,7 +703,7 @@ def test_spawn_quota_query_drops_signal_after_invalidation(monkeypatch):
         _quota_enabled=lambda: True,
         _resolve_quota_api_key=SettingsWebBridge._resolve_quota_api_key,
         _load_disabled_providers=lambda: set(),
-        _usage_projects_for_quota=lambda: [],
+        _usage_projects_for_quota=list,
         _emit_if_alive=lambda _sig, req_id, _raw: emitted.append(req_id),
     )
     grp = {
@@ -1474,7 +1474,7 @@ def test_round2_clear_quota_login_closes_dialog_and_reject_finalizes(monkeypatch
     bridge = SimpleNamespace(
         _quota_enabled=lambda: True,
         _open_quota_dialogs={"p_dlg": fake_dlg},
-        _build_provider_groups=lambda: [],
+        _build_provider_groups=list,
         _build_provider_quotas_state=lambda _rows: {},
     )
     bridge._close_quota_login_dialog = lambda pid, *, clear_profile=False: SettingsWebBridge._close_quota_login_dialog(

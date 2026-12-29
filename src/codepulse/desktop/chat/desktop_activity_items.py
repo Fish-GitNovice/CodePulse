@@ -898,7 +898,7 @@ def _sync_tool_pulse_timer(glyph, active: bool):
             ):
                 mod = sys.modules.get(mod_name)
                 if mod is not None and "_TOOL_PULSE_TIMER" in mod.__dict__:
-                    setattr(mod, "_TOOL_PULSE_TIMER", _TOOL_PULSE_TIMER)
+                    mod._TOOL_PULSE_TIMER = _TOOL_PULSE_TIMER
         if not _TOOL_PULSE_TIMER.isActive():
             _TOOL_PULSE_TIMER.start()
     else:

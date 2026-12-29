@@ -154,7 +154,7 @@ def parse_patch(patch_text: str) -> list[PatchAction]:
                         is_eof = True
                         idx += 1
                         break
-                    if cur.startswith("@@") or cur.startswith("*** "):
+                    if cur.startswith(("@@", "*** ")):
                         break
                     if cur.startswith(" "):
                         context.append((len(old_lines), len(new_lines)))

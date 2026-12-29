@@ -1515,7 +1515,7 @@ class Agent(_AgentStreamMixin, _AgentToolsMixin, _AgentPhasesMixin):
                         except asyncio.CancelledError as exc:
                             outer_cancel = exc
                     if outer_cancel is not None:
-                        raise outer_cancel
+                        raise outer_cancel from None
                 yield Event(text=notice, done=True, outcome=state.outcome,
                             stop_reason='turn_deadline' if deadline else 'cancelled',
                             notice_kind='execution_limit' if deadline else '')

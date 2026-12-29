@@ -2275,7 +2275,7 @@ def test_markdown_text_fonts_stay_uniform_after_code_and_stream_deltas(window):
             iterator += 1
         block = block.next()
     assert any("代码后的普通中文" in text for text, _ in fragments)
-    for text, fmt in fragments:
+    for _text, fmt in fragments:
         if fmt.fontFixedPitch():
             assert fmt.fontFamilies()[:2] == [typography.CODE_FONT_FAMILY, "Consolas"]
         else:
@@ -5156,9 +5156,10 @@ def test_add_rows_lead_with_a_glyph_not_a_plus(window, monkeypatch):
                 c = strip.pixelColor(x, y)
                 assert (abs(c.red() - base.red()) <= 6
                         and abs(c.green() - base.green()) <= 6
-                        and abs(c.blue() - base.blue()) <= 6), \
-                    f"前导列里出现了笔画（回退成了「＋」？）({x},{y}) " \
+                        and abs(c.blue() - base.blue()) <= 6), (
+                    f"前导列里出现了笔画（回退成了「＋」？）({x},{y}) "
                     f"rgb={c.red()},{c.green()},{c.blue()}"
+                )
     window._add_menu.close()
     QApplication.processEvents()
 

@@ -92,8 +92,8 @@ def test_cancel_manual_compact_preserves_history_and_runtime_can_reset(monkeypat
             # 不再产生可取消的压缩任务。补一段足够大的旧历史（CJK 口径下
             # 每条约 4000+ 单位）让 start > 0，held 摘要挂起后才有压缩中状态。
             for prefix, answer in (("历", "史"), ("记", "录"), ("前", "缀")):
-                app.conversation.add_user(f"旧话题 " + prefix * 8000)
-                app.conversation.add_assistant(f"旧回答 " + answer * 8000)
+                app.conversation.add_user("旧话题 " + prefix * 8000)
+                app.conversation.add_assistant("旧回答 " + answer * 8000)
             app.conversation.add_user("当前任务")
             original = [item.content for item in app.conversation.history]
             app.query_one("#input", InputArea).load_text("/compact")

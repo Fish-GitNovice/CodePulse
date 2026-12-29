@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 INSTRUCTION_BYTES = 24_000
 USER_INSTRUCTION_BYTES = 8_000
@@ -26,7 +27,7 @@ def bounded_text(text: str, limit: int, label: str) -> str:
     return data[:room].decode('utf-8', errors='ignore') + notice
 
 
-def data_json(value) -> str:
+def data_json(value: Any) -> str:
     """Keep metadata/content inside one JSON value, including hostile delimiters."""
     return (json.dumps(value, ensure_ascii=False).replace('<', '\\u003c')
             .replace('>', '\\u003e').replace('&', '\\u0026'))

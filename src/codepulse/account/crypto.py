@@ -142,7 +142,7 @@ else:
 _SYSTEM_REF = b"codepulse-keyring-v1:"
 
 
-def _system_backend():
+def _system_backend() -> Any:
     # Never use an arbitrary keyring plugin or plaintext fallback.
     if sys.platform == "darwin":
         from keyring.backends.macOS import Keyring

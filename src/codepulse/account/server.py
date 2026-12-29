@@ -658,7 +658,7 @@ class AuthDatabase:
             return None
         now = time.time()
         with self._lock:
-            row = self._conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            row: sqlite3.Row | None = self._conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
             if row is None or row["expires_at"] <= now:
                 return None
             return row
@@ -696,7 +696,8 @@ class AuthDatabase:
                 payload=delivery_payload,
                 expires_at=now + TICKET_DELIVERY_TTL_SECONDS,
             )
-            return issued["account"]
+            account: dict[str, Any] = issued["account"]
+            return account
 
     def register_and_approve(
         self,
@@ -831,7 +832,14 @@ class _AuthHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], handler_cls, *, db: AuthDatabase, public_base_url: str):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        db: AuthDatabase,
+        public_base_url: str,
+    ) -> None:
         self.db = db
         self.public_base_url = public_base_url.rstrip("/")
         super().__init__(address, handler_cls)
@@ -851,8 +859,9 @@ def make_handler(db: AuthDatabase, *, public_base_url: str = "") -> type[BaseHTT
             return
 
         def _base_url(self) -> str:
+            port = getattr(self.server, "server_port", 0)
             return (public_base_url or getattr(self.server, "public_base_url", "")
-                    or f"http://127.0.0.1:{self.server.server_port}").rstrip("/")
+                    or f"http://127.0.0.1:{port}").rstrip("/")
 
         def _drain_unread_body(self) -> None:
             """Drain small unread request bodies before closing on 4xx to avoid Windows TCP RST (WinError 10053)."""

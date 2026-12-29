@@ -285,7 +285,7 @@ def test_inline_code_chip_sits_one_notch_below_the_prose_size():
         assert chip_size < body
 
         def pixel_size(needle, *, chip=None):
-            for text, fmt in fragments(row, needle):
+            for _text, fmt in fragments(row, needle):
                 if chip is None or fmt.fontFixedPitch() == chip:
                     return fmt.property(QTextFormat.Property.FontPixelSize)
             raise AssertionError(f'找不到 {needle}')
@@ -362,7 +362,7 @@ def test_relative_names_outside_the_project_stay_plain(tmp_path):
     link = theme.token_color('link')
     try:
         for needle in ('docs/missing.md', '../secret.md', 'v1.0', 'missing-report.md'):
-            for text, fmt in fragments(row, needle):
+            for _text, fmt in fragments(row, needle):
                 assert not fmt.isAnchor(), f'{needle} 不该是锚点'
                 assert fmt.foreground().color().name() != link.name()
 

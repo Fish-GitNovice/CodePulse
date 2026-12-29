@@ -199,7 +199,7 @@ class TerminalScreen(pyte.HistoryScreen):
                 if y in self.buffer:
                     self.buffer[y].soft_wrapped = False
         elif how == 1:
-            for y in range(0, self.cursor.y):
+            for y in range(self.cursor.y):
                 if y in self.buffer:
                     self.buffer[y].soft_wrapped = False
         super().erase_in_display(how, *args, **kwargs)

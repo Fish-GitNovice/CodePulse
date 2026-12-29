@@ -507,7 +507,7 @@ async def test_openai_compat_null_delta_and_null_tool_index(monkeypatch) -> None
             try:
                 return next(self._iter)
             except StopIteration:
-                raise StopAsyncIteration
+                raise StopAsyncIteration from None
 
     chunks = [
         SimpleNamespace(
@@ -562,7 +562,7 @@ async def test_openai_compat_tool_call_starts_without_streaming_id(monkeypatch) 
             try:
                 return next(self._iter)
             except StopIteration:
-                raise StopAsyncIteration
+                raise StopAsyncIteration from None
 
     chunks = [
         SimpleNamespace(

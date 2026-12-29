@@ -16,6 +16,7 @@ import tempfile
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -87,7 +88,7 @@ async def install_from_url(
     work_dir: str | Path,
     *,
     user_dir: Path | None = None,
-    on_reload=None,
+    on_reload: Callable[[], Any] | None = None,
     overwrite: bool = False,
 ) -> str:
     """下载并安装一个 zip 形态的 Skill，返回 Skill 名；任何一步失败都抛 ValueError。"""

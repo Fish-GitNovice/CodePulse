@@ -306,7 +306,9 @@ def test_compact_hover_reveals_menu_and_keeps_title_anchor(qapp, mode):
         theme.set_theme(before)
 
 
-def _paint_row(listing, item, state, size=QRect(0, 0, 320, 30), delegate=None):
+def _paint_row(listing, item, state, size=None, delegate=None):
+    if size is None:
+        size = QRect(0, 0, 320, 30)
     delegate = delegate or navigation.ConversationDelegate(listing)
     option = QStyleOptionViewItem()
     option.widget = listing

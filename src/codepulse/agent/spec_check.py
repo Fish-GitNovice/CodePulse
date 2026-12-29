@@ -155,7 +155,7 @@ def _literal(fragment: str) -> str:
     if quoted:
         token = next(group for group in quoted.groups() if group).strip()[:MAX_LITERAL_CHARS]
         return token if _LITERAL_HAS_CONTENT.search(token) else ''
-    token = re.split(r'[，。；;,\n（）()]', fragment, 1)[0].strip()
+    token = re.split(r'[，。；;,\n（）()]', fragment, maxsplit=1)[0].strip()
     token = re.sub(r'^(?:的|为|是|了|：|:)\s*', '', token).strip(' 。，,、：:')
     # 只有含有效字符的短名词短语才可能是可核对的字面量；单字或纯标点（如"）："）多半是切错了。
     if (2 <= len(token) <= MAX_LITERAL_CHARS

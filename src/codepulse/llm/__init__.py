@@ -298,13 +298,13 @@ def normalize_request(
 # ───────── Provider 协议 ─────────
 
 def _is_legacy_stream(stream: Any) -> bool:
-    target = stream.__func__ if isinstance(stream, types.MethodType) else stream
+    target: Any = stream.__func__ if isinstance(stream, types.MethodType) else stream
     cached = getattr(target, "_codepulse_legacy_stream", None)
     if cached is not None:
         return bool(cached)
     legacy = next(iter(inspect.signature(stream).parameters), "") == "conversation"
     try:
-        setattr(target, "_codepulse_legacy_stream", legacy)
+        target._codepulse_legacy_stream = legacy
     except (AttributeError, TypeError):
         _LOG.debug("无法在 %r 上缓存 stream 签名标记", type(target), exc_info=True)
     return legacy
@@ -487,7 +487,7 @@ def sdk_client_options(cfg: ProviderConfig, *, http_module: Any = None) -> dict[
             return options
         client_kwargs["verify"] = ctx
     http_client = http_module.AsyncClient(**client_kwargs)
-    setattr(http_client, "_codepulse_owned", True)
+    http_client._codepulse_owned = True
     options["http_client"] = http_client
     return options
 
@@ -510,8 +510,8 @@ def client_options(cfg: ProviderConfig) -> dict[str, Any]:
         import httpx
 
         http_timeout = cfg.timeout if cfg.timeout is not None else httpx.Timeout(600.0, connect=5.0)
-        http_client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=http_timeout)
-        setattr(http_client, "_codepulse_owned", True)
+        http_client: Any = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=http_timeout)
+        http_client._codepulse_owned = True
         options["http_client"] = http_client
     return options
 

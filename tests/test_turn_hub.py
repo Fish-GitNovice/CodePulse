@@ -78,7 +78,7 @@ def _route(app, path: str, method: str):
 
 def _parse_sse(raw: bytes) -> tuple[int | None, str, dict[str, Any] | None]:
     text = raw.decode("utf-8")
-    if text.startswith(":") or text.startswith("retry:"):
+    if text.startswith((":", "retry:")):
         return None, text.strip(), None
     ev_id: int | None = None
     ev_name = "message"

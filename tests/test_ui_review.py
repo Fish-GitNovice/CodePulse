@@ -561,7 +561,7 @@ def test_review_ui_surfaces_medium_advisories_and_ui_quality_stages_reminders(tm
 
     report = receipt(tmp_path)
     for viewport in report['viewports']:
-        for check in viewport['checks']:
+        for _check in viewport['checks']:
             pass
         viewport['checks'].append({'name': '画面指标', 'kind': 'visual', 'passed': True, 'metrics': {'contrast': 0.5, 'saturation': 0.4}})
     observe(quality, 'run', result=command_result(report), tool_id='ui-run')

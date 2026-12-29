@@ -289,7 +289,7 @@ def emit_alert(kind: str, message: str, *, key: str = "", severity: str = "error
     Returns True when an alert was dispatched (not suppressed by missing URL or cooldown).
     """
     url = os.environ.get("CODEPULSE_ALERT_WEBHOOK_URL", "").strip()
-    if not url or not (url.startswith("https://") or url.startswith("http://")):
+    if not url or not (url.startswith(("https://", "http://"))):
         return False
     try:
         cooldown = max(0.0, float(os.environ.get("CODEPULSE_ALERT_COOLDOWN_SECONDS", str(_DEFAULT_COOLDOWN_SECONDS))))

@@ -16,8 +16,8 @@ class ActiveSkills:
         self._index: dict[str, int] = {}
         self._sources: dict[str, tuple[str, str]] = {}
 
-    def _validate(self, name, body, source, path):
-        def size(n, b, s, p):
+    def _validate(self, name: str, body: str, source: str, path: str) -> None:
+        def size(n: str, b: str, s: str, p: str) -> int:
             return len(data_json({'name': n, 'body': b, 'source': s, 'path': p}).encode('utf-8'))
         amount = size(name, body, source, path)
         if amount > ACTIVE_SKILL_BYTES:

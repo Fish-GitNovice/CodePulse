@@ -197,13 +197,13 @@ def _get_gate(provider: Any) -> _AdaptiveEndpointGate | None:
     if info is None:
         return None
     key, limit = info
-    loop = asyncio.get_running_loop()
+    loop: Any = asyncio.get_running_loop()
     # The loop owns its gates. A contested Condition holds the loop,
     # so a strong value in a global weak-key map would keep both alive.
     per_loop = getattr(loop, '_codepulse_endpoint_gates', None)
     if per_loop is None or loop not in _LOOP_GATES:
         per_loop = {}
-        setattr(loop, '_codepulse_endpoint_gates', per_loop)
+        loop._codepulse_endpoint_gates = per_loop
         _LOOP_GATES.add(loop)
     gate = per_loop.get((key, limit))
     if gate is None:

@@ -314,7 +314,7 @@ def test_real_sdk_http_body_preserves_images_despite_advanced_parameter_override
     assert not set(options) & set(forbidden)
     captured = {}
     module = importlib.import_module('anthropic._client' if protocol == 'anthropic' else 'openai._client')
-    http = getattr(module, 'httpx2', None) or getattr(module, 'httpx')
+    http = getattr(module, 'httpx2', None) or module.httpx
 
     def handle(request):
         assert request.url.host == 'offline.invalid'

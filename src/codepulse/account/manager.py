@@ -236,7 +236,7 @@ class AuthManager:
                 if session.tokens.issued_at > 0 and session.tokens.expires_at > session.tokens.issued_at
                 else 0.0
             )
-            lead = REFRESH_LEAD_SECONDS
+            lead: float = float(REFRESH_LEAD_SECONDS)
             if 0.0 < ttl <= REFRESH_LEAD_SECONDS:
                 lead = max(MIN_REFRESH_DELAY_SECONDS, ttl * 0.15)
             if remaining > lead:

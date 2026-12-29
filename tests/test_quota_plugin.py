@@ -549,7 +549,7 @@ def test_inflight_worker_does_not_emit_after_plugin_disabled(monkeypatch):
         _quota_enabled=lambda: enabled_state["on"],
         _resolve_quota_api_key=SettingsWebBridge._resolve_quota_api_key,
         _load_disabled_providers=lambda: set(),
-        _usage_projects_for_quota=lambda: [],
+        _usage_projects_for_quota=list,
         _emit_if_alive=lambda _sig, req_id, _raw: emitted.append(req_id),
     )
     grp = {
@@ -1207,7 +1207,7 @@ def test_scnet_clear_without_settings_bridge_stops_retry(scnet_background, monke
     dlg._sync_load_finished(False)
     assert dlg._sync_timer.isActive()
     win = SimpleNamespace(_open_quota_dialogs={dlg._provider_id: dlg})
-    monkeypatch.setattr(store, "list_cookie_meta", lambda: {})
+    monkeypatch.setattr(store, "list_cookie_meta", dict)
     monkeypatch.setattr(store, "clear_all_browser_profiles", lambda: 0)
     builtin_quota.clear_all_quota_logins(win)
     assert not win._open_quota_dialogs and dlg._closing and not dlg._sync_timer.isActive()

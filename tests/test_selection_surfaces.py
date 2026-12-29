@@ -164,7 +164,7 @@ def test_selected_list_keeps_ink_markers(qapp):
         bottom = top + int(block.layout().lineAt(0).height()) + 4
         tinted = ink = 0
         for y in range(top, bottom):
-            for x in range(0, 28):
+            for x in range(28):
                 color = image.pixelColor(x, y)
                 # 符号列里本该只有正文底色和一枚墨点：任何偏蓝的像素都是
                 # Qt 那圈"选区底 + 白点"的残留。
@@ -378,7 +378,7 @@ def test_ordered_list_markers_not_clipped_and_keep_baseline_on_selection(qapp, m
                 assert abs(max(unsel_ys) - max(sel_ys)) <= 1
                 assert unsel.copy(0, y0, text_left - 2, y1 - y0) == sel.copy(0, y0, text_left - 2, y1 - y0)
                 for y in range(y0, y1):
-                    for x in range(0, text_left - 2):
+                    for x in range(text_left - 2):
                         assert not _is_blue_pixel(sel.pixelColor(x, y))
             block = block.next()
 

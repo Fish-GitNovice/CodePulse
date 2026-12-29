@@ -118,13 +118,13 @@ def remote_target(url: str) -> tuple[str, str, int]:
         labels = host.split('.')
         if (len(host) > 253 or len(labels) < 2 or labels[-1] in {'localhost', 'local', 'lan', 'internal', 'home', 'corp', 'arpa'}
                 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)):
-            raise ValueError('请使用完整的公网主机名')
+            raise ValueError('请使用完整的公网主机名') from None
         try:
             socket.inet_aton(host)
         except OSError:
             if not labels[-1].isdigit():
                 return scheme, host, port
-        raise ValueError('不支持非标准 IP 地址')
+        raise ValueError('不支持非标准 IP 地址') from None
     if '%' in host or not is_public_address(str(address)):
         raise ValueError('远端只能使用公网地址')
     return scheme, host, port

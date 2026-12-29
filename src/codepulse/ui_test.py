@@ -745,7 +745,7 @@ def run_plan(url, plan, output):
                                 raise ValueError('整页截图超过 4000 万像素，请拆分页面或使用分区域验收')
                         if kind == 'full_page':
                             target.screenshot(path=str(shot), animations='disabled', scale='css', timeout=15000,
-                                              **({'full_page': True}))
+                                              full_page=True)
                         else:
                             try:
                                 target.screenshot(path=str(shot), animations='disabled', scale='css', timeout=15000)

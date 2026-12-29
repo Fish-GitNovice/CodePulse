@@ -493,7 +493,7 @@ class StatusBadge(QFrame):
             rad = ui_px(6) // 2
             theme.style_widget(
                 self.dot,
-                f"background:@" + self.TONES.get(tone, "faint") + f"; border-radius:{rad}px; border:none;",
+                "background:@" + self.TONES.get(tone, "faint") + f"; border-radius:{rad}px; border:none;",
             )
         theme.style_widget(
             self.label,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from io import BytesIO
 import ipaddress
@@ -404,9 +405,11 @@ class _StdioTransport(_Transport):
             if process is not None and process.returncode is None:
                 if os.name != "nt":
                     pid = getattr(process, "pid", None)
-                    if isinstance(pid, int) and pid > 0:
+                    killpg = getattr(os, "killpg", None)
+                    sigkill = getattr(signal, "SIGKILL", None)
+                    if isinstance(pid, int) and pid > 0 and callable(killpg) and sigkill is not None:
                         try:
-                            os.killpg(pid, signal.SIGKILL)
+                            killpg(pid, sigkill)
                         except (ProcessLookupError, PermissionError, OSError):
                             pass
                 try:
@@ -459,7 +462,7 @@ class _HTTPTransport(_Transport):
         self._closing_tasks: set[asyncio.Task[Any]] = set()
         self._timeout = getattr(config, "call_timeout", DEFAULT_MCP_CALL_TIMEOUT)
 
-    def _ensure_client(self):
+    def _ensure_client(self) -> Any:
         if self._client is None or self._client.is_closed:
             import httpx
             self._client = httpx.AsyncClient(
@@ -505,12 +508,12 @@ class _HTTPTransport(_Transport):
             return pinned, True, entry
         return pinned, False, None
 
-    def _ensure_pinned_client(self, pinned_host: str, address: str):
+    def _ensure_pinned_client(self, pinned_host: str, address: str) -> Any:
         pinned, _pooled, _entry = self._acquire_pinned_entry(pinned_host, address, track=False)
         return pinned
 
     @asynccontextmanager
-    async def _pinned_client(self, pinned_host: str, address: str):
+    async def _pinned_client(self, pinned_host: str, address: str) -> AsyncIterator[Any]:
         method = self._ensure_pinned_client
         if getattr(method, "__func__", None) is not _HTTPTransport._ensure_pinned_client:
             yield method(pinned_host, address)
@@ -525,7 +528,9 @@ class _HTTPTransport(_Transport):
                 await pinned.aclose()
 
     @asynccontextmanager
-    async def _open_stream(self, client: Any, method: str, url: str, *, content: bytes | None, headers: dict[str, str]):
+    async def _open_stream(
+        self, client: Any, method: str, url: str, *, content: bytes | None, headers: dict[str, str],
+    ) -> AsyncIterator[Any]:
         parsed = urlsplit(url)
         host = parsed.hostname or ""
         if _is_loopback_host(host):
@@ -800,6 +805,7 @@ class MCPClient:
         self.protocol_version = "2025-11-25"
         # 健康状态必须显式初始化：读取方直接访问本属性，不能靠 getattr 兜底。
         self.healthy = True
+        self._manager: Any = None
 
     def is_alive(self) -> bool:
         if self.transport is None or not self.healthy:
@@ -875,7 +881,9 @@ class MCPClient:
                 if isinstance(self.transport, _HTTPTransport):
                     self.transport.protocol_version = negotiated
         await self._notify("notifications/initialized", {})
-        raw_tools, cursors, params = [], set(), {}
+        raw_tools: list[dict[str, Any]] = []
+        cursors: set[str] = set()
+        params: dict[str, Any] = {}
         for _ in range(MAX_TOOL_PAGES):
             response = await self._request("tools/list", params, timeout=req_timeout)
             result = response.get("result") or {}
