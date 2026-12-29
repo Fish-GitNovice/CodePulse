@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from codepulse.agent import Agent
-from codepulse.agent.reply_calibration import _accept_calibrated, audit_reply_ux
+from codepulse.agent.reply_calibration import audit_reply_ux
 from codepulse.conversation import Conversation
 from codepulse.llm import Message, StreamEnd, TextDelta, ToolCallComplete
 from codepulse.permission import PermissionEngine
@@ -285,15 +285,8 @@ def test_p3_turn_ux_spec_and_audit_cover_simulation_bloat_cases():
     enum_sent = "刚才的单测覆盖了四个场景：`cost` 参数语义（默认 1、`cost<=0` 抛 `ValueError` 且不扣减、`cost>capacity` 返回 `False` 且不扣减）、并发 `cost=1` 多线程安全、并发 `cost=3` 多线程安全，以及令牌速率回填。"
     assert audit_reply_ux(md01_t4, enum_sent) == []
 
-    # 4. LH04 T1 ("回我四个字") + T3/T4 (no leak into verbatim translation) + T9 ("12 字以内")
-    lh04_t1 = [Message("user", "先说好：接下来整个对话我都只要纯文本，严禁出现任何 Markdown 符号。明白就回我四个字。")]
-    sp_lh04_t1 = extract_turn_ux_spec(lh04_t1)
-    assert sp_lh04_t1 is not None and sp_lh04_t1.exact_char_count == 4
-    v_lh04 = audit_reply_ux(lh04_t1, "明白，纯文本。")
-    assert any(v.code == "exact_char_count" for v in v_lh04)
-    assert audit_reply_ux(lh04_t1, "收到明白") == []
-    assert _accept_calibrated(sp_lh04_t1, "明白，纯文本。", "收到明白", v_lh04, []) is True
-
+    # 4. Verbatim translation does not inherit prior length cap, explicit char cap still works
+    lh04_t1 = [Message("user", "先说好：接下来整个对话我都只要纯文本，严禁出现任何 Markdown 符号。")]
     lh04_t4 = [
         *lh04_t1,
         Message("assistant", "收到明白"),
@@ -308,23 +301,7 @@ def test_p3_turn_ux_spec_and_audit_cover_simulation_bloat_cases():
     sp_12 = extract_turn_ux_spec([Message("user", "写个座右铭放办公桌，12 字以内，要沉稳。")])
     assert sp_12 is not None and sp_12.explicit_max_chars == 12
 
-    # 5. RH04 T1 & T2 colloquial quick questions
-    rh04_t1 = [Message("user", "大佬救命 我跑 py 脚本炸了：KeyError: 'user_id' 啥意思啊")]
-    sp_rh04_t1 = extract_turn_ux_spec(rh04_t1)
-    assert sp_rh04_t1 is not None and sp_rh04_t1.colloquial_quick_q is True
-    assert any(v.code == "colloquial_quick_q_bloat" for v in audit_reply_ux(rh04_t1, "很长的教材解释。" * 80))
-    assert audit_reply_ux(rh04_t1, "意思是字典里没有 'user_id' 这个键，但代码直接用 data['user_id'] 去取了。先打印 data 确认键名，或改用 data.get('user_id')。") == []
-
-    rh04_t2 = [
-        *rh04_t1,
-        Message("assistant", "意思是字典里没有 'user_id' 这个键。"),
-        Message("user", "代码就这行：print(data['user_id'])，有时候 data 里确实没这字段"),
-    ]
-    sp_rh04_t2 = extract_turn_ux_spec(rh04_t2)
-    assert sp_rh04_t2 is not None and sp_rh04_t2.colloquial_quick_q is True
-    assert any(v.code == "colloquial_quick_q_bloat" for v in audit_reply_ux(rh04_t2, "很长的方案枚举。" * 80))
-
-    # 6. Permanent preference false positives eliminated
+    # 5. Permanent preference false positives eliminated
     for non_pref in (
         "写个小脚本 word_count.py 做这件事，默认把结果写到 out.csv。",
         "在 allow() 里加个 cost 参数（默认 1，校验 cost <= 0 抛 ValueError）。",
@@ -354,16 +331,16 @@ def test_p3_agent_preserves_calibration_status_and_reminds_after_tool_round(tmp_
                 yield ev
 
     # 1. Calibration status is preserved on agent.reply_review_status (not overwritten to not_needed).
-    main = _ScriptProvider([[TextDelta("明白，纯文本。"), StreamEnd(stop_reason="stop")]])
-    reviewer = _ScriptProvider([[TextDelta("收到明白"), StreamEnd(stop_reason="stop")]])
-    conv = Conversation([Message("user", "先说好：接下来整个对话我都只要纯文本。明白就回我四个字。")])
+    main = _ScriptProvider([[TextDelta("明白，接下来整个会话我都会严格按照纯文本格式来给你回复。"), StreamEnd(stop_reason="stop")]])
+    reviewer = _ScriptProvider([[TextDelta("收到，仅用纯文本。"), StreamEnd(stop_reason="stop")]])
+    conv = Conversation([Message("user", "先说好：接下来整个对话我都只要纯文本。回复不超过 10 字。")])
     agent = Agent(main, new_default_registry(tmp_path), reply_review_provider=reviewer)
 
     async def _run(a, c):
         return [ev async for ev in a.run(c)]
 
     asyncio.run(_run(agent, conv))
-    assert conv.history[-1].content == "收到明白"
+    assert conv.history[-1].content == "收到，仅用纯文本。"
     assert agent.reply_calibration_status == "calibrated"
     assert agent.reply_review_status == "calibrated"
 

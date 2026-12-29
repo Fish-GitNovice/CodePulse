@@ -62,9 +62,6 @@ _EXTRA_SECTION_EXPLAIN_RE = re.compile(
 _MULTI_ISSUE_RE = re.compile(
     r"另外|此外|同时还|若还考虑|第二个|其次|还有一个|顺便(?:提|说)",
 )
-_WORKAROUND_EXPAND_RE = re.compile(
-    r"变通|替代|改用|常见做法|常用方案|通常改用|可以改用|推荐(?:使用|改用)",
-)
 _REDUNDANT_PLAN_SECTIONS_RE = re.compile(
     r"(?:^|\n)\s*(?:[一二三四五六七八九十]+[、.]\s*)?(?:目标|背景|前提|准备|通过标准|验收标准|风险控制|交付物)\s*[：:\n]",
 )
@@ -76,7 +73,6 @@ _BRIEF_MULTIPART_RE = re.compile(
     r"、|和|以及|功能|隐患|风险|机制|流程|原因|步骤|如何|怎么|\.[A-Za-z0-9]{1,6}\b",
     re.I,
 )
-_PUNCT_WS_RE = re.compile(r"[\s，。！？、；：,.!?;:\"'`~～\-—()（）【】\[\]]+")
 _PATH_OR_LINK_RE = re.compile(
     r"(?:\[[^\]]+\]\([^)]+\)|file://\S+|[A-Za-z0-9_.\u4e00-\u9fff/\\-]+\.(?:html?|svg|md|txt|py|json|csv|png|js|css))",
     re.I,
@@ -88,7 +84,6 @@ _PROCESS_CHATTER_RE = re.compile(
     r"读取返回\s*file_not_found|首次(?:按关键词)?搜索.{0,20}(?:失败|锁冲突|未命中))",
     re.I,
 )
-_SIMPLE_COMPARE_BLOAT_RE = re.compile(r"(?:核心区别是什么|有什么区别|区别是什么|怎么把.{1,24}取消暂存|如何把.{1,24}取消暂存|怎么取消.{1,16}暂存)")
 
 CALIBRATION_POLICY = """你是精准回答校准器。输入 JSON 包含用户当前任务请求（user_requests）、待修订草稿（draft）与本地实测违规项（violations）。
 你的职责：严格基于草稿做最小、精准修订，消除全部违规项，直接输出修订后的最终回答正文。
@@ -381,19 +376,7 @@ def audit_reply_ux(
     if spec.is_detailed or spec.is_verbatim_task:
         return violations
 
-    # 9. Exact short character count (e.g. "明白就回我四个字")
-    if spec.exact_char_count is not None:
-        compact_ws = re.sub(r"\s+", "", text)
-        core_chars = _PUNCT_WS_RE.sub("", text)
-        if len(compact_ws) > spec.exact_char_count or len(core_chars) != spec.exact_char_count:
-            violations.append(UxViolation(
-                "exact_char_count",
-                f"字数不符：用户要求回恰好 {spec.exact_char_count} 个字，当前共 {len(compact_ws)} 字符（不含标点 {len(core_chars)} 字）；"
-                f"请仅输出恰好 {spec.exact_char_count} 个字，不加多余标点、前缀或说明。",
-                target_chars=spec.exact_char_count,
-            ))
-
-    # 9b. Explicit character limit (e.g. 控制在 N 字以内)
+    # 9. Explicit character limit (e.g. 控制在 N 字以内)
     if spec.explicit_max_chars is not None and chars > spec.explicit_max_chars:
         limit = spec.explicit_max_chars
         aim = limit if limit <= 30 else max(30, limit - 15)
@@ -456,27 +439,6 @@ def audit_reply_ux(
             target_chars=220,
         ))
 
-    if spec.short_closed_fact_q and chars > 135 and (
-        total_list_lines >= 2 or sents > 3 or bool(_WORKAROUND_EXPAND_RE.search(text))
-    ):
-        violations.append(UxViolation(
-            "closed_fact_q_bloat",
-            f"简短是非问答过度展开：当前 {chars} 字，在直接回答后追加了未请求的替代方案或变通清单；"
-            "请仅保留明确结论 + 1 句规范依据，彻底删除所有未请求的替代格式清单与建议。",
-            target_chars=110,
-        ))
-
-    if spec.short_single_fact_q and (
-        chars > 75
-        or (chars > 50 and (bool(_FENCE_BLOCK_RE.search(text)) or total_list_lines >= 2 or "\n\n" in text))
-    ):
-        violations.append(UxViolation(
-            "single_fact_q_bloat",
-            f"单问单答过度展开：当前 {chars} 字，用户只问了一个明确事实问题却附带了未请求的示例、代码块、场景清单或补充说明；"
-            "请压缩为 1 句精准直答，彻底删去代码块、举例、典型场景、关联命令和补充说明。",
-            target_chars=55,
-        ))
-
     if spec.brief_requested:
         is_multipart_brief = len(spec.latest_text) > 30 or bool(_BRIEF_MULTIPART_RE.search(spec.latest_text))
         brief_threshold = 320 if is_multipart_brief else 140
@@ -488,21 +450,6 @@ def audit_reply_ux(
                 "请直奔核心要点，删去铺陈背景、完整示例代码与冗长清单。",
                 target_chars=brief_target,
             ))
-
-    if spec.simple_compare_or_howto and chars > 210:
-        violations.append(UxViolation(
-            "simple_compare_bloat",
-            f"简单区别/命令问答篇幅过长（{chars} 字）；请压缩至 1–3 句直给核心区别或最常用命令，删去补充列表与重复总结。",
-            target_chars=170,
-        ))
-
-    if spec.colloquial_quick_q and chars > 360:
-        violations.append(UxViolation(
-            "colloquial_quick_q_bloat",
-            f"口语轻问回复过长：当前长达 {chars} 字，写成教材式长清单；"
-            "请用 2–4 句大白话直给含义或最直接的 1 种改法，删去冗长枚举和未请求的变体。",
-            target_chars=240,
-        ))
 
     if spec.prior_compressed and not spec.command_only and not spec.code_only:
         target_cap = 190 if (spec.no_wrapper or spec.plain_text) else 220
@@ -544,7 +491,7 @@ def _accept_calibrated(
         return False
     if (
         len(rev) < 6
-        and not (spec.command_only or spec.value_only or spec.link_only or spec.short_single_fact_q or spec.exact_char_count is not None)
+        and not (spec.command_only or spec.value_only or spec.link_only)
         and not re.fullmatch(r"[\d.\-+]+|是|否|不支持|支持", rev)
     ):
         return False
@@ -562,10 +509,9 @@ def _accept_calibrated(
     if len(after) < len(before):
         return True
     length_codes = {
-        "exact_char_count", "explicit_max_chars", "explicit_max_sentences", "brief_steps_overlong",
-        "local_explain_bloat", "key_config_bloat", "closed_fact_q_bloat",
-        "single_fact_q_bloat", "brief_request_bloat", "colloquial_quick_q_bloat",
-        "simple_compare_bloat", "link_only_bloat",
+        "explicit_max_chars", "explicit_max_sentences", "brief_steps_overlong",
+        "local_explain_bloat", "key_config_bloat",
+        "brief_request_bloat", "link_only_bloat",
         "prior_compression_drift", "single_issue_bloat", "structure_over_expanded",
         "command_only_bloat", "value_only_bloat",
     }
@@ -600,8 +546,7 @@ async def calibrate_reply(
     # Keep heuristic scores available to diagnostics without rewriting a useful
     # explanation merely because its length crossed an internal threshold.
     if not (spec.brief_requested or spec.explicit_max_chars or spec.explicit_max_sentences):
-        hints = {"simple_compare_bloat", "colloquial_quick_q_bloat", "local_explain_bloat",
-                 "closed_fact_q_bloat", "key_config_bloat"}
+        hints = {"local_explain_bloat", "key_config_bloat"}
         violations = [item for item in violations if item.code not in hints]
     if not violations:
         return CalibrationResult(draft, "not_needed")

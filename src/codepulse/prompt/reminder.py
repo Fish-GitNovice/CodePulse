@@ -49,17 +49,9 @@ def reply_focus(text: str) -> str:
         return '用两句口语回答所问范围，挑一个具体例子讲清能帮到哪一步。省去宣传语、权限清单和结尾邀约。'
     if re.search(r'[`"“”‘’「」]|翻译|改写|原样|然后|接着|另外|同时|并且|[，,。！？；\s]再|修复|写入|执行(?!记录|日志)', text):
         return ''
-    if re.search(
-        r'(?:^|[，,。！？；\s])(?:我)?(?:只想(?:说说|倾诉|吐槽)(?:一下)?'
-        r'(?:[，,]\s*(?:别|不要|不用)(?:给我)?(?:提|给)?建议)?|不想听建议)[。！!]*$',
-        text,
-    ):
-        return '只用对方说过的具体细节，像聊天一样简短回应一两句就好。别编造细节、替对方定义情绪、重复安慰、劝导、提建议或邀请继续说。'
     if (re.match(r'^(?:请|麻烦)?(?:你)?(?:只)?用一句话(?:解释|概括|说明|回答|总结)', text)
             or re.search(r'[，。！？；\s](?:只用|限|只要)?一句话(?:[，,](?:不要|不必|无需|不用)[^。！？]{1,12})?[。！!]*$', text)):
         return '用户明确限定一句话的部分只写一句完整的话，不附加解释或例子。其他任务仍按要求完成。'
-    if re.search(r'按新(?:数据|数字|证据)重新判断', text):
-        return '按更正后的数据重新判断，简短说明依据。只分析用户要求的方向，不额外展开已作废的情形。'
     if re.search(r'(?:只看|[只仅](?:依据|根据|基于)|仅凭)', text):
         if re.search(r'抽验|抽查|核对|验证|执行记录|执行日志', text):
             return ('严格限于给定证据，区分做过检查、拿到结果和验证通过。没写结果就说结果未知，'
@@ -119,10 +111,6 @@ _LINK_ONLY_RE = re.compile(
     r"(?:[，,。！？!\s]*(?:不要|无需|不用)(?:其他|任何|解释|文字|说明))?",
     re.I,
 )
-_SIMPLE_COMPARE_HOWTO_RE = re.compile(
-    r"(?:的核心区别是什么|有什么区别|区别是什么|怎么把.{1,24}取消暂存|如何把.{1,24}取消暂存|怎么取消.{1,16}暂存)",
-    re.I,
-)
 _TEMP_SCOPE_RE = re.compile(
     r"(?:临时|就这(?:一)?次|就这(?:一)?题|刚才那|这一条先|这次只|先只|单次|仅本次|这一轮|本轮只|仅本轮|"
     r"换(?:一个|个)(?:完全不同的|完全无关的)?(?:新)?(?:任务|话题|问题|事)|"
@@ -138,8 +126,8 @@ _TASK_SWITCH_RE = re.compile(
     re.I,
 )
 _CORRECTION_SIGNAL_RE = re.compile(
-    r"(?:废话太多|太长|太啰嗦|太简略|太书面|太专业|太正式|太浮夸|说人话|改主意|不对|错了|算反|搞反|"
-    r"漏了|缩过头|别老|别每次|说了不要|谁让你|你还加|你还用|重来|重新|修正|"
+    r"(?:太长|太啰嗦|太简略|太书面|太专业|太正式|改主意|不对|错了|"
+    r"漏了|缩过头|别老|别每次|说了不要|重来|重新|修正|"
     r"不要删掉|补回|补上|保留原|其他不变|加上|再加|改成|改一下)",
     re.I,
 )
@@ -153,10 +141,6 @@ _MAX_CHARS_RE = re.compile(
     r"(?:不超过|控制在|限制在|限|压到|最多|至多|≤|<=|小于等于)\s*(?:\*{1,2}|`)?\s*(\d{1,4})\s*(?:个)?(?:字|字符)(?:以内|内)?|"
     r"(?:\*{1,2}|`)?(\d{1,4})\s*(?:个)?(?:字|字符)(?:以内|内)|"
     r"\b(?:max(?:imum)?|at\s+most|no\s+more\s+than|within|under|<=)\s*(\d{1,4})\s*(?:chars?|characters?)\b",
-    re.I,
-)
-_EXACT_SHORT_CHARS_RE = re.compile(
-    r"(?:回我|回复我?|只回|回)\s*([二两三四五六七八九十]|\d{1,2})\s*个?字(?:[，,。！？!\s]|$)",
     re.I,
 )
 _MAX_SENTENCES_NUM_RE = re.compile(
@@ -214,7 +198,7 @@ _CONCISE_LIMIT_RE = re.compile(
     re.I,
 )
 _PRIOR_COMPRESS_RE = re.compile(
-    r"太长了?|精简一点|精简|压缩成|压缩到|有点啰嗦|太啰嗦|废话太多",
+    r"太长了?|精简一点|精简|压缩成|压缩到|有点啰嗦|太啰嗦",
     re.I,
 )
 _RETAIN_STEPS_RE = re.compile(
@@ -260,44 +244,12 @@ _PLAIN_TEXT_RE = re.compile(
 )
 _NEG_CONSTRAINT_RE = re.compile(
     r"不要(?:任何)?(?:解释|过程|说明|总结|开场白|建议|反问|举例|示例|提|出现|修改其他|改动|加|用)|"
-    r"不想听建议|不能出现|严禁|禁止|原样保留|一字不改|一字不差|别老反问|别每次|别再提",
-    re.I,
-)
-_CLOSED_FACT_YESNO_RE = re.compile(
-    r"(?:支持|允许|可以|能|会|有|是|属于|算|兼容|区分)[^。！？?\n]{1,26}吗[？?]?$|"
-    r"(?:是不是|有没有|能不能|可不可以|是否)[^。！？?\n]{1,28}[？?]?$",
-    re.I,
-)
-_OPEN_EXPANSION_ASK_RE = re.compile(
-    r"怎么|如何|为什么|为何|有哪些|区别|对比|差异|推荐|替代|变通|方案|详细|完整|解释|举例|示例|步骤|实现|写一个|帮我写|介绍|原理",
-    re.I,
-)
-_SHORT_SINGLE_FACT_RE = re.compile(
-    r"(?:是什么|代表什么|表示什么|指什么|返回什么|输出什么|叫什么|基于什么(?:生成的)?|是多少|多大|"
-    r"干什么用的?|做什么用的?|用来(?:干|做)什么的?|"
-    r"(?:还是|抑或)[^。！？?\n]{1,20}|"
-    r"占?几个?字节|哪[个两三几][^\s？?]{0,8}|什么(?:含义|意思|作用|关键字|关键词|类型|协议|端口|值|方法|命令))[？?]?$"
-    r"|^(?:下面|以下)?(?:表达式|代码|语句|命令)[^。！？\n]{0,20}(?:输出|返回|结果)(?:是)?什么",
+    r"不能出现|严禁|禁止|原样保留|一字不改|一字不差|别老反问|别每次|别再提",
     re.I,
 )
 _BRIEF_ASK_RE = re.compile(
     r"(?:简短|简要|极简|简明)(?:地)?(?:说明|介绍|回答|概括|解释|总结|答|告诉我?|讲(?:讲|一下)?|说(?:说|一下)?|给|列(?:出|一下)?|分析)|"
     r"(?:说明|介绍|回答|概括|解释|总结|讲|说)(?:得)?(?:简短|简要|简明)(?:一点|些)?",
-    re.I,
-)
-_COLLOQUIAL_QUICK_Q_RE = re.compile(
-    r"(?:啥意思|什么意思|是啥|咋回事|怎么回事|干啥用的?|咋改|怎么改|咋修|怎么修|咋办|怎么办)[啊呀呢吧嘛？?！!\s]*$|"
-    r"(?:代码就这行|就这一行|这行(?:报错|炸了|怎么改|咋改))|"
-    r"(?:救命|急|崩了|炸了).{0,32}(?:Error|Exception|报错|啥意思|什么意思|咋回事|怎么改)",
-    re.I,
-)
-_COLLOQUIAL_EXCLUDE_RE = re.compile(
-    r"区别|对比|差异|方案|详细|完整|架构|设计|实现|写一个|帮我写|原理|全部|列出|整理|优化整个|重构",
-    re.I,
-)
-_IDENTITY_OR_WORKBENCH_RE = re.compile(
-    r"你是谁|你叫什么|你叫啥|你都?知道|你能|你可以|读取|查看|修改|修复|写入|运行|执行|查一下|帮我查|帮我看|"
-    r"编辑|删除|创建|新建|生成(?:一份|一个|文件|代码|脚本|报告|文档|表格|JSON|CSV)|工作区|当前目录|项目里|文件里|[/\\]",
     re.I,
 )
 _NO_GUESS_RE = re.compile(r"不要猜测|不要编造|不知道就(?:直接)?说", re.I)
@@ -327,19 +279,14 @@ class TurnUxSpec:
     local_explain: bool
     key_config_only: bool
     single_issue_only: bool
-    short_closed_fact_q: bool
     prior_compressed: bool
     forbidden_terms: tuple[str, ...]
     required_keep_terms: tuple[str, ...]
     active_constraints: tuple[str, ...]
     value_only: bool = False
-    short_single_fact_q: bool = False
     brief_requested: bool = False
-    exact_char_count: int | None = None
-    colloquial_quick_q: bool = False
     no_process_report: bool = False
     link_only: bool = False
-    simple_compare_or_howto: bool = False
 
 
 def _strip_code_fences(text: str) -> str:
@@ -437,51 +384,6 @@ def _active_task_prior(prior: Sequence[str]) -> list[str]:
         active.append(text)
     active.reverse()
     return active
-
-
-def _is_short_closed_question(text: str) -> bool:
-    clean = text.strip()
-    if not clean or len(clean) > 55 or "\n" in clean or "```" in clean:
-        return False
-    if _OPEN_EXPANSION_ASK_RE.search(clean):
-        return False
-    return bool(_CLOSED_FACT_YESNO_RE.search(clean))
-
-
-def _is_short_single_fact_question(text: str) -> bool:
-    clean = text.strip()
-    if not clean or len(clean) > 60 or "\n" in clean or "```" in clean:
-        return False
-    if _OPEN_EXPANSION_ASK_RE.search(clean) or _IDENTITY_OR_WORKBENCH_RE.search(clean):
-        return False
-    if clean.count("？") + clean.count("?") > 1:
-        return False
-    return bool(_SHORT_SINGLE_FACT_RE.search(clean))
-
-
-def _is_colloquial_quick_question(text: str) -> bool:
-    clean = text.strip()
-    if not clean or len(clean) > 75 or "\n" in clean or "```" in clean:
-        return False
-    if _COLLOQUIAL_EXCLUDE_RE.search(clean) or _IDENTITY_OR_WORKBENCH_RE.search(clean):
-        return False
-    if clean.count("？") + clean.count("?") > 1:
-        return False
-    return bool(_COLLOQUIAL_QUICK_Q_RE.search(clean))
-
-
-def _parse_exact_short_chars(text: str) -> int | None:
-    m = _EXACT_SHORT_CHARS_RE.search(text)
-    if not m:
-        return None
-    raw = m.group(1)
-    if raw in _CN_EXACT_NUM:
-        return _CN_EXACT_NUM[raw]
-    if raw.isdigit():
-        n = int(raw)
-        if 2 <= n <= 20:
-            return n
-    return None
 
 
 def _parse_max_chars(texts: Sequence[str]) -> int | None:
@@ -631,7 +533,6 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         for t in [*persistent_prior, latest]
     ):
         explicit_max_chars = None
-    exact_char_count = None if (is_detailed or is_verbatim) else _parse_exact_short_chars(latest)
     sent_sources = [t for t in persistent_prior if not _parse_item_counts([t])[0]] + [latest]
     explicit_max_sentences = None if is_detailed else _parse_max_sentences(sent_sources)
     latest_pref_has_items = any(_parse_item_counts([t])[0] for t in persistent_prior)
@@ -666,66 +567,21 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
     local_explain = bool(_LOCAL_EXPLAIN_RE.search(latest)) and not is_detailed
     key_config_only = bool(_KEY_CONFIG_ONLY_RE.search(latest)) and not is_detailed
     single_issue_only = bool(_SINGLE_ISSUE_RE.search(latest)) and not is_detailed
-    short_closed_fact_q = (
-        not active_prior
-        and not is_detailed
-        and not command_only
-        and not code_only
-        and _is_short_closed_question(latest)
-    )
-    short_single_fact_q = (
-        not active_prior
-        and not is_detailed
-        and not command_only
-        and not code_only
-        and not short_closed_fact_q
-        and _is_short_single_fact_question(latest)
-    )
     brief_requested = (
         not is_detailed
         and not is_verbatim
         and explicit_max_chars is None
-        and exact_char_count is None
         and explicit_max_sentences is None
         and exact_items is None
         and max_items is None
         and not command_only
         and not code_only
-        and not short_closed_fact_q
-        and not short_single_fact_q
         and bool(_BRIEF_ASK_RE.search(latest))
-    )
-    colloquial_quick_q = (
-        not is_detailed
-        and not is_verbatim
-        and explicit_max_chars is None
-        and exact_char_count is None
-        and explicit_max_sentences is None
-        and exact_items is None
-        and max_items is None
-        and not command_only
-        and not code_only
-        and not value_only
-        and not short_closed_fact_q
-        and not short_single_fact_q
-        and not brief_requested
-        and _is_colloquial_quick_question(latest)
     )
     prior_compressed = (
         bool(active_prior)
         and not is_detailed
         and any(_PRIOR_COMPRESS_RE.search(t) for t in active_prior)
-    )
-    simple_compare_or_howto = (
-        not is_detailed
-        and not command_only
-        and not code_only
-        and not value_only
-        and not link_only
-        and explicit_max_chars is None
-        and explicit_max_sentences is None
-        and len(latest) <= 70
-        and bool(_SIMPLE_COMPARE_HOWTO_RE.search(latest))
     )
     forbidden_terms = _parse_forbidden_terms(task_turns)
     required_keep_terms = _parse_required_keep_terms(task_turns)
@@ -750,19 +606,14 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         local_explain=local_explain,
         key_config_only=key_config_only,
         single_issue_only=single_issue_only,
-        short_closed_fact_q=short_closed_fact_q,
         prior_compressed=prior_compressed,
         forbidden_terms=forbidden_terms,
         required_keep_terms=required_keep_terms,
         active_constraints=active_constraints,
         value_only=value_only,
-        short_single_fact_q=short_single_fact_q,
         brief_requested=brief_requested,
-        exact_char_count=exact_char_count,
-        colloquial_quick_q=colloquial_quick_q,
         no_process_report=no_process_report,
         link_only=link_only,
-        simple_compare_or_howto=simple_compare_or_howto,
     )
 
 
@@ -810,10 +661,6 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
     if not has_json_contract:
         if spec.link_only:
             cues.append("【仅输出文件链接/路径】仅输出最终生成文件的路径或 Markdown 链接本身，严禁附加任何解释、前缀、状态说明或多余文字。")
-        elif spec.exact_char_count is not None:
-            cues.append(
-                f"【精确字数】仅回复恰好 {spec.exact_char_count} 个字（不含多余标点、前缀、换行或补充说明）。"
-            )
         elif spec.explicit_max_sentences == 1:
             cues.append("【严格一句】仅输出 1 句凝练完整话（单句、单段），准确涵盖核心含义，不加开场白、额外解释、举例、对比建议或总结。")
         elif spec.command_only:
@@ -829,16 +676,8 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
             )
         elif spec.single_issue_only:
             cues.append("【仅指一处】只指出最核心的 1 个真实隐患/Bug，绝不顺带补充第二个问题或多余假设。")
-        elif spec.short_closed_fact_q:
-            cues.append("【简短是非问答】直接先给明确结论，再简要说明依据和适用条件；未要求时绝不额外罗列替代格式、变通做法或扩展建议。")
-        elif spec.short_single_fact_q:
-            cues.append("【单问直答】直接给出答案，必要时说明适用条件或不确定性。")
-        elif spec.simple_compare_or_howto:
-            cues.append("【简明直答】先说核心区别或做法，按问题复杂度补充依据、限制和必要步骤。")
         elif spec.brief_requested:
             cues.append("【简明直答】用户明确要求简短/简要回答：直奔核心机制与要点，篇幅紧凑精炼，不铺陈背景、完整示例代码、冗长排查清单或总结段。")
-        elif spec.colloquial_quick_q:
-            cues.append("【口语轻问直答】用户是快节奏口语轻问：用通俗语言说明含义或做法，点到即止，不写成教程、多方案枚举或长清单。")
         elif _LOCAL_FOCUS_RE.search(latest):
             cues.append("【严格局部聚焦】只答用户明确点名的部分，不展开未问及的周边背景、替代方案或扩展建议。")
         elif spec.explicit_max_chars is not None or spec.explicit_max_sentences is not None or _CONCISE_LIMIT_RE.search(latest):

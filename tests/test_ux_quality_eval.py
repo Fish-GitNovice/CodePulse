@@ -295,15 +295,7 @@ def test_turn_ux_spec_and_audit_precision():
     ok_02 = "1. 梳理依赖并确认 WSGI 生产入口。\n2. 用轻量基础镜像打包应用与依赖。\n3. 通过环境变量注入配置并启动容器。\n4. 配置健康检查与标准输出日志验证可用。"
     assert audit_reply_ux(sdes02, ok_02) == []
 
-    # 4. Detects stubborn over-expansion (sqa_08, amb_17, cexp_01, amb_14) while NEVER flagging detailed requests
-    sqa08 = [Message("user", "JSON 规范支持注释吗？")]
-    v08 = audit_reply_ux(
-        sqa08,
-        "不支持。RFC 8259 不允许注释。\n\n常见变通方案：\n- JSONC\n- JSON5\n- YAML / TOML\n" + "补充说明。" * 20,
-    )
-    assert any(v.code == "closed_fact_q_bloat" for v in v08)
-    assert audit_reply_ux(sqa08, "不支持。标准 JSON（RFC 8259）语法中不包含注释，解析器遇到注释会报错。") == []
-
+    # 4. Detects stubborn over-expansion while NEVER flagging detailed requests
     amb17 = [
         Message("user", "背景说明：我的后端是 Python 3.12 + FastAPI，部署在 Ubuntu 22.04 上，用 Nginx 反向代理。"),
         Message("assistant", "已记录。"),

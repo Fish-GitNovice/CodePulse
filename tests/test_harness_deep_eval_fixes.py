@@ -10,7 +10,7 @@ from codepulse.agent import Agent
 from codepulse.agent.context import active_agent
 from codepulse.agent.plan import PlanStore
 from codepulse.agent.repair_guard import RepairGuard
-from codepulse.agent.reply_calibration import _accept_calibrated, audit_reply_ux
+from codepulse.agent.reply_calibration import audit_reply_ux
 from codepulse.agent.reply_review import REVIEW_TIMEOUT, review_reply
 from codepulse.compact.budget import input_limit, safety_margin
 from codepulse.conversation import Conversation
@@ -409,46 +409,10 @@ def test_detect_false_completion_claim_and_runner_rewrite(tmp_path):
 # ── Fix 6 (P2): UX calibration for single-question focus, venting, thanks, and review timeout ──
 
 
-def test_ux_single_question_focus_venting_thanks_and_review_timeout():
+def test_ux_thanks_and_review_timeout():
     assert REVIEW_TIMEOUT >= 6.0
 
-    # Single-fact questions trigger narrow direct-answer spec & calibration audit.
-    for q in (
-        "HTTP 状态码 409 代表什么？",
-        "UUID v4 主要是基于什么生成的？",
-        "SQL 去重关键字是什么？",
-        "命令 chmod +x run.sh 的作用是什么？",
-        "下面表达式输出什么：[10, 20, 30, 40][::-1]",
-    ):
-        msgs = [Message("user", q)]
-        spec = extract_turn_ux_spec(msgs)
-        assert spec is not None and spec.short_single_fact_q is True, q
-        assert "单问直答" in reply_strategy_reminder(msgs)
-
-    # Bloated answer with unsolicited examples/code/sections is flagged; concise direct answer passes.
-    msgs_409 = [Message("user", "HTTP 状态码 409 代表什么？")]
-    spec_409 = extract_turn_ux_spec(msgs_409)
-    bloated = (
-        "HTTP 409 表示 Conflict（冲突）。\n\n典型场景：\n"
-        "- 并发更新同一资源\n- 创建重复唯一键资源\n- REST API 乐观锁失败"
-    )
-    v_bad = audit_reply_ux(msgs_409, bloated, spec=spec_409)
-    assert any(v.code == "single_fact_q_bloat" for v in v_bad)
-    concise = "HTTP 409（Conflict）表示请求与目标资源当前状态冲突。"
-    assert audit_reply_ux(msgs_409, concise, spec=spec_409) == []
-    assert _accept_calibrated(spec_409, bloated, concise, v_bad, []) is True
-
-    # Identity questions, open questions, and workbench file tasks are NOT misclassified.
-    for non_single in (
-        "你是谁？",
-        "为什么 HTTP 409 和 422 有区别？",
-        "读取 service.yaml 告诉我 retries 的值。",
-    ):
-        spec = extract_turn_ux_spec([Message("user", non_single)])
-        assert spec is not None and spec.short_single_fact_q is False, non_single
-
-    # Venting & expanded gratitude match reply_focus and local social trim.
-    assert "简短回应" in reply_focus("今天改一个小配置改了两小时，真烦人，我只想吐槽一下，别给我建议。")
+    # Expanded gratitude matches reply_focus and local social trim.
     assert "单纯致谢" in reply_focus("谢谢，帮大忙了！")
     res = asyncio.run(
         review_reply(
@@ -487,10 +451,7 @@ def test_round2_polish_spec_check_steering_zero_req_tools_and_english_pref(tmp_p
     violations = audit_spec(constraints, "已完成", project=tmp_path)
     assert any("manifest.json" in v for v in violations)
 
-    # 2. Binary choice ("还是"), colloquial utility ("干什么用的"), brief ask, and English persistent preference.
-    for q in ("TCP 是面向字节流还是面向报文的协议？", "`chmod +x run.sh` 是干什么用的？"):
-        sp = extract_turn_ux_spec([Message("user", q)])
-        assert sp is not None and sp.short_single_fact_q is True, q
+    # 2. Explicit brief ask and English persistent preference.
     sp_brief = extract_turn_ux_spec([Message("user", "简短说明什么是死信队列（DLQ），不要加总结。")])
     assert sp_brief is not None and sp_brief.brief_requested is True
     assert any(

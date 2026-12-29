@@ -99,7 +99,7 @@ def test_preference_override_supersedes_old_one_sentence_and_char_limit():
     assert audit_reply_ux(msgs_fr28, draft) == []
 
 
-def test_link_only_and_no_process_and_simple_compare_calibration():
+def test_link_only_and_no_process_calibration():
     msgs_link = [Message("user", "创建一个图标 check_ok.svg。完成后只需要文件链接，不要其他任何文字。")]
     spec_link = extract_turn_ux_spec(msgs_link)
     assert spec_link is not None and spec_link.link_only is True
@@ -113,11 +113,6 @@ def test_link_only_and_no_process_and_simple_compare_calibration():
         v.code == "process_report_leak"
         for v in audit_reply_ux(msgs_np, "hello.html 已创建，已登记到产物面板，并且我已读回确认内容一致。")
     )
-
-    msgs_cmp = [Message("user", "HTTP 401 和 403 的核心区别是什么？")]
-    spec_cmp = extract_turn_ux_spec(msgs_cmp)
-    assert spec_cmp is not None and spec_cmp.simple_compare_or_howto is True
-    assert any(v.code == "simple_compare_bloat" for v in audit_reply_ux(msgs_cmp, "区别说明：" + "详细解释" * 70))
 
 
 def test_strip_leaked_context_summary_and_task_notification():
