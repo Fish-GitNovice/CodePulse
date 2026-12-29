@@ -487,7 +487,8 @@ def test_main_card_has_rounded_inset_frame_and_original_colors(window, mode):
     assert chat_right == files_left
     joined = card.grab().toImage()
     assert px(joined, card.width() - 2, 1) == theme.token_color('canvas_shell')
-    assert px(joined, card.width() - 24, 80) == theme.token_color('canvas')
+    from codepulse.desktop.workspace.desktop_workspace_palette import workspace_bg_token
+    assert px(joined, card.width() - 24, 80) == theme.token_color(workspace_bg_token())
 
     # Sidebar collapsed: far-left rail stays visible, so main card remains flush against it.
     window._toggle_sidebar()
@@ -636,7 +637,16 @@ def test_topbar_controls_align_horizontally_with_window_buttons(window):
     window.file_workspace.toggle_expanded()
     settle(window)
 
-    # 收起右侧工作台后恢复紧致对齐边距。
+    # 非对话页（例如用量统计/插件/定时任务）顶栏贴齐主卡右缘，太阳图标落在图一最右侧 × 同轴列。
+    window._open_usage()
+    settle(window)
+    assert window.main_stack.currentWidget() is not window.chat_panel
+    assert window.topbar.layout().contentsMargins().right() == 3
+    assert center_x(window.theme_toggle) == top_centers[-1]
+
+    # 切回对话页且收起右侧工作台后恢复紧致对齐边距。
+    window._open_usage()
+    window._set_chat_mode(True)
     window.file_workspace.set_open(False)
     settle(window)
     assert [center_x(b) for b in (

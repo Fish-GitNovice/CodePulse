@@ -246,34 +246,37 @@ def test_overview_tool_rows_build_in_slices(monkeypatch):
     """上百条工具调用的会话：切换时只同步建首屏几行，其余交给事件循环分片补齐。"""
     app = QApplication.instance() or QApplication([])
     from codepulse.desktop.shell import desktop_overview_panel as panel
-    from codepulse.desktop.shell.desktop_overview_state import ToolCallItem
+    from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, ToolCallItem
 
+    host = panel.OverviewPanelContent(
+        SimpleNamespace(window=None, snapshot=OverviewSnapshot()),
+        SimpleNamespace(toggle_pinned=lambda: None),
+    )
     scheduled = []
-    monkeypatch.setattr(panel.QTimer, "singleShot", lambda *a: scheduled.append(a))
+    single_shot = panel.QTimer.singleShot
 
-    host = SimpleNamespace(_tool_rows=[], _tool_rows_generation=0, _tool_rows_pending=())
-    from PySide6.QtWidgets import QVBoxLayout, QWidget
+    def schedule(delay, *args):
+        if len(args) == 2 and args[0] is host:
+            assert delay == 0
+            scheduled.append(args[1])
+        else:
+            single_shot(delay, *args)
 
-    widget = QWidget()
-    host.tools_list_widget = widget
-    host.tools_list = QVBoxLayout(widget)
+    monkeypatch.setattr(panel.QTimer, "singleShot", schedule)
     calls = tuple(ToolCallItem(tool_id=f"t{i}", name="read", summary=f"f{i}.py", status="ok") for i in range(100))
-    content_cls = panel.OverviewPanelContent
-    host._INITIAL_TOOL_ROW_BATCH = content_cls._INITIAL_TOOL_ROW_BATCH
-    host._TOOL_ROW_SLICE = content_cls._TOOL_ROW_SLICE
-    host._append_tool_row_slice = lambda g, s: content_cls._append_tool_row_slice(host, g, s)
     try:
-        content_cls._sync_tool_rows(host, calls)
-        assert len(host._tool_rows) == content_cls._INITIAL_TOOL_ROW_BATCH
-        assert scheduled, "剩余行必须交给事件循环分片，而不是同步建完"
-        for _ in range(50):
-            content_cls._append_tool_row_slice(host, host._tool_rows_generation, len(host._tool_rows))
-            if len(host._tool_rows) == len(calls):
-                break
-        assert len(host._tool_rows) == len(calls)
+        host._sync_tool_rows(calls)
+        assert len(host._tool_rows) == host._INITIAL_TOOL_ROW_BATCH < len(calls)
+        while len(host._tool_rows) < len(calls):
+            assert len(scheduled) == 1
+            before = len(host._tool_rows)
+            scheduled.pop()()
+            assert 0 < len(host._tool_rows) - before <= host._TOOL_ROW_SLICE
+        assert not scheduled
+        assert [row.tool_id for row in host._tool_rows] == [item.tool_id for item in calls]
         assert host._tool_rows_pending == ()
     finally:
-        widget.deleteLater()
+        host.deleteLater()
         app.processEvents()
 
 

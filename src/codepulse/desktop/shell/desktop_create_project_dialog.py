@@ -81,7 +81,7 @@ class _FolderDropCard(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
-        self.setFixedHeight(ui_px(152))
+        set_ui_height(self, 152)
         self._hovered = False
         self._drag_active = False
         self._invalid = False
@@ -365,7 +365,7 @@ class CreateProjectDialog(GlassDialog):
 
         self.name_label = QLabel('空间名称', self)
         self.name_label.setObjectName('createProjectFieldLabel')
-        self.name_label.setFont(navigation_font(13, 500))
+        self.name_label.setFont(navigation_font(12.5, 500))
         outer.addWidget(self.name_label)
         outer.addSpacing(8)
 
@@ -382,7 +382,7 @@ class CreateProjectDialog(GlassDialog):
 
         self.folder_label = QLabel('源文件夹', self)
         self.folder_label.setObjectName('createProjectFieldLabel')
-        self.folder_label.setFont(navigation_font(13, 500))
+        self.folder_label.setFont(navigation_font(12.5, 500))
         outer.addWidget(self.folder_label)
         outer.addSpacing(8)
 
@@ -416,7 +416,7 @@ class CreateProjectDialog(GlassDialog):
 
         self.create_button = QPushButton('创建空间', self)
         self.create_button.setObjectName('createProjectSubmitBtn')
-        self.create_button.setFont(navigation_font(13, 600))
+        self.create_button.setFont(navigation_font(13, 500))
         self.create_button.setCursor(Qt.CursorShape.PointingHandCursor)
         set_ui_height(self.create_button, 32)
         self.create_button.clicked.connect(self._submit)
@@ -575,8 +575,9 @@ class CreateProjectDialog(GlassDialog):
         if self._scrim is None:
             host = self.parentWidget().window() if self.parentWidget() is not None else None
             self._scrim = ModalScrim.attach(host)
-        super().showEvent(event)
         if not self._placed:
+            if not self.testAttribute(Qt.WidgetAttribute.WA_Resized):
+                self.adjustSize()
             host = self.parentWidget().window() if self.parentWidget() is not None else None
             if host is not None and host.isVisible():
                 center = host.frameGeometry().center()
@@ -586,6 +587,7 @@ class CreateProjectDialog(GlassDialog):
             self.move(center - QPoint(self.width() // 2, self.height() // 2))
             fit_dialog_to_screen(self, edge=DIALOG_EDGE)
             self._placed = True
+        super().showEvent(event)
         self.name_input.setFocus()
 
     def closeEvent(self, event):

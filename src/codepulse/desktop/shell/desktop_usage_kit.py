@@ -21,6 +21,7 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_typography import (
     apply_font_weight,
     control_font,
+    css_font_weight,
     draw_text_centred,
     remember_font,
     ui_px,
@@ -69,9 +70,10 @@ def style_usage_label(
     extra_css: str = "",
 ) -> QLabel:
     """Apply scaled typography + explicit QSS size/weight so window QSS cannot clobber weight."""
-    widget.setFont(usage_ui_font(size, weight, tnum=tnum))
+    resolved_weight = css_font_weight(weight)
+    widget.setFont(usage_ui_font(size, resolved_weight, tnum=tnum))
     extra = f" {extra_css.strip()}" if extra_css and extra_css.strip() else ""
-    sheet = f"QLabel {{ color:{color}; font-size:{size}px; font-weight:{weight}; background:transparent;{extra} }}"
+    sheet = f"QLabel {{ color:{color}; font-size:{size}px; font-weight:{resolved_weight}; background:transparent;{extra} }}"
     if color.startswith("@"):
         theme.style_widget(widget, sheet)
     else:
@@ -97,7 +99,7 @@ def usage_tone_color(tone: str) -> QColor:
     if tone == "ink":
         return theme.token_color("ink") if theme.is_dark() else QColor("#18181b")
     if tone == "ink_soft":
-        return theme.token_color("ink_soft") if theme.is_dark() else QColor("#3f4451")
+        return theme.token_color("ink_soft") if theme.is_dark() else QColor("#4e5054")
     return theme.token_color("muted") if theme.is_dark() else QColor("#71717a")
 
 
@@ -529,9 +531,9 @@ class UsagePillButton(QPushButton):
                 border = QColor("#363a47") if active else QColor("#252832")
                 col = theme.token_color("ink" if active else "ink_soft") if self.isEnabled() else theme.token_color("faint")
             else:
-                fill = QColor("#f1f3f7") if active else QColor("#ffffff")
-                border = QColor("#cbd1dc") if active else QColor("#dfe3eb")
-                col = (QColor("#18181b") if active else QColor("#3f4451")) if self.isEnabled() else theme.token_color("faint")
+                fill = QColor("#f3f3f3") if active else QColor("#ffffff")
+                border = QColor("#d6d6d6") if active else QColor("#e2e2e2")
+                col = (QColor("#18181b") if active else QColor("#4e5054")) if self.isEnabled() else theme.token_color("faint")
             p.setBrush(fill)
             p.setPen(QPen(border, 1.0))
             p.drawRoundedRect(rect, r, r)

@@ -228,6 +228,8 @@ def build_provider_quota_page(builder: Any) -> Any:
     from codepulse.desktop.desktop_glass import button
     from codepulse.desktop.settings.desktop_settings_style import finish_surface
     from codepulse.desktop.settings.desktop_settings_widgets import SettingRow, SettingsSwitch
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.desktop.theme.desktop_typography import ui_px
     from codepulse.desktop.theme.desktop_ui import ui_font
 
     w = builder.app_window
@@ -239,30 +241,37 @@ def build_provider_quota_page(builder: Any) -> Any:
     root.setWindowTitle(f"CodePulse · {ProviderQuotaPlugin.title}")
 
     outer = QVBoxLayout(root)
-    outer.setContentsMargins(24, 20, 24, 20)
+    outer.setContentsMargins(ui_px(24), ui_px(20), ui_px(24), ui_px(20))
     header = QHBoxLayout()
     header.addWidget(button("返回插件", root.reject, "pluginBack"))
     title = QLabel(f"{ProviderQuotaPlugin.title}  v{ProviderQuotaPlugin.version}")
     title.setProperty("settingsPageHeading", True)
-    title.setFont(ui_font(21, 600))
+    title.setProperty("settingsWeight", 700)
+    title.setProperty("preserveTypography", True)
+    title.setFont(ui_font(21, 700))
+    theme.style_widget(title, "font-size:21px; font-weight:700; color:@ink;")
     header.addWidget(title)
     header.addStretch()
     outer.addLayout(header)
 
     scroll, body = scroll_page()
     content = QVBoxLayout(body)
-    content.setContentsMargins(24, 20, 24, 20)
-    content.setSpacing(18)
+    content.setContentsMargins(ui_px(24), ui_px(20), ui_px(24), ui_px(20))
+    content.setSpacing(ui_px(18))
     outer.addWidget(scroll, 1)
 
     def section(heading_text: str) -> QVBoxLayout:
         card = QFrame(objectName="preferenceSection")
         card.setProperty("settingsSectionCard", True)
         box = QVBoxLayout(card)
-        box.setContentsMargins(18, 18, 18, 18)
-        box.setSpacing(10)
+        box.setContentsMargins(ui_px(18), ui_px(18), ui_px(18), ui_px(18))
+        box.setSpacing(ui_px(10))
         lbl = QLabel(heading_text)
-        lbl.setFont(ui_font(14, 600))
+        lbl.setProperty("settingsSectionHeading", True)
+        lbl.setProperty("settingsWeight", 700)
+        lbl.setProperty("preserveTypography", True)
+        lbl.setFont(ui_font(14, 700))
+        theme.style_widget(lbl, "font-size:14px; font-weight:700; color:@ink;")
         box.addWidget(lbl)
         content.addWidget(card)
         return box
@@ -270,10 +279,15 @@ def build_provider_quota_page(builder: Any) -> Any:
     def info_label(text: str) -> QLabel:
         lbl = QLabel(text)
         lbl.setWordWrap(True)
+        lbl.setProperty("preserveTypography", True)
         lbl.setFont(ui_font(13, 400))
+        theme.style_widget(lbl, "font-size:13px; font-weight:400; color:@ink;")
         return lbl
 
     status_lbl = info_label("")
+    status_policy = status_lbl.sizePolicy()
+    status_policy.setRetainSizeWhenHidden(True)
+    status_lbl.setSizePolicy(status_policy)
     status_lbl.hide()
 
     # Section 1: Enable switch

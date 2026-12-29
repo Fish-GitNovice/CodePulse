@@ -70,8 +70,7 @@ class ConversationDelegate(QStyledItemDelegate):
     """
 
     ROW_HEIGHT = 52
-    # At the user's 15px preference and 150% display scale, 32 design pixels
-    # become 51 physical pixels, matching the reference list's baseline rhythm.
+    # Compact sidebar rows share the tight pill rhythm of theme.SIDEBAR_ROW_HEIGHT.
     COMPACT_ROW_HEIGHT = theme.SIDEBAR_ROW_HEIGHT
     # 行尾「运行中」标记是一个 0.8s 一圈的 conic 环（画法见 desktop_spinner）：
     # 33ms 一拍（30fps）对一枚 12px 的小环足够顺滑；每拍只重绘标记那一小块
@@ -172,13 +171,10 @@ class ConversationDelegate(QStyledItemDelegate):
         key = (compact, typography.ui_scale(), NAVIGATION_FONT_STACK)
         if key != self._font_key:
             title_size = typography.SIDEBAR_TITLE_SIZE if compact else 14
-            # 会话标题在常态与选中态统一使用原生 Medium(500)：
-            # CJK 回退字体 Resource Han Rounded CN 仅打包 500/700 两档，请求 400 会落回 500，
-            # 而前置西文字体 Inter 同时具备 400 与 500；此前 400→500 的字重切换只会让英文/数字
-            # 变粗变宽、中文纹丝不动，导致混排标题（如「你知道aa榜测试…」）在点击切换时横向跳动
-            # 并偏移右侧渐隐边界。统一为 500 既避免 13px 圆体 Bold(700) 笔画过粗粘连，也让中英文
-            # 字重协调、与空间行/悬浮卡一致，选中层级通过柔和胶囊底色与文字亮度区分。
-            self._title_font = navigation_font(title_size, 500)
+            # 会话标题在常态与选中态统一使用原生 Regular(400)：
+            # Inter 与 Noto Sans SC 均具备清晰的原生 Regular(400)，统一字重保证混排标题
+            # 在点击切换时零横向跳动，同时与侧栏空间的清爽轻盈观感一致；选中态通过柔和胶囊底色与墨色加深区分。
+            self._title_font = navigation_font(title_size, 400)
             self._title_strong_font = self._title_font
             self._detail_font = navigation_font(10 if compact else 12, 400)
             self._title_metrics = QFontMetricsF(self._title_font)
@@ -236,24 +232,17 @@ class ConversationDelegate(QStyledItemDelegate):
         if inset is not None:
             left = QRectF(option.rect).left() + float(inset)
         heading_aligned = inset is not None
-        # 三点操作入口只跟悬停走：参考图里选中的行右侧只有时间，没有菜单点。
+        # 三点操作入口只在悬停时出现；常态与选中态右侧不显示相对时间，标题横向铺满并在右缘柔和渐隐。
         show_menu = hovered
-        # 右侧相对时间：参考图把"7分钟前"贴在行尾，标题再长也只在它左边省略。
         payload = index.data(TIP_ROLE)
-        updated = payload[1] if payload else 0
-        stamp = self.stamp_text(updated)
         if show_running:
-            # The dot replaces the timestamp; reserve room for its hover menu
-            # too, so moving the pointer does not shift or truncate the title.
+            # Reserve room for both the trailing spinner and its hover menu so
+            # moving the pointer does not shift or clip the running indicator.
             reserve = 60
-        elif compact and stamp:
-            stamp_width = self._detail_metrics.horizontalAdvance(stamp)
-            # 时间和菜单共用右侧区域，切换时保持标题宽度不变。
-            stamp_right = area.right() - 8
-            # 小号时间完整显示；标题紧邻它左侧渐隐，仅留紧凑呼吸缝（约 8px）。
-            reserve = round(area.right() - stamp_right + stamp_width) + typography.ui_px(8)
+        elif show_menu:
+            reserve = 36
         else:
-            reserve = 36 if compact or show_menu else 12
+            reserve = 11 if compact else 12
         top = area.top() + (0 if compact else typography.ui_px(4))
         title_rect = QRectF(left, top, max(0, area.width() - (left - area.left()) - reserve),
                             area.height() if compact else typography.ui_px(23))
@@ -262,8 +251,7 @@ class ConversationDelegate(QStyledItemDelegate):
         dot_center = QPointF(area.left() + (6 if heading_aligned else (16 if compact else 5.5)),
                              title_rect.center().y())
         if show_running:
-            # 运行中：行尾一枚 0.8s 一圈的白色 conic 环（样式见 desktop_spinner），
-            # 位置和「3分钟前」重叠——有状态时不占时间的位置，直接把它顶掉。
+            # 运行中：行尾一枚 0.8s 一圈的 conic 环（样式见 desktop_spinner）。
             size = self.SPIN_SIZE
             center = QPointF(area.right() - 17, title_rect.center().y())
             paint_spinner(painter,
@@ -288,14 +276,8 @@ class ConversationDelegate(QStyledItemDelegate):
         typography.draw_sidebar_text(
             painter, title_rect, title,
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextSingleLine,
-            fade_width=typography.ui_px(16) if compact and title_metrics.horizontalAdvance(title) > title_width else 0)
+            fade_width=typography.ui_px(18) if compact and title_metrics.horizontalAdvance(title) > title_width else 0)
         painter.restore()
-        if compact and stamp and not show_menu and not show_running:
-            painter.setFont(self._detail_font)
-            painter.setPen(theme.token_color("session_meta"))
-            typography.draw_sidebar_text(
-                painter, QRectF(stamp_right - stamp_width, area.top(), stamp_width, area.height()),
-                stamp, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
         if payload and not compact:
             updated_at, project = payload[1], payload[2]
             painter.setFont(self._detail_font)

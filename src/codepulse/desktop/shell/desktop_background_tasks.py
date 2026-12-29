@@ -555,6 +555,9 @@ class BackgroundTaskRow(QWidget):
         self.cancel_button = flat_button("", self._confirm_cancel, "backgroundTaskCancel", size=24, radius=12)
         self.cancel_button.setToolTip("取消任务")
         self.cancel_button.setAccessibleName("取消后台任务")
+        cancel_policy = self.cancel_button.sizePolicy()
+        cancel_policy.setRetainSizeWhenHidden(True)
+        self.cancel_button.setSizePolicy(cancel_policy)
         self.cancel_button.hide()
         layout.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
         from codepulse.desktop.theme.desktop_ui import mark_hover_passthrough
@@ -572,10 +575,17 @@ class BackgroundTaskRow(QWidget):
 
     def _sync_elided_title(self) -> None:
         width = self.width() or max(ui_px(320), self.capsule.popup.width() - POPUP_MARGIN * 2 - 24)
-        elide_key = (self._title_raw, self._status_raw, width)
+        cancel_w = max(self.cancel_button.width(), self.cancel_button.sizeHint().width(), ui_px(24))
+        elide_key = (self._title_raw, self._status_raw, width, cancel_w)
         if getattr(self, "_elide_key", None) != elide_key:
             self._elide_key = elide_key
-            available = max(48, width - self.status.sizeHint().width() - 64)
+            layout = self.layout()
+            margins = layout.contentsMargins() if layout is not None else None
+            spacing = layout.spacing() if layout is not None else ui_px(8)
+            pad_w = (margins.left() + margins.right()) if margins is not None else ui_px(18)
+            dot_w = max(self.status_dot.width(), self.status_dot.sizeHint().width(), ui_px(8))
+            chrome_w = pad_w + dot_w + cancel_w + spacing * 3
+            available = max(48, width - self.status.sizeHint().width() - chrome_w)
             metrics = QFontMetrics(self.name.font())
             self.name.setText(metrics.elidedText(self._title_raw, Qt.TextElideMode.ElideRight, available))
             self.setAccessibleName(f"后台任务：{self._title_raw}，{self._status_raw}")

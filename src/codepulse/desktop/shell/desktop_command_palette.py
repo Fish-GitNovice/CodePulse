@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
@@ -34,18 +33,15 @@ from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import paint_popup_shadow, popup_card_border
 from codepulse.desktop.theme.desktop_scaling import hold_typography
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
-from codepulse.desktop.theme.desktop_typography import control_font, draw_text_centred, set_ui_height, ui_px, visual_centre_shift
+from codepulse.desktop.theme.desktop_typography import (
+    apply_font_weight, control_font, draw_text_centred, set_ui_height, ui_px, visual_centre_shift,
+)
 from codepulse.desktop.theme.desktop_ui import MONO_STACK, navigation_font
 from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
 from codepulse.glass.dialog import GlassDialog, fit_dialog_to_screen, visible_dialog_area
 from codepulse.mutations import win_long_path
 from codepulse.sessions import CLIENT_DESKTOP, sessions_dir, time_ago
-from codepulse.sessions_codec import (
-    PLACEHOLDER_TITLES,
-    _find_last_replace_pos,
-    _read_title_override,
-    _title_text,
-)
+from codepulse.sessions_codec import _ArchiveReplay
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _ITEM_ROLE = int(Qt.ItemDataRole.UserRole) + 1
@@ -165,63 +161,61 @@ def build_snippet(text: str, query: str, *, radius: int = 44) -> str:
     return f"{prefix}{clean[start:end].strip()}{suffix}"
 
 
-def _extract_archive_messages(archive: Path, *, max_tail_bytes: int = 4 * 1024 * 1024) -> tuple[str, list[tuple[str, str]]]:
-    """Read live user/assistant message texts from a desktop ``conversation.jsonl`` archive."""
-    io_path = win_long_path(archive)
-    try:
-        size = io_path.stat().st_size
-    except OSError:
-        return "", []
-    if size <= 0:
-        return "", []
+class MessageHits(list):
+    """Partial searches must not look like definitive negative results."""
+    partial = False
 
-    title_hint = ""
-    records: list[Mapping[str, Any]] = []
+
+def _record_start(handle, tail: int) -> int:
+    """Expand a soft tail budget to the enclosing JSONL record, never half a snapshot."""
+    pos = tail
+    floor = max(0, pos - 32 * 1024 * 1024)
+    while pos > floor:
+        start = max(floor, pos - 65536)
+        handle.seek(start)
+        boundary = handle.read(pos - start).rfind(b"\n")
+        if boundary >= 0:
+            return start + boundary + 1
+        pos = start
+    if floor:
+        # Exceptionally large record. Skip its suffix without allocating it.
+        handle.seek(tail)
+        while chunk := handle.readline(65536):
+            if chunk.endswith(b"\n"):
+                break
+        return handle.tell()
+    return 0
+
+
+def _extract_archive_messages(archive: Path, *, max_tail_bytes: int = 4 * 1024 * 1024,
+                              hits=None, cancel_check=None) -> tuple[str, list[tuple[str, str]]]:
+    """Use the same replacement, tool-chain and title semantics as opening a chat."""
+    replay = _ArchiveReplay()
+    partial = False
     try:
-        with io_path.open("rb") as handle:
-            replace_pos = _find_last_replace_pos(handle, size, 0)
-            start_pos = replace_pos if replace_pos > 0 else 0
-            if size - start_pos > max_tail_bytes:
-                start_pos = max(start_pos, size - max_tail_bytes)
-            handle.seek(start_pos)
-            if start_pos > 0 and replace_pos <= 0:
-                # Discard partial first line when seeking into the middle of a huge log.
-                handle.readline()
+        with win_long_path(archive).open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            start = _record_start(handle, max(0, size - max_tail_bytes))
+            handle.seek(start)
+            partial = start > 0
             for raw in handle:
-                if not raw or len(raw) > 512 * 1024:
-                    continue
-                if b'"role"' not in raw and b'"messages"' not in raw:
-                    continue
-                try:
-                    rec = json.loads(raw.decode("utf-8", errors="replace"))
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                rtype = rec.get("type")
-                if rtype in {"snapshot", "compact"} and isinstance(rec.get("messages"), list):
-                    records = [m for m in rec["messages"] if isinstance(m, Mapping)]
-                    if isinstance(rec.get("title"), str) and rec["title"].strip():
-                        title_hint = rec["title"].strip()
-                elif rtype is None and rec.get("role"):
-                    records.append(rec)
-    except OSError:
+                if cancel_check and cancel_check():
+                    return "", []
+                if replay.feed(raw):
+                    partial = False  # A full replacement supersedes any omitted prefix.
+        meta = replay.meta(archive, archive.parent.name)
+    except (OSError, ValueError, RecursionError):
+        if hits is not None:
+            hits.partial = True
         return "", []
-
-    extracted: list[tuple[str, str]] = []
-    first_user = ""
-    for rec in records:
-        pair = extract_message_text(rec)
-        if pair is None:
-            continue
-        role_label, text = pair
-        if role_label == "你" and not first_user:
-            first_user = text
-        extracted.append((role_label, text))
-
-    if not title_hint and first_user:
-        title_hint = _title_text(first_user)
-    return title_hint, extracted
+    if hits is not None and (partial or replay.stopped):
+        hits.partial = True
+    extracted = []
+    for message in replay.messages:
+        pair = extract_message_text({"role": message.role, "content": message.content})
+        if pair is not None:
+            extracted.append(pair)
+    return meta.title, extracted
 
 
 def search_desktop_messages(
@@ -239,7 +233,7 @@ def search_desktop_messages(
     if not tokens:
         return []
 
-    results: list[PaletteItem] = []
+    results = MessageHits()
     seen_keys: set[tuple[str, str]] = set()
 
     # 1. Check live in-memory conversation first (covers unsaved or active turns).
@@ -273,8 +267,8 @@ def search_desktop_messages(
                     updated_at=time.time(),
                 )
             )
-            if live_sid:
-                seen_keys.add((proj_key, live_sid))
+        if live_sid:
+            seen_keys.add((proj_key, live_sid))
 
     # 2. Gather candidate desktop archives across all spaces, sorted newest-first.
     candidates: list[tuple[float, Path, str, str, Path]] = []
@@ -318,12 +312,15 @@ def search_desktop_messages(
     candidates.sort(key=lambda item: item[0], reverse=True)
 
     # 3. Scan newest sessions up to cap.
+    results.partial = len(candidates) > max_sessions
     for mtime, proj_path, space_name, sid, archive in candidates[:max_sessions]:
         if cancel_check is not None and cancel_check():
             return results
         if len(results) >= limit:
+            results.partial = True
             break
-        title_hint, messages = _extract_archive_messages(archive, max_tail_bytes=max_file_bytes)
+        title, messages = _extract_archive_messages(
+            archive, max_tail_bytes=max_file_bytes, hits=results, cancel_check=cancel_check)
         if not messages:
             continue
         matched_pairs = [
@@ -333,10 +330,6 @@ def search_desktop_messages(
         ]
         if not matched_pairs:
             continue
-        override = _read_title_override(archive.parent)
-        title = (override or title_hint or sid).strip()
-        if title in PLACEHOLDER_TITLES and title_hint:
-            title = title_hint
         role_label, text = matched_pairs[-1]
         snippet = build_snippet(text, query)
         count = len(matched_pairs)
@@ -485,7 +478,7 @@ class _PaletteItemDelegate(QStyledItemDelegate):
 
         spans.sort()
         bold_font = QFont(font)
-        bold_font.setWeight(QFont.Weight.DemiBold)
+        apply_font_weight(bold_font, QFont.Weight.Bold)
         bold_fm = QFontMetricsF(bold_font)
 
         # Keep every highlighted and plain segment on one optically centred baseline.
@@ -659,6 +652,7 @@ class CommandPaletteDialog(GlassDialog):
         self._generation = 0
         self._jobs: dict[int, WorkspaceJob] = {}
         self._message_hits: list[PaletteItem] = []
+        self._search_partial = False
         self._searching_messages = False
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -856,6 +850,7 @@ class CommandPaletteDialog(GlassDialog):
         for key, btn in self._scope_buttons.items():
             btn.setChecked(key == self._scope)
         self._message_hits = []
+        self._search_partial = False
         self._searching_messages = False
         self.search_input.setText(initial_query)
         self._rebuild_list()
@@ -980,6 +975,7 @@ class CommandPaletteDialog(GlassDialog):
         self.clear_button.setVisible(has_text)
         self._generation += 1
         self._message_hits = []
+        self._search_partial = False
         self._searching_messages = False
         self._rebuild_list()
         if has_text and self._scope in {"all", "messages"}:
@@ -1068,6 +1064,7 @@ class CommandPaletteDialog(GlassDialog):
         if generation != self._generation or not isValid(self):
             return
         self._searching_messages = False
+        self._search_partial = bool(_error or getattr(result, "partial", False))
         self._message_hits = list(result) if isinstance(result, list) else []
         self._rebuild_list(preserve_selection=True)
 
@@ -1086,14 +1083,19 @@ class CommandPaletteDialog(GlassDialog):
                 action_id="open_home", match_query=query,
             ),
             PaletteItem(
-                "action", "收件箱", "查看待授权、异常与已完成的跨会话通知",
+                "action", "通知中心", "查看待授权、异常与已完成的跨会话通知",
                 "", "rail_bell", "inbox notifications 收件箱 通知 授权 待处理",
                 action_id="open_inbox", match_query=query,
             ),
             PaletteItem(
-                "action", "运行与诊断", "查看后台进程、预览服务、异常与系统体检",
-                "", "rail_pulse", "runtime diagnostics doctor 运行 诊断 体检 日志 进程",
+                "action", "任务中心", "查看 AI 会话、后台进程与预览服务",
+                "", "rail_pulse", "tasks runtime 运行 进程 任务中心",
                 action_id="open_runtime", match_query=query,
+            ),
+            PaletteItem(
+                "action", "系统诊断", "查看模型请求、异常、日志与环境体检",
+                "", "rail_pulse", "runtime diagnostics doctor 运行与诊断 体检 日志",
+                action_id="open_diagnostics", match_query=query,
             ),
             PaletteItem(
                 "action", "定时任务", "管理单次与周期后台自动化任务",
@@ -1361,7 +1363,8 @@ class CommandPaletteDialog(GlassDialog):
             elif self._scope == "messages" and not query:
                 self._empty_label.setText("输入关键词，跨全部工作空间搜索历史对话正文与代码片段")
             else:
-                self._empty_label.setText("没有找到匹配的历史消息、会话或命令")
+                self._empty_label.setText("已检索的历史消息中无匹配，部分记录尚未检索"
+                                          if self._search_partial else "没有找到匹配的历史消息、会话或命令")
         else:
             target = restored_row if restored_row >= 0 else first_selectable
             if target >= 0:
@@ -1374,6 +1377,8 @@ class CommandPaletteDialog(GlassDialog):
         total = getattr(self, "_total_items", 0)
         if self._searching_messages:
             self._status_label.setText(f"正在检索正文… ({total})" if total else "正在检索正文…")
+        elif self._search_partial:
+            self._status_label.setText(f"{total} 项 · 仅检索了部分历史消息")
         elif total > 0:
             self._status_label.setText(f"{total} 项")
         else:
@@ -1454,11 +1459,16 @@ class CommandPaletteDialog(GlassDialog):
         elif aid == "open_home":
             w._open_home()
         elif aid == "open_inbox":
-            if dest != "inbox":
-                w._open_inbox()
+            w._open_inbox()
+        elif aid == "open_diagnostics":
+            if dest != "runtime":
+                w._open_runtime()
+            w._runtime_page._set_tab("overview")
         elif aid == "open_runtime":
             if dest != "runtime":
                 w._open_runtime()
+            elif w._runtime_page.in_diagnostics:
+                w._runtime_page._toggle_mode()
         elif aid == "open_automation":
             if dest != "schedules":
                 w._open_automation()

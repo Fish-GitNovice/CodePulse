@@ -188,6 +188,91 @@ def test_session_search_filters_projects_and_recent_and_restores_state(window):
         assert window.session_search.isVisible()
 
 
+def test_session_search_caret_length_and_vertical_padding(window):
+    from PySide6.QtGui import QColor, QImage
+
+    search = window.session_search
+    search.clear()
+    search.setFocus()
+    settle(window)
+    search._sync_content_inset()
+    search._measure_placeholder_ink()
+    settle(window)
+
+    interior = search.contentsRect()
+    assert interior.height() > 0
+
+    def render_search(*, with_caret: bool) -> QImage:
+        previous_on = search._caret_on
+        previous_native = search._native_caret_on
+        previous_visible = search._caret_layer.isVisible()
+        search._caret_on = with_caret
+        search._native_caret_on = True
+        search._caret_layer.setVisible(with_caret)
+        image = QImage(search.size(), QImage.Format.Format_ARGB32)
+        image.fill(QColor("#fafafa"))
+        try:
+            search.render(image)
+        finally:
+            search._caret_on = previous_on
+            search._native_caret_on = previous_native
+            search._caret_layer.setVisible(previous_visible)
+        return image
+
+    # Empty placeholder ink sits centered inside the pill interior with no native 1px caret leak.
+    img_no_caret = render_search(with_caret=False)
+    text_rows = [
+        y for y in range(interior.top(), interior.bottom() + 1)
+        if any(img_no_caret.pixelColor(x, y).lightness() < 210 for x in range(29, search.width() - 8))
+    ]
+    assert text_rows
+    top_gap = text_rows[0] - interior.top()
+    bottom_gap = interior.bottom() - text_rows[-1]
+    assert abs(top_gap - bottom_gap) <= 1
+    text_center = (text_rows[0] + text_rows[-1] + 1) / 2.0
+
+    # No dark native caret pixels leak near cursor x when CaretLayer is hidden.
+    caret_x = search.viewport().geometry().left() + search.cursorRect().x()
+    leak_rows = [
+        y for y in range(interior.top(), interior.bottom() + 1)
+        if any(img_no_caret.pixelColor(x, y).lightness() < 100 for x in range(max(0, caret_x - 1), caret_x + 2))
+    ]
+    assert leak_rows == []
+
+    # Rendered CaretLayer bar stays compact (never touching pill border) and centered on the text ink.
+    rect = search._caret_rect()
+    assert rect is not None
+    left, top, width, height, ratio = search._caret_device_rect(rect)
+    assert width >= 1
+    caret_h = height / ratio
+    caret_top = search.viewport().geometry().top() + top / ratio
+    caret_bottom = caret_top + caret_h
+    caret_center = (caret_top + caret_bottom) / 2.0
+    assert caret_h <= interior.height() - 6
+    assert caret_top > interior.top() + 2
+    assert caret_bottom < interior.bottom() - 2
+    assert abs(caret_center - text_center) <= 1.0
+
+    # Typing CJK text keeps the caret compact and aligned with the rendered glyph ink center.
+    search.setText("搜索会话")
+    settle(window)
+    img_cjk = render_search(with_caret=False)
+    cjk_rows = [
+        y for y in range(interior.top(), interior.bottom() + 1)
+        if any(img_cjk.pixelColor(x, y).lightness() < 210 for x in range(29, search.width() - 26))
+    ]
+    assert cjk_rows
+    cjk_center = (cjk_rows[0] + cjk_rows[-1] + 1) / 2.0
+    cjk_rect = search._caret_rect()
+    assert cjk_rect is not None
+    _l, c_top, _w, c_h, c_ratio = search._caret_device_rect(cjk_rect)
+    assert c_h / c_ratio <= interior.height() - 6
+    cjk_caret_center = search.viewport().geometry().top() + (c_top + c_h / 2.0) / c_ratio
+    assert abs(cjk_caret_center - cjk_center) <= 1.0
+    search.clear()
+    settle(window)
+
+
 def test_left_rail_buttons_size_alignment_and_circle_fill(window):
     from PySide6.QtGui import QImage, QPainter, QRegion
     from PySide6.QtWidgets import QWidget
@@ -287,14 +372,16 @@ def test_left_rail_inbox_runtime_home_and_badges(window):
     # Switching to Inbox & Runtime via rail buttons
     QTest.mouseClick(rail.inbox_button, Qt.MouseButton.LeftButton)
     settle(window)
-    assert window.active_destination() == "inbox"
-    assert window.destination_title.text() == "收件箱"
+    assert window.active_destination() == "chat"
+    assert window.main_stack.currentWidget() is window.chat_panel
+    assert window._inbox_page.isVisible()
+    assert window.main_stack.indexOf(window._inbox_page) == -1
     assert rail.inbox_button.isChecked()
 
     QTest.mouseClick(rail.runtime_button, Qt.MouseButton.LeftButton)
     settle(window)
     assert window.active_destination() == "runtime"
-    assert window.destination_title.text() == "运行与诊断"
+    assert window.destination_title.text() == "任务中心"
     assert rail.runtime_button.isChecked()
     assert not rail.inbox_button.isChecked()
 
@@ -305,7 +392,7 @@ def test_left_rail_inbox_runtime_home_and_badges(window):
     assert window.main_stack.currentWidget() is window.chat_panel
     assert not rail.runtime_button.isChecked()
 
-    # Inbox badge aggregates pending approval (danger) and finished run (accent)
+    # Inbox badge aggregates pending approval (warning) and finished run (accent)
     fake_run_done = SimpleNamespace(
         controller=SimpleNamespace(session_id="s-done", project=window.project),
         title="完成任务",
@@ -328,17 +415,19 @@ def test_left_rail_inbox_runtime_home_and_badges(window):
             finished_at=None,
         )
         window.session_runs.runs[("wait-key",)] = fake_run_wait
-        assert inbox_badge_tone(window) == "danger"
+        assert inbox_badge_tone(window) == "warning"
         rail._refresh_badges(force=True)
-        assert rail.inbox_button.badge_tone() == "danger"
-        assert rail.inbox_button.toolTip() == "收件箱 · 2 项"
+        assert rail.inbox_button.badge_tone() == "warning"
+        assert rail.inbox_button.toolTip() == "通知中心 · 1 项待处理 · 1 条未读"
+        assert rail.inbox_button._badge_count == 1
+        window._inbox_page._dismiss_all()
+        assert [it.kind for it in collect_inbox_items(window)] == ["waiting"]
 
-        # Dismissing all clears items and badge
-        items = collect_inbox_items(window)
-        window._inbox_dismissed_keys = {it.key for it in items}
+        # The badge clears as soon as the pending request resolves.
+        fake_run_wait.waiting = False
         assert inbox_badge_tone(window) is None
         rail._refresh_badges(force=True)
-        assert rail.inbox_button.toolTip() == "收件箱"
+        assert rail.inbox_button.toolTip() == "通知中心"
         assert "（" not in rail.runtime_button.toolTip()
         assert rail.plugins_button.toolTip() == "插件"
         assert rail.search_button.toolTip() == "搜索 · Ctrl+K"
@@ -482,6 +571,13 @@ def test_usage_kit_tnum_kpi_typography_and_inbox_dynamic_rows(window, monkeypatc
     window._open_runtime()
     settle(window)
     rt_page = window._runtime_page
+    assert rt_page._tab == "tasks"
+    assert not rt_page.findChildren(UsageKpiCard)
+    assert rt_page._tab_buttons["tasks"].text().endswith(" 0")
+    rt_page._mode_btn.click()
+    settle(window)
+    assert rt_page._tab == "overview"
+    assert window.destination_title.text() == "任务中心 / 系统诊断"
     kpis = rt_page.findChildren(UsageKpiCard)
     assert len(kpis) == 4
     num_card, cjk_card = kpis[0], kpis[3]
@@ -506,31 +602,39 @@ def test_usage_kit_tnum_kpi_typography_and_inbox_dynamic_rows(window, monkeypatc
     assert row_labels["88 t/s"].font().pixelSize() < row_labels["demo-model"].font().pixelSize()
     assert usage_tone_color("green").name().lower() in row_labels["88 t/s"].styleSheet().lower()
 
-    # 4. Inbox KPI strip (1-to-1 with filter tabs) + honest empty state + dynamic row refresh.
+    # 4. A compact overlay keeps the diagnostic tab intact.
     window._open_inbox()
     settle(window)
     inbox_page = window._inbox_page
-    assert len(inbox_page._kpi_cards) == 4
+    assert window.main_stack.currentWidget() is rt_page
+    assert rt_page._tab == "overview"
     # Empty state must never claim "全部已处理" / "全部已清空" or show redundant toolbar controls.
-    assert "全部已处理" not in inbox_page._summary_lbl.text()
-    assert inbox_page._summary_lbl.text() == "暂无新通知"
+    assert "暂无新通知" in {l.text() for l in inbox_page.findChildren(QLabel) if l.isVisible()}
+    assert not inbox_page._filter_toggle.isVisible()
     assert not inbox_page._clear_btn.isVisible()
     assert not inbox_page._seg.isVisible()
-    assert inbox_page._sheet_meta.text() == "0 项"
+    assert inbox_page.isVisible()
 
     item = desktop_inbox.InboxItem("k-vis", "waiting", "授权确认", "等待你的授权", "CodePulse", 1700000000.0, "去授权")
     monkeypatch.setattr(desktop_inbox, "collect_inbox_items", lambda _w: [item])
     inbox_page.refresh()
     settle(window)
-    assert inbox_page._clear_btn.isVisible()
-    assert inbox_page._seg.isVisible()
+    assert not inbox_page._clear_btn.isVisible()
+    assert not inbox_page._seg.isVisible()
+    assert inbox_page._filter_toggle.isVisible()
     rows = inbox_page.findChildren(desktop_inbox._InboxRow)
     assert len(rows) == 1 and rows[0].isVisible()
-    assert inbox_page._kpi_all._val_lbl.text() == "1"
-    assert inbox_page._kpi_waiting._val_lbl.text() == "1"
+    assert "需要处理  1" in {l.text() for l in inbox_page.findChildren(QLabel) if l.isVisible()}
+    QTest.keyClick(inbox_page, Qt.Key.Key_Escape)
+    settle(window)
+    assert not inbox_page.isVisible()
+    assert window.active_destination() == "runtime"
+    assert window.left_rail.runtime_button.isChecked()
+    assert rt_page._tab == "overview"
 
     # 5. KPI subtitle elides cleanly when constrained rather than hard-clipping glyphs.
-    inbox_page._kpi_waiting.setFixedWidth(150)
-    inbox_page._kpi_waiting.set_data("1", "这是一段特别长的副标题文案用于验证省略号截断行为", tone="amber")
+    card = rt_page.findChildren(UsageKpiCard)[0]
+    card.setFixedWidth(150)
+    card.set_data("1", "这是一段特别长的副标题文案用于验证省略号截断行为", tone="amber")
     settle(window)
-    assert inbox_page._kpi_waiting._sub_lbl.text().endswith("…")
+    assert card._sub_lbl.text().endswith("…")

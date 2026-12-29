@@ -41,7 +41,14 @@ from codepulse.desktop.theme.desktop_scaling import (
     sync_deferred_typography_on_show,
 )
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollBar, install_reveal_scrollbars
-from codepulse.desktop.theme.desktop_typography import control_font, draw_text_centred, ui_px, ui_scale
+from codepulse.desktop.theme.desktop_typography import (
+    control_font,
+    draw_text_centred,
+    set_ui_height,
+    set_ui_size,
+    ui_px,
+    ui_scale,
+)
 from codepulse.desktop.theme.desktop_ui import HoverTrackMixin, ui_font
 from codepulse.desktop.theme.svg_icon import REFRESH_ICON_SVG, render_svg, wrap_body
 from codepulse.desktop.workspace.desktop_workspace_data import WorkspaceJob
@@ -207,7 +214,7 @@ def _paint_card(widget: QFrame, painter: QPainter, *, radius: int = 12) -> None:
         return
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     fill = QColor("#131418") if theme.is_dark() else QColor("#ffffff")
-    border = QColor("#23252d") if theme.is_dark() else QColor("#e6e8ee")
+    border = QColor("#23252d") if theme.is_dark() else QColor("#e6e6e6")
     rect = QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
     painter.setBrush(fill)
     painter.setPen(QPen(border, 1.0))
@@ -292,8 +299,8 @@ class _CustomDatePillButton(HoverTrackMixin, QPushButton):
                 fill = QColor("#1a1c24") if hovered else QColor("#131418")
                 border = QColor("#52586b") if self._open else (QColor("#383d4b") if hovered else QColor("#282b36"))
             else:
-                fill = QColor("#f1f3f7") if hovered else QColor("#ffffff")
-                border = QColor("#9aa4b5") if self._open else (QColor("#c4cbd8") if hovered else QColor("#dfe3eb"))
+                fill = QColor("#f3f3f3") if hovered else QColor("#ffffff")
+                border = QColor("#a8a8a8") if self._open else (QColor("#cccccc") if hovered else QColor("#e2e2e2"))
             painter.setBrush(fill)
             painter.setPen(QPen(border, 1.0))
             painter.drawRoundedRect(rect, r, r)
@@ -503,8 +510,8 @@ class _SingleMonthCalendar(QWidget):
             fill = QColor("#1f222c") if (hovered or active) else QColor("#15171e")
             border = _blue_accent() if active else (QColor("#3d4252") if hovered else QColor("#2a2d38"))
         else:
-            fill = QColor("#eef1f6") if (hovered or active) else QColor("#ffffff")
-            border = _blue_accent() if active else (QColor("#bfc7d5") if hovered else QColor("#dce1ea"))
+            fill = QColor("#efefef") if (hovered or active) else QColor("#ffffff")
+            border = _blue_accent() if active else (QColor("#c4c4c4") if hovered else QColor("#e2e2e2"))
         painter.setBrush(fill)
         painter.setPen(QPen(border, 1.1 if active else 1.0))
         painter.drawRoundedRect(rect, r, r)
@@ -582,7 +589,7 @@ class _SingleMonthCalendar(QWidget):
             ink = theme.token_color("ink")
             ink_soft = theme.token_color("ink_soft")
             faint = theme.token_color("faint")
-            hover_bg = QColor("#232632") if dark else QColor("#eef1f6")
+            hover_bg = QColor("#232632") if dark else QColor("#efefef")
 
             # Inline Year or Month 3x4 grid
             if self._picker_mode:
@@ -844,8 +851,8 @@ class _RangeDropdownButton(HoverTrackMixin, QPushButton):
                 fill = QColor("#1c1e26") if hovered else QColor("#131418")
                 border = QColor("#454b5c") if self._open else (QColor("#363a47") if hovered else QColor("#252832"))
             else:
-                fill = QColor("#f1f3f7") if hovered else QColor("#ffffff")
-                border = QColor("#b7c0cf") if self._open else (QColor("#cbd1dc") if hovered else QColor("#dfe3eb"))
+                fill = QColor("#f3f3f3") if hovered else QColor("#ffffff")
+                border = QColor("#c4c4c4") if self._open else (QColor("#d6d6d6") if hovered else QColor("#e2e2e2"))
             painter.setBrush(fill)
             painter.setPen(QPen(border, 1.0))
             painter.drawRoundedRect(rect, r, r)
@@ -902,7 +909,7 @@ class _RangeMenuItem(HoverTrackMixin, QPushButton):
             checked = self.isChecked()
             dark = theme.is_dark()
             if hovered:
-                bg = QColor("#222530") if dark else QColor("#eef1f6")
+                bg = QColor("#222530") if dark else QColor("#efefef")
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(bg)
                 painter.drawRoundedRect(rect, float(ui_px(7)), float(ui_px(7)))
@@ -1062,14 +1069,14 @@ class _PillSegmentButton(HoverTrackMixin, QPushButton):
                     painter.setPen(Qt.PenStyle.NoPen)
                     text_col = theme.token_color("ink")
                 else:
-                    painter.setBrush(QColor("#f1f2f5"))
+                    painter.setBrush(QColor("#f0f0f0"))
                     painter.setPen(Qt.PenStyle.NoPen)
                     text_col = QColor("#18181b")
                 painter.drawRoundedRect(rect, r, r)
             elif hovered:
                 text_col = theme.token_color("ink_soft") if theme.is_dark() else QColor("#18181b")
             else:
-                text_col = theme.token_color("muted") if theme.is_dark() else QColor("#6b7280")
+                text_col = theme.token_color("muted") if theme.is_dark() else QColor("#707070")
 
             painter.setFont(ui_font(12, 500))
             painter.setPen(text_col)
@@ -1101,7 +1108,7 @@ class _SegmentedTrack(QFrame):
             if theme.is_dark():
                 fill, border = QColor("#0d0e12"), QColor("#252832")
             else:
-                fill, border = QColor("#ffffff"), QColor("#e6e8ee")
+                fill, border = QColor("#ffffff"), QColor("#e6e6e6")
             painter.setBrush(fill)
             painter.setPen(QPen(border, 1.0))
             painter.drawRoundedRect(rect, r, r)
@@ -1297,8 +1304,8 @@ class _RefreshIconButton(HoverTrackMixin, QPushButton):
                 fill = QColor("#1c1e26") if hovered else QColor("#131418")
                 border = QColor("#363a47") if hovered else QColor("#252832")
             else:
-                fill = QColor("#f1f3f7") if hovered else QColor("#ffffff")
-                border = QColor("#cbd1dc") if hovered else QColor("#dfe3eb")
+                fill = QColor("#f3f3f3") if hovered else QColor("#ffffff")
+                border = QColor("#d6d6d6") if hovered else QColor("#e2e2e2")
             painter.setBrush(fill)
             painter.setPen(QPen(border, 1.0))
             painter.drawRoundedRect(rect, r_pill, r_pill)
@@ -1325,7 +1332,10 @@ class _KpiIconBadge(QWidget):
     def __init__(self, kind: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._kind = kind  # "requests" | "tokens" | "cost"
-        self.setFixedSize(ui_px(28), ui_px(28))
+        set_ui_size(self, 28)
+
+    def refresh_typography(self) -> None:
+        set_ui_size(self, 28)
 
     def paintEvent(self, event) -> None:
         with QPainter(self) as painter:
@@ -1375,9 +1385,14 @@ class _SparklineWidget(QWidget):
         super().__init__(parent)
         self._points: list[tuple[str, float, str]] = []
         self._hover_idx = -1
-        self.setFixedHeight(ui_px(40))
+        set_ui_height(self, 40)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMouseTracking(True)
+
+    def refresh_typography(self) -> None:
+        target = self.property("_typographyControlHeight") or 40
+        set_ui_height(self, int(target))
+        self.update()
 
     def set_series(self, points: list[tuple[str, float, str]]) -> None:
         self._points = points
@@ -1483,17 +1498,19 @@ class _KpiSparklineCard(_SurfaceCard):
         super().__init__(parent)
         self._compact = False
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(ui_px(174))
+        set_ui_height(self, 174)
 
         col = QVBoxLayout(self)
         col.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(12))
         col.setSpacing(ui_px(4))
+        self._col = col
 
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
         head.addWidget(QLabel(title, objectName="usageMuted"))
         head.addStretch(1)
-        head.addWidget(_KpiIconBadge(icon_kind, self))
+        self._icon_badge = _KpiIconBadge(icon_kind, self)
+        head.addWidget(self._icon_badge)
         col.addLayout(head)
 
         self._body_grid = QGridLayout()
@@ -1506,6 +1523,7 @@ class _KpiSparklineCard(_SurfaceCard):
         t_col = QVBoxLayout(self._text_box)
         t_col.setContentsMargins(0, 0, 0, 0)
         t_col.setSpacing(ui_px(3))
+        self._text_col = t_col
 
         self.value_label = QLabel("0", objectName="usageKpiNumber")
         self.value_label.setFont(ui_font(26, 700))
@@ -1545,19 +1563,30 @@ class _KpiSparklineCard(_SurfaceCard):
         self._body_grid.setColumnStretch(0, 0)
         self._body_grid.setColumnStretch(1, 0)
         if compact:
-            self.setFixedHeight(ui_px(124))
-            self.sparkline.setFixedHeight(ui_px(48))
+            set_ui_height(self, 124)
+            set_ui_height(self.sparkline, 48)
             self._body_grid.addWidget(self._text_box, 0, 0, Qt.AlignmentFlag.AlignVCenter)
             self._body_grid.addWidget(self.sparkline, 0, 1, Qt.AlignmentFlag.AlignBottom)
             self._body_grid.setColumnStretch(0, 64)
             self._body_grid.setColumnStretch(1, 36)
         else:
-            self.setFixedHeight(ui_px(174))
-            self.sparkline.setFixedHeight(ui_px(40))
+            set_ui_height(self, 174)
+            set_ui_height(self.sparkline, 40)
             self._body_grid.addWidget(self._text_box, 0, 0, 1, 2)
             self._body_grid.addWidget(self.sparkline, 1, 0, 1, 2)
             self._body_grid.setColumnStretch(0, 1)
             self._body_grid.setColumnStretch(1, 1)
+
+    def refresh_typography(self) -> None:
+        self._col.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(12))
+        self._col.setSpacing(ui_px(4))
+        self._body_grid.setHorizontalSpacing(ui_px(14))
+        self._body_grid.setVerticalSpacing(ui_px(6))
+        self._text_col.setSpacing(ui_px(3))
+        self._icon_badge.refresh_typography()
+        set_ui_height(self, 124 if self._compact else 174)
+        set_ui_height(self.sparkline, 48 if self._compact else 40)
+        self.sparkline.update()
 
 
 class BlueUsageHeatmap(QWidget):
@@ -1580,10 +1609,14 @@ class BlueUsageHeatmap(QWidget):
         self._metric: str = "tokens"
         self._cells: list[tuple[QRectF, int, int]] = []
         self._hover_cell: tuple[int, int] | None = None
-        self.setFixedHeight(ui_px(146))
+        set_ui_height(self, 146)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def refresh_typography(self) -> None:
+        set_ui_height(self, 146)
+        self.update()
 
     def set_data(
         self,
@@ -1755,7 +1788,11 @@ class ModelHealthTimeline(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setFixedHeight(ui_px(146))
+        set_ui_height(self, 146)
+
+    def refresh_typography(self) -> None:
+        set_ui_height(self, 146)
+        self.update()
 
     def set_loading(self, loading: bool) -> None:
         flag = bool(loading)
@@ -2091,14 +2128,16 @@ class _ProjectRowCard(QFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setFixedHeight(ui_px(60))
+        set_ui_height(self, 60)
         col = QVBoxLayout(self)
         col.setContentsMargins(ui_px(14), ui_px(9), ui_px(14), ui_px(9))
         col.setSpacing(ui_px(7))
+        self._col = col
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(ui_px(6))
+        self._top = top
 
         name_lbl = _ElidedLabel(row.project_name, objectName="usageProjectName", parent=self, compact=True)
         dot = _ColorDot(color, name_lbl, width=10, parent=self)
@@ -2160,7 +2199,7 @@ class _TableRowWidget(QWidget):
         self._header = header
         self._hovered = False
         self._round_bottom = False
-        self.setFixedHeight(ui_px(34 if header else 44))
+        set_ui_height(self, 34 if header else 44)
         if not header:
             self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
@@ -2329,7 +2368,7 @@ class UsagePage(QWidget):
 
             self.heatmap_card = _SurfaceCard(self.inner)
             self.heatmap_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            self.heatmap_card.setFixedHeight(ui_px(208))
+            set_ui_height(self.heatmap_card, 208)
             hm_col = QVBoxLayout(self.heatmap_card)
             hm_col.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(10))
             hm_col.setSpacing(ui_px(8))
@@ -2348,7 +2387,7 @@ class UsagePage(QWidget):
 
             self.health_card = _SurfaceCard(self.inner)
             self.health_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            self.health_card.setFixedHeight(ui_px(208))
+            set_ui_height(self.health_card, 208)
             hl_col = QVBoxLayout(self.health_card)
             hl_col.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(10))
             hl_col.setSpacing(ui_px(8))
@@ -2479,7 +2518,7 @@ class UsagePage(QWidget):
     def _make_donut_card(self, title: str, *, parent: QWidget | None = None) -> tuple[_SurfaceCard, _DonutChartWidget, QVBoxLayout]:
         card = _SurfaceCard(parent or self.inner)
         card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        card.setFixedHeight(ui_px(214))
+        set_ui_height(card, 214)
         col = QVBoxLayout(card)
         col.setContentsMargins(ui_px(16), ui_px(14), ui_px(16), ui_px(14))
         col.setSpacing(ui_px(10))
@@ -2499,7 +2538,7 @@ class UsagePage(QWidget):
         return card, donut, legend
 
     def _theme_key(self) -> tuple[bool, bool, float]:
-        return (theme.is_dark(), theme.animation_enabled(), round(float(ui_scale()), 3))
+        return (theme.is_dark(), theme.overlay_revision(), round(float(ui_scale()), 3))
 
     def _apply_styles(self) -> None:
         strong_ink = theme.token("ink") if theme.is_dark() else "#18181b"
@@ -2557,11 +2596,12 @@ class UsagePage(QWidget):
             self._refreshing_theme = False
 
     def showEvent(self, event) -> None:
-        super().showEvent(event)
         sync_deferred_typography_on_show(self)
         if getattr(self, "_rendered_theme_key", None) != self._theme_key():
             self._refresh_theme_palette()
         self._apply_responsive_layout()
+        self._sync_table_scroll_height()
+        super().showEvent(event)
         self.refresh()
 
     def resizeEvent(self, event) -> None:
@@ -2579,9 +2619,18 @@ class UsagePage(QWidget):
         return super().eventFilter(watched, event)
 
     def _apply_responsive_layout(self, *, force: bool = False) -> None:
-        avail_w = self.scroll.viewport().width() if self.scroll.viewport().width() > 0 else self.width()
+        avail_w = self.scroll.viewport().width()
         if avail_w <= 0:
-            avail_w = ui_px(1000)
+            if self.testAttribute(Qt.WidgetAttribute.WA_Resized) and self.width() > 0:
+                avail_w = self.width()
+            else:
+                host_stack = getattr(self.host, "main_stack", None) if self.host is not None else None
+                if host_stack is not None and host_stack.width() > 0:
+                    avail_w = host_stack.width()
+                elif self.width() > 0:
+                    avail_w = self.width()
+                else:
+                    avail_w = ui_px(1000)
         kpi_compact = avail_w < ui_px(920)
         mid_stacked = avail_w < ui_px(960)
         proj_stacked = avail_w < ui_px(820)
@@ -2665,7 +2714,7 @@ class UsagePage(QWidget):
         else:
             rows_h = ui_px(64)
         needs_hbar = self.table_hscroll.viewport().width() < self.table_inner.minimumWidth()
-        extra = ui_px(16) if needs_hbar else 0
+        extra = (ui_px(14) + 2 * ui_px(4)) if needs_hbar else 0
         self.table_hscroll.setFixedHeight(header_h + rows_h + extra)
         last_row = getattr(self, "_last_table_row", None)
         if last_row is not None and isValid(last_row):
@@ -2923,6 +2972,14 @@ class UsagePage(QWidget):
     def refresh_typography(self) -> None:
         self._canvas_layout.setContentsMargins(ui_px(28), ui_px(18), ui_px(28), ui_px(24))
         self.inner.setMaximumWidth(min(1520, ui_px(1280)))
+        for card in (self.kpi_requests, self.kpi_tokens, self.kpi_cost):
+            card.refresh_typography()
+        set_ui_height(self.heatmap_card, 208)
+        set_ui_height(self.health_card, 208)
+        self.heatmap.refresh_typography()
+        self.health_timeline.refresh_typography()
+        set_ui_height(self.token_dist_card, 214)
+        set_ui_height(self.cost_dist_card, 214)
         if not self._layout_mode or not self._layout_mode[2]:
             self.proj_donut_holder.setMinimumWidth(ui_px(240))
         self.table_inner.setMinimumWidth(self._table_metrics()[3])
@@ -2998,8 +3055,14 @@ class UsagePage(QWidget):
 
         if ds.active_days_total > 0:
             self.subtitle.setText(f"已记录 {ds.active_days_total} 活跃天（始于 {ds.first_day}）")
+        elif ds.events:
+            self.subtitle.setText("已记录请求，暂无产生 Token 用量的活跃天")
         else:
             self.subtitle.setText("暂无本地用量记录，发起对话后将自动统计")
+        self.subtitle.setToolTip(
+            f"累计用量中有 {summary.undated_tokens:,} 个历史 Token 缺少明细，未计入分日统计和费用估算。"
+            if summary.undated_tokens else "有实际 Token 用量的日期计为活跃天。"
+        )
 
         # ── 1. Top 3 KPI Sparkline Cards ──────────────────────────────
         g_hex = _green_accent().name()
@@ -3293,8 +3356,9 @@ class UsagePage(QWidget):
                 lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 lbl.setFixedWidth(num_widths[idx])
                 if not header and idx == green_col_idx and text != "-":
-                    lbl.setStyleSheet(
-                        f"color:{green_hex}; font-size:13px; font-weight:500; background:transparent;"
+                    theme.style_widget(
+                        lbl,
+                        f"color:{green_hex}; font-size:13px; font-weight:500; background:transparent;",
                     )
                 hl.addWidget(lbl, 0)
         self.table_container.addWidget(rw)

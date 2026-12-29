@@ -31,6 +31,7 @@ from codepulse.desktop.desktop_glass_build import (
 from codepulse.desktop.shell.desktop_window_shape import WINDOW_RADIUS, snap_frame
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_wallpaper_host as wallpaper_host
+from codepulse.desktop.theme.desktop_typography import ui_px
 from codepulse.desktop.theme.desktop_wallpaper import compose_background
 from codepulse.glass import LiquidPanel, PromptEdit, apply_acrylic, belongs_to, clip_native_glass
 
@@ -449,9 +450,7 @@ class _GlassWindowMixin:
 
     def _set_chat_title(self, title):
         full = re.sub(r"^[•·]\s*", "", " ".join((title or "").split())).strip() or "新会话"
-        shown = full if len(full) <= 20 else full[:20].rstrip("，,。.;； ") + "…"
-        self.chat_title.setText(shown)
-        self.chat_title.setToolTip(full if shown != full else "")
+        self.chat_title.set_full_title(full)
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
@@ -646,7 +645,7 @@ class _GlassWindowMixin:
             chip = LiquidPanel(radius=16, strength=.45)
             chip.setProperty("lightIsland", False)
             chip.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-            chip.setMaximumHeight(54)
+            chip.setMaximumHeight(ui_px(54))
             row = QHBoxLayout(chip)
             row.setContentsMargins(3, 3, 3, 3)
             row.setSpacing(0)
@@ -836,6 +835,7 @@ class _GlassWindowMixin:
         for dialog_attr in (
             "_settings_dialog",
             "_command_palette",
+            "_inbox_page",
             "_automation_page",
             "_usage_page",
             "teams_dialog",

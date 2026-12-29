@@ -27,10 +27,18 @@ def test_read_document_is_parsed_once_per_file_fingerprint(tmp_path, monkeypatch
     second = read_document(document)
     assert calls.call_count == 1
     assert first is second
-    # 文件变化（mtime 指纹失配）后重新解析。
+    # 仅改 mtime 而内容字节不变时，内容指纹仍命中缓存。
     import os
     stat = document.stat()
     os.utime(document, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    third = read_document(document)
+    assert calls.call_count == 1
+    assert third is first
+    # 内容变化后（即使保留原 mtime）指纹失配并重新解析。
+    updated = DocxDocument()
+    updated.add_paragraph("changed")
+    updated.save(document)
+    os.utime(document, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     read_document(document)
     assert calls.call_count == 2
 

@@ -10,20 +10,21 @@ import json
 import threading
 import time
 
-from codepulse.conversation import text_units
+from codepulse.conversation import StreamUnits
 from codepulse.metrics import AUXILIARY_PURPOSES, normalize_purpose
 from codepulse.mutations import win_long_path
 from codepulse.usage_stats import estimate_event_cost_usd
+from codepulse.usage_events import TRACES, LEDGER, event_identity, missing_usage
 
 
 _MAX_ARCHIVE_CACHE = 64
 @dataclass(frozen=True)
 class _ArchiveSummary:
-    stamp: tuple[int, int]
+    stamp: tuple
     telemetry: SessionTelemetry
-    digest: bytes
+    prefixes: dict[str, tuple[int, int, bytes, bool]]
     pending: dict[str, float]
-    complete_line: bool
+    seen: frozenset[str]
 
 
 _ARCHIVE_CACHE: OrderedDict[str, _ArchiveSummary] = OrderedDict()
@@ -132,7 +133,7 @@ class TelemetrySummary:
     tool_ms: float = 0.0
     is_streaming: bool = False
     has_live_sample: bool = False
-    # Dual-accounting fields aligned with metrics.py (billable = main + auxiliary).
+    # Billable includes main, auxiliary and any confirmed, unattributed legacy balance.
     main_tokens: int = 0
     auxiliary_tokens: int = 0
     billable_total_tokens: int = 0
@@ -140,6 +141,7 @@ class TelemetrySummary:
     billable_cost_usd: float | None = None
     auxiliary_requests: int = 0
     usage_by_purpose: tuple[tuple[str, int, int, int], ...] = ()
+    undated_tokens: int = 0
 
 
 class SessionTelemetry:
@@ -154,6 +156,8 @@ class SessionTelemetry:
         self.tool_ms: float = 0.0
         self.counted_tool_ids: set[str] = set()
         self.total_fresh_input: int = 0
+        self.recorded_input = 0
+        self.undated_tokens = 0
         self.total_output: int = 0
         self.total_cached: int = 0
         self.total_cache_read: int = 0
@@ -181,9 +185,16 @@ class SessionTelemetry:
         self.active_ttft_ms: float = 0.0
         self.active_stream_tokens: int = 0
         self.active_stream_elapsed_ms: float = 0.0
-        self._fallback_units: int = 0
+        self._reset_estimate()
+
+    def _reset_estimate(self) -> None:
+        self._fallback_units = 0
+        self._text_counter = StreamUnits()
+        self._thinking_counter = StreamUnits()
 
     def clone(self) -> "SessionTelemetry":
+        from copy import copy as shallow_copy
+
         copy = SessionTelemetry()
         copy.steps = list(self.steps)
         copy.actual_model = self.actual_model
@@ -193,6 +204,8 @@ class SessionTelemetry:
         copy.tool_ms = self.tool_ms
         copy.counted_tool_ids = set(self.counted_tool_ids)
         copy.total_fresh_input = self.total_fresh_input
+        copy.recorded_input = self.recorded_input
+        copy.undated_tokens = self.undated_tokens
         copy.total_output = self.total_output
         copy.total_cached = self.total_cached
         copy.total_cache_read = self.total_cache_read
@@ -217,6 +230,8 @@ class SessionTelemetry:
         copy.active_stream_tokens = self.active_stream_tokens
         copy.active_stream_elapsed_ms = self.active_stream_elapsed_ms
         copy._fallback_units = self._fallback_units
+        copy._text_counter = shallow_copy(self._text_counter)
+        copy._thinking_counter = shallow_copy(self._thinking_counter)
         return copy
 
     def begin_step(self, *, started_mono: float | None = None) -> None:
@@ -232,7 +247,7 @@ class SessionTelemetry:
         self.active_ttft_ms = 0.0
         self.active_stream_tokens = 0
         self.active_stream_elapsed_ms = 0.0
-        self._fallback_units = 0
+        self._reset_estimate()
 
     def reset_active_step(self) -> None:
         """Reset live stream accumulators on mid-step retry (``reset_text``)."""
@@ -246,7 +261,7 @@ class SessionTelemetry:
         self.active_ttft_ms = 0.0
         self.active_stream_tokens = 0
         self.active_stream_elapsed_ms = 0.0
-        self._fallback_units = 0
+        self._reset_estimate()
 
     def note_stream_delta(
         self,
@@ -278,9 +293,9 @@ class SessionTelemetry:
             changed = True
 
         if text:
-            self._fallback_units += text_units(text)
+            self._fallback_units += self._text_counter.feed(text)
         if thinking:
-            self._fallback_units += text_units(thinking)
+            self._fallback_units += self._thinking_counter.feed(thinking)
 
         tokens = int(stream_output_tokens) if stream_output_tokens > 0 else self._fallback_units
         if tokens > self.active_stream_tokens:
@@ -372,6 +387,7 @@ class SessionTelemetry:
         self.request_count = max(self.request_count, len(self.steps))
         self.model_ms += eff_elapsed
         self.total_fresh_input += fresh_in
+        self.recorded_input += raw_in
         self.total_output += out
         self.total_cached += cached
         self.total_cache_read += c_read
@@ -386,7 +402,7 @@ class SessionTelemetry:
         self.active_ttft_ms = 0.0
         self.active_stream_tokens = 0
         self.active_stream_elapsed_ms = 0.0
-        self._fallback_units = 0
+        self._reset_estimate()
 
     def cancel_or_fail_step(self, *, elapsed_ms: float = 0.0, now_mono: float | None = None) -> None:
         if not self.in_flight:
@@ -403,7 +419,7 @@ class SessionTelemetry:
         self.active_ttft_ms = 0.0
         self.active_stream_tokens = 0
         self.active_stream_elapsed_ms = 0.0
-        self._fallback_units = 0
+        self._reset_estimate()
 
     def note_tool_end(self, tool_id: str, duration_ms: float | None) -> bool:
         val = _safe_float(duration_ms)
@@ -417,8 +433,13 @@ class SessionTelemetry:
         return True
 
     def seed_legacy_usage(self, usage: tuple[int, int, int, int], *, model: str = "") -> None:
-        """Seed aggregate totals from ``usage.json`` when ``requests.jsonl`` is absent."""
-        if self.steps or any((self.total_fresh_input, self.total_output, self.total_cached)):
+        """Reconcile the cumulative snapshot without fabricating steps or timing samples."""
+        if self.steps or self.auxiliary_fresh_input or self.auxiliary_cached or self.auxiliary_output:
+            self.undated_tokens = sum(missing_usage(
+                usage, self.recorded_input, self.total_output + self.auxiliary_output,
+            ))
+            return
+        if any((self.total_fresh_input, self.total_output, self.total_cached)):
             return
         in_tok, out_tok, c_read, c_write = (max(0, int(v or 0)) for v in usage)
         cached = c_read + c_write
@@ -512,6 +533,7 @@ class SessionTelemetry:
         cached = c_read + c_write
         fresh = max(0, in_tok - cached) if input_includes_cache else in_tok
         self.auxiliary_fresh_input += fresh
+        self.recorded_input += in_tok
         self.auxiliary_output += out_tok
         self.auxiliary_cached += cached
         self.auxiliary_cache_read += c_read
@@ -577,7 +599,7 @@ class SessionTelemetry:
         live_out = self.active_stream_tokens if self.in_flight else 0
         total_tokens = self.total_fresh_input + self.total_output + self.total_cached + live_out
         aux_tokens = self.auxiliary_fresh_input + self.auxiliary_output + self.auxiliary_cached
-        billable_total = total_tokens + aux_tokens
+        billable_total = total_tokens + aux_tokens + self.undated_tokens
         main_cost = self.total_cost_usd if self.priced_requests > 0 else None
         aux_cost = self.auxiliary_cost_usd if self.auxiliary_priced_requests > 0 else None
         billable_cost = (
@@ -611,7 +633,8 @@ class SessionTelemetry:
             turns=max(0, int(turns)),
             steps=max(len(self.steps), self.request_count),
             actual_model=clean_model,
-            total_tokens=total_tokens,
+            total_tokens=total_tokens + self.undated_tokens,
+            undated_tokens=self.undated_tokens,
             cost_usd=main_cost,
             avg_tps=avg_tps,
             peak_tps=peak_tps,
@@ -636,13 +659,66 @@ class SessionTelemetry:
         )
 
 
-def requests_file_stamp(session_dir: Path) -> tuple[int, int] | None:
-    req_path = win_long_path(session_dir / "requests.jsonl")
-    try:
-        st = req_path.stat()
-        return st.st_mtime_ns, st.st_size
-    except OSError:
+def requests_file_stamp(session_dir: Path) -> tuple | None:
+    stamps = []
+    for name in (*TRACES, LEDGER):
+        try:
+            st = win_long_path(session_dir / name).stat()
+        except OSError:
+            continue
+        stamps.append((name, st.st_mtime_ns, st.st_size))
+    return tuple(stamps) or None
+
+
+def _timeline_delta(session_dir, stamp, cached):
+    """Replay each response once, retaining timings from the richer trace when present."""
+    prefixes = {}
+    seen = set(cached.seen) if cached else set()
+    rows = []
+    if cached and cached.prefixes.keys() - {name for name, _, _ in stamp}:
         return None
+    for name, _, size in stamp:
+        with win_long_path(session_dir / name).open("rb") as fh:
+            digest = hashlib.blake2b()
+            count, complete = 0, True
+            if cached and name in cached.prefixes:
+                remaining, count, previous, complete = cached.prefixes[name]
+                if not complete or size < remaining:
+                    return None
+                while remaining:
+                    chunk = fh.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        return None
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+                if digest.digest() != previous:
+                    return None
+            for raw in fh:
+                digest.update(raw)
+                complete = raw.endswith(b"\n")
+                count += 1
+                if not any(key in raw for key in (b'"first_output"', b'"tool_timing"', b'"response"', b'"request_error"')):
+                    continue
+                line = raw.decode("utf-8", errors="ignore")
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                event = rec.get("event")
+                if event in ("request_error", "response"):
+                    key = event_identity(rec, line, count - 1)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                elif event not in ("first_output", "tool_timing"):
+                    continue
+                rows.append(rec)
+            prefixes[name] = (fh.tell(), count, digest.digest(), complete)
+    if len(stamp) > 1:
+        rows.sort(key=lambda row: _safe_float(row.get("time")))
+    return rows, prefixes, frozenset(seen)
 
 
 def load_session_telemetry(
@@ -651,8 +727,7 @@ def load_session_telemetry(
     fallback_usage: tuple[int, int, int, int] | None = None,
     fallback_model: str = "",
 ) -> SessionTelemetry:
-    """Parse ``<session_dir>/requests.jsonl`` into a :class:`SessionTelemetry`."""
-    req_path = win_long_path(session_dir / "requests.jsonl")
+    """Restore session metrics across log rotation, trimming and incremental appends."""
     stamp = requests_file_stamp(session_dir)
     cache_key = str(session_dir)
     if stamp is not None:
@@ -668,96 +743,52 @@ def load_session_telemetry(
 
     telemetry = SessionTelemetry()
     if stamp is not None:
-        first_output_by_req: dict[str, float] = {}
         try:
-            with req_path.open("rb") as fh:
-                digest = hashlib.blake2b()
-                complete_line = True
-                # Validate the old prefix before reusing totals. A replacement
-                # file may also be longer than its predecessor.
-                if cached and cached.complete_line and stamp[1] > cached.stamp[1]:
-                    remaining = cached.stamp[1]
-                    while remaining:
-                        chunk = fh.read(min(remaining, 256 * 1024))
-                        if not chunk:
-                            break
-                        digest.update(chunk)
-                        remaining -= len(chunk)
-                    if not remaining and digest.digest() == cached.digest:
-                        telemetry = cached.telemetry.clone()
-                        first_output_by_req = cached.pending.copy()
+            delta = _timeline_delta(session_dir, stamp, cached)
+            if delta is None:
+                cached = None
+                delta = _timeline_delta(session_dir, stamp, None)
+            rows, prefixes, seen = delta
+            if cached:
+                telemetry = cached.telemetry.clone()
+            first_output_by_req = cached.pending.copy() if cached else {}
+            for rec in rows:
+                ev_type = rec.get("event")
+                if ev_type == "first_output":
+                    req_id = str(rec.get("request_id") or "")
+                    if req_id and req_id not in first_output_by_req:
+                        first_output_by_req[req_id] = _safe_float(rec.get("elapsed_ms"))
+                elif ev_type == "tool_timing":
+                    tool_id = str(rec.get("tool_id") or "")
+                    telemetry.note_tool_end(tool_id, _safe_float(rec.get("run_ms")))
+                elif ev_type == "request_error":
+                    first_output_by_req.pop(str(rec.get("request_id") or ""), None)
+                    purpose = normalize_purpose(rec.get("purpose"))
+                    is_cancel = str(rec.get("error_type") or "") in {"CancelledError", "KeyboardInterrupt", "GeneratorExit"}
+                    if purpose in AUXILIARY_PURPOSES:
+                        telemetry.note_auxiliary_usage(
+                            purpose=purpose,
+                            elapsed_ms=_safe_float(rec.get("elapsed_ms")),
+                            usage_available=False,
+                        )
                     else:
-                        fh.seek(0)
-                        digest = hashlib.blake2b()
-                for raw in fh:
-                    digest.update(raw)
-                    complete_line = raw.endswith(b"\n")
-                    line = raw.decode("utf-8", errors="ignore")
-                    if not line.lstrip().startswith("{"):
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    ev_type = rec.get("event")
-                    if ev_type == "first_output":
-                        req_id = str(rec.get("request_id") or "")
-                        if req_id and req_id not in first_output_by_req:
-                            first_output_by_req[req_id] = _safe_float(rec.get("elapsed_ms"))
-                    elif ev_type == "tool_timing":
-                        tool_id = str(rec.get("tool_id") or "")
-                        telemetry.note_tool_end(tool_id, _safe_float(rec.get("run_ms")))
-                    elif ev_type == "request_error":
-                        first_output_by_req.pop(str(rec.get("request_id") or ""), None)
-                        purpose = normalize_purpose(rec.get("purpose"))
-                        is_cancel = str(rec.get("error_type") or "") in {"CancelledError", "KeyboardInterrupt", "GeneratorExit"}
-                        if purpose in AUXILIARY_PURPOSES:
-                            telemetry.note_auxiliary_usage(
-                                purpose=purpose,
-                                elapsed_ms=_safe_float(rec.get("elapsed_ms")),
-                                usage_available=False,
-                            )
+                        telemetry.request_count += 1
+                        telemetry.model_ms += _safe_float(rec.get("elapsed_ms"))
+                        if is_cancel:
+                            telemetry.cancel_count += 1
                         else:
-                            telemetry.request_count += 1
-                            telemetry.model_ms += _safe_float(rec.get("elapsed_ms"))
-                            if is_cancel:
-                                telemetry.cancel_count += 1
-                            else:
-                                telemetry.error_count += 1
-                    elif ev_type == "response":
-                        req_id = str(rec.get("request_id") or "")
-                        ttft = first_output_by_req.pop(req_id, 0.0) if req_id else 0.0
-                        req_model = str(rec.get("model") or "").strip()
-                        req_provider = str(rec.get("provider") or "").strip()
-                        model = str(rec.get("response_model") or req_model or "").strip()
-                        elapsed = _safe_float(rec.get("elapsed_ms"))
-                        purpose = normalize_purpose(rec.get("purpose"))
-                        if purpose in AUXILIARY_PURPOSES:
-                            telemetry.note_auxiliary_usage(
-                                purpose=purpose,
-                                model=model,
-                                input_tokens=_safe_int(rec.get("input_tokens")),
-                                output_tokens=_safe_int(rec.get("output_tokens")),
-                                cache_read=_safe_int(rec.get("cache_read")),
-                                cache_write=_safe_int(rec.get("cache_write")),
-                                input_includes_cache=bool(rec.get("input_includes_cache") is True),
-                                elapsed_ms=elapsed,
-                                usage_available=(rec.get("usage_available") is not False),
-                            )
-                            continue
-                        if req_model or model:
-                            telemetry.last_request_model = req_model or model
-                        if req_provider:
-                            telemetry.last_request_provider = req_provider
-                        if rec.get("usage_available") is False:
-                            telemetry.request_count += 1
-                            telemetry.model_ms += elapsed
-                            if model:
-                                telemetry.actual_model = model
-                            continue
-                        telemetry.finish_step(
+                            telemetry.error_count += 1
+                elif ev_type == "response":
+                    req_id = str(rec.get("request_id") or "")
+                    ttft = first_output_by_req.pop(req_id, 0.0) if req_id else 0.0
+                    req_model = str(rec.get("model") or "").strip()
+                    req_provider = str(rec.get("provider") or "").strip()
+                    model = str(rec.get("response_model") or req_model or "").strip()
+                    elapsed = _safe_float(rec.get("elapsed_ms"))
+                    purpose = normalize_purpose(rec.get("purpose"))
+                    if purpose in AUXILIARY_PURPOSES:
+                        telemetry.note_auxiliary_usage(
+                            purpose=purpose,
                             model=model,
                             input_tokens=_safe_int(rec.get("input_tokens")),
                             output_tokens=_safe_int(rec.get("output_tokens")),
@@ -765,8 +796,29 @@ def load_session_telemetry(
                             cache_write=_safe_int(rec.get("cache_write")),
                             input_includes_cache=bool(rec.get("input_includes_cache") is True),
                             elapsed_ms=elapsed,
-                            ttft_ms=ttft,
+                            usage_available=(rec.get("usage_available") is not False),
                         )
+                        continue
+                    if req_model or model:
+                        telemetry.last_request_model = req_model or model
+                    if req_provider:
+                        telemetry.last_request_provider = req_provider
+                    if rec.get("usage_available") is False:
+                        telemetry.request_count += 1
+                        telemetry.model_ms += elapsed
+                        if model:
+                            telemetry.actual_model = model
+                        continue
+                    telemetry.finish_step(
+                        model=model,
+                        input_tokens=_safe_int(rec.get("input_tokens")),
+                        output_tokens=_safe_int(rec.get("output_tokens")),
+                        cache_read=_safe_int(rec.get("cache_read")),
+                        cache_write=_safe_int(rec.get("cache_write")),
+                        input_includes_cache=bool(rec.get("input_includes_cache") is True),
+                        elapsed_ms=elapsed,
+                        ttft_ms=ttft,
+                    )
         except OSError:
             stamp = None
 
@@ -776,7 +828,7 @@ def load_session_telemetry(
         snapshot = telemetry.clone()
         with _ARCHIVE_LOCK:
             _ARCHIVE_CACHE[cache_key] = _ArchiveSummary(
-                stamp, snapshot, digest.digest(), first_output_by_req, complete_line)
+                stamp, snapshot, prefixes, first_output_by_req, seen)
             _ARCHIVE_CACHE.move_to_end(cache_key)
             while len(_ARCHIVE_CACHE) > _MAX_ARCHIVE_CACHE:
                 _ARCHIVE_CACHE.popitem(last=False)

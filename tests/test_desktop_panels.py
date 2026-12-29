@@ -206,10 +206,11 @@ def test_context_popup_is_an_in_window_card(window):
 
 def test_context_popup_uses_crisp_regular_fonts(window):
     popup = window.context_ring.popup
-    # 正文不能是粗体（合成加粗会把小字号笔画糊掉）；具体是 400 还是 500 由
-    # 字体族的字重策略决定，不在这里钉死。
+    # 主用量使用原生 Bold，分数和说明分别保持 Medium 与 Regular。
     from PySide6.QtGui import QFont
-    assert popup.usage.font().weight() < QFont.Weight.Bold
+    assert popup.usage.font().weight() == QFont.Weight.Bold
+    assert popup._fraction.font().weight() == QFont.Weight.Medium
+    assert popup._model_note.font().weight() == QFont.Weight.Normal
     assert popup.usage.font().families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
     assert popup.usage.font().pixelSize() == popup.USAGE_PX == 13
     assert popup._fraction.font().pixelSize() == popup.FRACTION_PX == 12
@@ -724,7 +725,7 @@ def test_settings_button_sits_at_the_bottom_footer(window):
     chip_margins = chip_row.layout().contentsMargins()
     assert chip_margins.top() == FOOTER_TOP_PAD
     assert chip_margins.bottom() == FOOTER_BOTTOM_PAD
-    assert chip_margins.bottom() < chip_margins.top()
+    assert chip_margins.top() == chip_margins.bottom() == 2
     assert chip_margins.left() == 8 and chip_margins.right() == 8
     assert account_chip.mapTo(sidebar, QPoint()).x() == 8
     assert settings_button.x() + settings_button.width() == chip_row.width() - 8

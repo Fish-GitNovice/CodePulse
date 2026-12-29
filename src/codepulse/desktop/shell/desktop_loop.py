@@ -767,13 +767,11 @@ class TurnRunner:
                 active_cwd = opts.active_cwd
                 factory = controller.create_agent if controller is not None else Agent
                 prompt_cb = permission_prompt if hasattr(self, "_permission_through") else self._ask_permission
-                tool_loading = _desktop_tool_loading(registry, provider) if _accepts_kwarg(Agent, "tool_loading") else None
                 if Agent is _REAL_AGENT:
                     agent_options = AgentOptions(
                         cwd=active_cwd or str(self.project),
                         version=__version__,
                         max_iterations=opts.max_iterations,
-                        tool_loading=tool_loading,
                     )
                     agent_runtime = AgentRuntime(
                         permission_engine=permission,
@@ -801,8 +799,8 @@ class TurnRunner:
                     options: dict[str, Any] = {"agent_factory": Agent} if controller is not None else {
                         "context_runtime": opts.context_runtime,
                         "file_history": (opts.file_history if opts.auto_checkpoints_enabled else None)}
-                    if tool_loading is not None:
-                        options["tool_loading"] = tool_loading
+                    if _accepts_kwarg(Agent, "tool_loading"):
+                        options["tool_loading"] = _desktop_tool_loading(registry, provider)
                     self.agent = factory(provider, registry, system_prompt,
                                        cwd=active_cwd or str(self.project),
                                        version=__version__, permission_engine=permission,

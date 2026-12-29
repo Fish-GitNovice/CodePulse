@@ -48,6 +48,7 @@ def export_current_session(window, fmt: str) -> None:
     if not window.session_id or not window.conversation.history:
         window._set_status("当前还没有可导出的会话", timeout_ms=3000)
         return
+    project, session_id, live = str(window.project), window.session_id, window.conversation
     suffix = "json" if fmt == "json" else "md"
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", current_session_title(window)).strip(" .")[:48] or "会话"
     suggested = str(Path.home() / "Desktop" / f"{stem}.{suffix}")
@@ -57,12 +58,13 @@ def export_current_session(window, fmt: str) -> None:
         return
     path = Path(destination)
     if path.suffix.lower() not in {".md", ".json"}:
+        suffix = "json" if _selected.startswith("JSON") else suffix
         path = Path(str(path) + f".{suffix}")
+        if path.exists() and not window._confirm("覆盖文件", f"文件 {path.name} 已存在，覆盖它吗？", "覆盖"):
+            return
     try:
         export_session(
-            str(window.project),
-            window.session_id,
-            path,
+            project, session_id, path, live=live,
             format="json" if path.suffix.lower() == ".json" else "markdown",
         )
     except (OSError, ValueError) as exc:

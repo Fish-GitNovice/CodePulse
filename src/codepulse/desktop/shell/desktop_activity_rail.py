@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import time
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QLinearGradient, QPainter
 from PySide6.QtWidgets import QFrame, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
@@ -78,6 +78,10 @@ class RailIconButton(KeyboardFocusMixin, QPushButton):
         super().__init__(title, parent)
         self.symbol = symbol
         self._badge_tone: str | None = None
+        self._badge_count = 0
+        self._pulse = QTimer(self)
+        self._pulse.setInterval(80)
+        self._pulse.timeout.connect(self.update)
         self._hovered = False
         self.setObjectName(object_name)
         self.setCheckable(checkable)
@@ -90,9 +94,16 @@ class RailIconButton(KeyboardFocusMixin, QPushButton):
         width = max(self.BOX_SIZE, RAIL_WIDTH - CARD_LEFT - CARD_RIGHT)
         self.setFixedSize(width, self.BOX_SIZE)
 
-    def set_badge_tone(self, tone: str | None) -> None:
-        if tone == self._badge_tone:
+    def set_badge_tone(self, tone: str | None, count: int = 0) -> None:
+        pulse = self.symbol == "rail_pulse" and tone == "accent" and theme.animation_enabled()
+        if pulse != self._pulse.isActive():
+            if pulse:
+                self._pulse.start()
+            else:
+                self._pulse.stop()
+        if tone == self._badge_tone and count == self._badge_count:
             return
+        self._badge_count = count
         self._badge_tone = tone
         self.update()
 
@@ -156,6 +167,10 @@ class RailIconButton(KeyboardFocusMixin, QPushButton):
 
             active = checked or hovered or self.isDown()
             ink_token = "ink" if active else "muted"
+            if self.symbol == "rail_pulse" and self._badge_tone == "accent":
+                ink_token = "accent"
+                if self._pulse.isActive():
+                    painter.setOpacity(0.81 + 0.19 * math.sin(time.monotonic() * 2.6))
             icon_size = self.ICON_SIZE
             icon_x = round(box.center().x() - icon_size / 2.0)
             icon_y = round(box.center().y() - icon_size / 2.0)
@@ -164,10 +179,24 @@ class RailIconButton(KeyboardFocusMixin, QPushButton):
             )
 
             if self._badge_tone:
+                painter.setOpacity(1.0)
                 dot_color = theme.token_color(self._badge_tone)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(dot_color)
-                painter.drawEllipse(QPointF(box.right() - 6.5, box.top() + 6.5), 2.8, 2.8)
+                if self._badge_count:
+                    text = str(self._badge_count) if self._badge_count < 10 else "9+"
+                    width = 14 if len(text) == 1 else 18
+                    badge = QRectF(self.width() - width, 0, width, 14)
+                    painter.drawRoundedRect(badge, 7, 7)
+                    font = painter.font()
+                    font.setPixelSize(10)
+                    font.setBold(True)
+                    painter.setFont(font)
+                    painter.setPen(theme.token_color("canvas" if theme.is_dark() and self._badge_tone == "warning"
+                                                     else "accent_ink"))
+                    painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
+                else:
+                    painter.drawEllipse(QPointF(box.right() - 6.5, box.top() + 6.5), 2.8, 2.8)
 
 
 def paint_rail_right_divider(
@@ -359,9 +388,9 @@ class LeftActivityRail(QFrame):
         layout.addWidget(self.top_divider, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.inbox_button = RailIconButton(
-            "收件箱",
+            "通知中心",
             "rail_bell",
-            "收件箱",
+            "通知中心",
             checkable=True,
             object_name="aetherInbox",
             parent=self,
@@ -369,9 +398,9 @@ class LeftActivityRail(QFrame):
         layout.addWidget(self.inbox_button, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.runtime_button = RailIconButton(
-            "运行与诊断",
+            "任务中心",
             "rail_pulse",
-            "运行与诊断",
+            "任务中心",
             checkable=True,
             object_name="aetherRuntime",
             parent=self,
@@ -423,6 +452,14 @@ class LeftActivityRail(QFrame):
         self.schedules_button.clicked.connect(window._open_automation)
         self.plugins_button.clicked.connect(window._open_plugins)
         self.usage_button.clicked.connect(window._open_usage)
+        self._badge_timer = QTimer(self)
+        self._badge_timer.setInterval(3000)
+        self._badge_timer.timeout.connect(self._refresh_live_badges)
+        self._badge_timer.start()
+
+    def _refresh_live_badges(self):
+        if self.isVisible():
+            self._refresh_badges(live_only=True)
 
     def set_search_shortcut(self, sequence: str) -> None:
         seq = str(sequence or "").strip()
@@ -435,54 +472,58 @@ class LeftActivityRail(QFrame):
         if button.toolTip() != text:
             button.setToolTip(text)
 
-    def _refresh_badges(self, *, force: bool = False) -> None:
+    def _refresh_badges(self, *, force: bool = False, live_only: bool = False) -> None:
         now = time.monotonic()
         if not force and self._last_badge_check > 0.0 and (now - self._last_badge_check) < self.BADGE_REFRESH_INTERVAL:
             return
         self._last_badge_check = now
         try:
-            from codepulse.desktop.shell.desktop_inbox import (
-                automation_badge_tone,
-                collect_inbox_items,
-                inbox_badge_tone,
-                unseen_automation_runs,
-            )
+            from codepulse.desktop.shell.desktop_inbox import _badge_tone, automation_counts, inbox_counts
 
-            inbox_items = collect_inbox_items(self.w)
-            self.inbox_button.set_badge_tone(inbox_badge_tone(self.w))
-            self._set_tooltip_if_changed(
-                self.inbox_button,
-                f"收件箱 · {len(inbox_items)} 项" if inbox_items else "收件箱",
-            )
+            counts = inbox_counts(self.w)
+            waiting = counts.get("waiting", 0)
+            unread = sum(counts.values()) - waiting
+            self.inbox_button.set_badge_tone(_badge_tone(counts), waiting)
+            summary = ["通知中心"]
+            if waiting:
+                summary.append(f"{waiting} 项待处理")
+            if unread:
+                summary.append(f"{unread} 条未读")
+            self._set_tooltip_if_changed(self.inbox_button, " · ".join(summary))
 
             current_project = getattr(self.w, "project", None)
-            self.schedules_button.set_badge_tone(automation_badge_tone(self.w, project=current_project))
-            dismissed: set[str] = getattr(self.w, "_inbox_dismissed_keys", set())
-            unseen = [
-                r for r in unseen_automation_runs(current_project, limit=10)
-                if f"auto:{r.get('id')}" not in dismissed
-            ]
+            counts = automation_counts(current_project)
+            self.schedules_button.set_badge_tone(_badge_tone(counts))
             self._set_tooltip_if_changed(
                 self.schedules_button,
-                f"定时任务 · {len(unseen)} 未读" if unseen else "定时任务",
+                f"定时任务 · {sum(counts.values())} 未读" if counts else "定时任务",
             )
         except Exception:
             pass
         try:
-            from codepulse.background_registry import pending_records
-            from codepulse.desktop.shell.desktop_runtime_panel import runtime_badge_tone
-            from codepulse.tool.static_preview import previews
+            from codepulse.desktop.shell.desktop_task_center import active_tasks
 
-            rt_tone = runtime_badge_tone(self.w)
-            self.runtime_button.set_badge_tone(rt_tone)
-            if rt_tone == "warning":
-                rt_tip = "运行与诊断 · 有异常"
-            else:
-                live = len(pending_records()) + (len(previews.active()) if hasattr(previews, "active") else 0)
-                rt_tip = f"运行与诊断 · {live} 活跃" if live > 0 else "运行与诊断"
-            self._set_tooltip_if_changed(self.runtime_button, rt_tip)
+            tasks = active_tasks(self.w)
+            live = sum(not t.waiting for t in tasks)
+            errors = getattr(self.w, "_runtime_cached_errors", ())
+            warning = any(0 <= time.time() - r.timestamp < 300
+                          and r.error_type not in {"CancelledError", "KeyboardInterrupt"} for r in errors)
+            tone = "warning" if warning else "accent" if live else None
+            self.runtime_button.set_badge_tone(tone, live if live > 1 else 0)
+            summary = ["任务中心"]
+            for kind, name in (("sessions", "AI 会话"), ("commands", "后台进程"), ("previews", "预览服务")):
+                count = sum(t.kind == kind and not t.waiting for t in tasks)
+                if count:
+                    summary.append(f"{count} 个{name}")
+            if len(tasks) > live:
+                summary.append(f"{len(tasks) - live} 项待处理")
+            if warning:
+                summary.append("近期有异常")
+            self._set_tooltip_if_changed(self.runtime_button, " · ".join(summary))
         except Exception:
             pass
+        if live_only:
+            return
         try:
             p_tone, p_tip = plugin_badge_status(self.w)
             self.plugins_button.set_badge_tone(p_tone)
@@ -512,6 +553,9 @@ class LeftActivityRail(QFrame):
             else False
         )
 
+        if getattr(w, "_inbox_active", False):
+            dest = "inbox"
+            plugin_config = False
         states = (
             (self.chat_button, not palette_open and dest == "chat"),
             (self.search_button, palette_open),

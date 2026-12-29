@@ -224,7 +224,7 @@ class NavigationResizeHandle(QWidget):
             else:
                 self.sidebar.setFixedWidth(self.expanded_width)
                 self.sidebar.setVisible(opening)
-            QTimer.singleShot(0, self.host_window, self.host_window._layout_stage)
+            self.host_window._layout_stage()
         self.host_window.layout().activate()
         self.sync_geometry()
         event.accept()

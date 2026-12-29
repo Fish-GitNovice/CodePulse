@@ -436,8 +436,9 @@ def test_overview_panel_sections_and_dual_mode_docking(window):
     assert content.pin_button.size() == content.more_button.size() == ctrl.topbar_button.size()
     assert "border-radius:14px" in content.pin_button.styleSheet()
     assert "border-radius:14px" in content.more_button.styleSheet()
-    assert window.file_workspace.attach_button.size() == window.file_workspace.more_button.size()
-    assert window.file_workspace.zoom_in.size() == window.file_workspace.more_button.size()
+    assert window.file_workspace.viewer_refresh_button.size() == window.file_workspace.more_button.size()
+    assert window.file_workspace.save_button.size() == window.file_workspace.more_button.size()
+    assert window.file_workspace.attach_button.size() == window.file_workspace.zoom_in.size()
     compose_center_closed = window.compose_group.geometry().center().x()
     ctrl.topbar_button.click()
     QApplication.processEvents()
@@ -983,21 +984,22 @@ def test_overview_active_timer_ticks_and_finished_turn_with_background_shows_don
 def test_overview_pin_button_hidpi_and_active_state(window):
     from PySide6.QtCore import QEvent, QPointF, QSize
     from PySide6.QtGui import QEnterEvent
-    from codepulse.desktop.theme import desktop_theme as theme
 
     window.show()
     window.resize(1280, 820)
     window._set_chat_mode(True)
     QApplication.processEvents()
 
+    from dataclasses import replace
+
     ctrl = window.overview_controller
     content = ctrl.content
     orig_pinned = ctrl.is_pinned()
-    orig_dark = theme.is_dark()
+    orig_theme = window.preferences.theme
     try:
         ctrl.show_floating()
         for mode in ("dark", "light"):
-            theme.set_theme(mode)
+            window._apply_settings(replace(window.preferences, theme=mode))
             content.sync_theme()
             if ctrl.is_pinned():
                 ctrl.toggle_pinned()
@@ -1044,7 +1046,7 @@ def test_overview_pin_button_hidpi_and_active_state(window):
             assert pinned_center > 200  # 固定竖直实心图钉：中心实心填充
             assert pinned_cnt > idle_cnt
     finally:
-        theme.set_theme("dark" if orig_dark else "light")
+        window._apply_settings(replace(window.preferences, theme=orig_theme))
         content.sync_theme()
         if ctrl.is_pinned() != orig_pinned:
             ctrl.toggle_pinned()
@@ -1671,7 +1673,8 @@ def test_capsule_stays_expanded_when_chat_panel_has_room(window):
             ctrl.capsule.sync()
             QApplication.processEvents()
             assert not ctrl.capsule.compact, f"{size} 对话面板足够宽，不应收成紧凑圆环"
-            assert ctrl.capsule.pill.text() == "运行中 40:14"
+            assert ctrl.capsule.pill.text() == "40:14"
+            assert "运行中 40:14" in ctrl.capsule.pill.toolTip()
 
         # 宽屏下即使展开右侧栏，只要留白足够也不强制收起。
         window.resize(1920, 1080)
@@ -1680,7 +1683,8 @@ def test_capsule_stays_expanded_when_chat_panel_has_room(window):
         ctrl.capsule.sync()
         QApplication.processEvents()
         assert not ctrl.capsule.compact
-        assert ctrl.capsule.pill.text() == "运行中 40:14"
+        assert ctrl.capsule.pill.text() == "40:14"
+        assert "运行中 40:14" in ctrl.capsule.pill.toolTip()
     finally:
         ctrl.capsule.pill._anim_timer.stop()
         window.file_workspace.hide()
@@ -1695,9 +1699,9 @@ def test_overview_reflects_partial_blocked_and_needs_input(window):
     from codepulse.desktop.shell.desktop_overview_state import OverviewStore
 
     cases = [
-        ("answered", {"status": "partial"}, "部分完成", "partial"),
-        ("answered", {"status": "needs_attention"}, "未完成", "blocked"),
-        ("blocked", None, "未完成", "blocked"),
+        ("answered", {"status": "partial"}, "已完成", "done"),
+        ("answered", {"status": "needs_attention"}, "已完成", "done"),
+        ("blocked", None, "已完成", "done"),
         ("needs_input", None, "等待你补充", "waiting"),
     ]
     orig_conv = window.conversation
@@ -1724,4 +1728,281 @@ def test_overview_reflects_partial_blocked_and_needs_input(window):
     finally:
         window.conversation = orig_conv
         window.busy, window._stopped, window._last_error = orig_busy, orig_stopped, orig_err
+
+
+def test_task_progress_redesign_helpers_dup_hints_and_filters(window):
+    """Verify tool classification, detail extraction, distinct-dir dup hints, and filter strip behavior."""
+    from codepulse.desktop.shell.desktop_overview_state import (
+        OverviewSnapshot,
+        ToolCallItem,
+        classify_tool_call,
+        extract_tool_detail,
+        tool_category_label,
+    )
+
+    assert classify_tool_call("find") == "search"
+    assert classify_tool_call("grep_search") == "search"
+    assert classify_tool_call("read") == "read"
+    assert classify_tool_call("edit") == "edit"
+    assert classify_tool_call("run") == "run"
+    assert classify_tool_call("invoke_subagent") == "agent"
+    assert tool_category_label("search") == "查找"
+    assert extract_tool_detail("read", {"path": "risk-api/pom.xml"}) == "risk-api/pom.xml"
+    assert extract_tool_detail("run", {"description": "查看状态", "command": "git status -s"}) == "git status -s"
+
+    calls = (
+        ToolCallItem("t1", "find", "RiskGuard", "ok", 0.0, None, "RiskGuard"),
+        ToolCallItem("t2", "read", "pom.xml", "ok", 0.0, None, "risk-api/pom.xml"),
+        ToolCallItem("t3", "read", "pom.xml", "ok", 0.0, None, "risk-core/pom.xml"),
+        ToolCallItem("t4", "edit", "review.md", "ok", 0.0, None, "docs/review.md"),
+        ToolCallItem("t5", "edit", "review.md", "ok", 0.0, None, "docs/review.md"),
+        ToolCallItem("t6", "run", "测试", "error", 0.0, None, "pytest -q"),
+    )
+    ctrl = window.overview_controller
+    content = ctrl.content
+    orig_expanded = content._plan_expanded
+    orig_filter = content._tool_filter
+    orig_user_toggled = content._plan_user_toggled
+    try:
+        hints = content._compute_dup_hints(calls)
+        # 同名文件来自不同目录时才展示父目录提示；同目录重复不浪费宽度
+        assert hints == {"t2": "risk-api", "t3": "risk-core"}
+
+        content._plan_user_toggled = True
+        content._set_section_expanded("plan", True)
+        snap = OverviewSnapshot(
+            status_headline="已完成",
+            status_kind="done",
+            has_completed_turn=True,
+            turn_elapsed_sec=81,
+            turn_elapsed_text="1:21",
+            tool_calls=calls,
+        )
+        content.render(snap)
+        assert content.status_meta_label.text() == "6 次调用 · 失败 1"
+        assert content.tool_breakdown_bar.isVisibleTo(content) or not content.tool_breakdown_bar.isHidden()
+        assert not content.tools_filter_strip.isHidden()
+        assert len(content._tool_rows) == 6
+        assert content._tool_rows[1].hint_label.text() == "risk-api ·"
+        assert content._tool_rows[2].hint_label.text() == "risk-core ·"
+        assert content._tool_rows[3].hint_label.isHidden()
+        assert content._tool_rows[5].dur_label.text() == "失败"
+
+        # 切换到异常筛选后仅保留失败条目
+        content._tool_filter = "issues"
+        content.render(snap)
+        assert len(content._tool_rows) == 1
+        assert content._tool_rows[0].tool_id == "t6"
+
+        # 若新快照不存在异常，自动重置回 all
+        ok_only = OverviewSnapshot(
+            status_headline="已完成",
+            status_kind="done",
+            has_completed_turn=True,
+            tool_calls=(calls[0], calls[1]),
+        )
+        content.render(ok_only)
+        assert content._tool_filter == "all"
+        assert len(content._tool_rows) == 2
+    finally:
+        content._tool_filter = orig_filter
+        content._plan_user_toggled = orig_user_toggled
+        content._set_section_expanded("plan", orig_expanded)
+        content.render(window.overview_store.snapshot)
+
+
+def test_status_summary_card_semantics_and_bar_click_filter(window):
+    """Status card differentiates blocked vs failed, preserves plain meta text, and clicks toggle issues filter."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, ToolCallItem
+
+    calls = (
+        ToolCallItem("t1", "read", "a.py", "ok", 0.0, 80.0, "src/a.py"),
+        ToolCallItem("t2", "run", "pytest", "error", 0.0, 120.0, "pytest -q"),
+        ToolCallItem("t3", "read", "b.py", "ok", 0.0, 50.0, "src/b.py"),
+    )
+    content = window.overview_controller.content
+    orig_snap = window.overview_store.snapshot
+    orig_expanded = content._plan_expanded
+    orig_filter = content._tool_filter
+    orig_user_toggled = content._plan_user_toggled
+    try:
+        content._plan_user_toggled = True
+        content._set_section_expanded("plan", True)
+
+        done_issues = OverviewSnapshot(
+            status_headline="已完成",
+            status_kind="done",
+            has_completed_turn=True,
+            turn_elapsed_sec=74,
+            turn_elapsed_text="1:14",
+            tool_calls=calls,
+        )
+        window.overview_store.snapshot = done_issues
+        content.render(done_issues)
+        assert content.status_meta_label.text() == "3 次调用 · 失败 1"
+        assert content.status_meta_label._segments == [("3 次调用", None), ("失败 1", "error")]
+        assert content.status_orb._has_issues is True
+        assert content.status_orb._issue_tone == "error"
+        assert content.progress_pct_label._tone == "neutral"
+
+        busy_snap = OverviewSnapshot(
+            status_headline="正在准备工具调用",
+            status_kind="busy",
+            is_busy=True,
+            turn_elapsed_sec=10,
+            turn_elapsed_text="0:10",
+            tool_calls=calls + (ToolCallItem("t4", "run", "build", "running", 1.0, None, "build"),),
+        )
+        content.render(busy_snap)
+        assert content.progress_pct_label._tone == "running"
+        assert content.status_meta_label._segments == [
+            ("4 次调用", None),
+            ("执行中 1", "running"),
+            ("失败 1", "error"),
+        ]
+
+        blocked_snap = OverviewSnapshot(
+            status_headline="未完成",
+            status_kind="blocked",
+            has_completed_turn=True,
+            last_turn_status="blocked",
+            turn_elapsed_sec=52,
+            turn_elapsed_text="0:52",
+            tool_calls=calls,
+        )
+        content.render(blocked_snap)
+        assert content.progress_pct_label._tone == "warning"
+
+        failed_snap = OverviewSnapshot(
+            status_headline="已失败",
+            status_kind="failed",
+            has_completed_turn=True,
+            last_turn_status="failed",
+            turn_elapsed_sec=38,
+            turn_elapsed_text="0:38",
+            tool_calls=calls,
+        )
+        content.render(failed_snap)
+        assert content.progress_pct_label._tone == "danger"
+
+        # 点击健康条切换异常筛选（再次点击回到全部）
+        content.render(done_issues)
+        bar = content.tool_breakdown_bar
+        bar.resize(200, 5)
+        for expected in ("issues", "all"):
+            pos = QPointF(bar.rect().center())
+            ev = QMouseEvent(
+                QMouseEvent.Type.MouseButtonRelease,
+                pos,
+                pos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            bar.mouseReleaseEvent(ev)
+            assert content._tool_filter == expected
+    finally:
+        window.overview_store.snapshot = orig_snap
+        content._tool_filter = orig_filter
+        content._plan_user_toggled = orig_user_toggled
+        content._set_section_expanded("plan", orig_expanded)
+        content.render(orig_snap)
+
+
+def test_overview_card_has_no_spurious_scroll_slack_across_ui_scales(window):
+    """Overview outer scroll area must not gain a 3-5px dead range when the card fits."""
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+    from codepulse.desktop.shell.desktop_overview_state import ToolCallItem
+    from codepulse.desktop.theme import desktop_typography as typography
+    from codepulse.desktop.theme.desktop_scaling import controller as typography_controller
+
+    app = QApplication.instance()
+    ctrl = window.overview_controller
+    content = ctrl.content
+    orig_size = typography._ui_font_size
+    orig_tools = list(getattr(window, "_overview_tool_calls", []) or [])
+    orig_plan = getattr(window, "_overview_plan", None)
+    orig_elapsed = getattr(window, "_overview_last_elapsed_sec", 0.0)
+    orig_expanded = content._plan_expanded
+    orig_user_toggled = content._plan_user_toggled
+    orig_prefer_pinned = ctrl._prefer_pinned
+    orig_geo = window.size()
+    try:
+        window.resize(1200, 900)
+        window._set_chat_mode(True)
+        window._overview_plan = None
+        window._overview_last_elapsed_sec = 147.0
+        window._overview_tool_calls = [
+            ToolCallItem(
+                tool_id=f"t{i}",
+                name="run",
+                summary=f"检查策略与状态 {i}",
+                status="error" if i == 4 else "ok",
+                duration_ms=300.0,
+            )
+            for i in range(9)
+        ]
+        ctrl._prefer_pinned = True
+        ctrl._activate_dock()
+        content._plan_user_toggled = True
+        content._set_section_expanded("plan", True)
+
+        typo_ctrl = typography_controller(app)
+        for fs in (13, 14, 15, 16, 17, 18):
+            if typo_ctrl is not None:
+                typo_ctrl.apply(fs)
+            else:
+                typography.set_ui_font_size(fs)
+            window.overview_store.refresh(force=True)
+            ctrl.place_docked()
+            QApplication.processEvents()
+
+            ml = content.status_meta_label
+            assert ml.minimumSizeHint().height() == ml.sizeHint().height(), f"fs={fs}"
+            sb = content.scroll.verticalScrollBar()
+            assert sb.maximum() == 0, f"fs={fs}: vp={content.scroll.viewport().height()} body={content.body.height()}"
+
+            # Verify wheeling up/down at top of quick actions does not move body.
+            pos = QPointF(content.scroll.viewport().rect().center())
+            for dy in (-120, 120):
+                ev = QWheelEvent(
+                    pos,
+                    pos,
+                    QPoint(0, 0),
+                    QPoint(0, dy),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                QApplication.sendEvent(content.scroll.viewport(), ev)
+                QApplication.processEvents()
+                assert sb.value() == 0, f"fs={fs}, dy={dy}"
+                assert content.body.y() == 0, f"fs={fs}, dy={dy}"
+
+        # Collapsing the plan section shrinks cleanly and keeps scroll range at 0.
+        content._set_section_expanded("plan", False)
+        ctrl.place_docked()
+        QApplication.processEvents()
+        assert content.scroll.verticalScrollBar().maximum() == 0
+    finally:
+        typo_ctrl = typography_controller(app)
+        if typo_ctrl is not None:
+            typo_ctrl.apply(orig_size)
+        else:
+            typography.set_ui_font_size(orig_size)
+        window._overview_tool_calls = orig_tools
+        window._overview_plan = orig_plan
+        window._overview_last_elapsed_sec = orig_elapsed
+        content._plan_user_toggled = orig_user_toggled
+        content._set_section_expanded("plan", orig_expanded)
+        ctrl._prefer_pinned = orig_prefer_pinned
+        ctrl.close_panel()
+        window.resize(orig_geo)
+        window.overview_store.refresh(force=True)
+        QApplication.processEvents()
+
 

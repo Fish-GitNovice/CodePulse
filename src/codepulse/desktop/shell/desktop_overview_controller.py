@@ -26,7 +26,6 @@ from codepulse.desktop.shell.desktop_overview_rows import (
     _SectionHeader,
     _SubagentRow,
     _ToolCallRow,
-    _ov_font,
     _svg_icon,
 )
 from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, OverviewStore
@@ -38,8 +37,16 @@ from codepulse.desktop.theme.desktop_scaling import (
     sync_deferred_typography_on_show,
 )
 from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
-from codepulse.desktop.theme.desktop_spinner import PERIOD as SPINNER_PERIOD, paint_spinner
-from codepulse.desktop.theme.desktop_typography import draw_text_centred, set_ui_height, ui_px
+from codepulse.desktop.theme.desktop_spinner import PERIOD as SPINNER_PERIOD
+from codepulse.desktop.theme.desktop_typography import (
+    draw_text_centred,
+    load_bundled_fonts,
+    remember_font,
+    set_ui_height,
+    text_brush,
+    ui_px,
+)
+from codepulse.font_catalog import CODE_FONT_FAMILY, UI_FONT_STACK
 
 CAPSULE_DONE_LINGER_MS = 8000
 
@@ -115,7 +122,7 @@ class OverviewDockFrame(QWidget):
         super().__init__(parent)
         self.setObjectName("overviewDockFrame")
         self.setProperty("_codepulseDeferredTheme", True)
-        self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+        self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
         self._refreshing_theme = False
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._right_reserve = ui_px(DOCK_FRAME_MARGINS[2])
@@ -183,7 +190,7 @@ class OverviewDockFrame(QWidget):
         self._refreshing_theme = True
         try:
             theme.refresh_widgets(self)
-            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
             self.refresh_surface()
         finally:
             self._refreshing_theme = False
@@ -191,7 +198,7 @@ class OverviewDockFrame(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         sync_deferred_typography_on_show(self)
-        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.animation_enabled()):
+        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.overlay_revision()):
             self._refresh_theme_palette()
 
 
@@ -249,15 +256,6 @@ class _OverviewPill(QPushButton):
     def setText(self, text: str) -> None:
         super().setText(text)
         self._sync_anim_timer()
-
-    def _should_animate(self) -> bool:
-        return (
-            self.isVisible()
-            and self._compact
-            and not self.text()
-            and self._state == "running"
-            and (self._plan_total <= 0 or self._plan_done == 0)
-        )
 
     def _sync_anim_timer(self) -> None:
         if self._should_animate():
@@ -325,99 +323,100 @@ class _OverviewPill(QPushButton):
         self.update()
         super().mouseReleaseEvent(event)
 
-    def _paint_status_dot(self, p: QPainter, cx: float, cy: float, icon_d: float, dot_col: QColor) -> None:
+    def _paint_status_dot(self, p: QPainter, cx: float, cy: float, dot_r: float, dot_col: QColor) -> None:
         p.save()
         p.setPen(Qt.PenStyle.NoPen)
         col = QColor(dot_col)
-        if self._state == "running":
-            halo = QColor(col)
-            halo.setAlpha(42)
-            p.setBrush(halo)
-            p.drawEllipse(QPointF(cx, cy), icon_d * 0.54, icon_d * 0.54)
-            p.setBrush(col)
-            p.drawEllipse(QPointF(cx, cy), icon_d * 0.28, icon_d * 0.28)
-        else:
-            if not self._hovered:
-                col.setAlpha(190 if self._state in {"waiting", "failed", "plan"} else 150)
-            p.setBrush(col)
-            p.drawEllipse(QPointF(cx, cy), icon_d * 0.26, icon_d * 0.26)
+        if not self._hovered and self._state not in {"running", "waiting", "failed", "plan"}:
+            col.setAlpha(175)
+        p.setBrush(col)
+        p.drawEllipse(QPointF(cx, cy), dot_r, dot_r)
         p.restore()
 
+    @staticmethod
+    def _metric_font() -> QFont:
+        """等宽数字计时字体（Google Sans Code），保证每秒跳动不左右抖动。"""
+        load_bundled_fonts()
+        f = QFont(CODE_FONT_FAMILY)
+        f.setFamilies([CODE_FONT_FAMILY, *UI_FONT_STACK])
+        f.setPixelSize(max(10, ui_px(12)))
+        f.setWeight(QFont.Weight.Normal)
+        f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+        return remember_font(f, 12)
+
+    @classmethod
+    def measure_pill_width(cls, text: str, *, compact: bool) -> int:
+        f_num = cls._metric_font()
+        tw = QFontMetricsF(f_num).horizontalAdvance(text)
+        if compact:
+            return math.ceil(ui_px(8) + ui_px(5) + ui_px(5) + tw + ui_px(8))
+        return math.ceil(ui_px(7) + ui_px(5) + ui_px(6) + tw + ui_px(7))
+
     def _paint_compact_glyph(self, p: QPainter, w: float, h: float, dot_col: QColor, ink: QColor) -> None:
-        """无计数紧凑态下绘制居中矢量状态微标（替代单字「概」）。"""
+        """无计数紧凑态：极简任务概览横线 + 角落语义状态点，完全不使用旋转圆圈。"""
         cx, cy = w * 0.5, h * 0.5
-        glyph_d = min(w, h) * 0.54
-        ring_rect = QRectF(cx - glyph_d * 0.5, cy - glyph_d * 0.5, glyph_d, glyph_d)
-        stroke_w = max(1.4, float(ui_px(1.6)))
-        dark = theme.is_dark()
+        line_w = min(w, h) * 0.42
+        x0 = cx - line_w * 0.5
+        gap_y = max(3.2, min(w, h) * 0.145)
+        stroke_w = max(1.35, float(ui_px(1.4)))
+
+        bar_fg = QColor(ink)
+        if not self._hovered:
+            bar_fg.setAlpha(225 if theme.is_dark() else 210)
+        bar_mid = QColor(bar_fg)
+        bar_mid.setAlpha(int(bar_fg.alpha() * 0.68))
+        bar_dim = QColor(bar_fg)
+        bar_dim.setAlpha(int(bar_fg.alpha() * 0.36))
 
         p.save()
         if self._plan_total > 0:
+            # 有结构化步骤时，三条横线按完成比例逐条点亮，不再画圆环
             frac = max(0.0, min(1.0, self._plan_done / float(self._plan_total)))
-            track = QColor(theme.token_color("line_strong"))
-            track.setAlpha(140 if dark else 110)
-            p.setPen(QPen(track, stroke_w))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(ring_rect)
-
-            if self._state == "running" and frac <= 0.0:
-                paint_spinner(p, ring_rect, dot_col, self._spin_phase, thickness=stroke_w, head=True)
-            elif frac > 0.0:
-                arc_col = QColor(ink if self._state == "done" and self._hovered else dot_col)
-                p.setPen(QPen(arc_col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                span = -max(16, int(round(frac * 360.0 * 16.0)))
-                p.drawArc(ring_rect, 90 * 16, span)
-
-            if self._state == "running" and 0.0 < frac < 1.0:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(dot_col)
-                p.drawEllipse(QPointF(cx, cy), max(1.5, glyph_d * 0.14), max(1.5, glyph_d * 0.14))
-            elif frac >= 1.0 and self._state in {"done", "idle", "plan"}:
-                check = QPainterPath()
-                r = glyph_d * 0.23
-                check.moveTo(cx - r * 0.95, cy + r * 0.05)
-                check.lineTo(cx - r * 0.2, cy + r * 0.8)
-                check.lineTo(cx + r * 1.0, cy - r * 0.65)
-                p.setPen(QPen(ink if self._hovered else dot_col, max(1.3, stroke_w * 0.88), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                p.drawPath(check)
-            p.restore()
-            return
-
-        if self._state == "running":
-            paint_spinner(p, ring_rect, dot_col, self._spin_phase, thickness=stroke_w, head=True)
-            core = QColor(dot_col)
-            core.setAlpha(215)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(core)
-            p.drawEllipse(QPointF(cx, cy), max(1.5, glyph_d * 0.15), max(1.5, glyph_d * 0.15))
-        elif self._state == "waiting":
-            halo = QColor(dot_col)
-            halo.setAlpha(55)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(halo)
-            p.drawEllipse(QPointF(cx, cy), glyph_d * 0.44, glyph_d * 0.44)
-            p.setBrush(dot_col)
-            p.drawEllipse(QPointF(cx, cy), glyph_d * 0.22, glyph_d * 0.22)
+            lit = 3 if frac >= 1.0 else (2 if frac >= 0.5 else (1 if frac > 0.0 else 0))
+            widths = (line_w, line_w * 0.80, line_w * 0.60)
+            for idx, bw in enumerate(widths):
+                ly = cy + (idx - 1) * gap_y
+                col = bar_fg if idx < lit else bar_dim
+                p.setPen(QPen(col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(x0, ly), QPointF(x0 + bw, ly))
         elif self._state == "failed":
-            r = glyph_d * 0.28
+            r = min(w, h) * 0.165
             p.setPen(QPen(dot_col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
             p.drawLine(QPointF(cx + r, cy - r), QPointF(cx - r, cy + r))
-        else:
-            # done / idle：克制中性灰细对勾（悬停提亮），保持极简静谧感
-            check_col = QColor(ink if self._hovered else dot_col)
-            if not self._hovered:
-                check_col.setAlpha(210)
+        elif self._state == "done":
+            r = min(w, h) * 0.19
             check = QPainterPath()
-            r = glyph_d * 0.34
-            check.moveTo(cx - r * 0.95, cy + r * 0.05)
-            check.lineTo(cx - r * 0.2, cy + r * 0.8)
-            check.lineTo(cx + r * 1.05, cy - r * 0.7)
-            p.setPen(QPen(check_col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            check.moveTo(cx - r * 0.95, cy + r * 0.06)
+            check.lineTo(cx - r * 0.18, cy + r * 0.78)
+            check.lineTo(cx + r * 1.0, cy - r * 0.62)
+            p.setPen(
+                QPen(
+                    bar_fg,
+                    stroke_w,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(check)
+        else:
+            # running / waiting / idle：三条层次分明的极简任务线
+            specs = (
+                (line_w, bar_fg),
+                (line_w * 0.72, bar_mid),
+                (line_w * 0.50, bar_dim),
+            )
+            for idx, (bw, col) in enumerate(specs):
+                ly = cy + (idx - 1) * gap_y
+                p.setPen(QPen(col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(x0, ly), QPointF(x0 + bw, ly))
         p.restore()
+
+    def _should_animate(self) -> bool:
+        # 按钮保持静止克制，不使用旋转圆圈动画
+        return False
 
     def paintEvent(self, event) -> None:
         w = float(self.width())
@@ -425,9 +424,6 @@ class _OverviewPill(QPushButton):
         if w <= 2.0 or h <= 2.0:
             return
         dark = theme.is_dark()
-        radius = (h - 1.0) * 0.5
-        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
-
         p = QPainter(self)
         if not p.isActive():
             return
@@ -435,71 +431,108 @@ class _OverviewPill(QPushButton):
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-            # 1) 克制融于画布的微半透胶囊底色，不生硬抢眼
-            if dark:
-                if self._pressed:
-                    fill_col = QColor(44, 44, 48, 210)
-                elif self._hovered:
-                    fill_col = QColor(36, 36, 40, 195)
-                else:
-                    fill_col = QColor(28, 28, 32, 150)
-                rim_col = QColor(255, 255, 255, 36 if self._hovered else 19)
-            else:
-                if self._pressed:
-                    fill_col = QColor(238, 238, 240, 235)
-                elif self._hovered:
-                    fill_col = QColor(245, 245, 247, 230)
-                else:
-                    fill_col = QColor(255, 255, 255, 195)
-                rim_col = QColor(0, 0, 0, 28 if self._hovered else 15)
-
-            p.setPen(QPen(rim_col, 1.0))
-            p.setBrush(fill_col)
-            p.drawRoundedRect(rect, radius, radius)
-
-            # 2) 极简状态标识 + 视觉居中文本（静息态用 muted 低调呈现，悬停提亮）
             text = self.text()
-            ink = theme.token_color("ink" if self._hovered else "muted")
-            if not self._hovered and dark:
-                ink = QColor(ink)
-                ink.setAlpha(220)
-            font = QFont(self.font())
-            font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
-            p.setFont(font)
-            p.setPen(ink)
+            is_square_compact = self._compact and not text
+            has_inner_dot = is_square_compact and self._state in {"running", "waiting", "plan"}
+            rect = theme.inside_stroke_rect(p, self.rect(), 1.0 if self._compact else 0.0)
 
-            dot_tokens = {
-                "running": "running",
-                "waiting": "warning",
-                "failed": "danger_ink",
-                "done": "muted",
-                "plan": "accent_strong" if dark else "accent",
-                "idle": "muted",
-            }
-            dot_col = QColor(theme.token_color(dot_tokens.get(self._state, "muted")))
+            # 1) 紧凑态保留方圆微标/计数胶囊 1px 描边；展开态为无框极简（静息去框去底，悬停浮现柔和灰底）
+            if self._compact:
+                radius = float(ui_px(7)) if is_square_compact else rect.height() * 0.5
+                if dark:
+                    if self._pressed:
+                        fill_col = QColor("#252935")
+                        rim_col = QColor("#3a3f4f")
+                    elif self._hovered:
+                        fill_col = QColor("#1e212a")
+                        rim_col = QColor("#363b4a")
+                    else:
+                        fill_col = QColor("#16181f")
+                        rim_col = QColor("#2a2e39")
+                else:
+                    if self._pressed:
+                        fill_col = QColor("#e4e7ec")
+                        rim_col = QColor("#cbd1da")
+                    elif self._hovered:
+                        fill_col = QColor("#eceef2")
+                        rim_col = QColor("#d0d5dd")
+                    else:
+                        fill_col = QColor("#f4f5f7")
+                        rim_col = QColor("#e1e4e8")
+                pen = QPen(rim_col, 1.0)
+                pen.setCosmetic(True)
+                p.setPen(pen)
+                p.setBrush(fill_col)
+                p.drawRoundedRect(rect, radius, radius)
+            elif self._hovered or self._pressed:
+                hover_rect = theme.inside_stroke_rect(p, self.rect(), 0.0)
+                if dark:
+                    fill_col = QColor(255, 255, 255, 26 if self._pressed else 16)
+                else:
+                    fill_col = QColor(0, 0, 0, 20 if self._pressed else 12)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(fill_col)
+                p.drawRoundedRect(hover_rect, float(ui_px(8)), float(ui_px(8)))
 
-            if self._compact and not text:
-                self._paint_compact_glyph(p, w, h, dot_col, ink)
+            # 2) 语义状态圆点 + 等宽计时/数字（展开态静息去中文去箭头，悬停提亮并浮现轻柔灰底）
+            if dark:
+                num_ink = QColor("#e5e7eb" if self._hovered else "#8e9299")
+                running_col = QColor(theme.token_color("live"))
+            else:
+                num_ink = QColor("#1f2329" if self._hovered else "#6e7278")
+                running_col = QColor("#18a061")
+
+            dot_col = {
+                "running": running_col,
+                "waiting": QColor(theme.token_color("warning")),
+                "failed": QColor(theme.token_color("danger_ink")),
+                "done": QColor(theme.token_color("muted")),
+                "plan": QColor(theme.token_color("accent_strong" if dark else "accent")),
+                "idle": QColor(theme.token_color("muted")),
+            }.get(self._state, QColor(theme.token_color("muted")))
+
+            if is_square_compact:
+                p.save()
+                if has_inner_dot:
+                    # 微向左下移让位框内右上角状态点，保持视觉重心均衡且不碰边
+                    p.translate(-1.0, 1.1)
+                self._paint_compact_glyph(p, w, h, dot_col, QColor(theme.token_color("ink" if self._hovered else "muted")))
+                p.restore()
+                if has_inner_dot:
+                    dot_r = 2.0
+                    dp = QPointF(rect.right() - 5.2, rect.top() + 5.2)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(dot_col)
+                    p.drawEllipse(dp, dot_r, dot_r)
                 return
 
+            f_num = self._metric_font()
+            cy = rect.center().y()
             if self._compact:
-                pad_l = float(ui_px(7))
-                icon_d = float(ui_px(7))
-                gap = float(ui_px(4))
-                pad_r = float(ui_px(7))
-            else:
                 pad_l = float(ui_px(8))
-                icon_d = float(ui_px(8))
+                dot_d = float(ui_px(5))
                 gap = float(ui_px(5))
-                pad_r = float(ui_px(9))
-            cx = pad_l + icon_d * 0.5
-            cy = h * 0.5
-            self._paint_status_dot(p, cx, cy, icon_d, dot_col)
+                pad_r = float(ui_px(8))
+                dot_r = 2.4
+                text_ink = theme.token_color("ink")
+            else:
+                pad_l = float(ui_px(7))
+                dot_d = float(ui_px(5))
+                gap = float(ui_px(6))
+                pad_r = float(ui_px(7))
+                dot_r = 2.4
+                text_ink = num_ink
 
-            text_x = pad_l + icon_d + gap
-            text_rect = QRectF(text_x, 0.0, max(1.0, w - text_x - pad_r), h)
-            p.setPen(ink)
-            draw_text_centred(p, text_rect, text, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self._paint_status_dot(p, rect.left() + pad_l + dot_d * 0.5, cy, dot_r, dot_col)
+            text_x = rect.left() + pad_l + dot_d + gap
+            p.setFont(f_num)
+            p.setPen(QPen(text_brush(QColor(text_ink)), 0))
+            draw_text_centred(
+                p,
+                QRectF(text_x, rect.top(), max(1.0, rect.right() - text_x - pad_r), rect.height()),
+                text,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine,
+            )
         finally:
             p.end()
 
@@ -541,9 +574,7 @@ class OverviewCapsule(QWidget):
 
     @staticmethod
     def _pill_font() -> QFont:
-        font = _ov_font(13, weight=400)
-        font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
-        return font
+        return _OverviewPill._metric_font()
 
     @staticmethod
     def _resolve_state(snap: OverviewSnapshot) -> str:
@@ -612,24 +643,25 @@ class OverviewCapsule(QWidget):
         )
 
     def _compose_text(self, snap: OverviewSnapshot) -> tuple[str, str]:
+        """返回 (完整悬停提示文案, 界面极简等宽数字/计时文案)。"""
         if snap.running_subagents > 0 and snap.running_background > 0:
             full = f"{snap.running_subagents} 子智能体 · {snap.running_background} 后台"
-            short = f"概览 {snap.running_subagents + snap.running_background}"
+            short = f"{snap.running_subagents + snap.running_background}"
             return full, short
         if snap.running_subagents > 0:
-            return f"{snap.running_subagents} 个子智能体运行中", f"子智能体 {snap.running_subagents}"
+            return f"{snap.running_subagents} 个子智能体运行中", f"{snap.running_subagents}"
         if snap.running_background > 0:
-            return f"{snap.running_background} 个后台任务运行中", f"后台 {snap.running_background}"
+            return f"{snap.running_background} 个后台任务运行中", f"{snap.running_background}"
         if snap.is_busy:
             return f"运行中 {snap.turn_elapsed_text}", snap.turn_elapsed_text
         if snap.plan.has_steps and (snap.plan.done_count < snap.plan.total_count or self._had_active_work):
             return f"进度 {snap.plan.done_count}/{snap.plan.total_count}", f"{snap.plan.done_count}/{snap.plan.total_count}"
         live_bgs = snap.live_background_tasks
         if live_bgs:
-            return f"{len(live_bgs)} 个后台任务已完成", f"后台 {len(live_bgs)}"
+            return f"{len(live_bgs)} 个后台任务已完成", f"{len(live_bgs)}"
         live_subs = snap.live_subagents
         if live_subs:
-            return f"{len(live_subs)} 个子智能体已完成", f"子智能体 {len(live_subs)}"
+            return f"{len(live_subs)} 个子智能体已完成", f"{len(live_subs)}"
         return "", ""
 
     def sync(self) -> None:
@@ -685,14 +717,16 @@ class OverviewCapsule(QWidget):
             return
         self._full_text = full_text
         self._short_text = short_text
-        if not self.isVisible():
-            self.show()
-        self.place()
         self.sync_theme()
+        if not self.isVisible():
+            self.place(force=True)
+            self.show()
+        else:
+            self.place()
 
-    def place(self) -> None:
+    def place(self, *, force: bool = False) -> None:
         parent = self.parentWidget()
-        if parent is None or not self.isVisible():
+        if parent is None or (not force and not self.isVisible()):
             return
         window = self.store.window
         transcript = getattr(window, "transcript", None)
@@ -701,11 +735,8 @@ class OverviewCapsule(QWidget):
         gutter = max(0, parent.width() - viewport_right)
         fw = getattr(window, "file_workspace", None)
 
-        extra_w = ui_px(31)
-        fm = QFontMetricsF(self.pill.font())
-        expanded_w = math.ceil(fm.horizontalAdvance(self._full_text)) + extra_w
-        short_text = getattr(self, "_short_text", "概览")
-        short_w = math.ceil(fm.horizontalAdvance(short_text)) + extra_w
+        short_text = getattr(self, "_short_text", "") or self._full_text
+        short_w = _OverviewPill.measure_pill_width(short_text, compact=False)
         right_panel_open = bool(fw is not None and fw.isVisible())
         if right_panel_open:
             available = max(0, gutter - ui_px(12))
@@ -716,7 +747,7 @@ class OverviewCapsule(QWidget):
         if compact != self.compact:
             self.compact = compact
             self.pill.set_compact(compact)
-            set_ui_height(self.pill, 22 if compact else 24)
+            set_ui_height(self.pill, 24)
             self.pill.setFont(self._pill_font())
             self.sync_theme()
 
@@ -725,13 +756,10 @@ class OverviewCapsule(QWidget):
             badge_n = snap.running_subagents + snap.running_background or len(snap.live_subagents) + len(snap.live_background_tasks)
             if badge_n > 0:
                 text = str(badge_n)
-                width = max(self.pill.height(), math.ceil(fm.horizontalAdvance(text)) + ui_px(25))
+                width = max(self.pill.height(), _OverviewPill.measure_pill_width(text, compact=True))
             else:
                 text = ""
                 width = self.pill.height()
-        elif expanded_w <= available:
-            text = self._full_text
-            width = expanded_w
         else:
             text = short_text
             width = short_w
@@ -811,7 +839,7 @@ class OverviewController(QObject):
         self._last_float_geo: tuple[int, int, int, int] | None = None
         self._filter_installed = False
         self._content_dirty = True
-        self._content_theme_key = (theme.is_dark(), theme.animation_enabled())
+        self._content_theme_key = (theme.is_dark(), theme.overlay_revision())
 
         self.content = OverviewPanelContent(store, self, chat_panel)
         mark_deferred_typography(self.content)
@@ -1039,7 +1067,8 @@ class OverviewController(QObject):
 
     @staticmethod
     def _leaf_height(w: QWidget) -> int:
-        h = max(0, w.sizeHint().height(), w.minimumHeight())
+        msh = w.minimumSizeHint().height() if w.sizePolicy().verticalPolicy() != QSizePolicy.Policy.Ignored else 0
+        h = max(0, w.sizeHint().height(), msh, w.minimumHeight())
         if w.maximumHeight() < 16777215:
             h = min(h, w.maximumHeight())
         return h
@@ -1101,7 +1130,10 @@ class OverviewController(QObject):
             self.content.pin_button.height(),
             self.content.more_button.height(),
         ) + hm.top() + hm.bottom()
-        visible_body_h = self._measure_layout_height(self.content.body.layout())
+        body_lay = self.content.body.layout()
+        visible_body_h = self._measure_layout_height(body_lay)
+        if body_lay is not None:
+            visible_body_h = max(visible_body_h, body_lay.minimumSize().height())
         return min(
             max_h,
             max(ui_px(76), rm.top() + header_h + max(0, root.spacing()) + visible_body_h + rm.bottom()),
@@ -1173,7 +1205,7 @@ class OverviewController(QObject):
 
     def _ensure_content_theme(self) -> None:
         sync_deferred_typography_on_show(self.content)
-        key = (theme.is_dark(), theme.animation_enabled())
+        key = (theme.is_dark(), theme.overlay_revision())
         if getattr(self, "_content_theme_key", None) != key:
             theme.refresh_widgets(self.content)
             self.content.sync_theme()
@@ -1182,7 +1214,7 @@ class OverviewController(QObject):
     def refresh_theme(self) -> None:
         if self.dock_frame.isVisible() or self.floating_card.isVisible():
             self.content.sync_theme()
-            self._content_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._content_theme_key = (theme.is_dark(), theme.overlay_revision())
         else:
             self._content_theme_key = None
         self.capsule.sync_theme()

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from codepulse.background_registry import pending_records
 from codepulse.desktop.shell.desktop_logging import desktop_log_path
+from codepulse.desktop.shell.desktop_task_center import TaskFilter, render_tasks, task_snapshot, update_clocks
 from codepulse.desktop.shell.desktop_usage_kit import (
     PillSegmentButton as _PillSegmentButton,
     RefreshIconButton as _RefreshIconButton,
@@ -202,22 +203,6 @@ def _read_log_tail(max_lines: int = 120, max_bytes: int = 64 * 1024, *, warnings
         return "\n".join(lines[-max_lines:]), st.st_size, st.st_mtime
     except OSError:
         return "", 0, 0.0
-
-
-def runtime_badge_tone(window) -> str | None:
-    now = time.time()
-    recent = getattr(window, "_runtime_cached_errors", ()) or ()
-    if any(
-        (now - r.timestamp) < 300.0 and r.error_type not in {"CancelledError", "KeyboardInterrupt"}
-        for r in recent if r.timestamp > 0
-    ):
-        return "warning"
-    try:
-        if pending_records() or (hasattr(previews, "active") and previews.active()):
-            return "accent"
-    except Exception:
-        pass
-    return None
 
 
 class _DoctorWorker(QThread):
@@ -467,6 +452,7 @@ class _RequestRow(QFrame):
 class RuntimePage(QWidget):
     """Runtime & Diagnostics page strictly aligned to Usage dashboard design standard."""
 
+    TASK_TABS = (("tasks", "全部任务"), ("sessions", "AI 会话"), ("commands", "后台进程"), ("previews", "预览服务"))
     TABS = (
         ("overview", "概览"),
         ("processes", "进程"),
@@ -476,7 +462,15 @@ class RuntimePage(QWidget):
     def __init__(self, window) -> None:
         super().__init__(window)
         self.w = window
-        self._tab = "overview"
+        self._tab = "tasks"
+        self._last_task_tab = "tasks"
+        self._task_snapshot = None
+        self.task_clocks = []
+        self.history_expanded = None
+        self.command_rows = []
+        self.expanded_commands = set()
+        self.ring_timer = QTimer(self)
+        self.ring_timer.setInterval(75)
         self._errors_only = False
         self._log_warnings_only = False
         self._doctor_worker: _DoctorWorker | None = None
@@ -486,7 +480,7 @@ class RuntimePage(QWidget):
         self._doctor_error_count = 0
         self.setObjectName("runtimePage")
         self.setProperty("_codepulseDeferredTheme", True)
-        self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+        self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
         self._refreshing_theme = False
 
         root_outer = QVBoxLayout(self)
@@ -520,13 +514,23 @@ class RuntimePage(QWidget):
 
         outer = QVBoxLayout(inner)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(ui_px(10))
+        outer.setSpacing(0)
 
-        # Toolbar reusing Usage dashboard's _SegmentedTrack + _UsagePillButton + _RefreshIconButton
+        # The compact diagnostic controls reuse the same toolbar as the task tabs.
         bar = QHBoxLayout()
         bar.setSpacing(ui_px(10))
         self._seg = _SegmentedTrack(inner)
-        self._tab_buttons: dict[str, _PillSegmentButton] = {}
+        self._seg.hide()
+        self._tab_buttons = {}
+        tabs = QHBoxLayout()
+        tabs.setSpacing(ui_px(10))
+        for key, label in self.TASK_TABS:
+            btn = TaskFilter(label, inner)
+            btn.setChecked(key == self._tab)
+            btn.clicked.connect(lambda _c=False, k=key: self._set_tab(k))
+            self._tab_buttons[key] = btn
+            tabs.addWidget(btn)
+        bar.addLayout(tabs)
         for key, label in self.TABS:
             btn = _PillSegmentButton(label, self._seg)
             btn.setChecked(key == self._tab)
@@ -536,11 +540,17 @@ class RuntimePage(QWidget):
         bar.addWidget(self._seg, 0, Qt.AlignmentFlag.AlignVCenter)
         bar.addStretch(1)
 
+        self._mode_btn = _UsagePillButton("系统诊断", height=34, parent=inner)
+        self._mode_btn.clicked.connect(self._toggle_mode)
+        bar.addWidget(self._mode_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._doctor_btn = _UsagePillButton("深度体检", height=34, primary=True, parent=inner)
+        self._doctor_btn.hide()
         self._doctor_btn.clicked.connect(self.run_doctor)
         bar.addWidget(self._doctor_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._log_dir_btn = _UsagePillButton("日志目录", height=34, parent=inner)
+        self._log_dir_btn.hide()
         self._log_dir_btn.clicked.connect(self._open_log_dir)
         bar.addWidget(self._log_dir_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -550,27 +560,55 @@ class RuntimePage(QWidget):
         self._refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self._refresh_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addLayout(bar)
+        self._rule = _RowRule(inner)
+        outer.addWidget(self._rule)
 
         self._host = QWidget(inner)
         self._host.setStyleSheet("background:transparent;")
         self._layout = QVBoxLayout(self._host)
-        self._layout.setContentsMargins(0, 0, 0, 2)
-        self._layout.setSpacing(ui_px(8))
+        self._layout.setContentsMargins(0, ui_px(12), 0, 2)
+        self._layout.setSpacing(ui_px(16))
         self._layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         outer.addWidget(self._host)
 
         self._timer = QTimer(self)
-        self._timer.setInterval(5000)
+        self._timer.setInterval(1000)
         self._timer.timeout.connect(self._on_tick)
 
-        self.refresh()
         mark_deferred_typography(self)
+
+    def paintEvent(self, event):
+        if not theme.animation_enabled():
+            with QPainter(self) as p:
+                p.fillRect(self.rect(), theme.token_color("page"))
+        super().paintEvent(event)
+
+    @property
+    def in_diagnostics(self):
+        return self._tab in dict(self.TABS)
+
+    def _toggle_mode(self):
+        self._set_tab(self._last_task_tab if self.in_diagnostics else "overview")
 
     def _set_tab(self, key: str) -> None:
         self._tab = key
+        tasks = not self.in_diagnostics
+        if tasks:
+            self._last_task_tab = key
+        self._mode_btn.setText("系统诊断" if tasks else "返回任务")
+        self._seg.setVisible(not tasks)
+        self._rule.setVisible(tasks)
+        self._layout.setSpacing(ui_px(16 if tasks else 8))
+        self._doctor_btn.setVisible(not tasks)
+        self._log_dir_btn.setVisible(not tasks)
+        self._timer.setInterval(1000 if tasks else 5000)
         for k, btn in self._tab_buttons.items():
+            btn.setVisible((k in dict(self.TASK_TABS)) == tasks)
             btn.setChecked(k == key)
-        self.refresh()
+        self._scroll.verticalScrollBar().setValue(0)
+        if self.isVisible():
+            self.refresh()
+            self.w.reference_chrome.sync()
 
     def _toggle_errors_only(self) -> None:
         self._errors_only = not self._errors_only
@@ -586,7 +624,7 @@ class RuntimePage(QWidget):
         self._refreshing_theme = True
         try:
             theme.refresh_widgets(self)
-            self._rendered_theme_key = (theme.is_dark(), theme.animation_enabled())
+            self._rendered_theme_key = (theme.is_dark(), theme.overlay_revision())
             self.update()
             for child in self.findChildren(QWidget):
                 child.update()
@@ -597,18 +635,22 @@ class RuntimePage(QWidget):
 
     def _on_tick(self) -> None:
         if self.isVisible() and self._tab != "logs":
-            self.refresh()
+            if self._task_snapshot is not None and task_snapshot(self) == self._task_snapshot:
+                update_clocks(self)
+            else:
+                self.refresh()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
         sync_deferred_typography_on_show(self)
-        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.animation_enabled()):
+        if getattr(self, "_rendered_theme_key", None) != (theme.is_dark(), theme.overlay_revision()):
             self._refresh_theme_palette()
         self.refresh()
         self._timer.start()
 
     def hideEvent(self, event) -> None:
         self._timer.stop()
+        self.ring_timer.stop()
         super().hideEvent(event)
 
     def shutdown(self, timeout_ms: int = 1500) -> None:
@@ -616,6 +658,8 @@ class RuntimePage(QWidget):
         self._closed = True
         if isValid(self._timer):
             self._timer.stop()
+        if isValid(self.ring_timer):
+            self.ring_timer.stop()
         worker = getattr(self, "_doctor_worker", None)
         self._doctor_worker = None
         if worker is None or not isValid(worker):
@@ -845,7 +889,7 @@ class RuntimePage(QWidget):
             _add_kv_row(s_layout, s_card, "当前无运行中的预览服务", "空闲", tone="muted", dot_tone="muted")
         else:
             for i, prev in enumerate(active_previews[:10]):
-                _add_kv_row(s_layout, s_card, str(prev), "预览中", tone="blue", dot_tone="blue", show_rule=i > 0)
+                _add_kv_row(s_layout, s_card, prev.command, "预览中", tone="blue", dot_tone="blue", show_rule=i > 0)
         self._layout.addWidget(s_card)
 
     def _render_logs(self) -> None:
@@ -900,12 +944,32 @@ class RuntimePage(QWidget):
                 widget.hide()
                 widget.deleteLater()
 
+        self.ring_timer.stop()
+        self.task_clocks.clear()
+        self.command_rows.clear()
+        if not self.in_diagnostics:
+            self._task_snapshot = task_snapshot(self)
+            render_tasks(self, self._task_snapshot)
+        else:
+            self._task_snapshot = None
+            self._render_diagnostics()
+
+        for i in range(self._layout.count()):
+            child = self._layout.itemAt(i).widget()
+            if child is not None:
+                child.show()
+
+        rail = getattr(self.w, "left_rail", None)
+        if rail is not None:
+            rail._refresh_badges(force=True)
+
+    def _render_diagnostics(self):
         try:
             procs = list(pending_records())
         except Exception:
             procs = []
         try:
-            active_previews = list(previews.active()) if hasattr(previews, "active") else []
+            active_previews = [v for v in previews.snapshots() if v.running]
         except Exception:
             active_previews = []
         reqs, errs = scan_recent_requests(
@@ -928,15 +992,6 @@ class RuntimePage(QWidget):
         else:
             self._render_logs()
 
-        for i in range(self._layout.count()):
-            child = self._layout.itemAt(i).widget()
-            if child is not None:
-                child.show()
-
-        rail = getattr(self.w, "left_rail", None)
-        if rail is not None:
-            rail._refresh_badges(force=True)
-
 
 def close_runtime(window) -> None:
     window._runtime_active = False
@@ -957,7 +1012,8 @@ def open_runtime(window) -> None:
             window._runtime_page = page
             window.main_stack.addWidget(page)
     window._runtime_active = True
+    if page._tab != "tasks":
+        page._set_tab("tasks")
     window.main_stack.setCurrentWidget(page)
-    page.refresh()
     window.file_workspace.sync_visibility()
     window.reference_chrome.sync()

@@ -19,8 +19,9 @@ from codepulse.desktop.chat.desktop_attachments import (
 )
 from codepulse.desktop.chat.desktop_chat import ChatPlainTextEdit
 from codepulse.desktop.chat.desktop_pending_messages import PendingMessage
+from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
-from codepulse.desktop.theme.desktop_typography import text_font
+from codepulse.desktop.theme.desktop_typography import set_ui_height, text_font
 from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
 from codepulse.glass import GlassDialog, button, label
 from codepulse.hook import Event as HookEvent
@@ -111,8 +112,7 @@ class _GlassTurnsMixin:
         notice = getattr(self, "retry_notice", None)
         if notice is not None and not notice.isHidden():
             notice.hide()
-            if hasattr(self, "_schedule_compose_relayout"):
-                self._schedule_compose_relayout()
+            self._layout_stage()
 
     def _sync_retry_notice(self, reset_dismissed: bool = False):
         notice = getattr(self, "retry_notice", None)
@@ -134,7 +134,6 @@ class _GlassTurnsMixin:
             card = row.failure_card
             notice.set_failure(
                 summary=card.details.text(),
-                progress=card.progress_prefix,
                 has_progress=card.has_progress,
                 retry_label=card.retry_label,
                 enabled=True,
@@ -150,7 +149,7 @@ class _GlassTurnsMixin:
             notice.retry_button.setEnabled(False)
             if was_visible:
                 notice.hide()
-                self._schedule_compose_relayout()
+                self._layout_stage()
 
     def _retry_failed_reply(self, message=None):
         if message is None:
@@ -214,8 +213,7 @@ class _GlassTurnsMixin:
             notice.retry_button.setEnabled(False)
             if not notice.isHidden():
                 notice.hide()
-                if hasattr(self, "_schedule_compose_relayout"):
-                    self._schedule_compose_relayout()
+                self._layout_stage()
         transcript = getattr(self, "transcript", None)
         tail_row = message
         if tail_row is None and transcript is not None:
@@ -296,6 +294,13 @@ class _GlassTurnsMixin:
             if (has_prior_tools and tail_has_completed) or (not has_prior_tools and partial_text and tail_has_body):
                 if hasattr(tail_row, "clear_failure"):
                     tail_row.clear_failure()
+                tail_act = getattr(tail_row, "activity", None)
+                if tail_act is not None:
+                    if tail_act.phase_label.text() in {"请求失败", "已停止"}:
+                        tail_act.phase_label.show_status("")
+                    if tail_row is not head:
+                        tail_act._outcome = "已完成"
+                        tail_act._retry_resolved = True
                 resuming_head = head
             elif has_prior_tools and tail_row.turn_head is not None and chain_has_completed:
                 if (
@@ -316,7 +321,19 @@ class _GlassTurnsMixin:
         if view is not None and hasattr(view, "note_user_activity"):
             view.note_user_activity()
         if resuming_head is not None:
-            self._start_message('assistant', supersede=False, continuation=True, turn_head=resuming_head)
+            original_prompt = next(
+                (m.content for m in reversed(remaining) if m.role == 'user' and m.content),
+                '',
+            )
+            if (
+                original_prompt
+                and getattr(resuming_head, 'activity', None) is not None
+                and not resuming_head.activity._history_prompt
+            ):
+                resuming_head.activity._history_prompt = original_prompt
+            cont = self._start_message('assistant', supersede=False, continuation=True, turn_head=resuming_head)
+            if has_prior_tools and chain_has_completed:
+                cont._resumed_after_failure = True
             self._launch_turn(resuming_head=resuming_head)
         else:
             self._start_message('assistant')
@@ -335,11 +352,10 @@ class _GlassTurnsMixin:
         if events or (writer is not None and writer.local_write_busy()):
             from codepulse.desktop.chat.desktop_clarification import close_question
             close_question(self)
-            self._hold_prompt_for_gate(
+            return self._hold_prompt_for_gate(
                 prompt, events, draft if events else (draft or prompt),
                 include_attachments=include_attachments, extra_context=extra_context,
             )
-            return True
         return self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
 
     def _prompt_gate_events(self) -> tuple[HookEvent, ...]:
@@ -351,13 +367,9 @@ class _GlassTurnsMixin:
         return tuple(events)
 
     def _hold_prompt_for_gate(self, prompt: str, events: tuple[HookEvent, ...], draft: str, *,
-                              include_attachments=True, extra_context: str = "") -> None:
+                              include_attachments=True, extra_context: str = "") -> bool:
         held_files = dict(self._attached_files) if include_attachments else {}
         held_images = dict(self._attached_images) if include_attachments else {}
-        if include_attachments and (self._attached_files or self._attached_images):
-            self._attached_files.clear()
-            self._attached_images.clear()
-            self._refresh_attachments()
         self._pending_prompt = (prompt, draft, include_attachments, extra_context, held_files, held_images)
         self.busy = True
         self._turn_started = time.monotonic()
@@ -378,6 +390,18 @@ class _GlassTurnsMixin:
             if view is not None and hasattr(view, "note_user_activity"):
                 view.note_user_activity()
         self.session_runs.start_gate(prompt, events, draft)
+        if self._pending_prompt is None:
+            # Rejected synchronously. The caller still owns the draft / queue entry.
+            if HookEvent.SESSION_START in events:
+                self._session_hooks_started = False
+            if overview is not None:
+                overview.on_turn_state_sync()
+            return False
+        if include_attachments and (self._attached_files or self._attached_images):
+            self._attached_files.clear()
+            self._attached_images.clear()
+            self._refresh_attachments()
+        return True
 
     async def _run_prompt_gate(self, prompt: str, events: tuple[HookEvent, ...]):
         runtime_setup = getattr(self, "_runtime_setup", None)
@@ -391,7 +415,7 @@ class _GlassTurnsMixin:
         return None
 
     def _restore_gate_draft(self, draft: str, held_files: dict, held_images: dict) -> None:
-        if not self.input.toPlainText():
+        if not (self.input.toPlainText() or self._attached_files or self._attached_images):
             if draft:
                 self.input.setPlainText(draft)
                 self._input_changed()
@@ -480,33 +504,22 @@ class _GlassTurnsMixin:
                     and getattr(self, "_clarification_reopen", None) is None):
                 show_question(self)
             return
-        if include_attachments and (held_files or held_images):
-            files, images = self._attached_files, self._attached_images
-            self._attached_files, self._attached_images = dict(held_files), dict(held_images)
-            started = False
-            try:
-                started = self._begin_turn(prompt, include_attachments=True, extra_context=extra_context)
-            finally:
-                if started is False:
-                    self._attached_files, self._attached_images = files, images
-                else:
-                    if self._attached_files or self._attached_images:
-                        files.update(self._attached_files)
-                        images.update(self._attached_images)
-                    self._attached_files, self._attached_images = files, images
-                self._refresh_attachments()
-            if started is False:
-                self._restore_gate_draft(draft, held_files, held_images)
-            return
-        started = self._begin_turn(prompt, include_attachments=include_attachments, extra_context=extra_context)
+        started = self._begin_turn(
+            prompt, include_attachments=include_attachments, extra_context=extra_context,
+            attachment_snapshot=(held_files, held_images),
+        )
         if started is False:
             self._restore_gate_draft(draft, held_files, held_images)
 
-    def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = ""):
+    def _begin_turn(self, prompt: str, *, include_attachments=True, extra_context: str = "",
+                    attachment_snapshot=None):
+        # Only an immediate send owns the live composer. A waiting turn owns
+        # its snapshot even when both dictionaries were empty at send time.
+        files, images = (self._attached_files, self._attached_images) if attachment_snapshot is None else attachment_snapshot
         if not self._require_configured_provider():
             return False
-        if include_attachments and self._attached_images:
-            resolved_images = self._resolve_images_dict(self._attached_images)
+        if include_attachments and images:
+            resolved_images = self._resolve_images_dict(images)
             if resolved_images is None:
                 return False
             submitted_images = list(resolved_images.values())
@@ -514,14 +527,11 @@ class _GlassTurnsMixin:
             submitted_images = []
         from codepulse.desktop.chat.desktop_clarification import close_question
         close_question(self)
-        self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, prompt)
-        self.input.history = self.prompt_history
-        if changed:
-            self._enqueue_persist(prompt_history.save, self.project / ".codepulse", list(self.prompt_history))
+        prompt_history.record_input(self, self.project, prompt)
         file_context = json.dumps(
-            [{"path": path, "content": content} for path, content in self._attached_files.items()],
+            [{"path": path, "content": content} for path, content in files.items()],
             ensure_ascii=False,
-        ) if include_attachments and self._attached_files else ""
+        ) if include_attachments and files else ""
         context_parts = []
         if self.goal_text:
             context_parts.append("用户设定的长期任务目标：\n" + self.goal_text)
@@ -604,7 +614,7 @@ class _GlassTurnsMixin:
                 quote = extract_clarification_questions(sent.attachment_context)
                 if quote:
                     row.set_clarification_quote(quote)
-            if include_attachments:
+            if include_attachments and attachment_snapshot is None:
                 self._attached_files.clear()
                 self._attached_images.clear()
                 self._refresh_attachments()
@@ -645,8 +655,27 @@ class _GlassTurnsMixin:
             resuming_head.activity.resume_from_input(self._turn_started)
         prompt = next((m.content for m in reversed(self.conversation.history)
                        if m.role == "user" and m.content), "")
-        self.transcript.start_activity(self._turn_started, continuation=resuming_head is not None,
-                                       prompt=None if resuming_head else prompt)
+        head_has_prompt = bool(
+            resuming_head is not None
+            and resuming_head.activity is not None
+            and resuming_head.activity._history_prompt
+        )
+        self.transcript.start_activity(
+            self._turn_started,
+            continuation=resuming_head is not None,
+            prompt=None if head_has_prompt else prompt,
+        )
+        current_row = self.transcript.current
+        if (
+            resuming_head is not None
+            and current_row is not None
+            and getattr(current_row, '_resumed_after_failure', False)
+            and current_row.activity is not None
+            and current_row.activity.timeline is not None
+        ):
+            current_row.activity.timeline.add_resume_marker('已从中断处继续')
+            if hasattr(self.transcript, '_sync_row_gaps'):
+                self.transcript._sync_row_gaps()
         self._input_changed()
         self._refresh_speed_meter()
         self._set_status("")
@@ -716,10 +745,11 @@ class _GlassTurnsMixin:
         detail = ChatPlainTextEdit(dialog)
         detail.setReadOnly(True)
         detail.setFont(text_font(14, mono=True))
-        detail.setStyleSheet(
+        theme.style_widget(
+            detail,
             f"font-family:{typography.font_css(mono=True)};"
             f" font-weight:{typography.font_weight(mono=True)}; font-size:14px;")
-        detail.setFixedHeight(170)
+        set_ui_height(detail, 170)
         layout.addWidget(listing, 1)
         layout.addWidget(detail)
         actions = QHBoxLayout()

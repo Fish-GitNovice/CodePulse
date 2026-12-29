@@ -160,7 +160,9 @@ def test_change_view_saves_patch_and_double_click_opens_the_file(window, monkeyp
                         lambda *args, **kwargs: (str(target), ''))
     workspace.save_changes.click()
     saved = target.read_text(encoding='utf-8')
-    assert '当前会话文件变更' in saved and '+value = 24' in saved
+    assert 'diff --git a/main.py b/main.py' in saved
+    assert '-value = 1' in saved and '+value = 24' in saved
+    assert '当前会话文件变更' not in saved
     item = next(workspace.change_list.item(index) for index in range(workspace.change_list.count())
                 if workspace.change_list.item(index).text() == 'main.py')
     workspace.change_list.itemActivated.emit(item)
@@ -192,14 +194,14 @@ def test_home_actions_are_centered_rows_with_real_targets(window, qapp):
     assert workspace.pages.currentWidget() is workspace.home
     home = workspace.home
     assert [row.text() for row in home.actions] == ['打开浏览器', '查看工作空间', '查看变更', '打开终端']
-    # 2×2 模块化 Bento 卡片网格水平居中，四张卡等高且分居两行两列。
+    # 极简无边框单列目录：水平居中，四行等高左对齐且自上而下依次排列。
     expected_w = min(home.WIDTH, home.width() - 40)
     assert home.block.width() == expected_w
     assert abs(home.block.x() + home.block.width() / 2 - home.width() / 2) <= 1
     assert all(row.height() == row.HEIGHT for row in home.actions)
-    assert home.actions[0].y() == home.actions[1].y()
-    assert home.actions[2].y() == home.actions[3].y() > home.actions[0].y()
-    assert home.actions[0].x() == home.actions[2].x() < home.actions[1].x()
+    assert len({row.x() for row in home.actions}) == 1
+    assert [row.y() for row in home.actions] == sorted(row.y() for row in home.actions)
+    assert home.actions[0].y() < home.actions[1].y() < home.actions[2].y() < home.actions[3].y()
     home.actions[2].click()
     assert workspace.pages.currentWidget() is workspace.changes_page
 

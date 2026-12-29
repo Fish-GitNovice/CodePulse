@@ -236,8 +236,8 @@ def test_session_status_dots_do_not_erase_title(qapp, mode, compact, pinned, run
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
-def test_compact_row_fades_title_clear_of_timestamp(qapp, mode):
-    """长标题在小号时间左侧渐隐，墨迹不能压进时间文字里。"""
+def test_compact_row_hides_timestamp_and_fades_title_at_right_edge(qapp, mode):
+    """紧凑会话行不绘制行尾相对时间，长标题铺满并在右侧留白前平滑渐隐。"""
     before = theme.current()
     theme.set_theme(mode)
     listing = QListWidget()
@@ -246,36 +246,35 @@ def test_compact_row_fades_title_clear_of_timestamp(qapp, mode):
     item = QListWidgetItem(title, listing)
     item.setData(navigation.TIP_ROLE, ('', time.time() - 7200, '空间', ''))
     state = QStyle.StateFlag.State_None
+    row_rect = QRect(0, 0, 320, navigation.ConversationDelegate.COMPACT_ROW_HEIGHT)
 
-    def changed_pixels(before, after):
-        return {(x, y) for x in range(before.width()) for y in range(before.height())
-                if before.pixelColor(x, y) != after.pixelColor(x, y)}
+    def changed_pixels(before_img, after_img):
+        return {(x, y) for x in range(before_img.width()) for y in range(before_img.height())
+                if before_img.pixelColor(x, y) != after_img.pixelColor(x, y)}
 
     try:
-        full, _ = _paint_row(listing, item, state, QRect(0, 0, 383, 30))
+        full, _ = _paint_row(listing, item, state, row_rect)
         item.setText('')
-        stamp_only, _ = _paint_row(listing, item, state, QRect(0, 0, 383, 30))
+        with_stamp_meta, _ = _paint_row(listing, item, state, row_rect)
         item.setData(navigation.TIP_ROLE, ('', 0, '空间', ''))
-        blank, _ = _paint_row(listing, item, state, QRect(0, 0, 383, 30))
+        blank, _ = _paint_row(listing, item, state, row_rect)
 
-        stamp_pixels = changed_pixels(blank, stamp_only)
-        assert stamp_pixels, '行尾应该画出了相对时间'
-        title_pixels = changed_pixels(stamp_only, full)
+        assert changed_pixels(blank, with_stamp_meta) == set(), '紧凑行常态不应绘制行尾相对时间'
+        title_pixels = changed_pixels(blank, full)
         assert title_pixels, '行内应该画出了标题'
         title_alpha = [full.pixelColor(x, y).alpha() for x, y in title_pixels]
         assert any(0 < alpha < 100 for alpha in title_alpha), '渐隐尾部应该包含低透明度文字'
-        stamp_left = min(x for x, _ in stamp_pixels)
         title_right = max(x for x, _ in title_pixels)
-        assert title_right < stamp_left, '标题墨迹压进了相对时间'
-        # 标题得真的长到触发渐隐、延伸到时间附近，用例才算覆盖到这条路径。
-        assert title_right >= stamp_left - 40
+        area_right = theme.sidebar_row_area(row_rect).right()
+        assert area_right - 22 <= title_right <= area_right - 10, '标题应铺展至胶囊右缘留白处再渐隐'
     finally:
         listing.close()
         theme.set_theme(before)
 
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
-def test_compact_hover_replaces_time_with_menu_without_shifting_title(qapp, mode):
+def test_compact_hover_reveals_menu_and_keeps_title_anchor(qapp, mode):
+    """选中态不画时间戳与菜单点；悬停时浮现行尾「⋯」，标题左侧起笔与字形零偏移。"""
     before = theme.current()
     theme.set_theme(mode)
     listing = QListWidget()
@@ -285,20 +284,23 @@ def test_compact_hover_replaces_time_with_menu_without_shifting_title(qapp, mode
     item.setData(navigation.TIP_ROLE, payload)
     selected = QStyle.StateFlag.State_Selected
     hovered = selected | QStyle.StateFlag.State_MouseOver
+    row_rect = QRect(0, 0, 320, navigation.ConversationDelegate.COMPACT_ROW_HEIGHT)
     try:
-        time_only, _ = _paint_row(listing, item, selected)
-        menu_only, _ = _paint_row(listing, item, hovered)
+        selected_with_meta, _ = _paint_row(listing, item, selected, row_rect)
+        menu_only, _ = _paint_row(listing, item, hovered, row_rect)
         item.setData(navigation.TIP_ROLE, ('', 0, '空间', ''))
-        without_time, _ = _paint_row(listing, item, hovered)
-        assert menu_only == without_time, '悬停时不应继续绘制时间'
-        assert menu_only != time_only, '悬停时应将时间替换为菜单'
-        assert _dark_pixels(menu_only, QRect(292, 8, 20, 14), 700) > 0
+        selected_without_meta, _ = _paint_row(listing, item, selected, row_rect)
+        without_time_hover, _ = _paint_row(listing, item, hovered, row_rect)
+        assert selected_with_meta == selected_without_meta, '选中态不应绘制行尾时间'
+        assert menu_only == without_time_hover, '悬停时不应绘制行尾时间'
+        assert menu_only != selected_with_meta, '悬停时应显示行尾三点菜单'
+        assert _dark_pixels(menu_only, QRect(292, 6, 20, 16), 700) > 0
 
         item.setData(navigation.TIP_ROLE, payload)
-        item.setText('长标题在悬停时应该保留原来的渐隐位置以及可见内容')
-        plain, _ = _paint_row(listing, item, selected)
-        hover, _ = _paint_row(listing, item, hovered)
-        assert plain.copy(QRect(0, 0, 250, 30)) == hover.copy(QRect(0, 0, 250, 30))
+        item.setText('长标题在悬停时应该保持左侧字形稳定，并在右侧三点菜单前平滑渐隐')
+        plain, _ = _paint_row(listing, item, selected, row_rect)
+        hover, _ = _paint_row(listing, item, hovered, row_rect)
+        assert plain.copy(QRect(0, 0, 240, row_rect.height())) == hover.copy(QRect(0, 0, 240, row_rect.height()))
     finally:
         listing.close()
         theme.set_theme(before)
@@ -592,27 +594,27 @@ def _dark_pixels(image, rect, threshold=520):
     return count
 
 
-def test_selected_row_uses_soft_grey_surface_consistent_title_weight_and_time(qapp):
-    """当前会话使用柔和圆角底色 + 恒定 Medium(500) 标题字重（避免中英混排点击跳动）+ 行尾相对时间。"""
+def test_selected_row_uses_soft_grey_pill_consistent_title_weight_without_time(qapp):
+    """当前会话使用大圆角柔和底色 + 恒定 Regular(400) 标题字重，行尾不显示相对时间。"""
     before = theme.current()
     theme.set_theme('light')
     listing = QListWidget()
     listing.setProperty('compactConversation', True)
     item = QListWidgetItem('协助实现待定需求', listing)
     item.setData(navigation.TIP_ROLE, ('协助实现待定需求', time.time() - 420, '空间', ''))
+    row_rect = QRect(0, 0, 320, navigation.ConversationDelegate.COMPACT_ROW_HEIGHT)
     try:
-        selected, delegate = _paint_row(listing, item, QStyle.StateFlag.State_Selected)
-        plain, _ = _paint_row(listing, item, QStyle.StateFlag.State_None)
-        # 行内缩进区没有文字，采到的就是底色；未选中行不铺底色。
-        assert selected.pixelColor(8, 15) == theme.token_color('session_selected')
-        assert plain.pixelColor(8, 15).alpha() == 0
-        # 行尾时间（"7分钟前"）落在右侧那一段。
-        assert _dark_pixels(selected, QRect(236, 6, 80, 18), 700) > 0
-        # 常态与选中态保持同一原生 Medium(500) 字重，中英文字形与宽度完全稳定。
-        assert delegate._title_font.weight() == 500
+        selected, delegate = _paint_row(listing, item, QStyle.StateFlag.State_Selected, row_rect)
+        plain, _ = _paint_row(listing, item, QStyle.StateFlag.State_None, row_rect)
+        # 行内缩进区没有文字，采到的就是底色；圆角较大故外角透明、中线实心；未选中行不铺底色。
+        assert selected.pixelColor(1, 1).alpha() == 0
+        assert selected.pixelColor(8, row_rect.height() // 2) == theme.token_color('session_selected')
+        assert plain.pixelColor(8, row_rect.height() // 2).alpha() == 0
+        # 紧凑行不绘制行尾相对时间，短标题右侧保持干净留白。
+        assert _dark_pixels(selected, QRect(236, 4, 80, row_rect.height() - 8), 700) == 0
+        # 常态与选中态保持同一原生 Regular(400) 字重，中英文字形与宽度完全稳定。
+        assert delegate._title_font.weight() == 400
         assert delegate._title_strong_font.weight() == delegate._title_font.weight()
-        assert delegate._detail_font.pixelSize() < delegate._title_font.pixelSize()
-        assert delegate._detail_font.weight() <= delegate._title_font.weight()
     finally:
         listing.close()
         theme.set_theme(before)

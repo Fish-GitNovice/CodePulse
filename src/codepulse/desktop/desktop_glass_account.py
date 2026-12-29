@@ -119,6 +119,9 @@ class _GlassAccountMixin:
         close_settings: bool = False,
     ) -> None:
         """收起同级顶层浮层与悬浮提示卡，避免多个顶层界面或卡片互相叠加。"""
+        if exclude != "inbox" and getattr(self, "_inbox_active", False):
+            from codepulse.desktop.shell.desktop_inbox import close_inbox
+            close_inbox(self)
         if exclude != "command_palette":
             palette = getattr(self, "_command_palette", None)
             if palette is not None and isValid(palette) and palette.isVisible():
@@ -176,12 +179,6 @@ class _GlassAccountMixin:
                 close_usage(self)
             else:
                 self._usage_active = False
-        if exclude != "inbox":
-            if getattr(self, "_inbox_active", False) or getattr(self, "_inbox_page", None) is not None:
-                from codepulse.desktop.shell.desktop_inbox import close_inbox
-                close_inbox(self)
-            else:
-                self._inbox_active = False
         if exclude != "runtime":
             if getattr(self, "_runtime_active", False) or getattr(self, "_runtime_page", None) is not None:
                 from codepulse.desktop.shell.desktop_runtime_panel import close_runtime
@@ -340,7 +337,6 @@ class _GlassAccountMixin:
         dialog = None
         builder = None
         reused = False
-        needs_settle = False
         if not plugin_id:
             cached = self._take_settings_cache()
             if cached is not None:
@@ -350,7 +346,7 @@ class _GlassAccountMixin:
                     bridge = getattr(cached_dialog, "web_bridge", None)
                     if bridge is not None:
                         bridge.prepare_reopen()
-                        needs_settle = bridge.sync_full_state("general")
+                        bridge.sync_full_state("general")
                     dialog, builder, reused = cached_dialog, cached_builder, True
                 except Exception:
                     self._settings_cache = (cached_dialog, cached_builder)
@@ -441,7 +437,7 @@ class _GlassAccountMixin:
             if embedded:
                 self.main_stack.setCurrentWidget(self.chat_panel)
                 self.main_stack.removeWidget(dialog)
-                QTimer.singleShot(0, self, self._layout_stage)
+                self._layout_stage()
             reusable = (not embedded and not plugin_id
                         and callable(getattr(dialog, "_web_dispose", None))
                         and not getattr(self, "_closing", False))
@@ -484,10 +480,6 @@ class _GlassAccountMixin:
             if dialog.isVisible():
                 dialog.hide()
             dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
-        if reused and needs_settle:
-            # 状态与上次不同，隐藏页要异步整页套用：等 JS 回执（≤80ms 兜底）
-            # 再上屏，避免窗口先显示旧内容、随后整页 swap 的闪烁。
-            self._wait_for_reopen_settle(dialog, dialog.web_bridge)
         if getattr(self, "_closing", False) or self._settings_dialog is not dialog or not isValid(dialog):
             return
         prepare = getattr(dialog, "prepare_for_show", None)
@@ -501,30 +493,6 @@ class _GlassAccountMixin:
             view = getattr(dialog, "web_view", None)
             if view is not None and isValid(view):
                 QTimer.singleShot(0, view, view.setFocus)
-
-    def _wait_for_reopen_settle(self, dialog, bridge):
-        """等隐藏的 Web 页把重开状态应用完再继续上屏；ack 丢失时 80ms 兜底放行。"""
-        if bridge is None or not getattr(bridge, "_js_ready", False):
-            return
-        if not isValid(dialog):
-            return
-        loop = QEventLoop()
-
-        def _settled():
-            if loop.isRunning():
-                loop.quit()
-
-        try:
-            bridge.reopenSettled.connect(_settled)
-        except (RuntimeError, TypeError):
-            return
-        QTimer.singleShot(80, loop.quit)
-        # 只放行 socket/定时器等内部事件，不响应用户输入，避免等待窗口里误触。
-        loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-        try:
-            bridge.reopenSettled.disconnect(_settled)
-        except (RuntimeError, TypeError):
-            pass
 
     def _apply_settings(self, preferences, *, changed_fields=None, announce=True):
         if self.providers and (changed_fields is None or "provider_index" in changed_fields):
@@ -592,10 +560,7 @@ class _GlassAccountMixin:
 
         if hasattr(self.input, "reset_history_navigation"):
             self.input.reset_history_navigation()
-        self.prompt_history, changed = prompt_history.append_memory(self.prompt_history, text)
-        self.input.history = self.prompt_history
-        if changed:
-            self._enqueue_persist(prompt_history.save, self.project / ".codepulse", list(self.prompt_history))
+        prompt_history.record_input(self, self.project, text)
         desktop_glass.threading.Thread(
             target=run_command,
             args=(text, self.command_registry, self.command_ui),

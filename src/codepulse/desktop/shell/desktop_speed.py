@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.session_telemetry import (
     SessionTelemetry,
     TelemetrySummary,
@@ -162,6 +163,10 @@ class SessionStatsPopup(QWidget):
         self._tokens_val.setText(
             format_tokens_compact(summary.total_tokens) if summary.total_tokens > 0 else "0"
         )
+        self._tokens_val.setToolTip(
+            f"含 {summary.undated_tokens:,} 个缺少明细的历史 Token，未计入速度和费用估算。"
+            if summary.undated_tokens else ""
+        )
         self._cost_val.setText(format_cost_usd(summary.cost_usd))
         self._avg_speed_val.setText(format_speed_tps(summary.avg_tps) if summary.avg_tps > 0 else "-")
         self._peak_speed_val.setText(format_speed_tps(summary.peak_tps) if summary.peak_tps > 0 else "-")
@@ -212,7 +217,7 @@ class SessionStatsPopup(QWidget):
         ink = theme.token("ink")
         muted = theme.token("muted")
         border = theme.token("border")
-        font_css = typography.font_css()
+        font_css = UI_FONT_STACK_CSS
         scale_key = round(float(typography.ui_scale()), 3)
         key = (ink, muted, border, font_css, scale_key)
         if self._style_key == key:
@@ -220,16 +225,19 @@ class SessionStatsPopup(QWidget):
         self._style_key = key
         val_font = _tabular_font(typography.control_font(11.0))
         val_font.setWeight(QFont.Weight.Medium)
-        self._title.setStyleSheet(
-            f"background:transparent; border:none; color:{muted}; font-size:10px; font-weight:500; font-family:{font_css};"
+        theme.apply_stylesheet(
+            self._title,
+            f"background:transparent; border:none; color:{muted}; font-size:10px; font-weight:500; font-family:{font_css};",
         )
         for k_lbl, v_lbl in self._rows:
-            k_lbl.setStyleSheet(
-                f"background:transparent; border:none; color:{muted}; font-size:11px; font-weight:400; font-family:{font_css};"
+            theme.apply_stylesheet(
+                k_lbl,
+                f"background:transparent; border:none; color:{muted}; font-size:11px; font-weight:400; font-family:{font_css};",
             )
             v_lbl.setFont(val_font)
-            v_lbl.setStyleSheet(
-                f"background:transparent; border:none; color:{ink}; font-size:11px; font-weight:500; font-family:{font_css};"
+            theme.apply_stylesheet(
+                v_lbl,
+                f"background:transparent; border:none; color:{ink}; font-size:11px; font-weight:500; font-family:{font_css};",
             )
         self._divider.setStyleSheet(f"background:{border}; border:none;")
 

@@ -979,6 +979,31 @@ def test_hover_card_combines_project_and_time_into_single_meta_row(qapp, popup_o
     card.close()
 
 
+def test_hover_card_cjk_title_and_meta_never_clip_and_strip_inline_code_ticks(qapp, popup_owner):
+    """混排中文回退字体（Noto Sans SC）行高高于主字体 Inter，不能被 lineSpacing()*2+2 裁切，且去掉行内代码反引号。"""
+    from codepulse.desktop.theme.desktop_popup import _shaped_height
+    from codepulse.sessions import Message, title_from_messages
+
+    raw = "我要开发一个单文件 HTML（`index.html`）的雨夜港口 3D 第一人称视角探索网页"
+    assert "`" not in title_from_messages([Message("user", raw)])
+    assert "index.html" in title_from_messages([Message("user", raw)])
+
+    popup_owner.resize(900, 500)
+    card = HoverCard(popup_owner)
+    card.show_for(raw, "5 天前", "默认工作区", QRect(20, 40, 200, 28))
+    qapp.processEvents()
+    assert "`" not in card.title.text()
+    assert card.title.height() >= _shaped_height(card.title, card.title.text(), card.title.width())
+    assert card.title.height() >= card.title.heightForWidth(card.title.width()) - 1
+    meta_need = max(
+        _shaped_height(card.project, card.project.text(), card.project.width()),
+        _shaped_height(card.time, card.time.text(), card.time.width()),
+    )
+    assert card.meta.height() >= meta_need
+    assert card.title.geometry().bottom() < card.meta.geometry().top()
+    card.close()
+
+
 def test_popup_gaussian_shadow_has_smooth_decay_and_subtle_border(qapp, popup_owner):
     """全项目浮层在浅色下应具备轻柔连续扩散的底部阴影与极细轮廓，不留平直灰条。"""
     from codepulse.desktop.theme.desktop_popup import WhitePopup, popup_card_border

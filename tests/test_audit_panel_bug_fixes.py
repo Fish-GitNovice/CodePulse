@@ -396,7 +396,7 @@ def test_activity_thought_toggle_matches_row_title_typography(qapp):
         activity = msg.add_activity()
         thought = ActivityThought(activity.process_content, font=activity._reasoning_font)
         row_title = RowTitle(activity.process_content)
-        expected = sz - 1
+        expected = sz
         assert row_title.verb_font.pixelSize() == expected
         assert thought.toggle.label_font.pixelSize() == expected
         assert thought.toggle._preview_font().pixelSize() == expected

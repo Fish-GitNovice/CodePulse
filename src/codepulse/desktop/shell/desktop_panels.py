@@ -54,6 +54,7 @@ from codepulse.desktop.theme.desktop_theme_prefs import (  # noqa: F401
     committed_theme,
 )
 from codepulse.desktop.theme.desktop_typography import text_font
+from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.desktop.settings.desktop_settings_window import FloatingSettingsWindow
 from codepulse.desktop.theme.desktop_wallpaper import WallpaperCanvas
 from codepulse.llm.validator import (
@@ -1135,14 +1136,15 @@ class ContextPopup(QWidget):
 
         ink = theme.token("ink")
         muted = theme.token("muted")
-        font_css = typography.font_css()
+        font_css = UI_FONT_STACK_CSS
 
         name_colour = muted
         name_size = self.COMPACT_ROW_PX if compact else self.ROW_PX
         lbl = QLabel(name, row)
-        lbl.setStyleSheet(
+        theme.apply_stylesheet(
+            lbl,
             f"background:transparent; border:none; color:{name_colour}; font-size:{name_size}px;"
-            f" font-weight:400; font-family:{font_css};"
+            f" font-weight:400; font-family:{font_css};",
         )
         self._selectable(lbl)
 
@@ -1167,9 +1169,10 @@ class ContextPopup(QWidget):
             tok.setToolTip(f"{tokens:,} tokens")
             tok.setFont(self._tabular_font(tok_size, 400))
             tok.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            tok.setStyleSheet(
+            theme.apply_stylesheet(
+                tok,
                 f"background:transparent; border:none; color:{muted}; font-size:{tok_size}px;"
-                f" font-weight:400; font-family:{font_css};"
+                f" font-weight:400; font-family:{font_css};",
             )
             layout.addWidget(self._selectable(tok))
 
@@ -1178,9 +1181,10 @@ class ContextPopup(QWidget):
         pct_lbl.setFont(self._tabular_font(pct_size, 500))
         pct_lbl.setFixedWidth(self._pct_column_width())
         pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        pct_lbl.setStyleSheet(
+        theme.apply_stylesheet(
+            pct_lbl,
             f"background:transparent; border:none; color:{ink}; font-size:{pct_size}px;"
-            f" font-weight:500; font-family:{font_css};"
+            f" font-weight:500; font-family:{font_css};",
         )
         layout.addWidget(self._selectable(pct_lbl))
 
@@ -1539,22 +1543,24 @@ class ContextPopup(QWidget):
         muted = theme.token("muted")
         border = theme.token("border")
         headroom_color = theme.token(self._headroom_tone)
-        font_css = typography.font_css()
+        font_css = UI_FONT_STACK_CSS
         key = (ink, muted, border, headroom_color, font_css, round(float(typography.ui_scale()), 3))
         if getattr(self, "_style_key", None) == key:
             return
         self._style_key = key
 
         def style(label: QLabel, size: int, weight: int, color: str) -> None:
-            label.setFont(self._tabular_font(size, weight))
-            label.setStyleSheet(
+            css_weight = typography.css_font_weight(weight)
+            label.setFont(self._tabular_font(size, css_weight))
+            theme.apply_stylesheet(
+                label,
                 f"background:transparent; border:none; color:{color}; font-size:{size}px;"
-                f" font-weight:{weight}; font-family:{font_css};"
+                f" font-weight:{css_weight}; font-family:{font_css};",
             )
 
         style(self._title, self.TITLE_PX, 500, ink)
         style(self._model_note, 11, 400, muted)
-        style(self.usage, self.USAGE_PX, 600, ink)
+        style(self.usage, self.USAGE_PX, 700, ink)
         style(self._fraction, self.FRACTION_PX, 500, ink)
         style(self._threshold, 10, 400, muted)
         style(self._headroom, 10, 400, headroom_color)
@@ -2783,7 +2789,7 @@ def _store_preferences(settings, preferences: Preferences, *, fields=PREFERENCE_
     if "theme" in fields:
         settings.setValue(THEME_COMMIT_KEY, preferences.theme)
     if "chat_font_family" in fields:
-        settings.setValue(font_version_key, 4)
+        settings.setValue(font_version_key, 5)
     try:
         _sync_settings(settings)
     except OSError as exc:

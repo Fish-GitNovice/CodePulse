@@ -35,7 +35,6 @@ class ReferenceChrome:
         automation = getattr(w, '_automation_active', False)
         plugins = getattr(w, '_plugins_active', False)
         usage = getattr(w, '_usage_active', False)
-        inbox = getattr(w, '_inbox_active', False)
         runtime = getattr(w, '_runtime_active', False)
         plugin_config = settings and bool(getattr(w._settings_dialog, '_plugin_id', None))
         sidebar = w.navigation_sidebar
@@ -47,7 +46,7 @@ class ReferenceChrome:
             dest_checked = settings and not plugin_config
             if navigation.settings_destination.isChecked() != dest_checked:
                 navigation.settings_destination.setChecked(dest_checked)
-        show_dest = bool(embedded_settings or automation or plugins or usage or inbox or runtime)
+        show_dest = bool(embedded_settings or automation or plugins or usage or runtime)
         if w.conversation_header.isHidden() != show_dest:
             w.conversation_header.setVisible(not show_dest)
         if w.destination_title.isHidden() == show_dest:
@@ -63,8 +62,8 @@ class ReferenceChrome:
         dest_text = (f"插件 / {plugin_title}" if plugin_config and plugin_title else
                      "插件" if plugin_config else
                      "设置" if embedded_settings else
-                     "收件箱" if inbox else
-                     "运行与诊断" if runtime else
+                     "任务中心 / 系统诊断" if runtime and getattr(w._runtime_page, "in_diagnostics", False) else
+                     "任务中心" if runtime else
                      "定时任务" if automation else
                      "用量统计" if usage else "插件")
         if w.destination_title.text() != dest_text:

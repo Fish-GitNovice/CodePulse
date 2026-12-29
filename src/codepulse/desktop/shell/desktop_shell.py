@@ -251,7 +251,6 @@ class WindowCommandBar(QFrame):
             else (getattr(self.w, '_automation_active', False)
                   or getattr(self.w, '_plugins_active', False)
                   or getattr(self.w, '_usage_active', False)
-                  or getattr(self.w, '_inbox_active', False)
                   or getattr(self.w, '_runtime_active', False))
         )
         self.files_action.setEnabled(self.w._settings_dialog is None and not has_aux)

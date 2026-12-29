@@ -54,11 +54,17 @@ from codepulse.desktop.shell.desktop_overview_rows import (
     _PulseStatusBadge,
     _QuickActionRow,
     _SectionHeader,
+    _StatusMetaLabel,
+    _StatusSummaryCard,
     _StepIndicator as _StepIndicator,
     _StepProgressBar,
     _SubagentRow,
+    _TimePillLabel,
     _TimelineRailDot as _TimelineRailDot,
+    _ToolBreakdownBar,
     _ToolCallRow,
+    _ToolFadeScrollArea,
+    _ToolFilterStrip,
     _activate_layouts_bottom_up,
     _build_constellation_mesh as _build_constellation_mesh,
     _divider,
@@ -75,10 +81,13 @@ from codepulse.desktop.shell.desktop_overview_state import (
     PlanStepItem,
     SubagentItem,
     ToolCallItem,
+    _compact_parent_dir,
+    classify_tool_call,
+    tool_category_label,
 )
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme.desktop_popup import PopupToggle, popup_open
-from codepulse.desktop.theme.desktop_scrollbars import RevealScrollArea
+from codepulse.desktop.theme.desktop_scrollbars import ContainWheelMixin, RevealScrollArea
 from codepulse.desktop.theme.desktop_spinner import PERIOD as SPINNER_PERIOD
 from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.glass.controls import flat_button
@@ -92,6 +101,10 @@ CARD_RADIUS = 14
 DOCK_FRAME_MARGINS = (2, 6, 10, 10)
 DOCK_SCROLL_RESERVE = 14
 DOCK_NAV_RAIL_RESERVE = 36
+
+
+class _ContainedScrollArea(ContainWheelMixin, RevealScrollArea):
+    """Scroll area that keeps wheel events from chaining into outer panels or transcript."""
 
 
 class OverviewPanelContent(QWidget):
@@ -125,6 +138,8 @@ class OverviewPanelContent(QWidget):
         self._tool_rows: list[_ToolCallRow] = []
         self._tool_rows_generation = 0
         self._tool_rows_pending: tuple[ToolCallItem, ...] = ()
+        self._tool_filter: str = "all"
+        self._tool_row_hints: dict[str, str] = {}
         self._anim_started = time.monotonic()
 
         self.setObjectName("overviewContent")
@@ -178,7 +193,7 @@ class OverviewPanelContent(QWidget):
 
     def _build_body_scroll(self, root: QVBoxLayout) -> None:
         """构建概览面板滚动主体与各个业务分区。"""
-        self.scroll = RevealScrollArea(self)
+        self.scroll = _ContainedScrollArea(self)
         self.scroll.setObjectName("overviewScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -321,43 +336,74 @@ class OverviewPanelContent(QWidget):
 
         self.plan_body_widget = QWidget(plan_inner)
         plan_body = QVBoxLayout(self.plan_body_widget)
-        plan_body.setContentsMargins(0, 2, 0, 2)
+        plan_body.setContentsMargins(0, 3, 0, 2)
         plan_body.setSpacing(6)
 
+        card_outer = QHBoxLayout()
+        card_outer.setContentsMargins(6, 0, 11, 0)
+        card_outer.setSpacing(0)
+        self.status_card = _StatusSummaryCard(self.plan_body_widget)
+        card_layout = QVBoxLayout(self.status_card)
+        card_layout.setContentsMargins(11, 10, 11, 10)
+        card_layout.setSpacing(9)
+
         status_row = QHBoxLayout()
-        status_row.setContentsMargins(8, 2, 13, 2)
+        status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(10)
-        self.status_orb = _PulseStatusBadge(self.plan_body_widget)
+        self.status_orb = _PulseStatusBadge(self.status_card)
         status_row.addWidget(self.status_orb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        head_line = QHBoxLayout()
+        head_line.setContentsMargins(0, 0, 0, 0)
+        head_line.setSpacing(8)
         self._status_headline_raw = "当前会话就绪"
         self.status_headline = centered_label("当前会话就绪", "overviewStatusHeadline")
-        self.status_headline.setFont(_ov_font(13, weight=500))
+        self.status_headline.setProperty("emphasis", False)
+        self.status_headline.setFont(_ov_font(13, weight=400))
         self.status_headline.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_headline.installEventFilter(self)
         theme.style_widget(
             self.status_headline,
             f"QLabel#overviewStatusHeadline {{ color:@ink; font-family:{_OVERVIEW_FONT_CSS}; font-size:13px; font-weight:400; background:transparent; }}"
             'QLabel#overviewStatusHeadline[emphasis="true"] { font-weight:500; }',
         )
-        status_row.addWidget(self.status_headline, 1)
-        self.progress_pct_label = centered_label("0%", "overviewProgressPct")
-        self.progress_pct_label.setFont(_ov_font(12, weight=400))
-        theme.style_widget(
-            self.progress_pct_label,
-            f"color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; background:transparent;",
-        )
-        status_row.addWidget(self.progress_pct_label, 0)
-        plan_body.addLayout(status_row)
+        head_line.addWidget(self.status_headline, 1)
+        self.progress_pct_label = _TimePillLabel("0%", self.status_card)
+        self.progress_pct_label.setObjectName("overviewProgressPct")
+        head_line.addWidget(self.progress_pct_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        text_col.addLayout(head_line)
 
-        bar_wrap = QHBoxLayout()
-        bar_wrap.setContentsMargins(8, 2, 13, 2)
+        self._status_meta_raw = ""
+        self.status_meta_label = _StatusMetaLabel("", self.status_card)
+        self.status_meta_label.setObjectName("overviewStatusMeta")
+        self.status_meta_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_meta_label.hide()
+        text_col.addWidget(self.status_meta_label)
+        status_row.addLayout(text_col, 1)
+        card_layout.addLayout(status_row)
+
+        self.dot_bar_wrap = QWidget(self.status_card)
+        bar_wrap = QHBoxLayout(self.dot_bar_wrap)
+        bar_wrap.setContentsMargins(0, 0, 0, 0)
         bar_wrap.setSpacing(0)
-        self.dot_bar = _StepProgressBar(self.plan_body_widget)
+        self.dot_bar = _StepProgressBar(self.dot_bar_wrap)
         bar_wrap.addWidget(self.dot_bar, 1)
-        plan_body.addLayout(bar_wrap)
+        card_layout.addWidget(self.dot_bar_wrap)
+
+        self.tool_breakdown_bar = _ToolBreakdownBar(self.status_card)
+        self.tool_breakdown_bar.filterRequested.connect(self._on_breakdown_filter_clicked)
+        self.tool_breakdown_bar.hide()
+        card_layout.addWidget(self.tool_breakdown_bar)
+
+        card_outer.addWidget(self.status_card, 1)
+        plan_body.addLayout(card_outer)
 
         self.plan_steps_widget = QWidget(self.plan_body_widget)
         self.plan_steps_layout = QVBoxLayout(self.plan_steps_widget)
-        self.plan_steps_layout.setContentsMargins(0, 0, 5, 0)
+        self.plan_steps_layout.setContentsMargins(6, 0, 11, 0)
         self.plan_steps_layout.setSpacing(2)
         plan_body.addWidget(self.plan_steps_widget)
 
@@ -368,19 +414,23 @@ class OverviewPanelContent(QWidget):
         body_layout.addWidget(self.plan_section)
 
     def _build_tools_section(self, plan_body: QVBoxLayout) -> None:
-        """构建工具调用时间线与底部/顶部折叠汇总条。"""
+        """构建工具调用分类筛选条、渐隐时间线与底部/顶部折叠汇总条。"""
         self.tools_section = QWidget(self.plan_body_widget)
         self._tools_layout = QVBoxLayout(self.tools_section)
-        self._tools_layout.setContentsMargins(0, 2, 0, 0)
-        self._tools_layout.setSpacing(6)
+        self._tools_layout.setContentsMargins(0, 0, 0, 0)
+        self._tools_layout.setSpacing(3)
         self._tools_bar_on_top = False
 
-        self.tools_scroll = RevealScrollArea(self.tools_section)
+        self.tools_filter_strip = _ToolFilterStrip(self._on_tool_filter_changed, self.tools_section)
+        self.tools_filter_strip.hide()
+        self._tools_layout.addWidget(self.tools_filter_strip)
+
+        self.tools_scroll = _ToolFadeScrollArea(self.tools_section)
         self.tools_scroll.setObjectName("overviewToolsScroll")
         self.tools_scroll.setWidgetResizable(True)
         self.tools_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.tools_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.tools_scroll.setMaximumHeight(ui_px(136))
+        self.tools_scroll.setMaximumHeight(ui_px(156))
         tools_sb = self.tools_scroll.verticalScrollBar()
         if hasattr(tools_sb, "HANDLE_RIGHT_GAP"):
             tools_sb.HANDLE_RIGHT_GAP = 1
@@ -390,12 +440,18 @@ class OverviewPanelContent(QWidget):
         theme.style_widget(
             self.tools_list_widget,
             "QWidget { background:transparent; }"
-            f"QLabel#overviewToolName {{ color:@ink; font-family:{_OVERVIEW_FONT_CSS}; font-size:13px; font-weight:400; background:transparent; }}"
-            f"QLabel#overviewToolDur {{ color:@muted; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; background:transparent; }}",
+            f"QLabel#overviewToolName {{ color:@ink; font-family:{_OVERVIEW_FONT_CSS}; font-size:12px; font-weight:400; background:transparent; }}"
+            f"QLabel#overviewToolHint {{ color:@faint; font-family:{_OVERVIEW_FONT_CSS}; font-size:11px; font-weight:400; background:transparent; }}"
+            f"QLabel#overviewToolDur {{ color:@faint; font-family:{_OVERVIEW_FONT_CSS}; font-size:11px; font-weight:400; background:transparent; }}"
+            'QLabel#overviewToolDur[tone="muted"] { color:@muted; }'
+            'QLabel#overviewToolDur[tone="danger_ink"] { color:@danger_ink; font-weight:500; }'
+            'QLabel#overviewToolDur[tone="warning"] { color:@warning; font-weight:500; }'
+            'QLabel#overviewToolDur[tone="link"] { color:@link; }'
+            'QLabel#overviewToolDur[tone="accent"] { color:@accent; }',
         )
         self.tools_list = QVBoxLayout(self.tools_list_widget)
-        self.tools_list.setContentsMargins(0, 0, 7, 0)
-        self.tools_list.setSpacing(0)
+        self.tools_list.setContentsMargins(2, 0, 4, 2)
+        self.tools_list.setSpacing(1)
         self.tools_scroll.setWidget(self.tools_list_widget)
         self._tools_layout.addWidget(self.tools_scroll)
         self.tools_scroll.hide()
@@ -403,7 +459,7 @@ class OverviewPanelContent(QWidget):
         self.tools_bar_widget = QWidget(self.tools_section)
         set_ui_height(self.tools_bar_widget, 24)
         tools_bar = QHBoxLayout(self.tools_bar_widget)
-        tools_bar.setContentsMargins(8, 0, 13, 0)
+        tools_bar.setContentsMargins(8, 0, 11, 0)
         tools_bar.setSpacing(4)
 
         self.tools_pill_wrap = QWidget(self.tools_bar_widget)
@@ -494,17 +550,46 @@ class OverviewPanelContent(QWidget):
             row.sync_theme()
         chev = "chevron_down" if self._tools_expanded else "chevron_right"
         self.tools_chevron.setPixmap(_svg_pixmap(chev, theme.token("muted"), dpr, ui_px(12), stroke=1.35))
+        self.status_card.sync_theme()
         self.status_orb.update()
+        self.progress_pct_label.update()
+        self.status_meta_label.update()
         self.dot_bar.update()
+        self.tool_breakdown_bar.update()
+        self.tools_filter_strip.sync_theme()
+        self.tools_scroll.sync_theme()
+        for row in self._tool_rows:
+            row.rail.update()
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() in (QEvent.Type.DevicePixelRatioChange, QEvent.Type.ParentChange):
             self.sync_theme()
 
+    def _sync_status_elide(self) -> None:
+        if self._status_headline_raw:
+            hw = self.status_headline.width() if (self.isVisible() and self.status_headline.isVisibleTo(self)) else 0
+            if hw <= 0:
+                hw = ui_px(140)
+            self.status_headline.setText(
+                QFontMetrics(self.status_headline.font()).elidedText(
+                    self._status_headline_raw, Qt.TextElideMode.ElideRight, max(64, hw)
+                )
+            )
+        if self._status_meta_raw:
+            # 保留完整纯文本供测试与无障碍读取，由 _StatusMetaLabel 内部按分段宽度优雅省略。
+            self.status_meta_label.setText(self._status_meta_raw)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_status_elide()
+
     def eventFilter(self, obj, event):
+        etype = event.type()
+        if obj in (getattr(self, "status_headline", None), getattr(self, "status_meta_label", None)):
+            if etype == QEvent.Type.Resize:
+                self._sync_status_elide()
         if obj is getattr(self, "pin_button", None):
-            etype = event.type()
             if etype in (QEvent.Type.Enter, QEvent.Type.HoverEnter, QEvent.Type.HoverMove, QEvent.Type.MouseMove):
                 if not self._pin_hovered:
                     self._pin_hovered = True
@@ -528,12 +613,42 @@ class OverviewPanelContent(QWidget):
         spin_phase = (elapsed / SPINNER_PERIOD) % 1.0
         orb_phase = (elapsed / 9.0) % 1.0
         sweep_phase = (elapsed / 1.8) % 1.0
-        self.status_orb.set_state(kind=snap.status_kind, active=snap.has_active_work, has_steps=snap.plan.has_steps, phase=orb_phase)
+        plan_prog = (snap.plan.done_count / float(snap.plan.total_count)) if snap.plan.has_steps else 0.0
+        has_issues, issue_tone, status_counts = self._status_issue_state(snap)
+        self.status_orb.set_state(
+            kind=snap.status_kind,
+            active=snap.has_active_work,
+            has_steps=snap.plan.has_steps,
+            phase=orb_phase,
+            progress=plan_prog,
+            has_issues=has_issues,
+            issue_tone=issue_tone,
+            card_bg=self.status_card.surface_base_color(),
+        )
         statuses = tuple(s.status for s in snap.plan.steps)
         self.dot_bar.set_progress(statuses, active=snap.has_active_work, phase=sweep_phase)
+        if not snap.plan.has_steps and snap.tool_calls:
+            self.tool_breakdown_bar.set_counts(
+                **status_counts,
+                active=snap.has_active_work,
+                phase=sweep_phase,
+            )
         for row, step in zip(self._plan_rows, snap.plan.steps):
             if step.status == "in_progress":
                 row.indicator.set_status("in_progress", spin_phase, running=snap.has_active_work)
+        if self.tools_scroll.isVisible():
+            by_id = {c.tool_id: c for c in snap.tool_calls}
+            total_rows = len(self._tool_rows)
+            for idx, row in enumerate(self._tool_rows):
+                item = by_id.get(row.tool_id)
+                if item is not None and item.status == "running":
+                    row.rail.set_state(
+                        "running",
+                        has_prev=(idx > 0),
+                        has_next=(idx < total_rows - 1),
+                        category=classify_tool_call(item.name),
+                        phase=spin_phase,
+                    )
 
     def render(self, snap: OverviewSnapshot) -> None:
         # 1. 快捷区
@@ -607,8 +722,6 @@ class OverviewPanelContent(QWidget):
         done_prefix = {
             "failed": "已失败",
             "cancelled": "已停止",
-            "blocked": "未完成",
-            "partial": "部分完成",
             "needs_input": "等待你补充",
         }.get(snap.last_turn_status, "已完成")
         done_badge = f"{done_prefix} {snap.turn_elapsed_text}" if snap.turn_elapsed_sec > 0 else done_prefix
@@ -647,26 +760,90 @@ class OverviewPanelContent(QWidget):
             self.status_headline.setFont(_ov_font(13, weight=500 if headline_emph else 400))
             self.status_headline.style().unpolish(self.status_headline)
             self.status_headline.style().polish(self.status_headline)
-        hw = self.status_headline.width() or ui_px(160)
-        self.status_headline.setText(
-            QFontMetrics(self.status_headline.font()).elidedText(snap.status_headline, Qt.TextElideMode.ElideRight, max(72, hw))
-        )
+        meta_text, status_counts = self._summarize_status_meta(snap)
+        self._status_meta_raw = meta_text
+        if meta_text:
+            self.status_meta_label.setToolTip(meta_text)
+            self.status_meta_label.show()
+        else:
+            self.status_meta_label.clear()
+            self.status_meta_label.hide()
+        self._sync_status_elide()
+
         elapsed = time.monotonic() - self._anim_started
-        self.status_orb.set_state(kind=snap.status_kind, active=snap.has_active_work, has_steps=snap.plan.has_steps, phase=(elapsed / 9.0) % 1.0)
+        plan_prog = (snap.plan.done_count / float(snap.plan.total_count)) if snap.plan.has_steps else 0.0
+        tool_ok_ratio = (
+            (status_counts["ok"] / float(len(snap.tool_calls)))
+            if snap.tool_calls else 0.0
+        )
+        badge_prog = plan_prog if snap.plan.has_steps else tool_ok_ratio
+        has_issues = (status_counts["error"] + status_counts["denied"] + status_counts["notice"]) > 0
+        issue_tone = "error" if status_counts["error"] > 0 else "warning"
+        self.status_card.set_status_tone(
+            snap.status_kind,
+            active=snap.has_active_work,
+            has_issues=has_issues,
+        )
+        if snap.has_active_work:
+            self.progress_pct_label.set_tone("running")
+        elif snap.status_kind == "failed":
+            self.progress_pct_label.set_tone("danger")
+        elif snap.status_kind in ("blocked", "partial"):
+            self.progress_pct_label.set_tone("warning")
+        else:
+            self.progress_pct_label.set_tone("neutral")
+        self.status_orb.set_state(
+            kind=snap.status_kind,
+            active=snap.has_active_work,
+            has_steps=snap.plan.has_steps,
+            phase=(elapsed / 9.0) % 1.0,
+            progress=badge_prog,
+            has_issues=has_issues,
+            issue_tone=issue_tone,
+            card_bg=self.status_card.surface_base_color(),
+        )
         self.dot_bar.set_progress(tuple(s.status for s in snap.plan.steps), active=snap.has_active_work, phase=(elapsed / 1.8) % 1.0)
         self.dot_bar.setVisible(snap.plan.has_steps)
+        self.dot_bar_wrap.setVisible(snap.plan.has_steps)
 
-        # 5. 工具调用时间线与汇总条：有步骤时保留「工具调用 N」折叠胶囊；无步骤时直接展示绿色时间线（对齐图三简洁样式）
+        show_breakdown = (not snap.plan.has_steps) and len(snap.tool_calls) > 0
+        self.tool_breakdown_bar.setVisible(show_breakdown)
+        if show_breakdown:
+            self.tool_breakdown_bar.set_counts(
+                **status_counts,
+                active=snap.has_active_work,
+                phase=(elapsed / 1.8) % 1.0,
+            )
+            parts = []
+            for label_txt, cnt in (
+                ("成功", status_counts["ok"]),
+                ("执行中", status_counts["running"]),
+                ("提示", status_counts["notice"]),
+                ("拒绝", status_counts["denied"]),
+                ("失败", status_counts["error"]),
+                ("停止", status_counts["stopped"]),
+            ):
+                if cnt > 0:
+                    parts.append(f"{label_txt} {cnt}")
+            tip = " · ".join(parts)
+            if has_issues:
+                tip = f"{tip}\n点击筛选异常调用" if tip else "点击筛选异常调用"
+            self.tool_breakdown_bar.setToolTip(tip)
+
+        # 5. 工具调用时间线、分类筛选与汇总条：有步骤时保留「工具调用 N」折叠胶囊；无步骤时直接展示分类时间线
         tool_count = len(snap.tool_calls)
         want_top_bar = snap.plan.has_steps
         if want_top_bar != self._tools_bar_on_top:
             self._tools_bar_on_top = want_top_bar
             self._tools_layout.removeWidget(self.tools_bar_widget)
+            self._tools_layout.removeWidget(self.tools_filter_strip)
             self._tools_layout.removeWidget(self.tools_scroll)
             if want_top_bar:
                 self._tools_layout.addWidget(self.tools_bar_widget)
+                self._tools_layout.addWidget(self.tools_filter_strip)
                 self._tools_layout.addWidget(self.tools_scroll)
             else:
+                self._tools_layout.addWidget(self.tools_filter_strip)
                 self._tools_layout.addWidget(self.tools_scroll)
                 self._tools_layout.addWidget(self.tools_bar_widget)
         if self.tools_pill_wrap.property("pill") != want_top_bar:
@@ -689,13 +866,21 @@ class OverviewPanelContent(QWidget):
             self.tools_toggle.style().unpolish(self.tools_toggle)
             self.tools_toggle.style().polish(self.tools_toggle)
 
+        filter_specs, filtered_calls = self._compute_tool_facets(snap.tool_calls)
+        self._tool_row_hints = self._compute_dup_hints(snap.tool_calls)
+
         auto_expand_tools = (not self._tools_user_toggled) and (not snap.plan.has_steps) and tool_count > 0
         show_tools = (self._tools_expanded or auto_expand_tools) and tool_count > 0
+        show_filter = show_tools and tool_count >= 4 and len(filter_specs) >= 3
+        self.tools_filter_strip.setVisible(show_filter)
+        if show_filter:
+            self.tools_filter_strip.set_facets(filter_specs, self._tool_filter)
+
         if show_tools or tool_count <= 16:
-            self._sync_tool_rows(snap.tool_calls)
+            self._sync_tool_rows(filtered_calls)
         else:
             self._tool_rows_generation += 1
-            self._tool_rows_pending = snap.tool_calls
+            self._tool_rows_pending = filtered_calls
         show_tools_bar = snap.plan.has_steps and (tool_count > 0 or snap.has_active_work or snap.turn_elapsed_sec > 0)
         self.tools_bar_widget.setVisible(show_tools_bar)
         self.tools_section.setVisible(show_tools or show_tools_bar)
@@ -707,9 +892,11 @@ class OverviewPanelContent(QWidget):
             chev = "chevron_down" if show_tools else "chevron_right"
             self.tools_chevron.setPixmap(_svg_pixmap(chev, theme.token("ink_soft"), dpr, ui_px(12), stroke=1.35))
         if show_tools:
-            max_h = ui_px(180 if not snap.plan.has_steps else 136)
-            natural_tools_h = min(max_h, tool_count * ui_px(26) + ui_px(2))
+            row_stride = ui_px(27)
+            max_h = ui_px(208 if not snap.plan.has_steps else 156)
+            natural_tools_h = min(max_h, max(ui_px(28), len(filtered_calls) * row_stride + ui_px(2)))
             self.tools_scroll.setFixedHeight(natural_tools_h)
+            self.tools_scroll._sync_fade()
 
         # 驱动轻动效
         has_in_progress = any(s.status == "in_progress" for s in snap.plan.steps)
@@ -791,6 +978,136 @@ class OverviewPanelContent(QWidget):
     _INITIAL_TOOL_ROW_BATCH = 16
     _TOOL_ROW_SLICE = 12
 
+    def _summarize_status_meta(self, snap: OverviewSnapshot) -> tuple[str, dict[str, int]]:
+        counts = {"ok": 0, "running": 0, "notice": 0, "denied": 0, "error": 0, "stopped": 0}
+        for call in snap.tool_calls:
+            st = call.status if call.status in counts else "ok"
+            counts[st] += 1
+
+        if snap.plan.has_steps:
+            in_prog = sum(1 for s in snap.plan.steps if s.status == "in_progress")
+            if snap.plan.done_count >= snap.plan.total_count:
+                return f"全部 {snap.plan.total_count} 步已完成", counts
+            if in_prog > 0:
+                return f"已完成 {snap.plan.done_count}/{snap.plan.total_count} 步 · 进行中 {in_prog}", counts
+            return f"已完成 {snap.plan.done_count}/{snap.plan.total_count} 步", counts
+
+        tool_count = len(snap.tool_calls)
+        if tool_count > 0:
+            parts = [f"{tool_count} 次调用"]
+            for key, label in (
+                ("running", "执行中"),
+                ("error", "失败"),
+                ("denied", "拒绝"),
+                ("notice", "提示"),
+                ("stopped", "停止"),
+            ):
+                if counts[key] > 0:
+                    parts.append(f"{label} {counts[key]}")
+            if len(parts) == 1:
+                parts.append("全部成功")
+            return " · ".join(parts), counts
+
+        if snap.has_active_work:
+            return "正在处理中", counts
+        if snap.has_completed_turn:
+            return {
+                "failed": "本轮执行失败",
+                "cancelled": "已按请求停止",
+                "blocked": "尚有待处理问题",
+                "needs_input": "等待补充信息",
+            }.get(snap.last_turn_status, "本轮无工具调用"), counts
+        return "发送消息开始任务", counts
+
+    def _compute_tool_facets(
+        self,
+        calls: tuple[ToolCallItem, ...],
+    ) -> tuple[list[tuple[str, str, str]], tuple[ToolCallItem, ...]]:
+        if not calls:
+            self._tool_filter = "all"
+            return [], ()
+        cat_counts: dict[str, int] = {}
+        err_count = 0
+        warn_count = 0
+        for c in calls:
+            cat = classify_tool_call(c.name)
+            cat_counts[cat] = cat_counts.get(cat, 0) + 1
+            if c.status == "error":
+                err_count += 1
+            elif c.status in ("denied", "notice"):
+                warn_count += 1
+        issue_total = err_count + warn_count
+        specs: list[tuple[str, str, str]] = [("all", f"全部 {len(calls)}", "neutral")]
+        order = ("read", "search", "run", "edit", "agent", "web", "other")
+        for cat in sorted(cat_counts, key=lambda k: (-cat_counts[k], order.index(k) if k in order else 99)):
+            specs.append((cat, f"{tool_category_label(cat)} {cat_counts[cat]}", "neutral"))
+        if issue_total > 0:
+            specs.append(("issues", f"异常 {issue_total}", "danger" if err_count > 0 else "warning"))
+
+        valid_keys = {k for k, _lbl, _tone in specs}
+        if self._tool_filter not in valid_keys:
+            self._tool_filter = "all"
+
+        if self._tool_filter == "all":
+            return specs, calls
+        if self._tool_filter == "issues":
+            return specs, tuple(c for c in calls if c.status in ("error", "denied", "notice"))
+        return specs, tuple(c for c in calls if classify_tool_call(c.name) == self._tool_filter)
+
+    @staticmethod
+    def _compute_dup_hints(calls: tuple[ToolCallItem, ...]) -> dict[str, str]:
+        groups: dict[str, list[ToolCallItem]] = {}
+        for c in calls:
+            if c.summary:
+                groups.setdefault(c.summary, []).append(c)
+        hints: dict[str, str] = {}
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            per_item: list[tuple[str, str]] = []
+            distinct_dirs: set[str] = set()
+            for c in group:
+                detail = getattr(c, "detail", "") or ""
+                hint = _compact_parent_dir(detail) if detail else ""
+                if hint:
+                    distinct_dirs.add(hint)
+                per_item.append((c.tool_id, hint))
+            # 仅当同名文件来自至少两个不同目录时才展示父目录提示，避免同目录重复操作浪费标题宽度
+            if len(distinct_dirs) < 2:
+                continue
+            for tid, hint in per_item:
+                if hint:
+                    hints[tid] = hint
+        return hints
+
+    @staticmethod
+    def _status_issue_state(snap: OverviewSnapshot) -> tuple[bool, str, dict[str, int]]:
+        counts = {"ok": 0, "running": 0, "notice": 0, "denied": 0, "error": 0, "stopped": 0}
+        for call in snap.tool_calls:
+            st = call.status if call.status in counts else "ok"
+            counts[st] += 1
+        has_issues = (counts["error"] + counts["denied"] + counts["notice"]) > 0
+        issue_tone = "error" if counts["error"] > 0 else "warning"
+        return has_issues, issue_tone, counts
+
+    def _on_breakdown_filter_clicked(self, key: str) -> None:
+        if not self.store.snapshot.tool_calls:
+            return
+        target = "all" if self._tool_filter == key else key
+        self._on_tool_filter_changed(target)
+
+    def _on_tool_filter_changed(self, key: str) -> None:
+        if key == self._tool_filter:
+            return
+        self._tool_filter = key
+
+        def _do() -> None:
+            self.render(self.store.snapshot)
+            self.tools_scroll.verticalScrollBar().setValue(0)
+            self.tools_scroll._sync_fade()
+
+        self._run_toggle_redraw(_do)
+
     def _sync_tool_rows(self, calls: tuple[ToolCallItem, ...]) -> None:
         self._tool_rows_generation += 1
         generation = self._tool_rows_generation
@@ -798,6 +1115,8 @@ class OverviewPanelContent(QWidget):
         total = len(calls)
         immediate = total if total <= self._INITIAL_TOOL_ROW_BATCH else self._INITIAL_TOOL_ROW_BATCH
         now = time.monotonic()
+        phase = ((now - self._anim_started) / SPINNER_PERIOD) % 1.0
+        hints = self._tool_row_hints
         updates = self.tools_list_widget.updatesEnabled()
         if updates:
             self.tools_list_widget.setUpdatesEnabled(False)
@@ -814,7 +1133,14 @@ class OverviewPanelContent(QWidget):
                     row = _ToolCallRow(item, self.tools_list_widget)
                     self._tool_rows.append(row)
                     self.tools_list.addWidget(row)
-                row.update_item(item, has_prev=(idx > 0), has_next=(idx < total - 1), now=now)
+                row.update_item(
+                    item,
+                    has_prev=(idx > 0),
+                    has_next=(idx < total - 1),
+                    now=now,
+                    dup_hint=hints.get(item.tool_id, ""),
+                    phase=phase,
+                )
         finally:
             if updates:
                 self.tools_list_widget.setUpdatesEnabled(True)
@@ -832,6 +1158,8 @@ class OverviewPanelContent(QWidget):
             return
         stop = min(total, start + self._TOOL_ROW_SLICE)
         now = time.monotonic()
+        phase = ((now - self._anim_started) / SPINNER_PERIOD) % 1.0
+        hints = self._tool_row_hints
         updates = self.tools_list_widget.updatesEnabled()
         if updates:
             self.tools_list_widget.setUpdatesEnabled(False)
@@ -844,7 +1172,14 @@ class OverviewPanelContent(QWidget):
                     row = _ToolCallRow(item, self.tools_list_widget)
                     self._tool_rows.append(row)
                     self.tools_list.addWidget(row)
-                row.update_item(item, has_prev=(idx > 0), has_next=(idx < total - 1), now=now)
+                row.update_item(
+                    item,
+                    has_prev=(idx > 0),
+                    has_next=(idx < total - 1),
+                    now=now,
+                    dup_hint=hints.get(item.tool_id, ""),
+                    phase=phase,
+                )
         finally:
             if updates:
                 self.tools_list_widget.setUpdatesEnabled(True)
@@ -852,6 +1187,7 @@ class OverviewPanelContent(QWidget):
             QTimer.singleShot(0, self, lambda g=generation, nxt=stop: self._append_tool_row_slice(g, nxt))
         else:
             self._tool_rows_pending = ()
+            self.tools_scroll._sync_fade()
 
     # ── 分区独立折叠与快捷跳转 ──────────────────────────────────────
 
@@ -971,10 +1307,21 @@ class OverviewPanelContent(QWidget):
             tool_count = len(self.store.snapshot.tool_calls)
             show_tools = self._tools_expanded and tool_count > 0
             if show_tools:
-                self._sync_tool_rows(self.store.snapshot.tool_calls)
+                filter_specs, filtered_calls = self._compute_tool_facets(self.store.snapshot.tool_calls)
+                self._tool_row_hints = self._compute_dup_hints(self.store.snapshot.tool_calls)
+                show_filter = tool_count >= 4 and len(filter_specs) >= 3
+                self.tools_filter_strip.setVisible(show_filter)
+                if show_filter:
+                    self.tools_filter_strip.set_facets(filter_specs, self._tool_filter)
+                self._sync_tool_rows(filtered_calls)
+            else:
+                self.tools_filter_strip.hide()
             self.tools_scroll.setVisible(show_tools)
             if show_tools:
-                self.tools_scroll.setFixedHeight(min(ui_px(136), tool_count * ui_px(26) + ui_px(2)))
+                row_stride = ui_px(27)
+                max_h = ui_px(208 if not self.store.snapshot.plan.has_steps else 156)
+                self.tools_scroll.setFixedHeight(min(max_h, max(ui_px(28), len(filtered_calls) * row_stride + ui_px(2))))
+                self.tools_scroll._sync_fade()
             self.sync_theme()
 
         self._run_toggle_redraw(_do)

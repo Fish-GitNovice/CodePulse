@@ -342,6 +342,14 @@ def test_command_palette_search_scopes_navigation_and_jump(window):
     assert not window.left_rail.search_button.isChecked()
     assert window.active_destination() == "chat"
 
+    # A cross-project archive opens asynchronously. Verify the actual jump
+    # before opening a new palette, since the project switch dismisses overlays.
+    deadline = time.monotonic() + 5.0
+    while window.session_id != "s-kafka" and time.monotonic() < deadline:
+        time.sleep(0.01)
+        QApplication.processEvents()
+    assert window.project == space and window.session_id == "s-kafka"
+
     # Theme switching updates palette cleanly.
     window._open_command_palette()
     QApplication.processEvents()

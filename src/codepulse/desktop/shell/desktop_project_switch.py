@@ -11,6 +11,7 @@ from PySide6.QtCore import QSignalBlocker, QTimer, Qt
 from PySide6.QtWidgets import QDialog, QFileDialog
 
 from codepulse import model_scope
+from codepulse.desktop.chat.desktop_document_attachments import snapshot_files
 from codepulse.config import ConfigError
 from codepulse.desktop.shell import desktop_panels
 from codepulse.hook import Event as HookEvent
@@ -109,7 +110,7 @@ class ProjectSwitchController:
         self._sync_sidebar_toggle()
         if resize is not None:
             resize.sync_geometry()
-        QTimer.singleShot(0, self._app, self._app._layout_stage)
+        self._app._layout_stage()
         # 延迟到当前帧侧栏显隐、重排与重绘之后再刷盘，避免点击瞬间被 QSettings.sync() 卡顿。
         QTimer.singleShot(0, self._app._settings.sync)
 
@@ -156,7 +157,6 @@ class ProjectSwitchController:
         finally:
             if stage is not None:
                 stage.setUpdatesEnabled(prev_updates)
-        QTimer.singleShot(0, self._app, self._app._layout_stage)
         QTimer.singleShot(0, self._app.input, self._app.input.setFocus)
 
     def _toggle_file_workspace(self):
@@ -166,7 +166,6 @@ class ProjectSwitchController:
             else (getattr(self._app, '_automation_active', False)
                   or getattr(self._app, '_plugins_active', False)
                   or getattr(self._app, '_usage_active', False)
-                  or getattr(self._app, '_inbox_active', False)
                   or getattr(self._app, '_runtime_active', False))
         )
         if has_aux:
@@ -433,7 +432,7 @@ class ProjectSwitchController:
         self._app.project_registry.remember(project, ProjectView(
             self._app.conversation, self._app.session_id,
             self._app.chat_title.toolTip() or self._app.chat_title.text(), self._app.input.toPlainText(),
-            dict(self._app._attached_files), dict(self._app._attached_images),
+            snapshot_files(self._app._attached_files), dict(self._app._attached_images),
             (self._app.total_input_tokens, self._app.total_output_tokens, self._app.cache_read_tokens, self._app.cache_write_tokens),
             last_input=self._app.last_input_tokens,
             telemetry=getattr(self._app, "_session_telemetry", None),
@@ -454,7 +453,8 @@ class ProjectSwitchController:
             if view.session_id:
                 self._app._adopt_session(view.session_id)
             self._app._set_chat_title(view.title)
-            self._app._attached_files = dict(view.files)
+            self._app._attached_files = snapshot_files(view.files)
+            self._app._document_imports.resumed()
             self._app._attached_images = dict(view.images)
             self._app.total_input_tokens, self._app.total_output_tokens, self._app.cache_read_tokens, self._app.cache_write_tokens = view.usage
             self._app.last_input_tokens = view.last_input
@@ -475,7 +475,7 @@ class ProjectSwitchController:
             self._finish_project_restore()
             return
         self._app.input.clear()
-        self._app._attached_files.clear()
+        self._app._attached_files = {}
         self._app._attached_images.clear()
         self._app._popped_image_keys.clear()
         self._app.total_input_tokens = self._app.total_output_tokens = 0
@@ -586,7 +586,7 @@ class ProjectSwitchController:
         self._app._pending_prompt_queue.clear()
         self._app._drop_pending_guidance()
         self._app.input.clear()
-        self._app._attached_files.clear()
+        self._app._attached_files = {}
         self._app._attached_images.clear()
         self._app._popped_image_keys.clear()
         self._app._refresh_attachments()

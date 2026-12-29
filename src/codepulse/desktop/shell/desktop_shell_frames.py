@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QMargins, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPixmap, QRegion, QTransform
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
@@ -488,12 +488,84 @@ class SessionTitle(QLabel):
     选区状态还要登记进 `editors_with_selection` 的 WeakSet——QLabel 没有
     `selectionChanged` 信号，只能靠自己的鼠标事件进出；这样点聊天编辑器时
     窗口的事件过滤器才会顺手把标题选区也清掉。
+
+    展示长度跟随父容器（顶栏 `conversation_header`）的可用宽度动态省略，
+    避免窄屏或展开右侧栏时硬裁文字，也让宽屏下能完整显示更长的标题。
     """
+
+    HEADER_RIGHT_CUSHION = 12
 
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)
+        self._full_text = text
+        self._watched_parent = None
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._watch_parent()
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def set_full_title(self, text: str) -> None:
+        self._full_text = text
+        self._sync_elision()
+
+    def _watch_parent(self) -> None:
+        parent = self.parentWidget()
+        if parent is self._watched_parent:
+            return
+        if self._watched_parent is not None:
+            try:
+                self._watched_parent.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        self._watched_parent = parent
+        if parent is not None:
+            parent.installEventFilter(self)
+
+    def _available_width(self) -> int:
+        parent = self.parentWidget()
+        if parent is None or not parent.isVisible():
+            return 0
+        width = parent.contentsRect().width()
+        layout = parent.layout()
+        if layout is not None:
+            margins = layout.contentsMargins()
+            width -= margins.left() + margins.right()
+        return max(0, width - self.HEADER_RIGHT_CUSHION)
+
+    def _sync_elision(self) -> None:
+        full = self._full_text
+        avail = self._available_width()
+        if avail <= 0:
+            shown = full
+        else:
+            shown = self.fontMetrics().elidedText(full, Qt.TextElideMode.ElideRight, avail)
+            if shown != full and shown.endswith("…"):
+                shown = shown[:-1].rstrip("，,。.;； ") + "…"
+        if self.text() != shown:
+            self.setText(shown)
+        tip = full if shown != full else ""
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+
+    def event(self, event):
+        kind = event.type()
+        handled = super().event(event)
+        if kind == QEvent.Type.ParentChange:
+            self._watch_parent()
+            self._sync_elision()
+        elif kind in (QEvent.Type.FontChange, QEvent.Type.StyleChange, QEvent.Type.Show):
+            self._sync_elision()
+        return handled
+
+    def eventFilter(self, watched, event):
+        if watched is self._watched_parent and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+        ):
+            self._sync_elision()
+        return super().eventFilter(watched, event)
 
     def keyPressEvent(self, event):
         if event.matches(QKeySequence.StandardKey.Copy) and self.hasSelectedText():

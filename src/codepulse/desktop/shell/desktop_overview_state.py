@@ -115,9 +115,10 @@ class ToolCallItem:
     tool_id: str
     name: str
     summary: str
-    status: str  # 'running' | 'ok' | 'error' | 'denied'
+    status: str  # 'running' | 'ok' | 'notice' | 'error' | 'denied' | 'stopped'
     started_at: float = 0.0
     duration_ms: float | None = None
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -252,6 +253,86 @@ def format_tool_duration(
         return f"{int(round(secs))}s"
     minutes, rem = divmod(int(secs), 60)
     return f"{minutes}m {rem:02d}s"
+
+
+_TOOL_CATEGORY_LABELS: dict[str, str] = {
+    "read": "读取",
+    "edit": "编辑",
+    "search": "查找",
+    "run": "命令",
+    "agent": "代理",
+    "web": "网页",
+    "other": "工具",
+}
+
+
+def classify_tool_call(name: str) -> str:
+    """将工具名归一到简洁语义分类，供图标、筛选与右列标签复用。"""
+    low = canonical_tool_name(name or "").strip().lower()
+    if not low:
+        return "other"
+    if low in {"read", "read_file", "read_image", "read_document_image", "validate_file", "view", "inspect", "cat", "open_file"}:
+        return "read"
+    if low in {"edit", "write", "write_file", "multi_edit", "apply_patch", "notebook_edit", "delete", "remove", "move", "rename", "patch"}:
+        return "edit"
+    if low in {"find", "grep", "grep_search", "glob", "search", "list_files", "list_dir", "ls", "code_search", "find_files"}:
+        return "search"
+    if low in {"run", "bash", "shell", "exec", "terminal", "command", "run_command", "cmd"}:
+        return "run"
+    if low in {"agent", "invoke_subagent", "subagent", "task"}:
+        return "agent"
+    if low in {"web_search", "search_web", "fetch", "web_fetch", "browser", "browse", "http"}:
+        return "web"
+    if "search" in low or "grep" in low or "glob" in low or "find" in low:
+        return "search"
+    if "read" in low or "view" in low:
+        return "read"
+    if "edit" in low or "write" in low or "patch" in low:
+        return "edit"
+    if "run" in low or "shell" in low or "bash" in low or "command" in low:
+        return "run"
+    if "agent" in low:
+        return "agent"
+    if "web" in low or "fetch" in low or "url" in low:
+        return "web"
+    return "other"
+
+
+def tool_category_label(category: str) -> str:
+    return _TOOL_CATEGORY_LABELS.get(category, "工具")
+
+
+def _compact_parent_dir(path_str: str) -> str:
+    norm = " ".join(path_str.strip().split()).replace("\\", "/").strip("/")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if len(parts) < 2:
+        return ""
+    parent = parts[-2]
+    if len(parts) >= 3 and parent in {"src", "main", "test", "tests", "app", "pkg", "internal", "resources"}:
+        parent = f"{parts[-3]}/{parent}"
+    return parent if len(parent) <= 22 else "…" + parent[-21:]
+
+
+def extract_tool_detail(name: str, arguments: Any) -> str:
+    """提取补充上下文（父目录/完整路径/命令），用于区分重名文件与悬停详情。"""
+    if not isinstance(arguments, dict) or not arguments:
+        return ""
+    for key in ("path", "file_path"):
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = " ".join(val.strip().split()).replace("\\", "/")
+            if "/" in norm:
+                return norm
+    desc = arguments.get("description")
+    cmd = arguments.get("command")
+    if isinstance(desc, str) and desc.strip() and isinstance(cmd, str) and cmd.strip():
+        flat_cmd = " ".join(cmd.strip().split())
+        return flat_cmd if len(flat_cmd) <= 120 else flat_cmd[:119] + "…"
+    url = arguments.get("url")
+    if isinstance(url, str) and url.strip():
+        flat_url = " ".join(url.strip().split())
+        return flat_url if len(flat_url) <= 120 else flat_url[:119] + "…"
+    return ""
 
 
 def summarize_tool_args(name: str, arguments: Any) -> str:
@@ -474,6 +555,7 @@ class OverviewStore(QObject):
             if dur is None and started > 0.0:
                 dur = round(max(0.0, (time.monotonic() - started) * 1000.0), 3)
             summary = (existing.summary if existing is not None and existing.summary else "") or summarize_tool_args(name, event.arguments)
+            detail = (existing.detail if existing is not None and existing.detail else "") or extract_tool_detail(name, event.arguments)
             updated = ToolCallItem(
                 tool_id=tool_id,
                 name=name or (existing.name if existing is not None else ""),
@@ -481,6 +563,7 @@ class OverviewStore(QObject):
                 status=status,
                 started_at=started,
                 duration_ms=dur,
+                detail=detail,
             )
             if idx >= 0:
                 items[idx] = updated
@@ -499,6 +582,7 @@ class OverviewStore(QObject):
                       else (time.monotonic() if event.phase == ToolPhase.START else 0.0))
             )
             summary = summarize_tool_args(name, event.arguments) or (existing.summary if existing is not None else "")
+            detail = extract_tool_detail(name, event.arguments) or (existing.detail if existing is not None else "")
             status = "denied" if event.approval_status == "denied" else "running"
             updated = ToolCallItem(
                 tool_id=tool_id,
@@ -507,6 +591,7 @@ class OverviewStore(QObject):
                 status=status,
                 started_at=started,
                 duration_ms=existing.duration_ms if existing is not None else None,
+                detail=detail,
             )
             if idx >= 0:
                 items[idx] = updated
@@ -553,6 +638,7 @@ class OverviewStore(QObject):
                         status=terminal_status,
                         started_at=item.started_at,
                         duration_ms=dur,
+                        detail=item.detail,
                     ))
                     changed_tools = True
                 else:
@@ -1267,6 +1353,7 @@ class OverviewStore(QObject):
                 status=status,
                 started_at=0.0,
                 duration_ms=None,
+                detail=extract_tool_detail(name, args),
             ))
         self._hist_tools_sig = sig
         self._hist_tools_cache = tuple(items)
@@ -1330,7 +1417,7 @@ class OverviewStore(QObject):
                 outcome = display_outcome(msg)
                 if st in ("failed", "cancelled"):
                     last_status = st
-                elif outcome in ("blocked", "partial", "needs_input"):
+                elif outcome in ("blocked", "needs_input"):
                     last_status = outcome
                 elif not st:
                     content = str(getattr(msg, "content", "") or "")
@@ -1439,10 +1526,6 @@ class OverviewStore(QObject):
                 return "已失败", "failed"
             if last_turn_status == "cancelled":
                 return "已停止", "cancelled"
-            if last_turn_status == "blocked":
-                return "未完成", "blocked"
-            if last_turn_status == "partial":
-                return "部分完成", "partial"
             if last_turn_status == "needs_input":
                 return "等待你补充", "waiting"
             return "已完成", "done"
@@ -1634,8 +1717,12 @@ __all__ = [
     "PlanStepItem",
     "SubagentItem",
     "ToolCallItem",
+    "_compact_parent_dir",
+    "classify_tool_call",
+    "extract_tool_detail",
     "format_elapsed_mmss",
     "format_short_model_name",
     "format_tool_duration",
     "summarize_tool_args",
+    "tool_category_label",
 ]

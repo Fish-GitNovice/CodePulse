@@ -12,6 +12,7 @@ import time
 from typing import Iterable
 
 from codepulse.mutations import win_long_path
+from codepulse.usage_events import LEDGER, TRACES, event_identity, missing_usage
 from codepulse.sessions import USAGE_FILE_NAME, read_usage
 
 RANGE_CHOICES: tuple[tuple[str, str, int | None], ...] = (
@@ -128,7 +129,7 @@ def estimate_event_cost_usd(
 
 @dataclass(frozen=True)
 class UsageEvent:
-    """One normalized request/response telemetry record from requests.jsonl or usage.json."""
+    """A request outcome, or an undated historical balance (empty day, zero requests)."""
 
     timestamp: float
     day: str
@@ -286,6 +287,7 @@ class UsageSummary:
     model_health: tuple[ModelHealthRow, ...] = ()
     timeout_requests: int = 0
     error_by_status: tuple[tuple[str, int], ...] = ()
+    undated_tokens: int = 0
 
 
 def format_tokens_compact(count: int) -> str:
@@ -409,6 +411,8 @@ def format_usage_summary_text(dataset: UsageDataset, summary: UsageSummary) -> s
         f"- 构成：输入 {format_tokens_compact(summary.input_tokens + summary.cached_tokens)} · 输出 {format_tokens_compact(summary.output_tokens)} · 缓存命中 {summary.cache_hit_rate * 100:.1f}%",
         f"- 请求：{summary.requests} 次（{summary.success_requests} 成功 / {summary.error_requests} 错误）· {summary.sessions} 会话",
     ]
+    if summary.undated_tokens:
+        lines.append(f"- 含 {summary.undated_tokens:,} 个历史 Token 缺少明细，未计入分日统计和费用估算。")
     if summary.models:
         top = "、".join(f"{m.display_name} {m.share * 100:.1f}%" for m in summary.models[:3])
         lines.append(f"- 主力模型：{top}")
@@ -525,9 +529,7 @@ def _iter_session_dirs(project: Path, *, strict: bool = False) -> list[Path]:
                     key = str(candidate).casefold()
                     if key in seen:
                         continue
-                    req = win_long_path(candidate / "requests.jsonl")
-                    use = win_long_path(candidate / USAGE_FILE_NAME)
-                    if req.is_file() or use.is_file():
+                    if any(win_long_path(candidate / name).is_file() for name in (LEDGER, *TRACES, USAGE_FILE_NAME)):
                         seen.add(key)
                         found.append(candidate)
         except OSError:
@@ -558,7 +560,7 @@ def _stat_stamp(path: Path) -> tuple[int, int] | None:
 
 def _session_fingerprint(session_dir: Path) -> tuple[tuple[int, int] | None, ...]:
     return (
-        _stat_stamp(session_dir / "requests.jsonl"),
+        *(_stat_stamp(session_dir / name) for name in (LEDGER, *TRACES)),
         _stat_stamp(session_dir / USAGE_FILE_NAME),
         _stat_stamp(session_dir / "conversation.jsonl"),
         _stat_stamp(session_dir / "title.json"),
@@ -578,9 +580,12 @@ def _scan_session(
     session_id = scoped_id or session_dir.name
     events: list[UsageEvent] = []
     has_response = False
-    req_path = win_long_path(session_dir / "requests.jsonl")
-    req_mtime = 0.0
-    if req_path.is_file():
+    recorded_input = recorded_output = 0
+    seen: set[str] = set()
+    for name in (*TRACES, LEDGER):
+        req_path = win_long_path(session_dir / name)
+        if not req_path.is_file():
+            continue
         try:
             req_mtime = req_path.stat().st_mtime
         except OSError:
@@ -601,6 +606,12 @@ def _scan_session(
                     if not isinstance(rec, dict):
                         continue
                     ev_type = rec.get("event")
+                    if ev_type not in ("request_error", "response"):
+                        continue
+                    record_id = event_identity(rec, line, line_idx)
+                    if record_id in seen:
+                        continue
+                    seen.add(record_id)
                     if ev_type == "request_error":
                         ts = _safe_float(rec.get("time")) or req_mtime or time.time()
                         day_str, hour = _local_day_hour(ts)
@@ -654,6 +665,9 @@ def _scan_session(
                         fresh_in = raw_in
                     if not available:
                         fresh_in = out = cached = reasoning = 0
+                    else:
+                        recorded_input += raw_in
+                        recorded_output += out
                     has_response |= bool(fresh_in or out or cached)
                     ts = _safe_float(rec.get("time")) or req_mtime or time.time()
                     day_str, hour = _local_day_hour(ts)
@@ -682,12 +696,22 @@ def _scan_session(
         except OSError:
             if strict:
                 raise
+    usage = read_usage(session_dir, strict=strict)
     if has_response:
+        # A pre-ledger session may have lost older files. The surviving aggregate
+        # cannot tell us which date, model, provider or price applied to the gap.
+        missing_in, missing_out = missing_usage(usage, recorded_input, recorded_output)
+        if missing_in or missing_out:
+            events.append(UsageEvent(
+                timestamp=0, day="", hour=0, project_path=project_path, project_name=project_name,
+                session_id=session_id, model="历史用量（无明细）", provider="",
+                input_tokens=missing_in, output_tokens=missing_out, cached_tokens=0,
+                reasoning_tokens=0, requests=0,
+            ))
         return events
 
-    # Use sidecar totals only if no response supplied token counts.
-    # Count each successful response once, including those with unknown usage.
-    raw_in, out, c_read, c_write = read_usage(session_dir, strict=strict)
+    # For legacy sessions without any usage events preserve the original fallback.
+    raw_in, out, c_read, c_write = usage
     cached = max(0, c_read) + max(0, c_write)
     out = max(0, out)
     model, provider, ts = _session_model_hint(session_dir)
@@ -774,6 +798,8 @@ def _build_dataset(
             continue
         tot = ev.total_tokens
         all_tok += tot
+        if not ev.day:
+            continue
         heatmap[ev.day] += tot
         if ev.day == today_str:
             today_tok += tot
@@ -979,6 +1005,8 @@ def summarize_usage(
         trend_is_hourly = range_key == "day"
         anchor_end_date = today
 
+    if range_key != "all":
+        filtered = [ev for ev in filtered if ev.day]
     if project_filter:
         filtered = [ev for ev in filtered if ev.project_path == project_filter]
     if model_filter:
@@ -1075,7 +1103,8 @@ def summarize_usage(
         if s is None:
             s = [ev.project_name, ev.model, 0, 0, 0, 0, ev.timestamp]
             by_session[skey] = s
-        s[1] = ev.model
+        if ev.day:
+            s[1] = ev.model
         s[5] += ev.requests
         if ev.timestamp > s[6]:
             s[6] = ev.timestamp
@@ -1168,7 +1197,10 @@ def summarize_usage(
         s[4] += ev.cached_tokens
 
     total_tokens = total_in + total_out + total_cached
-    input_pool = total_in + total_cached
+    # Cache usage is unknowable for missing records. Exclude their inputs from the ratio.
+    undated = by_day.pop("", None)
+    undated_tokens = undated[0] + undated[1] if undated else 0
+    input_pool = total_in + total_cached - (undated[0] if undated else 0)
     cache_hit_rate = (total_cached / input_pool) if input_pool > 0 else 0.0
 
     model_rows: list[ModelUsageRow] = []
@@ -1206,7 +1238,7 @@ def summarize_usage(
     health_rows: list[ModelHealthRow] = []
     for m_row in model_rows[:8]:
         buckets = by_model_health.get(m_row.model)
-        if not buckets:
+        if not buckets or not m_row.requests:
             continue
         req_tot = m_row.requests
         ok_total = max(0, m_row.requests - m_row.error_requests)
@@ -1390,8 +1422,9 @@ def summarize_usage(
         )
     session_rows.sort(key=lambda r: (-r.total_tokens, -r.updated_at))
 
-    active_days = len(by_day)
-    avg_daily = int(round(total_tokens / active_days)) if active_days > 0 else 0
+    # Error-only and zero-usage dates still contribute to request health, not token averages.
+    active_days = sum(row.total_tokens > 0 for row in daily_rows)
+    avg_daily = int(round((total_tokens - undated_tokens) / active_days)) if active_days > 0 else 0
     avg_elapsed = (elapsed_sum / elapsed_count) if elapsed_count > 0 else 0.0
     hm_grid_tuple = tuple(
         tuple((int(c[0]), int(c[1]), float(c[2])) for c in row)
@@ -1410,6 +1443,7 @@ def summarize_usage(
         sessions=len(sessions_all),
         active_days=active_days,
         avg_daily_tokens=avg_daily,
+        undated_tokens=undated_tokens,
         avg_elapsed_ms=avg_elapsed,
         models=tuple(model_rows),
         daily=tuple(daily_rows),
@@ -1429,7 +1463,7 @@ def summarize_usage(
     )
 
 
-_SNAPSHOT_VERSION = 1
+_SNAPSHOT_VERSION = 3
 
 
 def _event_to_row(ev: UsageEvent) -> list[object]:

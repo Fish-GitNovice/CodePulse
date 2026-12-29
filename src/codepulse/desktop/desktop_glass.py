@@ -839,8 +839,6 @@ class SilverDesktopApp(
             if getattr(settings, "_plugin_id", None):
                 return "plugins"
             return "settings"
-        if getattr(self, "_inbox_active", False):
-            return "inbox"
         if getattr(self, "_runtime_active", False):
             return "runtime"
         if getattr(self, "_automation_active", False):
@@ -856,7 +854,6 @@ class SilverDesktopApp(
             getattr(self, "_automation_active", False)
             or getattr(self, "_plugins_active", False)
             or getattr(self, "_usage_active", False)
-            or getattr(self, "_inbox_active", False)
             or getattr(self, "_runtime_active", False)
         )
 
@@ -875,9 +872,6 @@ class SilverDesktopApp(
         open_command_palette(self, initial_query=initial_query)
 
     def _open_inbox(self):
-        if self._inbox_active and self.main_stack.currentWidget() is getattr(self, "_inbox_page", None):
-            self._show_chat()
-            return
         from codepulse.desktop.shell.desktop_inbox import open_inbox
         open_inbox(self)
 
@@ -1460,7 +1454,7 @@ class SilverDesktopApp(
             else:
                 barrier = threading.Event()
                 persist_queue.put((lambda: None, (), {}, barrier))
-                barrier.wait(timeout=max(0.0, timeout))
+                return barrier.wait(timeout=max(0.0, timeout))
         elif shutdown:
             self._persist_thread = None
             self._persist_queue = None
