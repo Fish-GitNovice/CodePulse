@@ -77,7 +77,7 @@ def _anchors(doc: QTextDocument):
     ('因为~~"旧方案"~~改了', '因为"旧方案"改了', '"旧方案"', 'strike'),
     ('这是~~旧方案~~后面', '这是旧方案后面', '旧方案', 'strike'),
     ('这是~~内容（旧）~~后面', '这是内容（旧）后面', '内容（旧）', 'strike'),
-    ('中文__加粗__中文', '中文加粗中文', '加粗', 'underline'),
+    ('中文__加粗__中文', '中文加粗中文', '加粗', 'bold'),
     ('因为**[链接](https://example.com)**后面', '因为链接后面', '链接', 'bold'),
     ('因为**[文档](https://example.com/a*b*c)**后面', '因为文档后面', '文档', 'bold'),
     ('因为***"重要"*的**内容', '因为"重要"的内容', '"重要"', 'bold_italic'),
@@ -405,6 +405,148 @@ def test_workspace_resize_handle_and_glass_combo_preserve_merged_event_handlers(
     assert selector.height() == typography.ui_px(FLAT_PILL_HEIGHT)
     selector.close()
     selector.deleteLater()
+
+
+def test_outline_label_only_strokes_heavy_weights():
+    from PySide6.QtGui import QFont
+    from codepulse.glass.surface import OutlineLabel
+
+    QApplication.instance() or QApplication([])
+    label = OutlineLabel('欢迎回来')
+    for weight in (QFont.Weight.Normal, QFont.Weight.Medium, QFont.Weight.Bold):
+        font = QFont()
+        font.setPixelSize(26)
+        font.setWeight(weight)
+        assert label._stroke_width(font) == 0.0
+    for weight in (QFont.Weight.ExtraBold, QFont.Weight.Black):
+        font = QFont()
+        font.setPixelSize(26)
+        font.setWeight(weight)
+        assert label._stroke_width(font) > 0.0
+    label.deleteLater()
+
+
+@pytest.mark.parametrize('source,expected_plain,target', [
+    ('hello __world__ end', 'hello world end', 'world'),
+    ('__加粗标题__', '加粗标题', '加粗标题'),
+    ('因为__（测试）__后面', '因为（测试）后面', '（测试）'),
+    ('直接调用__`run_task()`__方法', '直接调用run_task()方法', 'run_task()'),
+    ('**__嵌套__**', '嵌套', '嵌套'),
+    ('__**嵌套**__', '嵌套', '嵌套'),
+])
+def test_double_underscore_renders_as_bold_not_underline(source, expected_plain, target):
+    row = _render_chat(source)
+    try:
+        assert row.body.toPlainText() == expected_plain
+        fmt = row.body.document().find(target).charFormat()
+        assert not fmt.fontUnderline()
+        if fmt.fontFixedPitch():
+            assert fmt.foreground().color() == theme.token_color('inline_code_accent')
+        else:
+            assert fmt.fontWeight() >= 600
+    finally:
+        row.close()
+        row.deleteLater()
+
+
+def test_bold_inline_code_preserves_accent_for_non_adjacent_multiple_and_streamed():
+    accent = theme.token_color('inline_code_accent')
+    normal = theme.token_color('inline_code')
+
+    # Non-adjacent bold duplicate overrides neutral earlier occurrence.
+    row1 = _render_chat('普通 `foo` 和 **重点 `foo`** 以及 `a` `b` `c` `d`。')
+    try:
+        doc = row1.body.document()
+        first = doc.find('foo')
+        second = doc.find('foo', first.selectionEnd())
+        assert first.charFormat().foreground().color() == normal
+        assert second.charFormat().foreground().color() == accent
+    finally:
+        row1.close()
+        row1.deleteLater()
+
+    # Multiple explicit bold code spans in the same paragraph and across paragraphs.
+    src2 = '**`bar()`** 和 **`baz()`** 以及 **说明 `target1()`**。\n\n另一段 **`qux()`** 与 `k1` `k2` `k3` `k4`。'
+    for streamed in (False, True):
+        row2 = _render_chat(src2, streamed=streamed)
+        try:
+            doc = row2.body.document()
+            for token in ('bar()', 'baz()', 'target1()', 'qux()'):
+                assert doc.find(token).charFormat().foreground().color() == accent, (streamed, token)
+            for token in ('k1', 'k2', 'k3', 'k4'):
+                assert doc.find(token).charFormat().foreground().color() == normal, (streamed, token)
+        finally:
+            row2.close()
+            row2.deleteLater()
+
+    # Explicit bold function beats heuristic path accent.
+    row3 = _render_chat('修改 文件 `src/a.py` 和 **调用 `run_me()`**')
+    try:
+        doc = row3.body.document()
+        assert doc.find('run_me()').charFormat().foreground().color() == accent
+        assert doc.find('src/a.py').charFormat().foreground().color() == normal
+    finally:
+        row3.close()
+        row3.deleteLater()
+
+
+def test_bold_lead_and_standalone_measurement_rules():
+    tail = '检查失败回滚和重试时的计数。' * 10
+    for src, expected_heading in [
+        ('**核心结论。**' + tail, 3),
+        ('**核心结论。**\u3000' + tail, 3),
+        ('**核心结论：** ' + tail, 0),
+        ('**核心结论：**' + tail, 0),
+    ]:
+        row = _render_chat(src)
+        try:
+            first = row.body.document().firstBlock()
+            assert first.blockFormat().headingLevel() == expected_heading, src
+            if expected_heading == 0:
+                assert first.begin().fragment().charFormat().font().pixelSize() == row.font_size
+                assert first.begin().fragment().charFormat().fontWeight() >= 600
+        finally:
+            row.close()
+            row.deleteLater()
+
+    # Copy preserves exact original spacing for colon-ending lead-in without space.
+    no_space = '**核心结论：**' + tail
+    row_copy = _render_chat(no_space)
+    try:
+        assert row_copy.plain_text() == '核心结论：' + tail
+    finally:
+        row_copy.close()
+        row_copy.deleteLater()
+
+    # CSS/UI unit quantities stay at body size rather than promoting to H3.
+    row_unit = _render_chat('**32px**\n\n**1.5rem**\n\n**2x**')
+    try:
+        doc = row_unit.body.document()
+        for label in ('32px', '1.5rem', '2x'):
+            fmt = doc.find(label).charFormat()
+            assert fmt.font().pixelSize() == row_unit.font_size
+            assert fmt.fontWeight() == 700
+    finally:
+        row_unit.close()
+        row_unit.deleteLater()
+
+
+def test_live_markdown_and_document_preview_strong_selections():
+    from codepulse.desktop.chat.desktop_markdown import markdown_selections
+    from codepulse.desktop.chat.desktop_stream import _needs_live_markdown
+    from codepulse.desktop.theme import desktop_typography as typography
+
+    assert not _needs_live_markdown('foo__init__bar and a__b__c')
+    assert not _needs_live_markdown('a ** b')
+    assert _needs_live_markdown('**加粗**')
+    assert _needs_live_markdown('中文__加粗__中文')
+
+    doc = QTextDocument()
+    set_prepared_markdown(doc, '正文 **加粗** 结束')
+    style_markdown(doc)
+    selections = markdown_selections(doc)
+    if theme.color(typography.STRONG_INK) == theme.color(typography.INK):
+        assert selections == []
 
 
 

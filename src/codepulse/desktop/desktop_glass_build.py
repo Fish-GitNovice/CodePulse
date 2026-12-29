@@ -58,12 +58,12 @@ CAPABILITY_MODES = tuple(
 )
 
 # Share a centered reading lane, with breathing room in windowed layouts.
-# 普通对话在宽屏封顶 810（900 缩小 10%）；缩窗时先吃两侧留白到最小侧边距，再收宽度。
-COMPOSER_WIDTH = 810
+# 宽屏下 14px 正文每行约 52 个汉字（738 逻辑像素）；缩窗时先收侧边留白，再收正文。
+COMPOSER_WIDTH = 738
 # 未展开右侧面板时，输入卡与聊天车道左右边缘的最小留白（32px 同时覆盖左侧 25px 纲要条
 # 及右侧最大 16px 滚动条 + 16px 净空，确保空会话切入对话态不发生宽度跳变）。
 COMPOSER_SIDE_MARGIN = 32
-# 空会话（欢迎页）的输入卡封顶与对话态保持一致（810），保持居中。
+# 空会话（欢迎页）的输入卡封顶与对话态保持一致，保持居中。
 COMPOSER_EMPTY_WIDTH = COMPOSER_WIDTH
 # 右侧面板展开时的封顶同步缩小 10%（780 -> 702），并在可见车道里居中。
 COMPOSER_PANEL_WIDTH = 702
@@ -73,6 +73,7 @@ COMPOSER_PANEL_WIDTH = 702
 # 的就是这段距离；卡片随后一直贴着这条线上继续变窄。
 COMPOSER_COMPACT_SIDE_MARGIN = 25
 COMPOSER_BOTTOM_MARGIN = 14
+COMPOSER_TOOLBAR_SEND_GAP = 5
 
 
 def composer_gutter(scrollbar_width, *, scroll_gap=0, min_margin=COMPOSER_COMPACT_SIDE_MARGIN):
@@ -147,7 +148,7 @@ class _GlassBuildMixin:
         self.max_button = flat_button("□", self.toggle_maximized, "windowButton")
         self.close_button = flat_button("×", self.close, "closeButton")
         for item, description in ((self.min_button, "最小化"), (self.max_button, "最大化 / 还原"), (self.close_button, "关闭")):
-            item.setFixedSize(34, WINDOW_BAR_HEIGHT)
+            item.setFixedSize(34, ui_px(WINDOW_BAR_HEIGHT))
             item.setToolTip(description)
             item.setAccessibleName(description)
             controls.addWidget(item)
@@ -241,7 +242,6 @@ class _GlassBuildMixin:
         theme.style_widget(self.chat_title, crumb_css)
         self.chat_title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.chat_title.setMinimumWidth(0)
-        self.chat_title.setMaximumWidth(380)
         self.chat_title.hide()
         heading.addWidget(self.chat_title)
         heading.addStretch(1)
@@ -449,7 +449,7 @@ class _GlassBuildMixin:
             level_getter=self._model_runtime.requested_level_for,
         )
         self._sync_reasoning_picker()
-        toolbar.addSpacing(5)
+        toolbar.addSpacing(COMPOSER_TOOLBAR_SEND_GAP)
         # 发送/停止圆钮与模型胶囊同高：盒子按「胶囊设计高 + 3」登记进排版缩放，
         # 圆面（绘制时四周内缩 1.5×档位）直径才正好等于胶囊高度；set_ui_size 让
         # 字号换档时两者同步重算，不会再出现胶囊越长越大、圆钮原地不动。
@@ -539,7 +539,7 @@ class _GlassBuildMixin:
         # Keep one row. Switch both selectors to icons before their labels
         # become fragments; measure expanded hints so resizing cannot oscillate.
         margins = self.composer.layout().contentsMargins()
-        reserved = margins.left() + margins.right() + 6 + (len(visible_controls) - 1) * self.toolbar.spacing()
+        reserved = margins.left() + margins.right() + COMPOSER_TOOLBAR_SEND_GAP + (len(visible_controls) - 1) * self.toolbar.spacing()
         speed_meter = getattr(self, "speed_meter", None)
         excluded = (self.provider_menu, self.permission_menu, speed_meter)
         reserved += sum(
@@ -570,7 +570,7 @@ class _GlassBuildMixin:
             available_after_speed = max(0, available - speed_hint)
             permission_width = min(permission_hint, available_after_speed - 85)
             self.permission_menu.setMaximumWidth(permission_width)
-            self.provider_menu.setMaximumWidth(min(320, available_after_speed - permission_width))
+            self.provider_menu.setMaximumWidth(min(ui_px(320), available_after_speed - permission_width))
         # 读 sizeHint 前先作废三层缓存：附件条显隐/输入框增矮发生在任何路径上
         # （含定时器回调）都可能带着陈旧缓存进来，不失效就会把旧几何钉死。
         self._invalidate_compose_chain()
@@ -657,6 +657,16 @@ class _GlassBuildMixin:
         if picker_menu is not None and picker_menu.popup is not None and picker_menu.popup.isVisible():
             picker_menu.position_popup()
 
+    def refresh_typography(self) -> None:
+        from codepulse.desktop.shell.desktop_shell import WINDOW_BAR_HEIGHT
+        bar_h = ui_px(WINDOW_BAR_HEIGHT)
+        for item in (getattr(self, "min_button", None), getattr(self, "max_button", None), getattr(self, "close_button", None)):
+            if item is not None:
+                item.setFixedSize(34, bar_h)
+        pending = getattr(self, "pending_messages_layout", None)
+        if pending is not None and pending.spacing() != ui_px(6):
+            pending.setSpacing(ui_px(6))
+
     def _restore_transcript_scrollbar(self, transcript=None) -> None:
         """将外浮在 chat_panel 右缘的滚动条还原回原 ChatTranscript 容器。"""
         target = self._floating_transcript_bar if transcript is None else transcript.verticalScrollBar()
@@ -664,13 +674,16 @@ class _GlassBuildMixin:
             return
         target._overlay = False
         container = getattr(target, "_native_container", None)
+        was_visible = getattr(target, "_native_visible", None)
+        if hasattr(target, "_native_visible"):
+            delattr(target, "_native_visible")
         if container is not None:
             target.setParent(container)
             lay = container.layout()
             if lay is not None and lay.indexOf(target) == -1:
                 lay.addWidget(target)
             target.updateGeometry()
-            target.setVisible(container.isVisible())
+            target.setVisible(container.isVisible() if was_visible is None else bool(was_visible and container.isVisible()))
         self._floating_transcript_bar = None
 
     def _sync_transcript_scrollbar_mount(self) -> None:
@@ -688,6 +701,7 @@ class _GlassBuildMixin:
             if not hasattr(bar, "_native_container"):
                 bar._native_container = bar.parentWidget()
             if bar.parentWidget() is not self.chat_panel or not getattr(bar, "_overlay", False):
+                bar._native_visible = not bar.isHidden()
                 bar._overlay = True
                 bar.setParent(self.chat_panel)
             self._floating_transcript_bar = bar

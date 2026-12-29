@@ -39,9 +39,9 @@ def _paint_scroll_arrow(
     direction: int,
     color: QColor,
     *,
-    width: float = 4.8,
-    height: float = 3.5,
-    radius: float = 0.75,
+    width: float = 6.8,
+    height: float = 4.8,
+    radius: float = 0.9,
 ) -> None:
     """Draw a refined, DPI-aligned rounded triangle arrow centered at `center`."""
     device = painter.device()
@@ -75,6 +75,10 @@ def _paint_scroll_arrow(
 class ReasoningScrollBar(QScrollBar):
     """Quiet, always visible reasoning controls with native scrolling behavior."""
 
+    TRACK_WIDTH = 18
+    HANDLE_WIDTH = 8
+    ARROW_EXTENT = 16
+
     def __init__(self, parent=None):
         super().__init__(Qt.Orientation.Vertical, parent)
         # Consume context-menu requests here; do not open Qt's menu or forward to the view.
@@ -84,12 +88,12 @@ class ReasoningScrollBar(QScrollBar):
         # QSS owns the native hit regions; painting below is independent of the
         # platform's arrow glyphs. Keep the full slot available for dragging.
         self.setStyleSheet(
-            'QScrollBar:vertical { background:transparent; width:16px; margin:14px 0;'
-            ' padding:0; border:0; }'
-            'QScrollBar::handle:vertical { background:transparent; min-height:12px; border:0; }'
-            'QScrollBar::sub-line:vertical { background:transparent; height:14px;'
+            f'QScrollBar:vertical {{ background:transparent; width:{self.TRACK_WIDTH}px;'
+            f' margin:{self.ARROW_EXTENT}px 0; padding:0; border:0; }}'
+            'QScrollBar::handle:vertical { background:transparent; min-height:20px; border:0; }'
+            f'QScrollBar::sub-line:vertical {{ background:transparent; height:{self.ARROW_EXTENT}px;'
             ' subcontrol-origin:margin; subcontrol-position:top; border:0; }'
-            'QScrollBar::add-line:vertical { background:transparent; height:14px;'
+            f'QScrollBar::add-line:vertical {{ background:transparent; height:{self.ARROW_EXTENT}px;'
             ' subcontrol-origin:margin; subcontrol-position:bottom; border:0; }'
             'QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }'
             'QScrollBar::up-arrow:vertical, QScrollBar::down-arrow:vertical { image:none; }')
@@ -105,7 +109,8 @@ class ReasoningScrollBar(QScrollBar):
 
     def handle_rect(self):
         rect = self.control_rect(QStyle.SubControl.SC_ScrollBarSlider)
-        return QRectF((self.width() - 6) / 2, rect.y(), 6, rect.height())
+        w = self.HANDLE_WIDTH
+        return QRectF((self.width() - w) / 2, rect.y(), w, rect.height())
 
     def _set_hover(self, pos):
         option = QStyleOptionSlider()
@@ -147,7 +152,7 @@ class ReasoningScrollBar(QScrollBar):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(hover if self._hover_control == slider or self.isSliderDown() else rest)
-            painter.drawRoundedRect(self.handle_rect(), 3, 3)
+            painter.drawRoundedRect(self.handle_rect(), self.HANDLE_WIDTH / 2.0, self.HANDLE_WIDTH / 2.0)
             handle_x = self.handle_rect().center().x()
             for control, direction in ((QStyle.SubControl.SC_ScrollBarSubLine, -1),
                                        (QStyle.SubControl.SC_ScrollBarAddLine, 1)):
@@ -156,7 +161,7 @@ class ReasoningScrollBar(QScrollBar):
                 _paint_scroll_arrow(
                     painter, QPointF(handle_x, slot.center().y()),
                     Qt.Orientation.Vertical, direction, color,
-                    width=5.2, height=3.7, radius=0.75)
+                    width=7.0, height=5.0, radius=0.95)
 
 
 class PillScrollBar(QScrollBar):
@@ -267,11 +272,11 @@ class RevealScrollBar(QScrollBar):
 
     # 与 `reveal_scrollbar_style` 同口径：QSS 的 subControlRect 只给
     # 把手的纵向位置/长度，横向几何（贴右缘那条缝）必须自己按同样的常量算。
-    HANDLE_WIDTH = 5
+    HANDLE_WIDTH = 7
     HANDLE_RIGHT_GAP = 2
-    HORIZONTAL_HEIGHT = 10
+    HORIZONTAL_HEIGHT = 12
     MIN_HANDLE_LENGTH = 28
-    ARROW_EXTENT = 14
+    ARROW_EXTENT = 16
 
     REST_INK = "scrollbar"
     HOVER_INK = "scrollbar_hover"
@@ -464,12 +469,15 @@ class RevealScrollBar(QScrollBar):
         return 1.0 if (self._always_visible or self._hovered or self.isSliderDown()) else 0.0
 
     def handle_hit_rect(self) -> QRect:
-        """把手的命中区：可见把手左右各放宽 1px，细线也好压中。"""
+        """把手的命中区：细把手左右各放宽 1px，宽把手保持自身边界。"""
         rect = self.handle_rect(flush=False)
         if rect.isEmpty():
             return rect
-        return (rect.adjusted(-1, 0, 1, 0) if self.orientation() == Qt.Orientation.Vertical else
-                rect.adjusted(0, -1, 0, 1))
+        vertical = self.orientation() == Qt.Orientation.Vertical
+        thickness = rect.width() if vertical else rect.height()
+        if thickness > 6:
+            return rect
+        return rect.adjusted(-1, 0, 1, 0) if vertical else rect.adjusted(0, -1, 0, 1)
 
     def ink_token(self) -> str:
         """当前该用的色档：压住把手用深一档，其余用常规档。"""
@@ -566,6 +574,7 @@ class RevealScrollBar(QScrollBar):
         if self.reveal_target() > 0.01:
             if self._always_visible and self._reveal_alpha < 0.99:
                 self._reveal = 1.0
+            self._flush_pending_thumb_length()
             if not self.updatesEnabled():
                 self.setUpdatesEnabled(True)
 

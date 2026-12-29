@@ -1,10 +1,11 @@
 # Bundled fonts
 
-The default chat and composer use Resource Han Rounded CN for Chinese,
-Latin text and numbers together. Interface controls and general Latin text use the unmodified
+The default chat, composer, and interface pair the unmodified bundled
 Inter variable TrueType fonts (`Inter-Variable.ttf` and `Inter-Italic-Variable.ttf`,
-SIL OFL 1.1 in `Inter-OFL.txt`, [Google Fonts source](https://github.com/google/fonts/tree/main/ofl/inter)),
-falling back to CJK families for Chinese characters.
+SIL OFL 1.1 in `Inter-OFL.txt`, [Google Fonts source](https://github.com/google/fonts/tree/main/ofl/inter))
+for Latin text and digits with `Noto Sans SC` for Simplified Chinese (400 Regular /
+500 Medium / 700 Bold). Resource Han Rounded CN remains bundled as an optional
+reading choice and cross-platform CJK fallback.
 
 Code, inline code chips, terminal, diff viewer, and monospace technical text use
 the unmodified Google Sans Code variable TrueType font (`GoogleSansCode-Variable.ttf`,

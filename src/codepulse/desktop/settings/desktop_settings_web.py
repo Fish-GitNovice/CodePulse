@@ -187,7 +187,13 @@ def _bundled_fonts_css() -> str:
         rules.append(
             "@font-face { font-family: 'Inter'; "
             "src: url('Inter-Variable.ttf') format('truetype'), local('Inter'); "
-            "font-weight: 100 900; }"
+            "font-style: normal; font-weight: 100 900; }"
+        )
+    if (ASSETS_FONTS_DIR / "Inter-Italic-Variable.ttf").is_file():
+        rules.append(
+            "@font-face { font-family: 'Inter'; "
+            "src: url('Inter-Italic-Variable.ttf') format('truetype'), local('Inter Italic'); "
+            "font-style: italic; font-weight: 100 900; }"
         )
     if (ASSETS_FONTS_DIR / "GoogleSansCode-Variable.ttf").is_file():
         rules.append(
@@ -605,6 +611,10 @@ class SettingsWebBridge(
         self._js_ready = False
         self._pending_category: str | None = None
         self._pending_reopen: str | None = None
+        self._lifecycle_seq = 0
+        self._reopen_timer = QTimer(self)
+        self._reopen_timer.setSingleShot(True)
+        self._reopen_timer.timeout.connect(self.reopenSettled)
         self._pending_external_patch: dict[str, Any] = {}
         self._last_state_json: str | None = None
         self._provider_dialog: QWidget | None = None
@@ -683,7 +693,12 @@ class SettingsWebBridge(
 
     def suspend(self) -> None:
         """Close the window while keeping the page alive for the next open."""
-        self._lifecycle_seq = getattr(self, "_lifecycle_seq", 0) + 1
+        self._lifecycle_seq += 1
+        if self.reopen_pending:
+            # 上一次同步尚未提交就关窗，下次不能把它当成已显示的状态。
+            self._last_state_json = None
+        self._reopen_timer.stop()
+        self._pending_reopen = None
         expected_seq = self._lifecycle_seq
         self._pending_category = None
         self._pending_external_patch.clear()
@@ -711,14 +726,14 @@ class SettingsWebBridge(
                 180,
                 self,
                 lambda seq=expected_seq: self.freeze_if_hidden()
-                if getattr(self, "_lifecycle_seq", 0) == seq else None,
+                if self._lifecycle_seq == seq else None,
             )
         else:
             self.freeze_if_hidden()
 
     def prepare_reopen(self) -> None:
         """Reset per-open transient state on a cached page before showing it again."""
-        self._lifecycle_seq = getattr(self, "_lifecycle_seq", 0) + 1
+        self._lifecycle_seq += 1
         self._set_web_lifecycle(active=True)
         self._preferences = replace(self._window.preferences)
         self._provider_groups = []
@@ -730,23 +745,41 @@ class SettingsWebBridge(
         self._pending_external_patch.clear()
         self._reject_provider_dialog()
 
+    @staticmethod
+    def _reopen_signature(state, category):
+        # 检查时间每秒变化，只有依赖的实际检测结果参与整页刷新判断。
+        tools = state["toolsCatalog"]
+        deps = {k: v for k, v in tools["dependencies"].items() if k != "checked"}
+        snapshot = {**state, "toolsCatalog": {**tools, "dependencies": deps}}
+        return json.dumps({"state": snapshot, "category": category}, ensure_ascii=False)
+
+    @property
+    def reopen_pending(self) -> bool:
+        return self._pending_reopen is not None or self._reopen_timer.isActive()
+
+    def _send_reopen(self, raw: str) -> None:
+        # 让可见的 WebView 正常提交新帧，回执丢失也不阻塞界面。
+        self._reopen_timer.start(80)
+        self.reopenSync.emit(raw)
+
     def sync_full_state(self, category: str | None = None) -> bool:
         """Push the latest state into an already-loaded page for a reopened window.
 
-        返回 True 表示页面还要异步应用状态（宿主应等 `reopenSettled` 再上屏）。
-        状态与上次完全一致时返回 False：关闭时隐藏页已重置成干净的默认视图，
-        此时什么都不用做，直接 show 也不会闪旧内容。
+        仅整页刷新时等待异步回执。检查时间单独更新，不触发重排。
         """
         self._preferences = replace(self._window.preferences)
         state = self.build_initial_state()
-        payload = {"state": state, "category": str(category or "general")}
-        raw = json.dumps(payload, ensure_ascii=False)
-        if self._alive and self._js_ready and raw == self._last_state_json:
+        category = str(category or "general")
+        signature = self._reopen_signature(state, category)
+        if self._alive and self._js_ready and signature == self._last_state_json:
+            checked = state["toolsCatalog"]["dependencies"]["checked"]
+            self._emit_or_queue_external_patch({"dependencyChecked": checked})
             return False
-        self._last_state_json = raw
+        self._last_state_json = signature
+        raw = json.dumps({"state": state, "category": category, "seq": self._lifecycle_seq}, ensure_ascii=False)
         self._pending_external_patch.clear()
         if self._alive and self._js_ready:
-            self.reopenSync.emit(raw)
+            self._send_reopen(raw)
             return True
         self._pending_reopen = raw
         return True
@@ -754,9 +787,7 @@ class SettingsWebBridge(
     def mark_initial_sync(self, state, category: str = "general") -> None:
         """记录建页时渲染进 HTML 的初始状态，供重开时比对跳过重复同步。"""
         try:
-            self._last_state_json = json.dumps(
-                {"state": state, "category": str(category or "general")},
-                ensure_ascii=False)
+            self._last_state_json = self._reopen_signature(state, str(category or "general"))
         except (TypeError, ValueError):
             self._last_state_json = None
 
@@ -769,11 +800,11 @@ class SettingsWebBridge(
     @Slot()
     def notifyReady(self) -> None:
         self._js_ready = True
-        self.pageReady.emit()
         pending_reopen = self._pending_reopen
         self._pending_reopen = None
         if pending_reopen:
-            self.reopenSync.emit(pending_reopen)
+            self._send_reopen(pending_reopen)
+        self.pageReady.emit()
         if self._pending_category:
             cat = self._pending_category
             self._pending_category = None
@@ -789,10 +820,11 @@ class SettingsWebBridge(
         else:
             self._pending_external_patch.update(patch)
 
-    @Slot()
-    def notifyReopenSettled(self) -> None:
-        """JS 应用完 reopenSync 后回执，宿主才把复用的窗口上屏。"""
-        if self._alive:
+    @Slot(int)
+    def notifyReopenSettled(self, seq: int) -> None:
+        """快速关闭重开时忽略上次页面的迟到回执。"""
+        if self._alive and seq == self._lifecycle_seq and self._reopen_timer.isActive():
+            self._reopen_timer.stop()
             self.reopenSettled.emit()
 
     @Slot()
@@ -1642,6 +1674,8 @@ class SettingsWebBridge(
         if callable(commit):
             ok = bool(commit())
             if ok:
+                # 编辑后页面已偏离打开时的快照，即使外部又把偏好改回原值也要重新同步。
+                self._last_state_json = None
                 self._window._appearance_controller.finish(self._window)
                 self._preferences = replace(self._window.preferences)
                 return True

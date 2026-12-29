@@ -686,7 +686,7 @@ def test_v13_layout_and_new_bridge_slots(window):
       panelBgColor: getComputedStyle(document.getElementById('panel')).backgroundColor,
       panelAfterShadow: getComputedStyle(document.getElementById('panel'), '::after').boxShadow,
     })"""))
-    assert colors["winBg"] in {"#070708", "#ffffff"}
+    assert colors["winBg"] in {"#070708", "#feffff"}
     assert colors["winBorder"] in {"#2f3340", "#b0b0b0"}
     assert colors["sidebarBg"] in {"#111216", "#fafafa"}
     border_px = float(colors["panelBorderTop"].removesuffix("px"))
@@ -907,6 +907,41 @@ def test_cached_settings_window_reopens_without_rebuilding_page(window):
 
     dialog.reject()
     QApplication.processEvents()
+
+
+@pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")
+def test_reopen_only_patches_dependency_time_unless_results_change(window, monkeypatch):
+    from codepulse.desktop.settings import optional_features
+
+    status = {"checked": "12:00:00", "browser": "available", "ocr": "available"}
+    monkeypatch.setattr(optional_features, "dependency_status", lambda: dict(status))
+    window._open_settings_now()
+    dialog = window._settings_dialog
+    bridge = dialog.web_bridge
+    assert _wait_until(lambda: bridge._js_ready)
+    refreshes = []
+    bridge.reopenSync.connect(lambda raw: refreshes.append(json.loads(raw)))
+    dialog.reject()
+
+    status["checked"] = "12:01:00"
+    window._open_settings_now()
+    assert not refreshes and not bridge.reopen_pending
+    assert _wait_until(lambda: _run_js(
+        dialog.web_view, "document.getElementById('dependencyChecked')?.textContent"
+    ) == status["checked"])
+    dialog.reject()
+
+    status["ocr"] = "unavailable"
+    window._open_settings_now()
+    assert len(refreshes) == 1
+    assert refreshes[0]["state"]["toolsCatalog"]["dependencies"] == status
+    assert bridge.reopen_pending and dialog.windowOpacity() == 0
+    bridge.notifyReopenSettled(refreshes[0]["seq"] - 1)
+    assert bridge.reopen_pending
+    assert _wait_until(lambda: dialog.windowOpacity() == 1)
+    assert not bridge.reopen_pending
+    assert _run_js(dialog.web_view, "S.toolsCatalog.dependencies.ocr") == status["ocr"]
+    dialog.reject()
 
 
 @pytest.mark.skipif(not web_settings_available(), reason="QtWebEngineWidgets unavailable")

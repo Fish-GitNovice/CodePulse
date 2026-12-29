@@ -200,11 +200,15 @@ class TypographyController(QObject):
         text_label = isinstance(widget, QLabel) and bool(widget.text()) and not widget.wordWrap()
         height_base = widget.property("_typographyControlHeight")
         if height_base is not None:
-            widget.setFixedHeight(typography.ui_px(height_base))
+            target_h = typography.ui_px(height_base)
+            if widget.minimumHeight() != target_h or widget.maximumHeight() != target_h:
+                widget.setFixedHeight(target_h)
         width_base = widget.property("_typographyControlWidth")
         if width_base is not None:
             # 方形图标按钮（`set_ui_size`）：宽度与高度同源重算，见那里注释。
-            widget.setFixedWidth(typography.ui_px(width_base))
+            target_w = typography.ui_px(width_base)
+            if widget.minimumWidth() != target_w or widget.maximumWidth() != target_w:
+                widget.setFixedWidth(target_w)
         if not (text_control or text_label):
             return
         if isinstance(widget, QAbstractButton) and (not widget.text() or widget.text() in {"↑", "×", "✕", "⋯", "…", "+", "−", "–", "-", "□"}):
@@ -223,7 +227,7 @@ class TypographyController(QObject):
             widget.setProperty("_typographyControlHeight", base)
         padding = 4 if text_control else 0
         height = max(typography.ui_px(base), widget.fontMetrics().height() + padding)
-        if widget.height() != height:
+        if widget.minimumHeight() != height or widget.maximumHeight() != height:
             widget.setFixedHeight(height)
 
     def eventFilter(self, widget, event):

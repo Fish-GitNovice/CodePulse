@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import ui_px
+from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px
 from codepulse.desktop.theme.desktop_ui import font_css, mark_hover_passthrough
 from .controls import LiquidButton
 from .dialog import GlassDialog, ModalScrim
@@ -213,10 +213,10 @@ class FormDialog(GlassDialog):
         theme.style_widget(
             item,
             f"QPushButton {{ font-family:{font_css()}; font-size:{ACTION_FONT_SIZE}px;"
-            f" font-weight:500; padding:0 {ACTION_PADDING_X}px; }}",
+            f" font-weight:500; padding:0 {ui_px(ACTION_PADDING_X)}px; }}",
         )
         item.setCursor(Qt.CursorShape.PointingHandCursor)
-        item.setFixedHeight(ui_px(BUTTON_HEIGHT))
+        set_ui_height(item, BUTTON_HEIGHT)
         item.setMinimumWidth(ui_px(ACTION_MIN_WIDTH))
         # QDialog 里的 QPushButton 默认 autoDefault：焦点不在任何按钮上时，回车会
         # 落到布局里的**第一枚** autoDefault 按钮。第一枚恰好是「移除本地项目」，
@@ -352,10 +352,11 @@ class FormRow(QWidget):
         super().resizeEvent(event)
         # 路径可能很长：中段省略，保住两头的项目名与末级目录。
         metrics = QFontMetricsF(self.text_label.font())
+        icon_reserve = (ui_px(18) + ui_px(10)) if self.icon_label is not None else 0
+        trailing_reserve = (self.trailing.width() + ui_px(8)) if self.trailing is not None else 0
         elided = metrics.elidedText(
             self._full_text, Qt.TextElideMode.ElideMiddle,
-            max(40, self.width() - ui_px(13) - ui_px(8) - ui_px(18) - ui_px(10) - ui_px(8)
-                - (self.trailing.width() + ui_px(8) if self.trailing is not None else 0)))
+            max(40, self.width() - ui_px(13) - ui_px(8) - icon_reserve - ui_px(8) - trailing_reserve))
         self.text_label.setText(elided)
         self.text_label.setToolTip(self._full_text if elided != self._full_text else "")
 

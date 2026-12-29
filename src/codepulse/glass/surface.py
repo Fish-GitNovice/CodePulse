@@ -14,7 +14,7 @@ from ..desktop.theme.svg_icon import render_svg
 from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
-from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS, draw_text_centred
+from codepulse.desktop.theme.desktop_typography import FONT_STACK_CSS, WORKSPACE_MONO_FONT_STACK_CSS, draw_text_centred
 
 # 资源目录：glass 是 codepulse 的子包，assets 仍在包根。
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
@@ -95,7 +95,7 @@ QLabel#navigationEmpty { color: @muted; font-size:13px; padding: 24px 6px; }
 QLabel#modeBadge {
     color: @accent; background: @accent_soft; border: 1px solid transparent;
     border-radius: 4px; padding: 4px 8px; font-size:12px; font-weight: 700;
-    font-family: 'Google Sans Code', 'Cascadia Mono', 'Consolas'; letter-spacing: .5px;
+    font-family: __MONO_FONT__; letter-spacing: .5px;
 }
 QPushButton { background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 6px 10px; color: @ink; }
 QPushButton:hover { background: @hover; }
@@ -164,7 +164,11 @@ STYLE = STYLE.replace("__ASSETS__", ASSETS_DIR.as_posix())
 # 字族只有一个来源；界面字体走 desktop_ui 的 UI 栈。
 from codepulse.desktop.theme.desktop_ui import font_css as _ui_font_css  # noqa: E402
 
-STYLE = STYLE.replace("__FONT__", FONT_STACK_CSS).replace("__UI_FONT__", _ui_font_css())
+STYLE = (
+    STYLE.replace("__FONT__", FONT_STACK_CSS)
+    .replace("__UI_FONT__", _ui_font_css())
+    .replace("__MONO_FONT__", WORKSPACE_MONO_FONT_STACK_CSS)
+)
 
 
 def acrylic_tint() -> int:
@@ -561,6 +565,8 @@ class OutlineLabel(QLabel):
 
     def _stroke_width(self, font):
         weight = font.weight()
+        if weight < 800:
+            return 0.0
         ratio = self._STROKE_EM.get(800 if weight < 900 else 900, 0.0)
         if not ratio:
             return 0.0

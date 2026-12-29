@@ -53,9 +53,9 @@ from codepulse.desktop.theme.svg_icon import svg_pixmap, wrap_body
 FOOTER_ACCOUNT_HEIGHT = 36
 FOOTER_AVATAR_MAX = 30.0
 AVATAR_TEXT_GAP = 8
-# 侧栏顶部品牌标题 "CodePulse" 相对侧栏左缘的起点：左导航轨 + header 左边距(7) + brand 行左边距(2)。
+# 侧栏顶部品牌标题 "CodePulse" 相对侧栏左缘的起点：左导航轨 + _SidebarHeader.LEFT_MARGIN(4) + brand 行左边距(2)。
 # 账号胶囊自身从侧栏 x=CARD_LEFT 起，所以胶囊内用户名左缘 = 两者之差，与品牌标题同一对齐列。
-SIDEBAR_BRAND_TEXT_LEFT = RAIL_WIDTH + 7 + 2
+SIDEBAR_BRAND_TEXT_LEFT = RAIL_WIDTH + 4 + 2
 
 AVATAR_COLORS = (
     "#3b82f6",
@@ -704,6 +704,61 @@ def _paint_icon(
     painter.restore()
 
 
+_STAT_INK_SHIFT_CACHE: OrderedDict[tuple, float] = OrderedDict()
+
+
+def _centred_ink_shift_x(
+    font: QFont,
+    text: str,
+    area_width: float,
+    pad_x: float,
+    avail: int,
+    dpr: float,
+) -> float:
+    """Measure the rasterized horizontal ink offset so centred text stays visually symmetric."""
+    if not text:
+        return 0.0
+    ratio = max(1.0, float(dpr) or 1.0)
+    raw_w = max(1, round(area_width * ratio))
+    key = (font.key(), text, raw_w, pad_x, avail, round(ratio, 3))
+    cached = _STAT_INK_SHIFT_CACHE.get(key)
+    if cached is not None:
+        _STAT_INK_SHIFT_CACHE.move_to_end(key)
+        return cached
+    metrics = QFontMetricsF(font)
+    raw_h = max(1, round((ceil(metrics.height()) + 8) * ratio))
+    img = QImage(raw_w, raw_h, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(ratio)
+    img.fill(Qt.GlobalColor.transparent)
+    with QPainter(img) as probe:
+        probe.setRenderHint(QPainter.RenderHint.Antialiasing)
+        probe.setFont(font)
+        probe.setPen(Qt.GlobalColor.black)
+        probe.drawText(
+            QRectF(pad_x, 0.0, float(avail), img.height() / ratio),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            text,
+        )
+    first = last = None
+    for x in range(raw_w):
+        if any(img.pixelColor(x, y).alpha() > 40 for y in range(raw_h)):
+            first = x
+            break
+    if first is not None:
+        for x in range(raw_w - 1, -1, -1):
+            if any(img.pixelColor(x, y).alpha() > 40 for y in range(raw_h)):
+                last = x
+                break
+    if first is None or last is None:
+        shift = metrics.horizontalAdvance(text) / 2.0 - metrics.tightBoundingRect(text).center().x()
+    else:
+        shift = round((raw_w - 1 - (first + last)) / 2.0) / ratio
+    _STAT_INK_SHIFT_CACHE[key] = shift
+    while len(_STAT_INK_SHIFT_CACHE) > 128:
+        _STAT_INK_SHIFT_CACHE.popitem(last=False)
+    return shift
+
+
 class _QuickStatTile(KeyboardFocusMixin, QPushButton):
     """Compact clickable 2-line metric tile (今日用量 / 当前模型)."""
 
@@ -841,10 +896,10 @@ class _QuickStatTile(KeyboardFocusMixin, QPushButton):
             val_rect = QRectF(pad_x, area.top() + pad_y + top_h, avail, bot_h)
             val_text = elide(self._value, val_font, avail)
             if self._align & Qt.AlignmentFlag.AlignHCenter:
-                # Centre the visible glyphs, accounting for unequal side bearings.
-                metrics = QFontMetricsF(val_font)
-                offset = metrics.horizontalAdvance(val_text) / 2 - metrics.tightBoundingRect(val_text).center().x()
-                val_rect.translate(offset, 0.0)
+                # Centre the rasterized glyphs in device pixels across DPRs and redirected renders.
+                dev_dpr = painter.device().devicePixelRatioF() or self.devicePixelRatioF() or 1.0
+                dpr = max(1.0, dev_dpr, abs(painter.deviceTransform().m11()))
+                val_rect.translate(_centred_ink_shift_x(val_font, val_text, area.width(), pad_x, avail, dpr), 0.0)
             painter.save()
             painter.translate(0.0, -visual_centre_shift(val_font))
             painter.drawText(val_rect, flags, val_text)
@@ -1121,6 +1176,8 @@ class _ThemeSegmentButton(KeyboardFocusMixin, QPushButton):
                     fill = theme.token_color("sheet")
                     border = QColor(0, 0, 0, 12)
                 theme.paint_surface(painter, rect, 5, fill=fill, border=border)
+            elif self.isDown():
+                theme.paint_surface(painter, rect, 5, fill=theme.token_color("sidebar_action_pressed"), border=None)
             elif self._hovered or self.underMouse() or self.paints_keyboard_focus():
                 painter.setPen(Qt.PenStyle.NoPen)
                 hover_fill = theme.token_color("hover") if theme.is_dark() else QColor(0, 0, 0, 8)
@@ -1245,9 +1302,10 @@ class AccountPopup(WhitePopup):
         email_text = account.email.strip() if account is not None else ""
 
         name_label = QLabel(self)
-        name_label.setFont(navigation_font(14, 600))
-        name_label.setStyleSheet(
-            f"color:{theme.token('ink')}; font-size:14px; font-weight:700; background:transparent;"
+        name_label.setFont(navigation_font(14, 400))
+        theme.apply_stylesheet(
+            name_label,
+            f"color:{theme.token('ink')}; font-size:14px; font-weight:400; background:transparent;",
         )
         name_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         name_label.setText(elide(display_name, name_label.font(), content_w))
@@ -1261,8 +1319,9 @@ class AccountPopup(WhitePopup):
 
             sub_label = QLabel(self)
             sub_label.setFont(control_font(11))
-            sub_label.setStyleSheet(
-                f"color:{theme.token('muted')}; font-size:11px; font-weight:400; background:transparent;"
+            theme.apply_stylesheet(
+                sub_label,
+                f"color:{theme.token('muted')}; font-size:11px; font-weight:400; background:transparent;",
             )
             sub_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             sub_label.setText(elide(email_text, sub_label.font(), content_w))
@@ -1279,9 +1338,10 @@ class AccountPopup(WhitePopup):
             status_lbl = QLabel(snap["statusText"] or "正在等待浏览器授权…", self)
             status_lbl.setFont(control_font(11))
             status_lbl.setWordWrap(True)
-            status_lbl.setStyleSheet(
+            theme.apply_stylesheet(
+                status_lbl,
                 f"color:{theme.token('accent')}; font-size:11px; font-weight:400;"
-                f" padding:1px 8px 3px 8px; background:transparent;"
+                f" padding:1px 8px 3px 8px; background:transparent;",
             )
             root.addWidget(status_lbl)
 
@@ -1335,9 +1395,10 @@ class AccountPopup(WhitePopup):
             _add_divider()
             cap = QLabel("快速切换", self)
             cap.setFont(control_font(10))
-            cap.setStyleSheet(
+            theme.apply_stylesheet(
+                cap,
                 f"color:{theme.token('faint')}; font-size:10px; font-weight:500;"
-                f" padding:1px 8px; background:transparent;"
+                f" padding:1px 8px; background:transparent;",
             )
             root.addWidget(cap)
             for saved in other_accounts:

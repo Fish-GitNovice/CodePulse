@@ -9,8 +9,8 @@ from codepulse.desktop import ASSETS
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
-    QColor, QFontMetricsF, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPalette,
-    QPen, QPixmap, QShortcut, QTextCursor,
+    QColor, QFontMetricsF, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPainterPath,
+    QPalette, QPen, QPixmap, QShortcut, QTextCursor, QTextLayout,
 )
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QPlainTextEdit,
@@ -23,7 +23,10 @@ from codepulse.desktop.theme.desktop_ui import (
     ChevronAnimator, HoverSuppressionMixin, KeyboardFocusMixin,
     SectionHeading, draw_chevron, ui_font, elide, navigation_font,
 )
-from codepulse.desktop.theme.desktop_typography import draw_sidebar_text, draw_text_centred, control_font, ui_px, set_ui_height
+from codepulse.desktop.theme.desktop_typography import (
+    draw_sidebar_text, draw_text_centred, control_font, glyph_centred_baseline,
+    ui_px, set_ui_height, set_ui_size, text_brush,
+)
 from codepulse.desktop.theme.desktop_scrollbars import PillScrollBar, RevealScrollBar, install_reveal_scrollbars
 from codepulse.glass.chrome import PromptEdit
 from codepulse.glass.surface import window_corner_radius, window_surface_path, paint_panel_surface
@@ -35,8 +38,8 @@ SETTINGS_TOOLS = (ASSETS / "settings-tools.svg").read_text(encoding="utf-8").spl
 
 # 侧栏底部设置栏的上下留白（保持上下对称，紧凑收边不显得厚重）。
 FOOTER_PAD = 5
-FOOTER_TOP_PAD = 8
-FOOTER_BOTTOM_PAD = 4
+FOOTER_TOP_PAD = 2
+FOOTER_BOTTOM_PAD = 2
 
 # Reference model mark: preserve the open center at small navigation sizes.
 SETTINGS_MODELS = (ASSETS / "settings-models.svg").read_text(encoding="utf-8").split("\n")[1]
@@ -694,8 +697,8 @@ class ProjectRow(KeyboardFocusMixin, QPushButton):
                            self.devicePixelRatioF(), self.ICON_SIZE)
             folder.paint(p, self.FOLDER_LEFT, round(middle - self.ICON_SIZE / 2),
                          self.ICON_SIZE, self.ICON_SIZE)
-            # Project names and ordinary chats share the native sidebar face.
-            name_font = navigation_font(13)
+            # Project names and ordinary chats share the crisp native Regular sidebar face.
+            name_font = navigation_font(13, 400)
             p.setFont(name_font)
             p.setPen(theme.token_color("session_title"))
             width = max(1, self.width() - self.TEXT_LEFT - self._action_reserve())
@@ -1220,12 +1223,14 @@ class SessionSearchInput(PromptEdit):
     activateFirst = Signal()
     queryChanged = Signal(str)
 
-    # Align text left edge with the "新建任务" label above (margin 1 + border 1 + 24 + documentMargin 4 = 30;
-    # placeholder shifts +2px past the caret to match PromptEdit's clean gap without colliding with "搜").
-    LEFT_VIEWPORT_MARGIN = 24
-    RIGHT_VIEWPORT_MARGIN = 4
-    RIGHT_CLEAR_MARGIN = 22
-    PLACEHOLDER_GAP = 2
+    # Align text left edge with the "新建任务" label above
+    # (margin 1 + border 1 + 27 + DOCUMENT_MARGIN 1 = 30; "搜" ink starts at 31,
+    # leaving a 1px gap past the caret drawn at 29).
+    DOCUMENT_MARGIN = 1.0
+    LEFT_VIEWPORT_MARGIN = 27
+    RIGHT_VIEWPORT_MARGIN = 7
+    RIGHT_CLEAR_MARGIN = 25
+    PLACEHOLDER_GAP = 0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1235,6 +1240,7 @@ class SessionSearchInput(PromptEdit):
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.document().setDocumentMargin(self.DOCUMENT_MARGIN)
         self.setAcceptDrops(False)
         self.viewport().setAcceptDrops(False)
         self.setTabChangesFocus(True)
@@ -1259,8 +1265,56 @@ class SessionSearchInput(PromptEdit):
 
     def _caret_glyph(self) -> str:
         # Keep the single-line search caret on a steady CJK midline for both
-        # Chinese and lowercase ASCII queries inside the compact 32px pill.
+        # Chinese and lowercase ASCII queries inside the compact pill.
         return self.CARET_PROBE_GLYPH
+
+    def _caret_height(self) -> float:
+        available = max(1, self.contentsRect().height())
+        ink_h = self.fontMetrics().tightBoundingRect(self.CARET_PROBE_GLYPH).height()
+        if ink_h <= 0:
+            ink_h = self.fontMetrics().capHeight() or self.fontMetrics().height()
+        # Keep ~1px breathing room above/below CJK glyph ink without spanning the full pill.
+        return float(min(max(1, available - 6), max(1, ink_h + 2)))
+
+    def _glyph_ink_offset(self) -> float:
+        available = max(1, self.contentsRect().height())
+        probe_box = max(16.0, float(available))
+        baseline = glyph_centred_baseline(
+            self.font(), "搜", self.devicePixelRatioF(), probe_box, float(available),
+        )
+        # Signed distance from the text baseline to the rendered glyph ink center.
+        return available / 2.0 - baseline
+
+    def _caret_ink_center(self) -> float:
+        return self._caret_line_ascent() + self._glyph_ink_offset()
+
+    def _caret_rect(self):
+        if not self._caret_should_show():
+            return None
+        box = self.cursorRect()
+        if box.height() <= 0:
+            return None
+        height = self._caret_height()
+        center = box.top() + self._caret_ink_center()
+        if self.document().isEmpty() and self.placeholderText():
+            if self._ink_key != self._ink_measure_key():
+                self._schedule_ink_measure()
+            elif self._ink_center is not None:
+                center = self._ink_center
+        return QRectF(float(box.x()), center - height / 2.0, self.CARET_WIDTH, height)
+
+    def _caret_device_rect(self, rect: QRectF):
+        # paintEvent suppresses Qt's native 1px caret, so draw strictly at the
+        # measured ink center and height without stretching up to cursorRect().top().
+        ratio = self.devicePixelRatioF() or 1.0
+        left = max(0, round(rect.left() * ratio) - 1)
+        width = max(1, round(rect.width() * ratio))
+        center = (rect.top() + rect.height() / 2.0) * ratio
+        height = max(1, round(rect.height() * ratio))
+        if (height % 2 == 1) != (abs(center - round(center)) > 0.25):
+            height += 1
+        top = round(center - height / 2.0)
+        return left, top, width, height, ratio
 
     def target_height(self):
         return self.height()
@@ -1285,32 +1339,73 @@ class SessionSearchInput(PromptEdit):
         self.viewport().update()
 
     def _sync_content_inset(self) -> None:
-        available = self.viewport().height() + self._content_inset
+        available = self.contentsRect().height()
         if available <= 0:
             return
-        content = self._content_height(available + 1)
-        # CJK glyphs sit lower inside the font line box; pull up by 2px so the
-        # placeholder/text ink midline aligns with the pill center and search icon.
-        inset = max(0, (available - content) // 2 - ui_px(2))
+        # Center the actual CJK glyph ink (not Qt's oversized Inter/fallback line box)
+        # inside the pill interior so top and bottom visual gaps stay balanced.
+        probe_box = max(16.0, float(available))
+        target_baseline = glyph_centred_baseline(
+            self.font(), "搜", self.devicePixelRatioF(), probe_box, float(available),
+        )
+        ascent = self._placeholder_ascent()
+        inset = max(0, round(target_baseline - self.DOCUMENT_MARGIN - ascent))
         left = self.LEFT_VIEWPORT_MARGIN
         right = self._right_viewport_margin()
+        changed = inset != self._content_inset
         self._content_inset = inset
         self.setViewportMargins(left, inset, right, 0)
         self._sync_caret_layer()
         if self.hasFocus():
             self.ensureCursorVisible()
+            if changed and (method := QGuiApplication.inputMethod()) is not None:
+                method.update(Qt.InputMethodQuery.ImCursorRectangle)
 
     def paintEvent(self, event):
-        super().paintEvent(event)
-        if not self.document().isEmpty() or self._is_composing or not self._idle_placeholder:
+        # Paint directly without super().paintEvent() so Qt never draws its full-line-height
+        # native 1px caret underneath our shorter, ink-centered CaretLayer bar.
+        if self.document().isEmpty() and not self._is_composing:
+            if not self._idle_placeholder:
+                return
+            box = self.cursorRect()
+            x = self.document().documentMargin() + self.PLACEHOLDER_GAP
+            baseline = float(box.top()) + self._placeholder_ascent()
+            with QPainter(self.viewport()) as painter:
+                painter.setFont(self.font())
+                painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
+                painter.drawText(QPointF(x, baseline), self._idle_placeholder)
             return
-        box = self.cursorRect()
-        x = self.document().documentMargin() + self.PLACEHOLDER_GAP
-        baseline = float(box.top()) + self._placeholder_ascent()
+        ctx = self.getPaintContext()
+        offset = self.contentOffset()
+        vp_height = self.viewport().height()
+        clip = QRectF(ctx.clip) if ctx.clip.isValid() else QRectF(event.rect())
         with QPainter(self.viewport()) as painter:
             painter.setFont(self.font())
-            painter.setPen(self.palette().color(QPalette.ColorRole.PlaceholderText))
-            painter.drawText(QPointF(x, baseline), self._idle_placeholder)
+            painter.setPen(ctx.palette.color(QPalette.ColorRole.Text))
+            if clip.isValid():
+                painter.setClipRect(clip)
+            block = self.firstVisibleBlock()
+            while block.isValid():
+                geom = self.blockBoundingGeometry(block).translated(offset)
+                if geom.top() > vp_height:
+                    break
+                if block.isVisible() and geom.bottom() >= 0:
+                    layout = block.layout()
+                    if layout is not None:
+                        block_pos = block.position()
+                        block_len = block.length()
+                        selections = []
+                        for sel in ctx.selections:
+                            sel_start = sel.cursor.selectionStart() - block_pos
+                            sel_end = sel.cursor.selectionEnd() - block_pos
+                            if sel_start < block_len and sel_end > 0 and sel_start != sel_end:
+                                fmt_range = QTextLayout.FormatRange()
+                                fmt_range.start = max(0, sel_start)
+                                fmt_range.length = min(block_len, sel_end) - fmt_range.start
+                                fmt_range.format = sel.format
+                                selections.append(fmt_range)
+                        layout.draw(painter, geom.topLeft(), selections, clip)
+                block = block.next()
 
     def _layout_overlays(self) -> None:
         icon_top = round((self.height() - self._search_icon.height()) / 2)
@@ -1419,11 +1514,11 @@ class SessionSearchInput(PromptEdit):
         self.setPalette(palette)
 
     def showEvent(self, event):
+        self._sync_content_inset()
+        self._layout_overlays()
         super().showEvent(event)
         # 首次 show 时的 QSS polish 会重写调色板，显示后再落一次占位符颜色。
         self._apply_placeholder_palette()
-        self._sync_content_inset()
-        self._layout_overlays()
 
 
 class SideToolButton(QPushButton):
@@ -1495,7 +1590,7 @@ class SideToolButton(QPushButton):
 def side_tool(symbol, tooltip, callback, *, checkable=False):
     """侧栏标题行上的小图标按钮（添加空间）。"""
     button = SideToolButton(symbol)
-    button.setFixedSize(ProjectRow.ACTION_SIZE, ProjectRow.ACTION_SIZE)
+    set_ui_size(button, ProjectRow.ACTION_SIZE)
     button.setObjectName("sideTool")
     theme.style_widget(button,
         "QPushButton#sideTool { border:0; border-radius:11px; padding:0; background:transparent; }"
@@ -1551,7 +1646,7 @@ class NavigationScrollBar(RevealScrollBar):
 class NavigationEdgeFade(QWidget):
     """视口底端的渐变隐退带：在下方仍有可滚内容时，把列表行平滑融进侧栏底色。"""
 
-    BAND = 40
+    BAND = 20
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1604,7 +1699,7 @@ class NavigationEdgeFade(QWidget):
             key = (
                 self.width(), height, ratio, origin.x(), origin.y(),
                 sidebar.size() if sidebar is not None else self.size(),
-                theme.current(), theme.animation_enabled(),
+                theme.current(), theme.overlay_revision(),
                 bg.cacheKey() if bg is not None and not bg.isNull() else 0,
                 scaled.cacheKey() if scaled is not None and not scaled.isNull() else 0,
                 getattr(prefs, "glass_opacity", 40),
@@ -1878,22 +1973,29 @@ class _SidebarHeader(QWidget):
         search_h = self._item_height(self._session_search)
         overlap = min(ui_px(self.CONTROLS_OVERLAP), max(0, brand_h // 4))
         new_y = brand_h - overlap
-        search_y = new_y + new_h + self.CONTROL_GAP
+        gap = ui_px(self.CONTROL_GAP)
+        search_y = new_y + new_h + gap
         return brand_h, new_h, search_h, new_y, search_y + search_h
 
     def _arrange(self):
         if self._brand_header is None or self._new_button is None or self._session_search is None:
             return
         brand_h, new_h, search_h, new_y, total_h = self._metrics()
-        width = max(0, self.width() - self.LEFT_MARGIN - self.RIGHT_MARGIN)
-        self._brand_header.setGeometry(self.LEFT_MARGIN, 0, width, brand_h)
-        self._new_button.setGeometry(self.LEFT_MARGIN, new_y, width, new_h)
-        self._session_search.setGeometry(self.LEFT_MARGIN, new_y + new_h + self.CONTROL_GAP, width, search_h)
+        left_margin = ui_px(self.LEFT_MARGIN)
+        right_margin = ui_px(self.RIGHT_MARGIN)
+        gap = ui_px(self.CONTROL_GAP)
+        width = max(0, self.width() - left_margin - right_margin)
+        self._brand_header.setGeometry(left_margin, 0, width, brand_h)
+        self._new_button.setGeometry(left_margin, new_y, width, new_h)
+        self._session_search.setGeometry(left_margin, new_y + new_h + gap, width, search_h)
         self._new_button.raise_()
         self._session_search.raise_()
         if total_h != self._last_height:
             self._last_height = total_h
             self.updateGeometry()
+
+    def refresh_typography(self):
+        self._arrange()
 
     def sizeHint(self) -> QSize:
         return QSize(0, self._metrics()[4])
@@ -1956,7 +2058,7 @@ def build_navigation(n):
     w.new_button.clicked.connect(n.new_chat)
     w.new_button.setObjectName("aetherNewChat")
     theme.style_widget(w.new_button,
-        "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:14px; text-align:left; }"
+        "QPushButton#aetherNewChat { background:@sheet; border:1px solid @border; border-radius:11px; padding:8px 10px; font-size:13px; font-weight:500; text-align:left; }"
         "QPushButton#aetherNewChat:hover { border-color:@border_strong; }")
     w.new_button.setProperty("navigationGlyph", "new_task")
     w.session_search = SessionSearchInput(header)
@@ -2263,7 +2365,7 @@ class ThemePreview(QPushButton):
                 p.drawRoundedRect(QRectF(cx-12, cy-10, 24, 18), 2, 2)
                 p.drawLine(QPointF(cx, cy+8), QPointF(cx, cy+12))
                 p.drawLine(QPointF(cx-6, cy+12), QPointF(cx+6, cy+12))
-            p.setPen(theme.token_color("ink"))
+            p.setPen(QPen(text_brush(theme.token_color("ink")), 0))
             p.setFont(control_font(15))
             draw_text_centred(p, QRectF(8, 72, self.width()-16, 28),
                               elide(self.text(), p.font(), self.width()-16),

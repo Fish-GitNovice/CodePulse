@@ -1,38 +1,36 @@
 """Separate interface, reading and monospace families.
 
-The bundled default retains its SIL OFL license in assets/fonts.
-System fallback fonts are resolved locally; no font download is required.
+Default prose and interface pair the bundled Inter face (Latin & digits) with
+Noto Sans SC (Simplified Chinese, 400 Regular / 500 Medium / 700 Bold). Code,
+inline code pills, terminal, and diff keep Google Sans Code.
 """
 
 LATIN_FONT_FAMILY = "Inter"
 CODE_FONT_FAMILY = "Google Sans Code"
 BUNDLED_FAMILY = "Resource Han Rounded CN"
-FONT_FAMILY = BUNDLED_FAMILY
-LEGACY_FONT_FAMILY = "Noto Sans SC"
-# Native UI styles use 400/500/700. Intermediate weights must go through
-# desktop_typography.apply_font_weight; Windows can misrender inferred VF faces.
-# Inter leads the interface and general fallback stack. Chat explicitly
-# requests its reading family so the default face can supply its own digits.
+FONT_FAMILY = "Noto Sans SC"
+LEGACY_FONT_FAMILY = BUNDLED_FAMILY
+# Native UI styles use 400/500/700. Intermediate weights (especially 600) must go
+# through desktop_typography.apply_font_weight; Windows NotoSansSC-VF renders an
+# inferred 600 as Thin (100).
 FONT_STACK = (
     LATIN_FONT_FAMILY,
     FONT_FAMILY,
-    LEGACY_FONT_FAMILY,
     "Microsoft YaHei UI",
     "Microsoft YaHei",
     "PingFang SC",
     "Segoe UI",
+    BUNDLED_FAMILY,
 )
-# Controls and navigation keep Inter first and use the rounded face for CJK.
-UI_FONT_FAMILY = BUNDLED_FAMILY
-UI_FONT_STACK = tuple(dict.fromkeys((
-    LATIN_FONT_FAMILY, BUNDLED_FAMILY, "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", *FONT_STACK,
-)))
+# Controls and navigation share the same Inter + Noto Sans SC stack.
+UI_FONT_FAMILY = FONT_FAMILY
+UI_FONT_STACK = FONT_STACK
 UI_FONT_STACK_CSS = ", ".join(f"'{name}'" for name in UI_FONT_STACK)
 NAVIGATION_FONT_STACK = UI_FONT_STACK
 CHAT_FONT_CHOICES = (
     FONT_FAMILY,
-    LEGACY_FONT_FAMILY,
     "Microsoft YaHei UI",
+    BUNDLED_FAMILY,
     "PingFang SC Medium",
     "PingFang SC",
     "Segoe UI",

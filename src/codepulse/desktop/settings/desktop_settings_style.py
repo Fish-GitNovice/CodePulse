@@ -32,7 +32,7 @@ def _fast_palette() -> dict[str, str]:
     if palette is not _DEFAULT_PALETTE:
         return palette()
     global _FAST_PALETTE_KEY, _FAST_PALETTE_VALUE
-    key = (theme.is_dark(), theme.animation_enabled(), theme.current(), _PALETTE_EPOCH)
+    key = (theme.is_dark(), theme.overlay_revision(), theme.current(), _PALETTE_EPOCH)
     if key != _FAST_PALETTE_KEY or _FAST_PALETTE_VALUE is None:
         _FAST_PALETTE_KEY = key
         _FAST_PALETTE_VALUE = palette()
@@ -331,6 +331,7 @@ def stylesheet(p):
     QFrame#preferenceSection[settingsSectionCard="true"] {
         background:transparent; border:1px solid transparent; border-radius:14px;
     }
+    QLabel[settingsPageHeading="true"] { color:@text; font-size:21px; font-weight:700; }
     QLabel[settingsSectionHeading="true"] { color:@text; font-weight:500; }
     QFrame#typographySpecimen { background:@card; border:1px solid @border; border-radius:14px; }
     QToolTip {
@@ -548,7 +549,11 @@ def adapt_sheet(template, p, *, heading=False):
         return value
     translated = re.sub(r"#[0-9a-fA-F]{6}\b", replace, template)
     if not heading:
-        translated = re.sub(r'font-weight\s*:\s*(?:\d+|bold|normal)', 'font-weight:400', translated)
+        translated = re.sub(
+            r'font-weight\s*:\s*(?!700\b|bold\b)(?:\d+|normal)',
+            'font-weight:400',
+            translated,
+        )
     return re.sub(r"@([a-z_]+)",
                   lambda match: p.get(_TOKEN_ROLES.get(match.group(1), ""), theme.token(match.group(1), match.group(0))),
                   translated)
@@ -564,13 +569,21 @@ def style_combo_popups(root):
     ``QComboBox QAbstractItemView`` 那条规则负责（那条是能命中的）。
     """
     from PySide6.QtWidgets import QComboBox
+    from codepulse.desktop.theme.desktop_typography import ui_px
 
     p = palette()
+    # 弹层是独立顶层窗口（QComboBoxPrivateContainer），不归主题表直接管理：
+    # 使用当前 settings palette 着色（浅色档 @field 令牌是 #f7f7f7，而 palette['field'] 是 #ffffff，
+    # 保留 palette 原值以匹配主题一致性契约），并按 ui_px 缩放圆角；跳过 root 及其宿主窗口。
     sheet = (
-        f"background: {p['field']}; border: 1px solid {p['border']}; border-radius: 14px;"
+        f"background: {p['field']}; border: 1px solid {p['border']}; border-radius: {ui_px(14)}px;"
     )
+    root_win = root.window()
     for combo in root.findChildren(QComboBox):
-        combo.view().window().setStyleSheet(sheet)
+        container = combo.view().window()
+        if container is None or container is root or container is root_win:
+            continue
+        theme.style_widget(container, sheet)
 
 
 def refresh_surface(root):
@@ -591,7 +604,9 @@ def refresh_surface(root):
         template = widget.property(theme.STYLE_TEMPLATE_PROPERTY)
         if template and not widget.property(ROOT_PROPERTY):
             widget.setStyleSheet(adapt_sheet(template, p, heading=bool(
-                widget.property('settingsPageHeading') or widget.property('settingsWeight'))))
+                widget.property('settingsPageHeading')
+                or widget.property('settingsSectionHeading')
+                or widget.property('settingsWeight'))))
         elif widget is not root and widget.property(ROOT_PROPERTY):
             # 嵌套的设置面（模型表单弹窗自己也带 ROOT_PROPERTY）不会走到上面那
             # 条分支——它的模板被 finish_surface 清空了。漏掉这一步，切主题后
@@ -860,6 +875,9 @@ def finish_surface(root: QWidget, *, sheet=False):
         if _is_chat_preview(widget):
             continue
         if widget.property("settingsFontSample"):
+            widget.setProperty("settingsTypography", False)
+            continue
+        if widget.property("preserveTypography"):
             widget.setProperty("settingsTypography", False)
             continue
         previous = widget.font()

@@ -1375,7 +1375,7 @@ class GlassChoiceRow(QPushButton):
         self.icon = icon
         self._hovered = False
         self.title_font = popup_font(13, 500)
-        self.selected_title_font = popup_font(14, 700)
+        self.selected_title_font = popup_font(13, 500)
         self.detail_font = popup_font(13)
         self.setFont(self.title_font)
         width = popup.choice_width - 2*(POPUP_MARGIN+4) - 20
@@ -1517,7 +1517,7 @@ class GlassChoicePopup(GlassPopup):
         self.scroll.setWidget(content)
         content.setAutoFillBackground(False)
         row_height = sum(row.height() for row in self.rows)+2*max(0, len(self.rows)-1)
-        self.scroll.setFixedHeight(min(300, row_height))
+        self.scroll.setFixedHeight(min(ui_px(300), row_height))
         layout.addWidget(self.scroll)
         self.setFixedWidth(self.choice_width)
         self.adjustSize()
@@ -3749,7 +3749,7 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
     def sizeHint(self):
         if self.compact:
             flat = bool(self.property("composerFlat") or getattr(self, "_composer_pill", False))
-            return QSize(32, FLAT_PILL_HEIGHT if flat else 32)
+            return QSize(ui_px(32), ui_px(FLAT_PILL_HEIGHT if flat else 32))
         return self.expanded_size_hint()
 
     def expanded_size_hint(self):
@@ -3758,21 +3758,25 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
             # 宽度用实际绘制字体（12.5px）计算，并按与上下文胶囊相同的 8px 对称留白。
             font = ui_font(12.5, 500)
             text = math.ceil(QFontMetricsF(font).horizontalAdvance(self.text()))
-            icon = FLAT_SELECTOR_ICON + FLAT_SELECTOR_ICON_GAP if self._icon else 0
+            pad = ui_px(FLAT_SELECTOR_PAD)
+            icon_sz = ui_px(FLAT_SELECTOR_ICON)
+            icon = icon_sz + ui_px(FLAT_SELECTOR_ICON_GAP) if self._icon else 0
             if self.property("composerSuffix"):
                 # 能力档位是模型名后的灰色后缀：不画箭头，左右留白对称。
-                extra = FLAT_SELECTOR_PAD * 2
-                minimum = 52
+                extra = pad * 2
+                minimum = ui_px(52)
             elif self.property("hideArrow"):
-                extra = FLAT_SELECTOR_PAD * 2 + icon
-                minimum = 78
+                extra = pad * 2 + icon
+                minimum = ui_px(78)
             else:
-                extra = FLAT_SELECTOR_PAD * 2 + icon + FLAT_SELECTOR_ARROW
-                minimum = 78
-            return QSize(min(300, max(minimum, text + extra)), ui_px(FLAT_PILL_HEIGHT))
+                extra = pad * 2 + icon + ui_px(FLAT_SELECTOR_ARROW)
+                minimum = ui_px(78)
+            return QSize(min(ui_px(300), max(minimum, text + extra)), ui_px(FLAT_PILL_HEIGHT))
         # 带图标时左侧要多留图标与间距；箭头那侧本来就含在余量里。
-        extra = 66 if self._icon else 44
-        return QSize(min(300, max(85, self.fontMetrics().horizontalAdvance(self.text()) + extra)), 30)
+        label_font = ui_font(14, 500)
+        text = math.ceil(QFontMetricsF(label_font).horizontalAdvance(self.text()))
+        extra = ui_px(66 if self._icon else 44)
+        return QSize(min(ui_px(300), max(ui_px(85), text + extra)), ui_px(30))
 
     @Property(float)
     def arrowAngle(self):
@@ -3817,57 +3821,59 @@ class GlassSelector(KeyboardFocusMixin, HoverSuppressionMixin, QPushButton):
                 ink = theme.token_color("ink" if self.isEnabled() else "muted")
             painter.setPen(ink)
 
+            icon_sz = ui_px(FLAT_SELECTOR_ICON)
             if self.compact:
                 if self._icon:
-                    painter.drawPixmap((self.width() - FLAT_SELECTOR_ICON) // 2,
-                                       (self.height() - FLAT_SELECTOR_ICON) // 2,
-                                       permission_icon(self._icon, ink.name(), FLAT_SELECTOR_ICON,
+                    painter.drawPixmap((self.width() - icon_sz) // 2,
+                                       (self.height() - icon_sz) // 2,
+                                       permission_icon(self._icon, ink.name(), icon_sz,
                                                        dpr=self.devicePixelRatioF()))
                 return
 
-            icon_space = FLAT_SELECTOR_ICON + FLAT_SELECTOR_ICON_GAP if self._icon else 0
-            arrow_space = 0 if (suffix or hide_arrow) else FLAT_SELECTOR_ARROW
+            pad = ui_px(FLAT_SELECTOR_PAD)
+            icon_space = icon_sz + ui_px(FLAT_SELECTOR_ICON_GAP) if self._icon else 0
+            arrow_space = 0 if (suffix or hide_arrow) else ui_px(FLAT_SELECTOR_ARROW)
             if flat:
                 # 先在可用的文字宽度里做省略，再把「图标 + 文字」这个整体
                 # 放进胶囊中央。短标签（如「均匀」）不会再被挤到左边。
-                available = self.width() - FLAT_SELECTOR_PAD * 2 - icon_space - arrow_space
+                available = self.width() - pad * 2 - icon_space - arrow_space
                 text = elide(self.text(), label_font, available)
                 shown = metrics.horizontalAdvance(text)
                 if suffix:
                     if self._icon:
                         group = icon_space + shown
-                        icon_left = max(FLAT_SELECTOR_PAD, round((self.width() - group) / 2))
+                        icon_left = max(pad, round((self.width() - group) / 2))
                         text_left = icon_left + icon_space
                     else:
-                        icon_left = text_left = max(FLAT_SELECTOR_PAD, round((self.width() - shown) / 2))
+                        icon_left = text_left = max(pad, round((self.width() - shown) / 2))
                     text_width = self.width() - text_left
                 elif hide_arrow:
                     group = icon_space + shown
-                    icon_left = max(FLAT_SELECTOR_PAD, round((self.width() - group) / 2))
+                    icon_left = max(pad, round((self.width() - group) / 2))
                     text_left = icon_left + icon_space
                     text_width = self.width() - text_left
                 else:
-                    icon_left = FLAT_SELECTOR_PAD
+                    icon_left = pad
                     text_left = icon_left + icon_space
-                    text_width = self.width() - text_left - FLAT_SELECTOR_PAD - arrow_space
+                    text_width = self.width() - text_left - pad - arrow_space
             else:
-                left = 4 if suffix else 6
+                left = ui_px(4 if suffix else 6)
                 icon_left = left
                 if self._icon:
-                    left += 22
-                trailing = 4 if suffix else 6 if hide_arrow else 22
+                    left += ui_px(22)
+                trailing = ui_px(4 if suffix else 6 if hide_arrow else 22)
                 text_left = left
                 text_width = self.width() - left - trailing
                 text = elide(self.text(), label_font, text_width)
             if self._icon:
-                painter.drawPixmap(icon_left, (self.height() - FLAT_SELECTOR_ICON) // 2,
+                painter.drawPixmap(icon_left, (self.height() - icon_sz) // 2,
                                    permission_icon(self._icon,
                                                    theme.accent() if accent else theme.token("muted"),
-                                                   FLAT_SELECTOR_ICON, dpr=self.devicePixelRatioF()))
+                                                   icon_sz, dpr=self.devicePixelRatioF()))
             typography.draw_text_centred(painter, QRectF(text_left, 0, max(1, text_width), self.height()), text)
             if suffix or hide_arrow:
                 return
-            x = self.width() - FLAT_SELECTOR_PAD - 4.5 if flat else self.width() - 13
+            x = self.width() - pad - 4.5 * typography.ui_scale() if flat else self.width() - ui_px(13)
             y = self.height() / 2
             from codepulse.desktop.theme.desktop_ui import draw_chevron
 

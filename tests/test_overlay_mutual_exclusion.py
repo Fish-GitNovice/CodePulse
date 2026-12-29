@@ -43,7 +43,8 @@ def test_command_palette_over_inbox_dims_host_and_keeps_single_rail_highlight(wi
     rail = window.left_rail
     QTest.mouseClick(rail.inbox_button, Qt.MouseButton.LeftButton)
     settle(window)
-    assert window.active_destination() == "inbox"
+    assert window.active_destination() == "chat"
+    assert window._inbox_page.isVisible()
     assert _checked_rail_buttons(window) == ["inbox"]
 
     # Open Command Palette from the left rail while on Inbox.
@@ -68,14 +69,15 @@ def test_command_palette_over_inbox_dims_host_and_keeps_single_rail_highlight(wi
     assert abs(dlg.y() - expected_top) <= 20
 
     # Clicking anywhere outside on the dimmed backdrop closes Command Palette cleanly
-    # and restores the Inbox highlight on the left rail.
+    # and restores the underlying chat highlight.
     outside_pt = QPoint(window.width() - 12, window.height() - 12)
     assert window.childAt(outside_pt) is backdrop
     QTest.mouseClick(backdrop, Qt.MouseButton.LeftButton, pos=outside_pt)
     QApplication.processEvents()
     assert not dlg.isVisible()
     assert not window.is_command_palette_open()
-    assert _checked_rail_buttons(window) == ["inbox"]
+    assert not window._inbox_page.isVisible()
+    assert _checked_rail_buttons(window) == ["chat"]
 
     _complete_backdrop(backdrop)
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -83,22 +85,24 @@ def test_command_palette_over_inbox_dims_host_and_keeps_single_rail_highlight(wi
     assert getattr(window, "_settings_backdrop", None) is None
 
 
-def test_command_palette_selecting_active_destination_does_not_toggle_it_off(window):
-    """Choosing '收件箱' inside Command Palette while already on Inbox keeps Inbox active."""
+def test_command_palette_reopens_notifications_over_chat(window):
+    """Choosing notifications from Search replaces the palette, preserving chat."""
     window._open_inbox()
     settle(window)
-    assert window.active_destination() == "inbox"
+    assert window.active_destination() == "chat"
+    assert window._inbox_page.isVisible()
 
     window._open_command_palette()
     QApplication.processEvents()
     dlg = window._command_palette
     assert dlg is not None and dlg.isVisible()
 
-    dlg._execute_item(PaletteItem(kind="action", title="收件箱", action_id="open_inbox"))
+    dlg._execute_item(PaletteItem(kind="action", title="通知中心", action_id="open_inbox"))
     dlg.accept()
     settle(window)
-    assert window.active_destination() == "inbox"
-    assert window.main_stack.currentWidget() is window._inbox_page
+    assert window.active_destination() == "chat"
+    assert window._inbox_page.isVisible()
+    assert window.main_stack.currentWidget() is window.chat_panel
 
 
 def test_shortcuts_dialog_attaches_backdrop_and_dismisses_on_outside_click(window):
@@ -168,7 +172,8 @@ def test_top_level_overlays_are_mutually_exclusive(window):
     window._open_inbox()
     settle(window)
     assert not palette.isVisible()
-    assert window.active_destination() == "inbox"
+    assert window.active_destination() == "chat"
+    assert window._inbox_page.isVisible()
     assert _checked_rail_buttons(window) == ["inbox"]
 
 

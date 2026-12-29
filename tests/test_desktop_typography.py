@@ -44,10 +44,13 @@ def test_bundled_medium_and_bold_resolve_without_system_install(qapp):
 def test_default_reading_face_uses_clear_native_sans(qapp):
     from codepulse.desktop.theme.desktop_ui import UI_STACK, ui_font
 
-    assert FONT_FAMILY == BUNDLED_FAMILY
-    assert UI_STACK[:2] == (LATIN_FONT_FAMILY, BUNDLED_FAMILY)
+    assert FONT_FAMILY == "Noto Sans SC"
+    assert LATIN_FONT_FAMILY == "Inter"
+    assert typography.LIGHT_INK == "#1a1c1f"
+    assert typography.LIGHT_STRONG_INK == typography.LIGHT_INK
+    assert UI_STACK[:2] == (LATIN_FONT_FAMILY, FONT_FAMILY)
     assert typography.text_font(14).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
-    assert ui_font(14).families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
+    assert ui_font(14).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
     assert QFontInfo(typography.control_font(14)).styleName() == "Medium"
     assert typography.control_font(14).families() == ui_font(14).families()
     if LATIN_FONT_FAMILY in QFontDatabase.families():
@@ -61,11 +64,11 @@ def test_sidebar_uses_bundled_medium_without_changing_reading_fonts(qapp):
     normal = navigation_font(13)
     selected = navigation_font(13, 700)
     assert QFontInfo(normal).family() == LATIN_FONT_FAMILY
-    assert normal.families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
+    assert normal.families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
     assert QFontInfo(normal).styleName() == 'Medium'
     assert QFontInfo(selected).styleName() == 'Bold'
     assert normal.pixelSize() == selected.pixelSize() == typography.ui_px(13)
-    assert ui_font(13).families()[:2] == [LATIN_FONT_FAMILY, BUNDLED_FAMILY]
+    assert ui_font(13).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
     assert typography.text_font(13).families()[:2] == [LATIN_FONT_FAMILY, FONT_FAMILY]
 
 
@@ -84,7 +87,10 @@ def test_default_chat_keeps_mixed_text_in_one_face_and_preserves_ui_and_code_fon
     for size in (13, 16, 18):
         for factory in (typography.text_font, typography.emphasis_font):
             font = factory(size, family=FONT_FAMILY)
-            assert families_for("实测帧率 1440×900 共 339 发 38.3 FPS", font) == {BUNDLED_FAMILY}
+            if FONT_FAMILY in QFontDatabase.families() and LATIN_FONT_FAMILY in QFontDatabase.families():
+                assert families_for("实测帧率 1440×900 共 339 发 38.3 FPS", font) == {LATIN_FONT_FAMILY, FONT_FAMILY}
+            rounded = factory(size, family=BUNDLED_FAMILY)
+            assert families_for("实测帧率 1440×900 共 339 发 38.3 FPS", rounded) == {BUNDLED_FAMILY}
             assert typography.font_families(font.families()) == font.families()
     for font in (
         typography.text_font(14),
@@ -101,15 +107,16 @@ def test_default_chat_keeps_mixed_text_in_one_face_and_preserves_ui_and_code_fon
         mono_font(12),
     ):
         assert families_for("Java Web 3.2.0", font) == {CODE_FONT_FAMILY}
-    for font in (
-        typography.text_font(14),
-        typography.control_font(14),
-        typography.emphasis_font(14),
-        typography.workspace_mono_font(14),
-        ui_font(14),
-        navigation_font(13),
-    ):
-        assert families_for("图书管理系统", font) == {BUNDLED_FAMILY}
+    if FONT_FAMILY in QFontDatabase.families():
+        for font in (
+            typography.text_font(14),
+            typography.control_font(14),
+            typography.emphasis_font(14),
+            typography.workspace_mono_font(14),
+            ui_font(14),
+            navigation_font(13),
+        ):
+            assert families_for("图书管理系统", font) == {FONT_FAMILY}
 
 
 @pytest.mark.parametrize('ratio', [1., 1.25, 1.5, 2.])
@@ -239,7 +246,7 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
     title.set_row('read', 'C:/项目/说明.md')
     try:
         for size in (13, 14, 16, 18, 14):
-            expected_size = max(12, size - 1)
+            expected_size = max(12, size)
             apply_font_size(title, size)
             new_title = RowTitle()
             try:
@@ -249,7 +256,7 @@ def test_tool_titles_match_selected_size_for_live_and_new_rows(qapp):
                     assert row.verb_font.pixelSize() == expected_size
                     assert row.argument_font.pixelSize() == expected_size
                     assert row.font().pixelSize() == expected_size
-                    assert row.verb_font.weight() == QFont.Weight.Medium
+                    assert row.verb_font.weight() == QFont.Weight.Normal
                     assert row.argument_font.weight() == QFont.Weight.Normal
                     assert row.height() >= row.fontMetrics().height() + 2
             finally:
@@ -271,7 +278,7 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
     message.append('- `RiskGuard-面试学习指南.md`')
     title = RowTitle()
     title.set_row('read', 'C:/项目/RiskGuard-面试学习指南.md')
-    expected_tool_size = max(12, size - 1)
+    expected_tool_size = max(12, size)
     try:
         fragment = message.body.document().find('RiskGuard').charFormat()
         assert fragment.fontFixedPitch()
@@ -281,7 +288,7 @@ def test_tool_latin_glyphs_use_compact_ui_text(qapp, size):
             assert not tool_font.fixedPitch()
             assert QFontInfo(tool_font).family() == QFontInfo(typography.text_font(expected_tool_size, scaled=False)).family()
             assert tool_font.pixelSize() == expected_tool_size
-            assert body_font.pixelSize() == size
+            assert body_font.pixelSize() == round(size * typography.INLINE_CODE_SCALE)
             assert body_font.weight() == typography.font_weight()
             assert tool_font.styleStrategy() == body_font.styleStrategy()
             assert tool_font.letterSpacing() == 100
@@ -312,8 +319,8 @@ def test_activity_titles_follow_their_message_body_font(qapp, family):
             message.apply_appearance(Preferences(chat_font_size=size, chat_font_family=chosen))
             qapp.processEvents()
             body_font = message.body.document().find('function').charFormat().font()
-            expected_size = max(12, size - 1)
-            assert record.toggle.verb_font.weight() == QFont.Weight.Medium
+            expected_size = max(12, size)
+            assert record.toggle.verb_font.weight() == QFont.Weight.Normal
             assert record.toggle.argument_font.weight() == QFont.Weight.Normal
             for title_font in (record.toggle.verb_font, record.toggle.argument_font):
                 expected_font = typography.text_font(expected_size, family=chosen, scaled=False)

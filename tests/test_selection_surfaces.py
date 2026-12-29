@@ -635,3 +635,108 @@ def test_ordered_marker_matches_inline_digit_baseline_and_partial_dirty_is_seam_
             assert part_img == full_img
     finally:
         row.close()
+
+
+@pytest.mark.parametrize('dpr', [1.25, 1.5, 1.75])
+def test_blit_device_pixmap_eliminates_fractional_dpr_midpoint_seam(qapp, dpr):
+    """小数 DPR + 负奇数逻辑偏移下，_blit_device_pixmap 必须消除 Qt 中点 1px 跳变并与局部贴图完全一致。"""
+    import math
+
+    from PySide6.QtGui import QColor, QPixmap
+
+    from codepulse.desktop.chat.desktop_chat_widgets import _blit_device_pixmap
+
+    pw, ph = 80, 936
+    src_img = QImage(pw, ph, QImage.Format.Format_ARGB32_Premultiplied)
+    src_img.setDevicePixelRatio(dpr)
+    src_img.fill(QColor(0, 0, 0))
+    for py in range(0, ph, 2):
+        for px in range(pw):
+            src_img.setPixelColor(px, py, QColor(255, 255, 255))
+    src = QPixmap.fromImage(src_img)
+    src.setDevicePixelRatio(dpr)
+
+    for wy in (-119, -118, -115, -63, -62, -61, -3, -2, -1):
+        target = QImage(pw, 834, QImage.Format.Format_ARGB32_Premultiplied)
+        target.setDevicePixelRatio(dpr)
+        target.fill(QColor(0, 0, 0))
+        with QPainter(target) as painter:
+            painter.translate(0, wy)
+            _blit_device_pixmap(painter, src)
+
+        y0 = max(2, math.ceil(wy * dpr) + 2)
+        y1 = min(target.height() - 2, math.floor(wy * dpr + ph) - 2)
+        parities = {(target.pixelColor(20, y).red() > 128) == (y % 2 == 0) for y in range(y0, y1)}
+        assert len(parities) == 1, f'mid-pixmap 1px seam at dpr={dpr}, wy={wy}'
+
+        # 局部脏矩形贴图必须与整帧缓存贴图逐像素一致（含 dirty.top() == -wy）。
+        top = -wy
+        phys_y0 = math.floor(top * dpr)
+        part = src.copy(0, phys_y0, pw, ph - phys_y0)
+        part.setDevicePixelRatio(dpr)
+        part_target = QImage(pw, 834, QImage.Format.Format_ARGB32_Premultiplied)
+        part_target.setDevicePixelRatio(dpr)
+        part_target.fill(QColor(0, 0, 0))
+        with QPainter(part_target) as painter:
+            painter.translate(0, wy)
+            _blit_device_pixmap(painter, part, 0, phys_y0)
+        for y in range(max(y0, math.ceil((wy * dpr) + phys_y0) + 1), y1):
+            assert part_target.pixelColor(20, y) == target.pixelColor(20, y)
+    assert src.devicePixelRatio() == dpr
+
+
+def test_scrolled_chat_browser_selection_matches_cached_at_odd_offsets(qapp):
+    """150% DPI 下正文滚动到奇数偏移后，切换选区/取消选区时未选中行不得产生 1px 偏移。"""
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QColor, QTextCursor
+
+    from codepulse.desktop.chat.desktop_chat import ChatMessage
+
+    theme.set_theme(theme.DARK)
+    row = ChatMessage('assistant', '')
+    row.font_size = 15
+    row._sync_body_stylesheet()
+    row.append('\n\n'.join(f'第 {i} 段：正文 `code_{i}` 与说明文字。' for i in range(1, 22)))
+    row.stream.finish()
+    row.set_width(560)
+    row.resize(560, 1200)
+    row.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        row.show()
+        qapp.processEvents()
+        body = row.body
+        doc = body.document()
+        canvas = QColor(theme.token('canvas'))
+        dpr = 1.5
+        vw = body.viewport().width()
+        win_h = 556
+
+        def render_scrolled(wy):
+            img = QImage(round(vw * dpr), round(win_h * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(canvas)
+            with QPainter(img) as painter:
+                painter.translate(0, wy)
+                dirty = QRect(0, -wy, vw, win_h)
+                body.viewport().render(painter, dirty.topLeft(), QRegion(dirty), QWidget.RenderFlag.DrawChildren)
+            return img
+
+        last_block = doc.lastBlock()
+        for wy in (-61, -63, -99, -101):
+            cur = body.textCursor()
+            cur.clearSelection()
+            body.setTextCursor(cur)
+            qapp.processEvents()
+            unsel = render_scrolled(wy)
+
+            sel = QTextCursor(doc)
+            sel.setPosition(last_block.position())
+            sel.setPosition(last_block.position() + min(4, max(1, last_block.length() - 1)), QTextCursor.MoveMode.KeepAnchor)
+            body.setTextCursor(sel)
+            qapp.processEvents()
+            selected = render_scrolled(wy)
+
+            # 顶部 300 物理像素远离末尾选区，必须逐像素完全一致。
+            assert unsel.copy(0, 0, unsel.width(), 300) == selected.copy(0, 0, selected.width(), 300)
+    finally:
+        row.close()

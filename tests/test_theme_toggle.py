@@ -112,19 +112,28 @@ def test_quick_theme_actions_reveal_immediately_without_restyling_sidebar(window
     if entry == 'account':
         window.account_chip.click()
         name = 'accountThemeLight' if target == theme.LIGHT else 'accountThemeDark'
-        window._account_popup.findChild(QPushButton, name).click()
-        app.processEvents()  # Run the queued switch after the popup closes.
+        button = window._account_popup.findChild(QPushButton, name)
     else:
-        window.theme_toggle.click()
+        button = window.theme_toggle
+
+    before = button.grab().toImage()
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    assert button.grab().toImage() != before
+    assert window._theme_reveal is None and theme.current() != target
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+    if entry == 'account':
+        app.processEvents()  # Run the queued switch after the popup closes.
 
     assert theme.current() == window.preferences.theme == target
     assert sidebar.styleSheet() == sidebar_style
     assert theme.token('ink') in brand.styleSheet()
     reveal = window._theme_reveal
     reveal.animation.pause()
-    assert reveal.animation.duration() <= 200
-    # The first paint must already include the new palette, before any timer tick.
-    assert reveal.radius >= reveal.max_radius * .1
+    # 首帧立刻有反馈，扩散仍保留完整时长，不能用缩短过渡代替点击响应。
+    assert reveal.animation.duration() == 560
+    assert reveal.radius == pytest.approx(reveal.max_radius * .1)
+    reveal.animation.setCurrentTime(180)
+    assert .4 < reveal.radius / reveal.max_radius < .8
     complete(window, app)
 
 
@@ -353,7 +362,7 @@ def test_covered_widgets_skip_paints_during_the_reveal(window, app):
     after_toggle = counter.paints
     reveal = window._theme_reveal
     reveal.animation.pause()
-    reveal.animation.setCurrentTime(0)
+    reveal.set_radius(0)
     app.processEvents()
     assert counter.paints == after_toggle, '圆还没张开，被旧帧盖住的控件不该陪跑重绘'
     QTest.qWait(150)
@@ -521,7 +530,7 @@ def test_playing_video_is_punched_out_of_the_theme_reveal(window, app):
     assert reveal.live and reveal.media_rects
     assert QRect(surface.mapTo(window, QPoint(0, 0)), surface.size()) in reveal.media_rects
     reveal.animation.pause()
-    reveal.animation.setCurrentTime(0)     # 圆还没张开：整窗本来都被旧帧盖着
+    reveal.set_radius(0)                   # 圆还没张开：整窗本来都被旧帧盖着
     app.processEvents()
     surface.color = QColor('#0000ff')      # 遮罩挂在上面时来了新一帧
     app.processEvents()
@@ -746,7 +755,7 @@ def test_window_outline_waits_for_the_circle_instead_of_switching_first(window, 
     assert toggle_theme(window)
     reveal = window._theme_reveal
     reveal.animation.pause()
-    reveal.animation.setCurrentTime(0)      # 圆还没张开，整窗还是旧帧
+    reveal.set_radius(0)                    # 圆还没张开，整窗还是旧帧
     border.sync()                            # 复现 ChildAdded 那一拍的自我抬升
     app.processEvents()
     during = _outline_colors(window.grab().toImage())
@@ -1003,7 +1012,7 @@ def test_workspace_live_media_hole_preserves_main_panel_frame_corners_and_border
     reveal = window._theme_reveal
     assert isinstance(reveal, ThemeReveal) and reveal.live and reveal.media_rects
     reveal.animation.pause()
-    reveal.animation.setCurrentTime(0)
+    reveal.set_radius(0)
     # 洞内实时画面仍须在 r=0 时立即刷新，不能被旧帧冻住。
     preview.color = QColor('#00cc66')
     preview.view.update()
@@ -1122,7 +1131,7 @@ def test_workspace_divider_follows_circular_reveal_with_live_media(window, app, 
         reveal = window._theme_reveal
         assert isinstance(reveal, ThemeReveal) and reveal.live and reveal.media_rects
         reveal.animation.pause()
-        reveal.animation.setCurrentTime(0)
+        reveal.set_radius(0)
         preview.color = QColor('#00cc66')
         preview.view.update()
         app.processEvents()

@@ -16,6 +16,7 @@ from codepulse.desktop.theme import desktop_scaling
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
 from codepulse.desktop.theme.desktop_typography import FONT_FAMILY, text_font
+from codepulse.font_catalog import UI_FONT_STACK_CSS
 from codepulse.glass import LiquidButton, LiquidPanel, apply_acrylic
 from codepulse.runtime_policy import MAX_AGENT_ITERATIONS as MAX_ITERATIONS
 
@@ -125,7 +126,7 @@ class _GlassAppearanceMixin:
         else:
             if self._rendered_theme is None:
                 self._rendered_theme = theme.current()
-                self._rendered_animation_theme = theme.animation_enabled()
+                self._rendered_overlay_revision = theme.overlay_revision()
             transcript = self.transcript
             if (self._appearance_preferences is None
                     or (transcript is not None and getattr(transcript, "appearance", None) is None)):
@@ -247,7 +248,7 @@ class _GlassAppearanceMixin:
                     theme.style_widget(
                         item,
                         'QLabel { color: @ink; background: transparent; border: none; padding: 0; margin: 0;'
-                        ' font-family: "Google Sans", "Segoe UI", "Microsoft YaHei UI"; font-size: 12px; font-weight: 500; }',
+                        f' font-family: {UI_FONT_STACK_CSS}; font-size: 12px; font-weight: 500; }}',
                     )
                 else:
                     theme.style_widget(item, "QLabel { color: @ink; border: none; }")
@@ -329,7 +330,7 @@ class _GlassAppearanceMixin:
         if smooth is None:
             smooth = self._theme_smooth_requested()
         if (chosen == theme.current() and self._rendered_theme == chosen
-                and getattr(self, '_rendered_animation_theme', None) == theme.animation_enabled()):
+                and getattr(self, '_rendered_overlay_revision', None) == theme.overlay_revision()):
             reference = self.reference_chrome
             if reference and reference.active != theme.is_dark():
                 reference.apply()
@@ -415,7 +416,7 @@ class _GlassAppearanceMixin:
                 scaling.release(self, fonts=False, slicer=slicer)
             slicer.tick()
         self._rendered_theme = chosen
-        self._rendered_animation_theme = theme.animation_enabled()
+        self._rendered_overlay_revision = theme.overlay_revision()
         return chosen
 
     def _on_system_scheme_changed(self, *_):

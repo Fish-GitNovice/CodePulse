@@ -50,6 +50,8 @@ def check(directory: Path) -> None:
               'codepulse/assets/fonts/Inter-Variable.ttf',
               'codepulse/assets/fonts/Inter-Italic-Variable.ttf',
               'codepulse/assets/fonts/Inter-OFL.txt',
+              'codepulse/assets/fonts/GoogleSansCode-Variable.ttf',
+              'codepulse/assets/fonts/GoogleSansCode-OFL.txt',
               'codepulse/prompt/text/tools.json',
               'codepulse/skills/builtin/commit/SKILL.md',
               'codepulse/subagent/builtin/explore.md',

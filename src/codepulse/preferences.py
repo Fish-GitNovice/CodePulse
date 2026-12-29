@@ -325,7 +325,7 @@ def preferences_from_mapping(
         family = value("chat_font_family")
         # Move the previous default to the unified desktop face, including
         # unversioned application settings. Other explicit choices still round-trip.
-        if family == LEGACY_FONT_FAMILY and (version is None or version < 4):
+        if family == LEGACY_FONT_FAMILY and (version is None or version < 5):
             family = CHAT_FONT_CHOICES[0]
         if version is not None and version < 3 and family == "PingFang SC Medium":
             family = CHAT_FONT_CHOICES[0]
@@ -442,7 +442,7 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     payload = {
-        "version": 4,
+        "version": 5,
         "provider_index": preferences.provider_index,
         "provider_key": preferences.provider_key,
         "provider_source": preferences.provider_source,

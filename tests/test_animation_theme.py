@@ -38,6 +38,37 @@ def table_surface(browser):
     return image
 
 
+def test_change_overlay_without_toggling_animation_recolors_existing_widgets(window):
+    from codepulse.desktop.plugins.contracts import ThemePaletteOverlay
+    from codepulse.desktop.plugins.registry import sync_active_theme_overlay
+    from codepulse.desktop.settings.desktop_settings_style import _fast_palette
+
+    window._set_chat_mode(True)
+    card = HoverCard(window)
+    card.show_for('会话', '今天', '项目', QRect(20, 100, 220, 32))
+    answer = window.transcript.start_message('assistant', '已显示的回答')
+    answer.stream.flush()
+    settle(window)
+    try:
+        for color in ('#155879', '#713567'):
+            overlay = ThemePaletteOverlay(light={'ink': color}, dark={'ink': color})
+            theme.register_palette_overlay(overlay)
+            theme.set_animation_theme(True)
+            window.apply_theme('light')
+            settle(window)
+            assert color in card.title.styleSheet()
+            assert theme.css('color:@ink') == 'color:' + color
+            assert _fast_palette()['text'] == color
+            assert answer._appearance_signature[-2:] == (theme.overlay_revision(), True)
+            revision = theme.overlay_revision()
+            theme.register_palette_overlay(overlay)
+            assert theme.overlay_revision() == revision
+    finally:
+        card.close()
+        theme.set_animation_theme(False)
+        sync_active_theme_overlay(window)
+
+
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_existing_messages_popups_and_native_controls_switch_and_restore(window, mode):
     window._apply_settings(replace(window.preferences, theme=mode, wallpaper_effects_enabled=False),

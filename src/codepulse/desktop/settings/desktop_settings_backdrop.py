@@ -9,25 +9,9 @@ from shiboken6 import isValid
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.glass.surface import window_surface_path
 
-# 设置窗真正上屏后再淡入背板：背板若抢在窗口之前压暗宿主，用户看到的是
-# 整屏先黑一下、设置面板随后才出现（2026-12-15 用户反馈的打开闪烁）。
-# 淡入用 OutCubic 而不是 InOutCubic：后者前 1/4 只走 6%，加上等待上屏的
-# 一两帧，观感就是面板已经出来、背景却慢半拍才变暗（2026-12-19 用户反馈）。
-# OutCubic 第一帧就走 30%，背景与面板几乎同帧起步，尾部再柔和收住。
+# 设置面板与背板共享同一段淡入曲线。
 REVEAL_MS = 140
 DISMISS_MS = 120
-
-
-def flush_native_composition() -> None:
-    """Flush pending DWM composition so the settings window is on screen first."""
-    import sys
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        ctypes.windll.dwmapi.DwmFlush()
-    except Exception:
-        pass
 
 
 def paint_surface_tint(widget: QWidget, shade: QColor) -> None:
@@ -73,7 +57,7 @@ class SettingsBackdrop(QWidget):
         self.raise_()
         self.update()
         self._set_animation(1., REVEAL_MS)
-        if reveal or already_dimmed:
+        if reveal:
             self._reveal_pending = False
             self.animation.start()
         else:
@@ -100,12 +84,15 @@ class SettingsBackdrop(QWidget):
 
     def _set_animation(self, target, duration):
         self.animation.stop()
+        start = self.progress
+        # 快速重开时从当前浓度反向播放，不能沿用淡出动画的时间位置。
+        self.animation.setCurrentTime(0)
         self.animation.setDuration(duration)
         # 压暗（reveal）要立刻给反馈，用 OutCubic；淡出（dismiss）保持柔和收尾。
-        easing = (QEasingCurve.Type.OutCubic if target > self.progress
+        easing = (QEasingCurve.Type.OutCubic if target > start
                   else QEasingCurve.Type.InOutCubic)
         self.animation.setEasingCurve(easing)
-        self.animation.setStartValue(self.progress)
+        self.animation.setStartValue(start)
         self.animation.setEndValue(target)
 
     def _animate(self, target, duration):

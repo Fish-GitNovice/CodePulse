@@ -15,7 +15,7 @@ def _widget_palette() -> dict[str, str]:
 from codepulse.desktop.theme.desktop_smooth_scroll import SmoothWheelScroll
 from codepulse.desktop.theme.desktop_ui import draw_text_centred, ui_font
 from codepulse.desktop.theme.desktop_ui import AnimatedComboBox, draw_chevron
-from codepulse.desktop.theme.desktop_typography import ui_px, set_ui_height
+from codepulse.desktop.theme.desktop_typography import ui_px, ui_scale, set_ui_height
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.font_catalog import CHAT_FONT_BOUNDS
 from codepulse.preferences import TERMINAL_SCROLLBACK_CHOICES
@@ -442,9 +442,9 @@ class SettingRow(QFrame):
         self._ends_section_key = None
 
     def showEvent(self, event):
+        self._sync_stacked()
         super().showEvent(event)
         self._bump_parent_epoch()
-        self._sync_stacked()
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -474,6 +474,9 @@ class StatusBadge(QFrame):
         self.dot = QLabel()
         dot_sz = ui_px(6)
         self.dot.setFixedSize(dot_sz, dot_sz)
+        dot_sp = self.dot.sizePolicy()
+        dot_sp.setRetainSizeWhenHidden(True)
+        self.dot.setSizePolicy(dot_sp)
         box.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
         self.label = centered_label()
         self.label.setFont(ui_font(12, 400))
@@ -504,10 +507,23 @@ class StatusBadge(QFrame):
 class SettingsSwitch(QCheckBox):
     """Keep the native checkbox keyboard/accessibility contract with a switch face."""
 
+    @classmethod
+    def switch_geometry(cls):
+        """Shared track and knob geometry (in scaled pixels) for switch variants."""
+        track = QRectF(ui_px(2), ui_px(4), ui_px(38), ui_px(18))
+        track_r = ui_px(9)
+        knob_y = ui_px(13)
+        knob_r = 6.2 * ui_scale()
+        return track, track_r, knob_y, knob_r, ui_px(11), ui_px(31), ui_px(21)
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(42, 26)
+        self.setFixedSize(ui_px(42), ui_px(26))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def refresh_typography(self):
+        self.setFixedSize(ui_px(42), ui_px(26))
+        self.update()
 
     def hitButton(self, point):
         return self.rect().contains(point)
@@ -517,6 +533,7 @@ class SettingsSwitch(QCheckBox):
         checked = self.isChecked()
         enabled = self.isEnabled()
         hovered = self.underMouse() and enabled
+        track_rect, track_r, knob_y, knob_r, off_x, on_x, _mid_x = self.switch_geometry()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -529,7 +546,7 @@ class SettingsSwitch(QCheckBox):
             if not enabled:
                 track.setAlphaF(0.45)
             painter.setBrush(track)
-            painter.drawRoundedRect(QRectF(2, 4, 38, 18), 9, 9)
+            painter.drawRoundedRect(track_rect, track_r, track_r)
             knob = QColor(
                 p["checked_ink"] if checked
                 else p["text"] if QColor(p["page"]).lightness() < 128
@@ -538,7 +555,7 @@ class SettingsSwitch(QCheckBox):
             if not enabled:
                 knob.setAlphaF(0.75)
             painter.setBrush(knob)
-            painter.drawEllipse(QPointF(31 if checked else 11, 13), 6.2, 6.2)
+            painter.drawEllipse(QPointF(on_x if checked else off_x, knob_y), knob_r, knob_r)
 
 
 class SegmentedChoice(QFrame):
@@ -555,8 +572,8 @@ class SegmentedChoice(QFrame):
         self._buttons: list[QPushButton] = []
         self._current = -1
         self._box = QHBoxLayout(self)
-        self._box.setContentsMargins(3, 3, 3, 3)
-        self._box.setSpacing(2)
+        self._box.setContentsMargins(ui_px(3), ui_px(3), ui_px(3), ui_px(3))
+        self._box.setSpacing(ui_px(2))
         for title, data in choices:
             self.addItem(title, data)
         if value is not None:
@@ -603,15 +620,23 @@ class SegmentedChoice(QFrame):
             return
         self._apply_selection(index, emit=(index != self._current))
 
+    def refresh_typography(self):
+        self._box.setContentsMargins(ui_px(3), ui_px(3), ui_px(3), ui_px(3))
+        self._box.setSpacing(ui_px(2))
+        self._apply_selection(self._current, emit=False)
+
     def _apply_selection(self, index: int, *, emit: bool):
         self._current = index
+        pad_x = ui_px(12)
+        pad_b = ui_px(2)
+        radius = ui_px(7)
         for idx, btn in enumerate(self._buttons):
             active = idx == index
             btn.setChecked(active)
             theme.style_widget(
                 btn,
                 "QPushButton { background:transparent; border:1px solid transparent;"
-                f" border-radius:7px; padding:0 12px 2px 12px; font-size:12px; color:{'@ink' if active else '@muted'}; }}"
+                f" border-radius:{radius}px; padding:0 {pad_x}px {pad_b}px {pad_x}px; font-size:12px; color:{'@ink' if active else '@muted'}; }}"
                 "QPushButton:hover { color:@ink; }",
             )
             btn.update()
@@ -645,7 +670,7 @@ class _ThemeMiniSwatch(QWidget):
                 painter.save()
                 painter.setClipPath(clip)
                 half = self.width() / 2.0
-                painter.fillRect(QRectF(0, 0, half, self.height()), QColor("#ffffff"))
+                painter.fillRect(QRectF(0, 0, half, self.height()), QColor("#feffff"))
                 painter.fillRect(QRectF(half, 0, self.width() - half, self.height()), QColor("#070708"))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor("#f1f1f4"))
@@ -663,7 +688,7 @@ class _ThemeMiniSwatch(QWidget):
             return
 
         is_dark = self._mode == "dark"
-        bg = QColor("#070708" if is_dark else "#ffffff")
+        bg = QColor("#070708" if is_dark else "#feffff")
         side = QColor("#111216" if is_dark else "#f4f4f6")
         border = QColor("#23252d" if is_dark else "#d6d6da")
         line = QColor("#252832" if is_dark else "#e6e6ea")

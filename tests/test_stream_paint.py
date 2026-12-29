@@ -72,10 +72,13 @@ def test_markdown_separator_has_no_full_width_stroke_and_keeps_later_text(row, a
             assert not block.blockFormat().hasProperty(QTextFormat.Property.BlockTrailingHorizontalRulerWidth)
             block = block.next()
         image = row.body.viewport().grab().toImage()
-        # Short text stays at the left; a native <hr> reaches this empty strip.
+        # Short text stays at the left; a native <hr> would paint thicker chrome here,
+        # while the custom major divider draws at most a single 1px hairline in divider ink.
         x = image.width()-10
         background = image.pixelColor(x, 0)
-        assert all(image.pixelColor(x, y) == background for y in range(image.height()))
+        divider_color = theme.token_color('divider')
+        non_bg = [image.pixelColor(x, y) for y in range(image.height()) if image.pixelColor(x, y) != background]
+        assert len(non_bg) <= 1 and all(color == divider_color for color in non_bg)
     row.set_generating(False)
     QTest.qWait(300)
     assert '第一段。' in row.body.toPlainText()

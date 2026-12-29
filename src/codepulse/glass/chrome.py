@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPalette, Q
 from PySide6.QtWidgets import QApplication, QListWidget, QSizePolicy, QWidget
 
 from codepulse.desktop.theme import desktop_theme as theme
+from codepulse.desktop.theme.desktop_typography import set_ui_height, ui_px, ui_scale
 from codepulse.desktop.theme.desktop_ui import enable_item_view_hover
 from .editors import ChatPlainTextEdit
 from .dialog import belongs_to
@@ -191,8 +192,9 @@ class PromptEdit(ChatPlainTextEdit):
     # 留一点余量；真正的上限还受窗口高度 45% 约束，小窗口不会把对话区挤没。
     MAX_VISIBLE_LINES = 12
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, auto_height=True):
         super().__init__(parent)
+        self._auto_height = auto_height
         self._idle_placeholder = ""
         self.send_shortcut = "enter"
         self._is_composing = False
@@ -206,7 +208,7 @@ class PromptEdit(ChatPlainTextEdit):
         self._history_index = None
         self._history_draft = ""
         self._navigating_history = False
-        self._height = self.BASE_HEIGHT
+        self._height = ui_px(self.BASE_HEIGHT)
         # 单行时给视口加的上留白：把光标条和文字推到输入框的垂直中线（见
         # `_sync_content_inset`）。0 表示顶部对齐（多行/滚动时就是这样）。
         self._content_inset = 0
@@ -219,7 +221,10 @@ class PromptEdit(ChatPlainTextEdit):
         self._height_timer.timeout.connect(self._update_height)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.setFixedHeight(self._height)
+        # An embedded editor is sized by its host row. Registering a composer
+        # height here would let the typography controller reapply it on polish.
+        if self._auto_height:
+            set_ui_height(self, self.BASE_HEIGHT)
         self.textChanged.connect(self._sync_placeholder)
         self.textChanged.connect(self.sync_height)
         self.textChanged.connect(self._on_text_changed_history)
@@ -227,6 +232,7 @@ class PromptEdit(ChatPlainTextEdit):
         self.document().documentLayout().documentSizeChanged.connect(self.sync_height)
         self._init_caret()
         self._init_drag_selection()
+        self._sync_content_inset()
         self._app_filter_installed = False
         self._window_watched = None
 
@@ -265,6 +271,7 @@ class PromptEdit(ChatPlainTextEdit):
         self._sync_caret_layer()
         if self.hasFocus():
             self._set_app_filter(True)
+            self._ensure_placeholder_ink_measured()
 
     def hideEvent(self, event):
         self._set_app_filter(False)
@@ -278,6 +285,7 @@ class PromptEdit(ChatPlainTextEdit):
     def focusInEvent(self, event):
         super().focusInEvent(event)
         self._set_app_filter(True)
+        self._ensure_placeholder_ink_measured()
         self._restart_caret()
 
     # ── 左键拖选：框外自动滚动 ────────────────────────────────
@@ -407,33 +415,48 @@ class PromptEdit(ChatPlainTextEdit):
         return max(1, count)
 
     def _max_height(self):
+        base_h = ui_px(self.BASE_HEIGHT)
         pitch = max(self.fontMetrics().height(), self.fontMetrics().lineSpacing())
-        grown = self.BASE_HEIGHT + max(0, self.MAX_VISIBLE_LINES - 1) * pitch
+        grown = base_h + max(0, self.MAX_VISIBLE_LINES - 1) * pitch
         window = self.window()
         # 小窗口里不能让输入框把对话区挤没：最多占窗口高度的 45%。
         room = int((window.height() if window is not None else 0) * .45)
-        return grown if room <= 0 else max(self.BASE_HEIGHT, min(grown, room))
+        return grown if room <= 0 else max(base_h, min(grown, room))
 
     def target_height(self):
+        if not self._auto_height:
+            return self.height()
         # Wrapped lines advance by lineSpacing, which can exceed glyph height.
         # Using glyph height underallocates and repeatedly toggles scrolling.
+        base_h = ui_px(self.BASE_HEIGHT)
         pitch = max(1, self.fontMetrics().height(), self.fontMetrics().lineSpacing())
         maximum = self._max_height()
-        limit = 1 + math.ceil((maximum - self.BASE_HEIGHT) / pitch)
-        wanted = self.BASE_HEIGHT + max(0, self._visual_line_count(limit) - 1) * pitch
-        return max(self.BASE_HEIGHT, min(wanted, maximum))
+        limit = 1 + math.ceil((maximum - base_h) / pitch)
+        wanted = base_h + max(0, self._visual_line_count(limit) - 1) * pitch
+        return max(base_h, min(wanted, maximum))
 
     def sync_height(self, *_):
         if not self._height_timer.isActive():
             self._height_timer.start()
 
     def _update_height(self):
+        if not self._auto_height:
+            self._sync_content_inset()
+            return
+        base_h = ui_px(self.BASE_HEIGHT)
         wanted = self.target_height()
         if wanted != self._height:
             self._height = wanted
+            self.setProperty(
+                "_typographyControlHeight",
+                self.BASE_HEIGHT if wanted == base_h else wanted / ui_scale(),
+            )
             self.setFixedHeight(wanted)
             self.heightChanged.emit()
         self._sync_content_inset()
+
+    def refresh_typography(self):
+        self._update_height()
 
     # ── 内容垂直居中 ──────────────────────────────────────────
     # 固定高度按「一行 43→39」留的余量比一行字高出一截，而 QPlainTextEdit 默认
@@ -664,6 +687,12 @@ class PromptEdit(ChatPlainTextEdit):
         if self._ink_center != previous:
             # 量完立刻重画一帧，别等下一次闪烁才把光标条挪到位。
             self._caret_layer.update()
+
+    def _ensure_placeholder_ink_measured(self) -> None:
+        if (self.isVisible() and not self._measuring
+                and self.document().isEmpty() and self.placeholderText()
+                and self._ink_key != self._ink_measure_key()):
+            self._measure_placeholder_ink()
 
     def _schedule_ink_measure(self) -> None:
         if not self._ink_timer.isActive():

@@ -125,8 +125,12 @@ def test_account_chip_and_popup_guest_and_signed_in(qapp, tmp_path):
     store.auth.set_session(_session("u-7", "fish_handle", "Fish", ""))
     chip.set_account(controller.current_account())
     popup_no_email = AccountPopup(chip, window=win)
-    no_email_labels = [lbl.text() for lbl in popup_no_email.findChildren(QLabel)]
+    no_email_label_widgets = popup_no_email.findChildren(QLabel)
+    no_email_labels = [lbl.text() for lbl in no_email_label_widgets]
     assert "Fish" in no_email_labels
+    fish_label = next(lbl for lbl in no_email_label_widgets if lbl.text() == "Fish")
+    assert fish_label.font().weight() == 400
+    assert "font-weight:400" in fish_label.styleSheet()
     assert not any(
         bad in t for t in no_email_labels for bad in ("已登录", "本地账号", "远程账号", "已加密", "@fish_handle", "CodePulse v", "本地服务", "远程服务")
     )
@@ -424,7 +428,18 @@ def test_account_popup_stat_tiles_share_value_font_and_baseline(qapp, tmp_path):
                     rows.append(y)
             return rows[0], rows[-1]
 
-        assert _row_bounds(usage_tile) == _row_bounds(model_tile)
+        def _assert_shared_baseline(usage, model):
+            # Different glyphs (notably the p in DeepSeek) have different descenders.
+            # Check the real values' top edges, then compare identical ink on both tiles.
+            assert _row_bounds(usage)[0] == _row_bounds(model)[0]
+            original = model._value
+            try:
+                model._value = usage._value
+                assert _row_bounds(usage) == _row_bounds(model)
+            finally:
+                model._value = original
+
+        _assert_shared_baseline(usage_tile, model_tile)
 
         def _value_x_pads(tile):
             dpr = 1.5
@@ -462,7 +477,7 @@ def test_account_popup_stat_tiles_share_value_font_and_baseline(qapp, tmp_path):
         u_wide = popup_wide.findChild(QPushButton, "accountStatUsage")
         m_wide = popup_wide.findChild(QPushButton, "accountStatModel")
         assert u_wide._value_font_size == m_wide._value_font_size == float(m_wide._VALUE_FONT_SIZE)
-        assert _row_bounds(u_wide) == _row_bounds(m_wide)
+        _assert_shared_baseline(u_wide, m_wide)
 
         popup_wide.close()
         popup.close()

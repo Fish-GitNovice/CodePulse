@@ -328,18 +328,20 @@ def _no_leaked_worker_thread():
 
 @pytest.fixture(autouse=True)
 def _isolate_theme_dark():
-    """主题明暗状态是模块级全局变量（desktop_theme._dark），用例之间必须还原，
-    否则切过暗色主题的用例会把后续全部默认浅色断言染红。"""
+    """Restore theme tokens, typography and the native selection palette together."""
     import sys
 
-    mod = sys.modules.get("codepulse.desktop.theme.desktop_theme")
-    before = getattr(mod, "_dark", False) if mod is not None else False
-    if mod is not None:
-        mod._dark = False
-    yield
-    mod = sys.modules.get("codepulse.desktop.theme.desktop_theme")
-    if mod is not None:
-        mod._dark = before
+    key = "codepulse.desktop.theme.desktop_theme"
+    mod = sys.modules.get(key)
+    before = mod.current() if mod is not None else "light"
+    if mod is not None and before != mod.LIGHT:
+        mod.set_theme(mod.LIGHT)
+    try:
+        yield
+    finally:
+        mod = sys.modules.get(key)
+        if mod is not None and mod.current() != before:
+            mod.set_theme(before)
 
 
 _DESKTOP_IMPORT_PREFIXES = ("PySide6", "codepulse.desktop", "codepulse.glass", "test_desktop")

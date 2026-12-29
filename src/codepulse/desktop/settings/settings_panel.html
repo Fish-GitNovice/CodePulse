@@ -64,8 +64,8 @@
 }
 
 :root {
-  --font-ui: 'Rounded Optical', 'Inter', 'PingFang SC', 'YaHei Optical', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'Google Sans Code', 'Cascadia Mono', Consolas, 'Rounded Optical', monospace;
+  --font-ui: 'Inter', 'Noto Optical', 'Noto Sans SC', 'YaHei Optical', 'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'Google Sans Code', 'Cascadia Mono', Consolas, 'Noto Optical', 'Noto Sans SC', monospace;
   --ease: cubic-bezier(0.16, 1, 0.3, 1);
   --dur: 150ms;
 }
@@ -153,27 +153,27 @@
   --backdrop: rgba(0, 0, 0, 0.16);
   --drawer-mask: rgba(0, 0, 0, 0.14);
 
-  --win-bg: #ffffff;
+  --win-bg: #feffff;
   --win-border: #b0b0b0;
   --sidebar-bg: #fafafa;
   --sidebar-border: #e6e6e6;
-  --content-bg: #ffffff;
+  --content-bg: #feffff;
 
   --card-bg: #ffffff;
-  --card-border: #e6e8ee;
-  --card-border-strong: #cbd1dc;
+  --card-border: #e6e6e6;
+  --card-border-strong: #d6d6d6;
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-  --hover-bg: #f1f3f7;
-  --well-bg: #ffffff;
-  --hairline: #eceef3;
+  --hover-bg: #f3f3f3;
+  --well-bg: #feffff;
+  --hairline: #ececec;
 
   --ink: #18181b;
-  --ink-soft: #3f4451;
-  --muted: #6b7280;
+  --ink-soft: #4e5054;
+  --muted: #707070;
   --faint: #7a7a7a;
 
-  --nav-active-bg: #eceef3;
-  --focus-border: #b7c0cf;
+  --nav-active-bg: #ebebeb;
+  --focus-border: #707070;
   --focus-ring: rgba(59, 105, 218, 0.12);
   --sel-border: #3b69da;
   --sel-bg: rgba(51, 103, 209, 0.20);
@@ -181,10 +181,10 @@
   --accent: #3b69da;
 
   --ctl-bg: #ffffff;
-  --ctl-border: #dfe3eb;
-  --ctl-border-hover: #cbd1dc;
-  --ctl-border-open: #b7c0cf;
-  --opt-hover-bg: #eef1f6;
+  --ctl-border: #e2e2e2;
+  --ctl-border-hover: #d6d6d6;
+  --ctl-border-open: #c4c4c4;
+  --opt-hover-bg: #efefef;
 
   --ok: #16a34a;
   --ok-text: #15803d;
@@ -211,7 +211,7 @@
   --sw-on-border: #22c55e;
   --sw-on-thumb: #ffffff;
 
-  --seg-active-bg: #f1f2f5;
+  --seg-active-bg: #f0f0f0;
   --seg-active-border: transparent;
 
   --shadow-win: 0 28px 80px rgba(0, 0, 0, 0.11), 0 6px 20px rgba(0, 0, 0, 0.05);
@@ -607,15 +607,15 @@ input:focus-visible, textarea:focus-visible {
 .combo-popup .opt.sel .ck { visibility: visible; }
 
 .abtn {
-  /* 顶部多 2px：CJK 字形墨迹在光学字体度量下偏上，固定高度内视觉居中需把文字下压 1px。 */
-  height: 34px; padding: 2px 15px 0; border-radius: 999px; font-size: 13px; font-weight: 500; line-height: 1;
+  height: 34px; padding: 0 15px; border-radius: 999px; font-size: 13px; font-weight: 500; line-height: 1;
   color: var(--ink-soft); background: var(--ctl-bg); border: 1px solid var(--ctl-border);
   white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  vertical-align: middle;
   transition: background var(--dur), border-color var(--dur), color var(--dur), opacity var(--dur);
 }
 .abtn:hover:not(:disabled) { background: var(--hover-bg); border-color: var(--ctl-border-hover); color: var(--ink); }
 .abtn:disabled { opacity: 0.36; cursor: default; }
-.abtn.xs { height: 28px; padding: 2px 12px 0; font-size: 12.5px; border-radius: 999px; }
+.abtn.xs { height: 28px; padding: 0 12px; font-size: 12.5px; border-radius: 999px; }
 .abtn.primary { background: var(--btn-primary-bg); color: var(--btn-primary-ink); border-color: var(--btn-primary-border); }
 .abtn.primary:hover:not(:disabled) { background: var(--btn-primary-bg-hover); border-color: var(--btn-primary-border-hover); color: var(--btn-primary-ink); }
 .abtn.danger { color: var(--danger); }
@@ -682,12 +682,12 @@ input:focus-visible, textarea:focus-visible {
 .tcard[data-theme-v="dark"] .theme-schem .ts-bar { position: absolute; left: 36%; top: 10px; width: 42%; height: 4px; border-radius: 2px; background: rgba(242,242,243,0.22); }
 .tcard[data-theme-v="dark"] .theme-schem .ts-bar2 { position: absolute; left: 36%; top: 19px; width: 28%; height: 4px; border-radius: 2px; background: rgba(242,242,243,0.10); }
 
-.tcard[data-theme-v="light"] .theme-schem { background: #ffffff; border-color: #e6e6e6; }
+.tcard[data-theme-v="light"] .theme-schem { background: #feffff; border-color: #e6e6e6; }
 .tcard[data-theme-v="light"] .theme-schem .ts-side { width: 28%; background: #fafafa; border-right: 1px solid #e6e6e6; }
 .tcard[data-theme-v="light"] .theme-schem .ts-bar { position: absolute; left: 36%; top: 10px; width: 42%; height: 4px; border-radius: 2px; background: rgba(26,26,26,0.22); }
 .tcard[data-theme-v="light"] .theme-schem .ts-bar2 { position: absolute; left: 36%; top: 19px; width: 28%; height: 4px; border-radius: 2px; background: rgba(26,26,26,0.10); }
 
-.tcard[data-theme-v="system"] .theme-schem { background: linear-gradient(108deg, #ffffff 0 49.5%, #070708 50.5% 100%); }
+.tcard[data-theme-v="system"] .theme-schem { background: linear-gradient(108deg, #feffff 0 49.5%, #070708 50.5% 100%); }
 .tcard[data-theme-v="system"] .theme-schem .ts-bar { position: absolute; left: 10px; top: 11px; width: 26%; height: 4px; border-radius: 2px; background: rgba(17,19,24,0.22); }
 .tcard[data-theme-v="system"] .theme-schem .ts-bar2 { position: absolute; right: 10px; top: 20px; width: 26%; height: 4px; border-radius: 2px; background: rgba(244,245,247,0.24); }
 
@@ -702,7 +702,8 @@ input:focus-visible, textarea:focus-visible {
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
-  min-width: 48px;
+  min-width: 124px;
+  white-space: nowrap;
 }
 .keycap-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
@@ -766,7 +767,7 @@ input:focus-visible, textarea:focus-visible {
   min-width: 56px; white-space: nowrap;
   display: inline-flex; align-items: center; justify-content: center;
 }
-.lat-badge.empty { display: none; }
+.lat-badge.empty { visibility: hidden; pointer-events: none; }
 .lat-badge.inline { min-width: 0; height: 21px; padding: 0 7px; font-size: 11.5px; }
 
 /* ── 列表项 ────────────────────────────────────────────────────────────── */
@@ -787,12 +788,14 @@ mark.hl {
 .mcp-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; transition: opacity var(--dur); }
 .mcp-toolbar.is-searching { opacity: 0.36; pointer-events: none; }
 .mcp-search-note {
-  display: none; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 8px 14px; border-radius: 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  height: 28px; padding: 0 12px; border-radius: 8px;
   background: var(--well-bg); border: 1px solid var(--card-border);
-  font-size: 13px; color: var(--muted);
+  font-size: 12.5px; color: var(--muted);
+  visibility: hidden; opacity: 0; pointer-events: none;
+  transition: opacity var(--dur);
 }
-.mcp-search-note.show { display: flex; }
+.mcp-search-note.show { visibility: visible; opacity: 1; pointer-events: auto; }
 .origin-pills { display: inline-flex; gap: 5px; }
 .origin-pill {
   height: 32px; padding: 0 14px; border-radius: 999px; font-size: 13px; font-weight: 500; line-height: 1;
@@ -943,8 +946,8 @@ mark.hl {
 .dlg input:focus, .dlg textarea:focus { border-color: var(--ctl-border-open); background: var(--ctl-bg); }
 .dlg-row { display: flex; gap: 12px; }
 .dlg-row > div { flex: 1; }
-.dlg-err { font-size: 13px; color: var(--danger); margin-top: 4px; display: none; }
-.dlg-err.show { display: block; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26vh; overflow-y: auto; }
+.dlg-err { font-size: 13px; line-height: 18px; min-height: 18px; color: var(--danger); margin-top: 4px; visibility: hidden; }
+.dlg-err.show { visibility: visible; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 26vh; overflow-y: auto; }
 .dlg-footer { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 .dlg-footer .stretch { flex: 1; }
 .dlg-status { font-size: 13px; color: var(--ok-text); font-family: var(--font-mono); }
@@ -1049,21 +1052,20 @@ mark.hl {
   background: var(--ok); opacity: 0.72; flex: 0 0 5px;
 }
 .quota-refresh-all {
-  padding: 0 13px; gap: 5px;
+  padding: 0 12px; gap: 5px;
 }
-.quota-refresh-all span { transform: translateY(0.5px); }
 .quota-refresh-all svg { width: 13px; height: 13px; transition: transform 320ms var(--ease); }
 .quota-refresh-all.is-spinning svg { animation: quota-spin 700ms linear infinite; }
 
 .quota-summary-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  flex-wrap: wrap; min-height: 0;
+  flex-wrap: wrap; min-height: 24px;
 }
-.quota-summary-bar:empty { display: none; }
+.quota-summary-bar:empty { visibility: hidden; }
 .quota-summary {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; min-height: 24px;
 }
-.quota-summary:empty { display: none; }
+.quota-summary:empty { visibility: hidden; }
 .qsum-chip {
   height: 24px; padding: 0 9px; border-radius: 999px;
   display: inline-flex; align-items: center; gap: 5px;
@@ -1245,7 +1247,7 @@ mark.hl {
   background: var(--well-bg); color: var(--ink); border-color: var(--ctl-border);
 }
 .quota-ico-btn:disabled { opacity: 0.3; cursor: default; }
-.quota-ico-btn.is-placeholder { display: none; }
+.quota-ico-btn.is-placeholder { visibility: hidden; pointer-events: none; }
 @keyframes quota-spin { to { transform: rotate(360deg); } }
 .quota-ico-btn.is-spinning { color: var(--ink-soft); }
 .quota-ico-btn.is-spinning svg { animation: quota-spin 700ms linear infinite; }
@@ -1266,15 +1268,15 @@ mark.hl {
 .quota-row.is-error .quota-pill-btn:hover:not(:disabled) {
   background: color-mix(in srgb, var(--danger) 20%, transparent);
 }
-.quota-pill-btn.is-hidden { display: none; }
+.quota-pill-btn.is-hidden { visibility: hidden; pointer-events: none; }
 .quota-pill-btn:disabled { opacity: 0.35; cursor: default; }
 
 .quota-detail {
-  display: flex; align-items: center; gap: 6px; min-width: 0;
+  display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 18px;
   font-size: 12px; line-height: 1.35; color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.quota-detail:empty { display: none; }
+.quota-detail:empty { visibility: hidden; }
 .quota-detail .qd-src {
   display: inline-flex; align-items: center; height: 18px; padding: 0 6px;
   border-radius: 4px; font-size: 10.5px; font-weight: 500; line-height: 1;
@@ -1302,22 +1304,20 @@ mark.hl {
   gap: 5px; flex: 0 0 auto; min-width: 116px;
 }
 .quota-headline {
-  font-size: 16px; font-weight: 600; letter-spacing: -0.02em; color: var(--ink);
-  font-family: var(--font-mono); font-variant-numeric: tabular-nums; line-height: 1.15;
+  display: inline-flex; align-items: center; justify-content: flex-end;
+  font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink);
+  font-family: var(--font-ui); font-variant-numeric: tabular-nums; line-height: 20px; min-height: 20px;
   white-space: nowrap;
 }
 .quota-headline.ok { color: var(--ok-text); }
-.quota-headline.window, .quota-headline.local_budget { color: var(--ok-text); font-size: 15.5px; }
+.quota-headline.window, .quota-headline.local_budget { color: var(--ok-text); }
 .quota-headline.window.tone-warn, .quota-headline.local_budget.tone-warn { color: var(--amber); }
 .quota-headline.window.tone-low, .quota-headline.local_budget.tone-low { color: var(--danger); }
-.quota-headline.local_usage { color: var(--ink-soft); font-size: 15px; font-weight: 600; }
-.quota-headline.error {
-  color: var(--danger); font-size: 14.5px; font-weight: 600;
-  font-family: var(--font-ui); letter-spacing: 0; line-height: 1.2;
-}
+.quota-headline.local_usage { color: var(--ink-soft); }
+.quota-headline.error { color: var(--danger); }
 .quota-headline.unsupported, .quota-headline.disabled, .quota-headline.idle,
 .quota-headline.no_key, .quota-headline.loading {
-  color: var(--faint); font-size: 13.5px; font-weight: 500; font-family: var(--font-ui);
+  color: var(--faint);
 }
 
 .quota-metric-sub {
@@ -1416,7 +1416,7 @@ mark.hl {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   padding-top: 9px; border-top: 1px solid var(--hairline);
 }
-.qd-status-actions .abtn.xs { height: 27px; padding: 0 11px; gap: 5px; }
+.qd-status-actions .abtn.xs { height: 28px; padding: 0 11px; gap: 5px; }
 .qd-status-actions .abtn.xs svg { width: 12.5px; height: 12.5px; }
 .qd-status-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .qd-status-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -1952,7 +1952,7 @@ const DEFAULT_STATE = {
 
   // 2. 外观
   theme: "dark",
-  font: "Resource Han Rounded CN",
+  font: "Noto Sans SC",
   fontSize: 16,
   uiFontSize: 14,
   codeSize: 14,
@@ -2256,7 +2256,7 @@ const NAV_GROUPS = { 0: "基础", 3: "智能体", 7: "安全与系统", 9: "账�
 
 const FONT_CHOICES = (Array.isArray(window.__CP_INITIAL_STATE__?.fontChoices) && window.__CP_INITIAL_STATE__.fontChoices.length)
   ? [...window.__CP_INITIAL_STATE__.fontChoices]
-  : ["Resource Han Rounded CN", "Noto Sans SC", "Microsoft YaHei UI", "PingFang SC", "Segoe UI"];
+  : ["Noto Sans SC", "Microsoft YaHei UI", "Resource Han Rounded CN", "PingFang SC", "Segoe UI"];
 if (S.font && !FONT_CHOICES.includes(S.font)) FONT_CHOICES.push(S.font);
 const SHELL_CHOICES = [["自动检测", "auto"], ["Git Bash", "git_bash"], ["PowerShell", "powershell"], ["命令提示符 (CMD)", "cmd"]];
 const CAPABILITY_MODE_CHOICES = [["快速", "fast"], ["均衡（默认）", "balanced"], ["极致", "thorough"]];
@@ -2452,6 +2452,13 @@ function initQtBridge() {
         try {
           const patch = JSON.parse(raw);
           if (!patch || typeof patch !== "object") return;
+          if (typeof patch.dependencyChecked === "string") {
+            if (S.toolsCatalog?.dependencies) S.toolsCatalog.dependencies.checked = patch.dependencyChecked;
+            const stamp = document.getElementById("dependencyChecked");
+            if (stamp) stamp.textContent = patch.dependencyChecked;
+            delete patch.dependencyChecked;
+            if (!Object.keys(patch).length) return;
+          }
           const prevTheme = S.theme;
           const prevResolved = document.documentElement.dataset.theme;
           const prevFont = S.font;
@@ -2613,7 +2620,7 @@ function initQtBridge() {
             settled = true;
             docEl.classList.remove("cp-suppress-transitions");
             if (cpBridge && typeof cpBridge.notifyReopenSettled === "function") {
-              try { cpBridge.notifyReopenSettled(); } catch (_) {}
+              try { cpBridge.notifyReopenSettled(payload.seq); } catch (_) {}
             }
           };
           const fallbackTimer = setTimeout(finishReopen, 40);
@@ -3022,7 +3029,7 @@ function buildAppearanceInner() {
         <span>实时排版预览</span>
         <span class="mono" id="typoPreviewMeta">${esc(S.font)} · ${S.fontSize}px / ${S.codeSize}px</span>
       </div>
-      <div class="typo-prose">在 1440×900 分辨率下，平均帧率从 38.3 FPS 提升到 <strong>60 FPS</strong>。<br>共测试 12 个场景，耗时 2.4 秒。</div>
+      <div class="typo-prose">在 1440×900 分辨率下，平均帧率从 38.3 FPS 提升到 <strong>60 FPS</strong>。<br>核心表 <code style="font-family:var(--font-mono);background:var(--opt-hover-bg);padding:2px 7px;border-radius:6px;font-size:inherit;color:var(--ink);">risk_decision_result</code> 已完成 12 个场景校验。</div>
       <pre class="typo-code-box"><span class="tok-kw">export async function</span> <span class="tok-fn">streamProbe</span>(endpoint: string) {
   <span class="tok-cm">// 实时预览等宽字体与行高比例</span>
   <span class="tok-kw">return await</span> fetch(endpoint, { method: <span class="tok-fn">"HEAD"</span> });
@@ -3322,7 +3329,7 @@ function buildToolsInner() {
   let h = "";
   h += `<div class="sec"><div class="sec-h">扩展能力</div><div class="card">${capRows}</div></div>`;
   const deps = S.toolsCatalog?.dependencies;
-  if (deps) h += `<div class="sec"><div class="sec-h">本机依赖 · ${esc(deps.checked)} 检查</div><div class="card">
+  if (deps) h += `<div class="sec"><div class="sec-h">本机依赖 · <span id="dependencyChecked">${esc(deps.checked)}</span> 检查</div><div class="card">
     ${row("浏览器操作", esc(deps.browser), "", "Playwright Chromium")}
     ${row("扫描件 OCR", esc(deps.ocr), "", "RapidOCR")}
   </div></div>`;
@@ -4190,7 +4197,7 @@ function buildProviderQuotaRowHtml(p, idx) {
   const detailHtml = typeof renderQuotaDetailHtml === "function"
     ? renderQuotaDetailHtml(d)
     : esc(d.detail);
-  const barStyle = d.barPct === null ? ' style="display:none"' : "";
+  const barStyle = d.barPct === null ? ' style="visibility:hidden"' : "";
   const barFillStyle = d.barPct === null ? "width:0%" : `width:${d.barPct.toFixed(1)}%`;
   const hasSub = Boolean(d.tag || d.barPct !== null);
   const loginCls = [
@@ -4227,9 +4234,9 @@ function buildProviderQuotaRowHtml(p, idx) {
     </div>
     <div class="quota-val-wrap">
       <span class="quota-headline ${d.headCls}" data-quota-headline>${esc(d.headline)}</span>
-      <div class="quota-metric-sub" data-quota-sub${hasSub ? "" : ' style="display:none"'}>
+      <div class="quota-metric-sub" data-quota-sub${hasSub ? "" : ' style="visibility:hidden"'}>
         <div class="quota-bar" data-quota-bar${barStyle}><div class="quota-bar-fill ${d.barCls}" data-quota-bar-fill style="${barFillStyle}"></div></div>
-        <span class="quota-tag${d.tagCls ? " " + d.tagCls : ""}" data-quota-tag${d.tag ? "" : ' style="display:none"'}>${esc(d.tag)}</span>
+        <span class="quota-tag${d.tagCls ? " " + d.tagCls : ""}" data-quota-tag${d.tag ? "" : ' style="visibility:hidden"'}>${esc(d.tag)}</span>
       </div>
     </div>
     <span class="quota-chevron" aria-hidden="true">${chevronSvg}</span>
@@ -4330,20 +4337,20 @@ function syncProviderQuotaRow(pid) {
     if (tagEl) {
       tagEl.className = `quota-tag${d.tagCls ? " " + d.tagCls : ""}`;
       tagEl.textContent = d.tag || "";
-      tagEl.style.display = d.tag ? "" : "none";
+      tagEl.style.visibility = d.tag ? "visible" : "hidden";
     }
     const barEl = rowEl.querySelector("[data-quota-bar]");
     const fillEl = rowEl.querySelector("[data-quota-bar-fill]");
     if (barEl && fillEl) {
       if (d.barPct === null) {
-        barEl.style.display = "none";
+        barEl.style.visibility = "hidden";
       } else {
-        barEl.style.display = "";
+        barEl.style.visibility = "visible";
         fillEl.className = `quota-bar-fill ${d.barCls}`;
         fillEl.style.width = `${d.barPct.toFixed(1)}%`;
       }
     }
-    if (subEl) subEl.style.display = (d.tag || d.barPct !== null) ? "" : "none";
+    if (subEl) subEl.style.visibility = (d.tag || d.barPct !== null) ? "visible" : "hidden";
     const detailEl = rowEl.querySelector("[data-quota-detail]");
     if (detailEl) {
       detailEl.innerHTML = renderQuotaDetailHtml(d);
@@ -6752,7 +6759,7 @@ function handleAction(b) {
         capabilityMode: "balanced",
         queue: "immediate", sendKey: "enter", notify: true, nosleep: false,
         replyReview: false, autoCheckpoints: true,
-        theme: "dark", font: "Resource Han Rounded CN", fontSize: 16, uiFontSize: 14, codeSize: 14,
+        theme: "dark", font: "Noto Sans SC", fontSize: 16, uiFontSize: 14, codeSize: 14,
         codeWordWrap: true, glassOpacity: 24,
         startupAnimation: true, streamAnimation: true,
         autoScroll: true, smoothScroll: true, scrollbarWidth: 8,
@@ -8467,7 +8474,7 @@ function applyThemeWithReveal(nextTheme, origin, afterApply, opts = {}) {
     : fallbackRadius;
   const duration = (Number.isFinite(origin?.duration) && origin.duration > 0)
     ? origin.duration
-    : 180;
+    : 560;
   const revealMeta = { x, y, endRadius, duration, nextTheme, syncHost, oldCutout: IS_EMBEDDED };
   /* 嵌入式设置窗：由宿主 Qt 的 _DialogThemeReveal 透明浮层与主窗 ThemeReveal 共享同一
      QVariantAnimation 和实时半径同步从主窗右上角向外圆形扩散（避免 WebEngine 里 Chromium
@@ -8528,7 +8535,7 @@ function applyThemeWithReveal(nextTheme, origin, afterApply, opts = {}) {
     const newAnim = docEl.animate(
       {
         clipPath: [
-          `circle(0px at ${x}px ${y}px)`,
+          `circle(${endRadius * 0.10}px at ${x}px ${y}px)`,
           `circle(${endRadius}px at ${x}px ${y}px)`,
         ],
       },
@@ -8585,16 +8592,16 @@ function applyThemeWithReveal(nextTheme, origin, afterApply, opts = {}) {
 }
 function applyFont() {
   const map = {
+    "Noto Sans SC": "'Inter', 'Noto Optical', 'Noto Sans SC'",
+    "Microsoft YaHei UI": "'Inter', 'YaHei Optical', 'Microsoft YaHei UI'",
     "Resource Han Rounded CN": "'Rounded Optical', 'Inter'",
-    "Noto Sans SC": "'Noto Optical', 'Noto Sans SC'",
-    "Microsoft YaHei UI": "'YaHei Optical', 'Microsoft YaHei UI'",
-    "PingFang SC": "'PingFang SC'",
-    "PingFang SC Medium": "'PingFang SC Medium', 'PingFang SC'",
-    "Segoe UI": "'Segoe UI', 'YaHei Optical'",
+    "PingFang SC": "'Inter', 'PingFang SC'",
+    "PingFang SC Medium": "'Inter', 'PingFang SC Medium', 'PingFang SC'",
+    "Segoe UI": "'Inter', 'Segoe UI', 'Noto Optical', 'Noto Sans SC'",
   };
   const rounded = S.font === "Resource Han Rounded CN";
-  const f = rounded ? map[S.font] : `'Inter', ${map[S.font] || "'Rounded Optical'"}`;
-  document.documentElement.style.setProperty("--preview-font", `${f}, 'Rounded Optical', 'YaHei Optical', sans-serif`);
+  const f = map[S.font] || "'Inter', 'Noto Optical', 'Noto Sans SC'";
+  document.documentElement.style.setProperty("--preview-font", `${f}, 'YaHei Optical', sans-serif`);
   document.documentElement.style.setProperty("--preview-weight", rounded ? "500" : "400");
 }
 function applyTypographyVars() {

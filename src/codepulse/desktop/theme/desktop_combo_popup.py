@@ -1,4 +1,5 @@
 """Rounded, checked choice menus shared by settings dropdowns."""
+import math
 import re
 
 from PySide6.QtCore import (QEvent, QPoint, QPointF, QRect, QRectF, QSize,
@@ -130,7 +131,11 @@ def _highlight_pattern(query: str):
 
 class ChoiceDelegate(QStyledItemDelegate):
     HEIGHT = 26
+    PAD_LEFT = 10
     ICON = 16
+    ICON_GAP = 10
+    PAD_RIGHT = 34
+    ELIDE_SLACK = 12
 
     def __init__(self, combo, parent, source_row=None, query=None):
         super().__init__(parent)
@@ -140,6 +145,10 @@ class ChoiceDelegate(QStyledItemDelegate):
         self.source_row = source_row or (lambda index: index.row())
         self.query = query or (lambda: '')
         self.refresh_typography()
+
+    def row_chrome_width(self) -> int:
+        gutter = (ui_px(self.ICON) + ui_px(self.ICON_GAP)) if self.icon_gutter else 0
+        return ui_px(self.PAD_LEFT) + gutter + ui_px(self.PAD_RIGHT) + ui_px(self.ELIDE_SLACK)
 
     def _icon(self, index) -> QPixmap | None:
         """行首图标（品牌 logo）。没有图标就返回 None，行内不留空位。"""
@@ -176,12 +185,12 @@ class ChoiceDelegate(QStyledItemDelegate):
         if role == 'group':
             painter.setFont(ui_font(13, 500))
             painter.setPen(theme.token_color('faint'))
-            draw_text_centred(painter, rect.adjusted(12, 2, -10, 0), str(index.data() or ''))
+            draw_text_centred(painter, rect.adjusted(ui_px(12), 2, -ui_px(10), 0), str(index.data() or ''))
             painter.restore()
             return
         if role == 'separator':
             from codepulse.desktop.theme.desktop_ui import draw_hairline
-            draw_hairline(painter, rect.left() + 10, rect.center().y(), rect.right() - 10,
+            draw_hairline(painter, rect.left() + ui_px(10), rect.center().y(), rect.right() - ui_px(10),
                           color=theme.token('border'))
             painter.restore()
             return
@@ -204,19 +213,20 @@ class ChoiceDelegate(QStyledItemDelegate):
         painter.setPen(theme.token_color('ink' if enabled else 'faint'))
         # 行首图标（品牌 logo）：只要这一列有图标，就统一留槽位（见 icon_gutter），
         # 缺图标的那一行才不会比邻居靠左。
-        left = 10
+        left = ui_px(self.PAD_LEFT)
+        icon_sz = ui_px(self.ICON)
         icon = self._icon(index)
         if icon is not None:
             # drawPixmap 没有 (QRectF, QPixmap) 这个重载，源矩形必须显式给出。
             # 源坐标是设备像素（位图按 dpr 生成），目标矩形是逻辑像素。
             source = QRectF(0, 0, icon.width(), icon.height())
-            painter.drawPixmap(QRectF(rect.left() + left, rect.center().y() - self.ICON / 2,
-                                      self.ICON, self.ICON), icon, source)
+            painter.drawPixmap(QRectF(rect.left() + left, rect.center().y() - icon_sz / 2,
+                                      icon_sz, icon_sz), icon, source)
         if icon is not None or self.icon_gutter:
-            left += self.ICON + 10
-        area = rect.adjusted(left, 0, -34, 0)
+            left += icon_sz + ui_px(self.ICON_GAP)
+        area = rect.adjusted(left, 0, -ui_px(self.PAD_RIGHT), 0)
         text = self.metrics[chosen].elidedText(str(index.data() or ''), Qt.TextElideMode.ElideRight,
-                                              max(0, int(area.width()) - 12))
+                                              max(0, int(area.width()) - ui_px(self.ELIDE_SLACK)))
         query = self.query()
         if query and self.combo.property('modelCatalogue'):
             pattern = _highlight_pattern(query)
@@ -252,7 +262,7 @@ class ChoiceDelegate(QStyledItemDelegate):
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
-            x, y = rect.right()-17, rect.center().y()
+            x, y = rect.right() - ui_px(17), rect.center().y()
             painter.drawLine(QPointF(x-5, y), QPointF(x-1, y+4))
             painter.drawLine(QPointF(x-1, y+4), QPointF(x+6, y-4))
         painter.restore()
@@ -459,9 +469,15 @@ class ComboPopup(WhitePopup):
         height = list_h + 2 * (POPUP_MARGIN + 4)
         if self._catalogue or self._search is not None:
             height += self._summary.height()
-        width = min(ui_px(360), max(ui_px(122) + 2*POPUP_MARGIN,
-                                    self.combo.width()+2*POPUP_MARGIN,
-                                    self._delegate.text_width+50+2*POPUP_MARGIN))
+        pad_x = 2 * (POPUP_MARGIN + 4)
+        width = min(
+            ui_px(360),
+            max(
+                ui_px(122) + 2 * POPUP_MARGIN,
+                self.combo.width() + 2 * POPUP_MARGIN,
+                math.ceil(self._delegate.text_width) + self._delegate.row_chrome_width() + pad_x,
+            ),
+        )
         if self._search is not None:
             # 供应商选择器：搜索框 + 品牌图标，弹层要比普通下拉宽一点才排得下。
             height += self._search.sizeHint().height()

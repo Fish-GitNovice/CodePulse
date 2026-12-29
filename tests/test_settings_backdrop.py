@@ -185,6 +185,29 @@ def test_reveal_eases_in_fast_so_the_dim_tracks_the_panel(window):
     assert backdrop.progress == 1.0
 
 
+def test_gear_click_fades_panel_and_shade_together_even_on_rapid_reopen(window):
+    window.settings_nav_button.click()
+    QApplication.processEvents()
+    page = window._settings_dialog
+    backdrop = page.backdrop
+    assert page.windowOpacity() == backdrop.progress == 0
+    page._reveal_backdrop_now()
+    backdrop.animation.setCurrentTime(backdrop.animation.duration() // 4)
+    assert 0 < backdrop.progress < 1
+    assert page.windowOpacity() == pytest.approx(backdrop.progress, abs=1 / 255)
+    page.reject()
+    backdrop.animation.setCurrentTime(backdrop.animation.duration() // 2)
+    remaining = backdrop.progress
+    assert 0 < remaining < 1
+    window._open_settings_now()
+    assert page is window._settings_dialog and page.backdrop is backdrop
+    assert backdrop.progress == pytest.approx(remaining)
+    page._reveal_backdrop_now()
+    assert page.windowOpacity() == pytest.approx(remaining, abs=1 / 255)
+    complete_animation(backdrop)
+    assert page.windowOpacity() == 1
+
+
 def test_shade_follows_host_resize_and_stays_when_pending_save_fails(window):
     page = open_settings(window)
     window.resize(940, 640)

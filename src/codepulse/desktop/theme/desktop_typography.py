@@ -34,23 +34,45 @@ TEXT_STRATEGY = (QFont.StyleStrategy.PreferOutline | QFont.StyleStrategy.PreferA
                  | QFont.StyleStrategy.NoSubpixelAntialias)
 
 CHAT_LETTER_SPACING = 100.
-CHAT_LINE_HEIGHT_RATIO = 1.45
-# 阅读节奏靠这组比例撑起来，都以正文字号为基准（15px 下：行高 22、顶级列表项
-# 间距 5、段间 10、h1/h2 上方 17、h3 上方 14、标题下方 4）：在紧凑稳重的同时保持
-# `行间余量 * 1.3 < 段间 < 标题上距` 与 `标题下距 < 列表项间距` 清晰层级。
-CHAT_PARAGRAPH_GAP_RATIO = .64
-CHAT_HEADING_LIFT_RATIO = 1.12
-CHAT_HEADING_SUB_LIFT_RATIO = .96
-CHAT_HEADING_TAIL_LIFT_RATIO = .84
-CHAT_HEADING_DROP_RATIO = .28
-CHAT_LIST_ITEM_GAP_RATIO = .34
-CHAT_NESTED_LIST_GAP_RATIO = .18
-CHAT_QUOTE_GAP_RATIO = .34
+# At 14px: 23px lines, 13px paragraphs, 22px before h2 and 7px after.
+CHAT_LINE_HEIGHT_RATIO = 1.65
+CHAT_PARAGRAPH_GAP_RATIO = .96
+CHAT_HEADING_LIFT_RATIO = 1.55
+CHAT_HEADING_SUB_LIFT_RATIO = 1.25
+CHAT_HEADING_TAIL_LIFT_RATIO = 1.05
+CHAT_HEADING_DROP_RATIO = .48
+CHAT_LIST_ITEM_GAP_RATIO = .54
+CHAT_NESTED_LIST_GAP_RATIO = .30
+INLINE_CODE_DENSE_COUNT = 4
+CHAT_QUOTE_GAP_RATIO = .38
 # 行内代码芯片（`permissions.yaml`、`index.html`）相对正文的缩放。
 #
-# 行内代码使用 Google Sans Code，取 1.0 保持与正文字号一致，
-# 避免同一句里的 `index.html` 比紧邻的裸文件名 `styles.css` 小一圈。
-INLINE_CODE_SCALE = 1.0
+# 保持 Google Sans Code 字族不变，按 0.84 倍缩一档（14px 正文下 12px、16px 正文下 13px、
+# 18px 正文下 15px），避免等宽大字面在正文里显得突兀偏大，同时让胶囊高度与汉字行高协调。
+INLINE_CODE_SCALE = 0.84
+_INLINE_CODE_LIFT_CACHE: dict[tuple, tuple[float, float]] = {}
+
+
+def inline_code_baseline_lift(body_size: int, code_size: int, *, family=None) -> tuple[float, float]:
+    """Return ``(lift_dp, lift_pct)`` to center smaller inline code on body optical midline."""
+    if code_size <= 0 or code_size >= body_size:
+        return 0.0, 0.0
+    key = (int(body_size), int(code_size), family or FONT_FAMILY)
+    cached = _INLINE_CODE_LIFT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    bm = QFontMetricsF(text_font(body_size, family=family, scaled=False))
+    cm = QFontMetricsF(text_font(code_size, mono=True, family=family, scaled=False))
+    body_cap = bm.capHeight() or bm.ascent() * 0.72
+    code_cap = cm.capHeight() or cm.ascent() * 0.72
+    lift_dp = float(round(max(0.0, (body_cap - code_cap) * 0.50)))
+    code_h = max(1.0, cm.height())
+    lift_pct = (100.0 * lift_dp / code_h) if lift_dp > 0.0 else 0.0
+    result = (lift_dp, lift_pct)
+    if len(_INLINE_CODE_LIFT_CACHE) > 64:
+        _INLINE_CODE_LIFT_CACHE.clear()
+    _INLINE_CODE_LIFT_CACHE[key] = result
+    return result
 # 侧栏会话行的标题字号。会话悬浮卡（`HoverCard`）的标题也是**同一段文字**，
 # 两处必须同一个字号——差 1px 加一个字重，鼠标一移到行上就能看出两个系统。
 # 行高的计算（COMPACT_ROW_HEIGHT）也是按这个字号定的，改它要一起量。
@@ -107,8 +129,8 @@ def chat_line_height(size):
 
 
 def chat_heading_size(size, level):
-    """Keep adjacent levels distinct even at 13px and limit growth at 18px."""
-    return size + {1: 3, 2: 2, 3: 1}.get(level, 0)
+    """Distinct, refined heading ladder calibrated across 13–18px body sizes."""
+    return size + {1: 5, 2: 3, 3: 2, 4: 1}.get(level, 0)
 
 
 def text_brush(color: QColor) -> QBrush:
@@ -145,19 +167,19 @@ def list_indent_width(size):
 
 
 def ordered_marker_font(size, *, family=None, bold=False):
-    """有序列表编号字体：采用无斜杠零、与中文笔画协调的圆体数字，保持原生字重与零基线偏差。"""
+    """有序列表编号字体：与正文保持同族拉丁数字与原生字重，避免编号与正文风格割裂。"""
     scaled = max(12, round(size))
-    marker = text_font(scaled, family=BUNDLED_FAMILY, scaled=False)
-    marker.setFamilies([BUNDLED_FAMILY, "Microsoft YaHei UI", "Segoe UI"])
-    apply_font_weight(marker, 700 if bold else 500)
+    chosen = family or FONT_FAMILY
+    marker = text_font(scaled, family=chosen, scaled=False)
+    apply_font_weight(marker, 700 if bold else font_weight(chosen))
     return marker
 
 
 def unordered_marker_font(size, *, family=None):
-    """无序列表圆点与间距字体：按正文 0.85 倍缩放并拉伸单空格以保持清晰呼吸感。"""
-    marker = text_font(max(11, round(size * .85)), family=family, scaled=False)
+    """无序列表圆点与间距字体：按正文 0.88 倍缩放并拉伸单空格，保持精致舒展的引导间隙。"""
+    marker = text_font(max(11, round(size * .88)), family=family, scaled=False)
     space = QFontMetricsF(marker).horizontalAdvance(" ")
-    marker.setStretch(round(100 * max(10, size * .66) / max(1, space)))
+    marker.setStretch(round(100 * max(10, size * .74) / max(1, space)))
     return marker
 
 
@@ -205,7 +227,13 @@ def list_item_bottom_margin(size, block):
         return round(size * CHAT_PARAGRAPH_GAP_RATIO)
     current_indent = listing.format().indent()
     next_indent = following.textList().format().indent()
-    if next_indent > current_indent or (current_indent > 1 and next_indent == current_indent):
+    if next_indent > current_indent:
+        return round(size * CHAT_NESTED_LIST_GAP_RATIO)
+    # Leave more space after paragraph-length evidence, without spreading
+    # short nested lists or separating a parent from its children.
+    if block.length() > 96:
+        return round(size * CHAT_PARAGRAPH_GAP_RATIO)
+    if current_indent > 1 and next_indent == current_indent:
         return round(size * CHAT_NESTED_LIST_GAP_RATIO)
     return round(size * CHAT_LIST_ITEM_GAP_RATIO)
 
@@ -325,7 +353,7 @@ def visual_centre_shift(font: QFont) -> float:
 
 
 def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
-                      | Qt.AlignmentFlag.AlignVCenter, *, font=None):
+                      | Qt.AlignmentFlag.AlignVCenter, *, font=None, shift_text=None):
     """在 ``rect`` 里画一行**视觉居中**的文本（水平对齐由 ``flags`` 决定）。
 
     单行文本一律走这里，别直接 ``painter.drawText(..., AlignVCenter, ...)``：
@@ -335,7 +363,8 @@ def draw_text_centred(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
     if font is not None:
         painter.setFont(font)
     painter.save()
-    painter.translate(0.0, -_shift_for_text(painter.font(), text))
+    probe_text = text if shift_text is None else shift_text
+    painter.translate(0.0, -_shift_for_text(painter.font(), probe_text))
     painter.drawText(QRectF(rect), flags, text)
     painter.restore()
 
@@ -344,11 +373,13 @@ _SIDEBAR_TEXT_CACHE: dict[tuple, QImage] = {}
 _SIDEBAR_TEXT_CACHE_MAX = 512
 
 
-def _sidebar_text_layer(font, text, bounds, dpr, rgba, flags, fade_width):
+def _sidebar_text_layer(font, text, bounds, dpr, rgba, flags, fade_width, *, shift_text=None):
     """Keep native hinting while drawing onto alpha, where DirectWrite uses grayscale."""
     bx, by, bw, bh = bounds
+    probe_text = text if shift_text is None else str(shift_text)
+    wide = _has_wide_script(probe_text)
     key = (font.key(), text, round(bx, 2), round(by, 2), round(bw, 1), round(bh, 1),
-           dpr, rgba, flags, fade_width)
+           dpr, rgba, flags, fade_width, wide)
     hit = _SIDEBAR_TEXT_CACHE.get(key)
     if hit is not None:
         return hit
@@ -362,13 +393,18 @@ def _sidebar_text_layer(font, text, bounds, dpr, rgba, flags, fade_width):
         painter.setFont(font)
         color = QColor.fromRgba(rgba)
         painter.setPen(color)
+        draw_text_centred(painter, rect, text, flags, shift_text=probe_text)
         if fade_width:
-            fade = QLinearGradient(max(rect.left(), rect.right() - fade_width), 0, rect.right(), 0)
-            fade.setColorAt(0, color)
-            color.setAlpha(0)
-            fade.setColorAt(1, color)
-            painter.setPen(QPen(QBrush(fade), 1))
-        draw_text_centred(painter, rect, text, flags)
+            fade_left = max(rect.left(), rect.right() - fade_width)
+            layer_h = layer.height() / dpr
+            layer_w = layer.width() / dpr
+            fade = QLinearGradient(fade_left, 0, rect.right(), 0)
+            fade.setColorAt(0, QColor(0, 0, 0, 255))
+            fade.setColorAt(1, QColor(0, 0, 0, 0))
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            painter.fillRect(QRectF(fade_left, 0.0, max(0.0, rect.right() - fade_left), layer_h), fade)
+            if layer_w > rect.right():
+                painter.fillRect(QRectF(rect.right(), 0.0, layer_w - rect.right(), layer_h), Qt.GlobalColor.transparent)
     if len(_SIDEBAR_TEXT_CACHE) >= _SIDEBAR_TEXT_CACHE_MAX:
         # Evict oldest quarter in insertion order (O(k) without per-hit dict churn).
         evict = _SIDEBAR_TEXT_CACHE_MAX // 4
@@ -382,7 +418,7 @@ _sidebar_text_layer.cache_clear = _SIDEBAR_TEXT_CACHE.clear
 
 
 def draw_sidebar_text(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
-                      | Qt.AlignmentFlag.AlignVCenter, *, fade_width=0):
+                      | Qt.AlignmentFlag.AlignVCenter, *, fade_width=0, shift_text=None):
     """Avoid LCD colour fringes on opaque sidebar surfaces at their actual display DPR."""
     rect = QRectF(rect)
     if not text or rect.isEmpty():
@@ -397,11 +433,14 @@ def draw_sidebar_text(painter, rect, text, flags=Qt.AlignmentFlag.AlignLeft
     rgba = painter.pen().color().rgba()
     flags_int = int(flags)
     text_str = str(text)
+    probe_text = text_str if shift_text is None else str(shift_text)
+    wide = _has_wide_script(probe_text)
     key = (font.key(), text_str, round(bx, 2), round(by, 2), round(bw, 1), round(bh, 1),
-           dpr, rgba, flags_int, fade_width)
+           dpr, rgba, flags_int, fade_width, wide)
     layer = _SIDEBAR_TEXT_CACHE.get(key)
     if layer is None:
-        layer = _sidebar_text_layer(QFont(font), text_str, (bx, by, bw, bh), dpr, rgba, flags_int, fade_width)
+        layer = _sidebar_text_layer(QFont(font), text_str, (bx, by, bw, bh), dpr, rgba, flags_int, fade_width,
+                                    shift_text=probe_text)
     painter.drawImage(origin, layer)
 
 
@@ -461,11 +500,10 @@ def glyph_centred_baseline(font: QFont, glyph: str, dpr: float,
     _GLYPH_BASELINES[key] = best
     return best
 
-LIGHT_INK = "#363636"
-# Resource Han Rounded CN ships only Medium (500) and Bold (700). Softening the
-# light-mode bold ink keeps dense CJK glyphs from looking overly heavy on white
-# while keeping the rounded family and native Bold face intact.
-LIGHT_STRONG_INK = "#4c4c4c"
+LIGHT_INK = "#1a1c1f"
+# Regular (400) and Bold (700) share the same crisp dark ink on white so bold
+# stands out sharply by stroke weight instead of turning washed-out gray.
+LIGHT_STRONG_INK = LIGHT_INK
 LIGHT_MUTED = "#707070"
 LIGHT_ERROR = "#b4233b"
 DARK_INK = "#e7e9ea"
@@ -507,21 +545,45 @@ def _native_weight_style(family, weight, italic):
     return min(styles, key=lambda item: (abs(item[0]-weight), -item[0]))
 
 
+def css_font_weight(weight: int) -> int:
+    """Normalize CSS/Qt weight away from 550..699, where Noto Sans SC VF renders Thin."""
+    requested = int(weight)
+    return 700 if 550 <= requested < 700 else requested
+
+
 def apply_font_weight(font: QFont, weight: int) -> QFont:
     """Pin a real face: Windows variable fonts can paint an inferred 600 as Thin."""
     base = font_base(font)
     font.setStyleName('')
-    font.setWeight(QFont.Weight(weight))
-    if QGuiApplication.instance() is not None and font.families():
-        native = _native_weight_style(font.families()[0], int(weight), font.italic())
+    requested = css_font_weight(weight)
+    families = font.families()
+    if QGuiApplication.instance() is not None and families:
+        # Noto Sans SC VF on Windows has no named 600 (SemiBold) instance and
+        # renders weight 600 as Thin (100). Promote 550..699 to native Bold (700).
+        if 550 <= requested < 700:
+            requested = 700
+        primary = families[0]
+        native = _native_weight_style(primary, requested, font.italic())
+        # The cached nearest face is exact whenever a native Medium exists.
+        # Avoid scanning the font database for every tab and button on each paint.
+        if requested == 500 and primary == LATIN_FONT_FAMILY and (not native or native[0] != 500):
+            # Keep Medium instead of snapping to Semibold (which turns CJK Thin).
+            font.setWeight(QFont.Weight.Medium)
+            return remember_font(font, base) if base is not None else font
         if native:
             actual, name = native
+            if 550 <= actual < 700:
+                bold_native = _native_weight_style(primary, 700, font.italic())
+                if bold_native:
+                    actual, name = bold_native
             font.setWeight(QFont.Weight(actual))
-            # Bundled faces resolve by their native weight. A named style would
+            # Core families resolve by their native weight. A named style would
             # also be inherited by a child declaring a different family in QSS,
             # breaking weight or fallback resolution.
-            if font.families()[0] not in (BUNDLED_FAMILY, LATIN_FONT_FAMILY, CODE_FONT_FAMILY):
+            if primary not in (BUNDLED_FAMILY, LATIN_FONT_FAMILY, CODE_FONT_FAMILY, FONT_FAMILY):
                 font.setStyleName(name)
+            return remember_font(font, base) if base is not None else font
+    font.setWeight(QFont.Weight(requested))
     return remember_font(font, base) if base is not None else font
 
 
@@ -544,6 +606,8 @@ def load_bundled_fonts() -> list[str]:
         _BUNDLED_FONTS_LOADED = list(dict.fromkeys(families))
         _native_weight_style.cache_clear()
         _CENTRE_SHIFT.clear()
+        _LATIN_CAP_SHIFT.clear()
+        _GLYPH_BASELINES.clear()
     return list(_BUNDLED_FONTS_LOADED)
 
 

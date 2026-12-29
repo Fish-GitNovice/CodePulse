@@ -38,19 +38,40 @@ def window(qapp, monkeypatch, tmp_path):
 def text_fragments(browser):
     block = browser.document().firstBlock()
     while block.isValid():
+        merged = []
         iterator = block.begin()
         while not iterator.atEnd():
             fragment = iterator.fragment()
-            if fragment.isValid() and fragment.text().strip():
-                yield fragment.text(), fragment.charFormat()
+            if fragment.isValid():
+                fmt = fragment.charFormat()
+                sig = (
+                    tuple(fmt.fontFamilies()),
+                    fmt.fontFixedPitch(),
+                    fmt.fontWeight(),
+                    fmt.fontItalic(),
+                    fmt.font().pixelSize(),
+                    fmt.foreground().color().rgba(),
+                    fmt.fontHintingPreference(),
+                    fmt.fontStyleStrategy(),
+                )
+                pos = fragment.position()
+                length = fragment.length()
+                if merged and merged[-1][0] + merged[-1][1] == pos and merged[-1][2] == sig:
+                    p0, pl, s, txt, f0 = merged[-1]
+                    merged[-1] = (p0, pl + length, s, txt + fragment.text(), f0)
+                else:
+                    merged.append((pos, length, sig, fragment.text(), fmt))
             iterator += 1
+        for _, _, _, text, fmt in merged:
+            if text.strip():
+                yield text, fmt
         block = block.next()
 
 
 def test_selected_family_survives_parent_qss_polish_and_theme_switch(window):
-    # The parent specifies the default rounded family. Local family declarations
-    # must preserve a user's deliberate alternate face when Qt repolishes it.
-    family = "Segoe UI"
+    # The parent specifies the default Segoe UI + Noto Sans SC stack. Local family
+    # declarations must preserve a user's deliberate alternate face when Qt repolishes it.
+    family = "Microsoft YaHei UI"
     preferences = replace(window.preferences, chat_font_family=family, chat_font_size=18)
     message = window._start_message("user", "输入框与正文的字体应一致")
     window._apply_appearance(preferences)
@@ -90,7 +111,7 @@ def test_markdown_render_flags_survive_stream_deltas_without_losing_emphasis(win
         assert fmt.fontFamilies() == expected.families()
         if inline_code:
             assert fmt.fontWeight() == typography.font_weight(family, mono=False)
-            assert fmt.font().pixelSize() == 18
+            assert fmt.font().pixelSize() == round(18 * typography.INLINE_CODE_SCALE)
         elif code or fmt.fontWeight() < 600:
             assert fmt.fontWeight() == expected.weight()
         assert fmt.foreground().color().alpha() == 255
@@ -163,3 +184,140 @@ def test_interface_family_stays_separate_from_reading_and_code_across_refreshes(
             assert any(fmt.fontWeight() == 700 for _, fmt in fragments)
     finally:
         menu.close()
+
+
+def test_desktop_code_never_sets_unprotected_demibold_weights(qapp):
+    """Direct setWeight(DemiBold / 550..699) bypasses apply_font_weight and turns CJK Thin."""
+    import ast
+    from pathlib import Path
+
+    desktop_dir = Path(typography.__file__).parents[1]
+    files = [*desktop_dir.rglob('*.py'), *desktop_dir.parent.joinpath('glass').glob('*.py')]
+    offenders = []
+    for path in files:
+        if path.name == 'desktop_typography.py':
+            continue
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == 'setWeight'
+                    and node.args):
+                arg = node.args[0]
+                if isinstance(arg, ast.Attribute) and arg.attr == 'DemiBold':
+                    offenders.append((path.name, node.lineno, 'DemiBold'))
+                elif isinstance(arg, ast.Constant) and isinstance(arg.value, int) and 550 <= arg.value < 700:
+                    offenders.append((path.name, node.lineno, arg.value))
+                elif (isinstance(arg, ast.Call)
+                      and isinstance(arg.func, ast.Attribute)
+                      and arg.func.attr == 'Weight'
+                      and arg.args
+                      and isinstance(arg.args[0], ast.Constant)
+                      and isinstance(arg.args[0].value, int)
+                      and 550 <= arg.args[0].value < 700):
+                    offenders.append((path.name, node.lineno, arg.args[0].value))
+    assert not offenders, f'Unprotected DemiBold/600 setWeight calls: {offenders}'
+
+
+def test_context_popup_usage_avoids_thin_cjk_fallback_and_uses_ui_stack(window):
+    """Regression: ContextPopup must not override apply_font_weight(600) via QSS font-weight:600."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QImage, QPainter, QTextLayout
+    from PySide6.QtWidgets import QApplication
+    from codepulse.desktop.shell.desktop_panels import ContextPopup
+    from codepulse.font_catalog import FONT_FAMILY, LATIN_FONT_FAMILY, UI_FONT_STACK_CSS
+
+    popup = ContextPopup(window)
+    try:
+        popup.set_values(
+            32200, 128000, 96000, 13800,
+            breakdown=[('消息', 22100, '#3b82f6', False, []), ('剩余空间', 95800, '', True, [])],
+            cache_stats=[('已复用缓存', 13800, '#3b82f6'), ('未复用缓存', 17400, '#f59e0b')],
+        )
+        popup.ensurePolished()
+        QApplication.processEvents()
+        assert 'font-weight:600' not in popup.usage.styleSheet()
+        assert UI_FONT_STACK_CSS in popup.usage.styleSheet()
+        usage_font = popup.usage.font()
+        title_font = popup._title.font()
+        assert usage_font.weight() == 700
+
+        def cjk_ink(font, text):
+            image = QImage(240, 40, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            with QPainter(image) as painter:
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+                painter.setFont(font)
+                painter.setPen(QColor('black'))
+                painter.drawText(4, 0, 232, 40, Qt.AlignmentFlag.AlignVCenter, text)
+            return sum(memoryview(image.constBits())[3::4])
+
+        if FONT_FAMILY in __import__('PySide6.QtGui', fromlist=['QFontDatabase']).QFontDatabase.families():
+            layout = QTextLayout(popup.usage.text(), usage_font)
+            layout.beginLayout()
+            line = layout.createLine()
+            line.setLineWidth(300)
+            layout.endLayout()
+            run_families = {run.rawFont().familyName() for run in layout.glyphRuns()}
+            assert run_families == {LATIN_FONT_FAMILY, FONT_FAMILY}
+            assert cjk_ink(usage_font, '已使用') >= cjk_ink(title_font, '已使用') * 1.10
+    finally:
+        popup.deleteLater()
+
+
+def test_style_usage_label_and_activity_headings_avoid_thin_cjk_fallback(window, monkeypatch):
+    """Regression: style_usage_label must normalize 600 -> 700 in QSS so CJK never renders Thin."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QFontDatabase, QImage, QPainter
+    from PySide6.QtWidgets import QApplication
+    from codepulse.desktop.shell import desktop_task_center as center
+    from codepulse.desktop.shell.desktop_usage_kit import style_usage_label
+    from codepulse.font_catalog import FONT_FAMILY
+
+    regular = QLabel('暂无进行中的任务', window)
+    demibold = QLabel('暂无进行中的任务', window)
+    try:
+        style_usage_label(regular, 16, 400, color='@ink')
+        style_usage_label(demibold, 16, 600, color='@ink')
+        regular.ensurePolished()
+        demibold.ensurePolished()
+        assert 'font-weight:600' not in demibold.styleSheet()
+        assert 'font-weight:700' in demibold.styleSheet()
+        assert demibold.font().weight() == 700
+
+        if FONT_FAMILY in QFontDatabase.families():
+            def cjk_ink(font, text):
+                image = QImage(260, 40, QImage.Format.Format_ARGB32_Premultiplied)
+                image.fill(Qt.GlobalColor.transparent)
+                with QPainter(image) as painter:
+                    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+                    painter.setFont(font)
+                    painter.setPen(QColor('black'))
+                    painter.drawText(4, 0, 252, 40, Qt.AlignmentFlag.AlignVCenter, text)
+                return sum(memoryview(image.constBits())[3::4])
+
+            assert cjk_ink(demibold.font(), '暂无进行中的任务') >= cjk_ink(regular.font(), '暂无进行中的任务') * 1.15
+    finally:
+        regular.deleteLater()
+        demibold.deleteLater()
+
+    monkeypatch.setattr(center, 'active_tasks', lambda _w: [])
+    window._open_runtime()
+    window._runtime_page.refresh()
+    window._open_inbox()
+    QApplication.processEvents()
+    try:
+        task_heading = next(
+            lbl for lbl in window._runtime_page.findChildren(QLabel)
+            if lbl.text() == '暂无进行中的任务'
+        )
+        inbox_title = next(
+            lbl for lbl in window._inbox_page.findChildren(QLabel)
+            if lbl.text() == '通知中心'
+        )
+        for lbl in (task_heading, inbox_title):
+            lbl.ensurePolished()
+            assert 'font-weight:600' not in lbl.styleSheet()
+            assert lbl.font().weight() == 700
+    finally:
+        window._inbox_page.hide()

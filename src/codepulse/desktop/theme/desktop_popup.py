@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import weakref
 
 from codepulse.desktop import ASSETS
@@ -127,7 +128,7 @@ def refresh_popup_fonts(root):
     root.ensurePolished()
     for widget in (root, *root.findChildren(QWidget)):
         current = widget.font()
-        font = popup_font(current.pixelSize() if current.pixelSize() > 0 else 14,
+        font = popup_font(current.pixelSize() if current.pixelSize() > 0 else ui_px(14),
                           int(current.weight()), scaled=False)
         font.setItalic(current.italic())
         if current.fixedPitch() or any(name in mono_only for name in current.families()):
@@ -874,8 +875,8 @@ class WhitePopup(QWidget):
                     continue  # The popup's final height comes from its layout.
                 minimum = getattr(widget, 'minimum' + axis)()
                 maximum = getattr(widget, 'maximum' + axis)()
-                if minimum != maximum or minimum <= 0:
-                    continue
+                if minimum != maximum or minimum <= 1:
+                    continue  # Keep 1px hairline dividers unscaled across UI scales.
                 key = '_popupTypography' + axis
                 rendered = widget.property(key + 'Rendered')
                 if rendered != minimum:
@@ -900,6 +901,8 @@ class WhitePopup(QWidget):
                 key = '_popupTypography' + axis
                 base = widget.property(key)
                 if base is None or getattr(widget, 'minimum' + axis)() != getattr(widget, 'maximum' + axis)():
+                    continue
+                if getattr(widget, 'minimum' + axis)() == 1 or base <= 1:
                     continue
                 target = ui_px(base)
                 widget.setProperty(key + 'Rendered', target)
@@ -1081,6 +1084,25 @@ def glyph_pixmap(name: str, colour: str, size: int = 14, dpr: float = 1.0) -> QP
     return render_svg(svg, dpr=dpr, width=size, height=size)
 
 
+def _strip_inline_code_ticks(text: str) -> str:
+    """Strip paired Markdown inline-code backticks for plain-text title displays."""
+    return re.sub(r"(`+)([^`\n]+?)\1", r"\2", text or "")
+
+
+def _shaped_height(label: QLabel, text: str, width: int) -> int:
+    """Measure real shaped height (including CJK fallback fonts such as Noto Sans SC)."""
+    if not text:
+        return label.fontMetrics().height()
+    shaped = QTextLayout(text.replace("\n", "\u2028"), label.font())
+    shaped.beginLayout()
+    lines = []
+    while (line := shaped.createLine()).isValid():
+        line.setLineWidth(max(1, width))
+        lines.append(line)
+    shaped.endLayout()
+    return max(label.fontMetrics().height(), ceil(sum(line.height() for line in lines)))
+
+
 class HoverCard(QWidget):
     """一张固定在锚点旁边的简约信息卡；仅呈现完整标题与单行元信息，位置由锚点算出。"""
 
@@ -1143,7 +1165,7 @@ class HoverCard(QWidget):
                  preview: str = "", *, max_width: int | None = None) -> None:
         """填内容、按锚点摆好再显示。`anchor` 是锚点在**父控件坐标**里的矩形。"""
         del preview
-        clean_title = " ".join(title.split())
+        clean_title = " ".join(_strip_inline_code_ticks(title).split())
         clean_project = " ".join(project.split())
         clean_time = " ".join(meta.split())
         self.title.setText(clean_title)
@@ -1219,9 +1241,9 @@ class HoverCard(QWidget):
 
         if has_meta:
             meta_height = max(
-                self.project.fontMetrics().height() if has_project else 0,
-                self.time.fontMetrics().height() if has_time else 0,
-                self.separator.fontMetrics().height() if (has_project and has_time) else 0,
+                _shaped_height(self.project, self.project.text(), project_max) if has_project else 0,
+                _shaped_height(self.time, time_text, max(1, time_w + 2)) if has_time else 0,
+                _shaped_height(self.separator, "·", max(1, sep_w + 2)) if (has_project and has_time) else 0,
             )
             self.meta.setFixedHeight(meta_height)
             meta_block = CARD_ROW_GAP + meta_height
@@ -1238,19 +1260,13 @@ class HoverCard(QWidget):
         clean = " ".join(text.split())
         rows, _ = wrap_clamped_lines(clean, label.font(), width, max_lines=2)
         display = "\n".join(rows)
-        shaped = QTextLayout(display.replace("\n", "\u2028"), label.font())
-        shaped.beginLayout()
-        lines = []
-        while (line := shaped.createLine()).isValid():
-            line.setLineWidth(max(1, width))
-            lines.append(line)
-        shaped.endLayout()
         label.setText(display)
         label.setFixedWidth(width)
         # QLabel's heightForWidth can retain the previous fixed height when
-        # reusing a card. Measure shaped lines so a short preview shrinks again.
-        height = max(label.fontMetrics().height(), ceil(sum(line.height() for line in lines)))
-        height = min(height, label.fontMetrics().lineSpacing() * 2 + 2)
+        # reusing a card, and Latin primary fontMetrics().lineSpacing() is shorter
+        # than CJK fallback lines (Noto Sans SC). Measure shaped lines directly so
+        # neither short previews leave stale height nor CJK lines clip vertically.
+        height = _shaped_height(label, display, width)
         label.setFixedHeight(height)
         return height
 

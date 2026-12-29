@@ -399,7 +399,8 @@ def _create_dialog_theme_reveal(window, origin_in_host: QPointF):
 
 class ThemeReveal(QWidget):
     """Reveal a cached idle frame or the live UI through an expanding circle."""
-    DURATION_MS = 180
+    DURATION_MS = 560
+    INITIAL_RADIUS_FRACTION = 0.10
     _PAINT_EVENTS = (QEvent.Type.UpdateRequest, QEvent.Type.Paint)
 
     def __init__(self, window, snapshot, origin, *, live=False, media_rects=()):
@@ -440,7 +441,7 @@ class ThemeReveal(QWidget):
         self.max_radius = _reveal_max_radius(window, self.rect(), self.origin)
         self.animation = QVariantAnimation(self)
         self.animation.setDuration(self.DURATION_MS)
-        self.animation.setStartValue(0.)
+        self.animation.setStartValue(self.max_radius * self.INITIAL_RADIUS_FRACTION)
         self.animation.setEndValue(self.max_radius)
         # 第一帧就让右上角明显变色，接近窗口边缘时再减速。
         self.animation.setEasingCurve(QEasingCurve.Type.OutQuad)
@@ -591,9 +592,9 @@ class ThemeReveal(QWidget):
         if self._surface_poll_timer.isActive():
             self._surface_poll_timer.stop()
         if self.animation.state() == QVariantAnimation.State.Stopped:
+            # 新帧就绪后立刻露出右上角，再用完整的动画时长扩散到窗口边缘。
+            self.set_radius(self.animation.startValue())
             self.animation.start()
-            # 首次合成就显示一小圈新色，避免先画一帧完全相同的旧画面。
-            self.animation.setCurrentTime(12)
 
     def _force_begin_animation(self):
         if self._finished:

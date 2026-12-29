@@ -29,7 +29,8 @@ THEME_CHOICES = (
 )
 DEFAULT_THEME = LIGHT
 # Shared project/session row rhythm; font-size preferences scale it once.
-SIDEBAR_ROW_HEIGHT = 32
+SIDEBAR_ROW_HEIGHT = 28
+SIDEBAR_ROW_RADIUS = 10
 # Navigation, lists and text selections share neutral surfaces. Checked
 # indicators have their own neutral fill so white ticks remain legible.
 _LIGHT_SELECTION = '#efefef'
@@ -69,11 +70,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            # 菜单项（文件/编辑/视图/帮助）的高亮底：纯中性浅灰 #efefef（对齐图一）。
            'window_menu_hover': '#efefef',
            'window_menu_pressed': '#eaeaea',
-           # 圆角主卡内的顶栏与右侧标签栏统一为纯白 #ffffff，与内部正文画布一体融合，外围外壳仍保持 #fafafa。
-           'topbar': '#ffffff',
+           # 圆角主卡内的顶栏与右侧标签栏统一为参考浅色底 #feffff（RGB 254, 255, 255），与内部正文画布一体融合，外围外壳仍保持 #fafafa。
+           'topbar': '#feffff',
            'canvas_shell': '#fafafa',
            'canvas_border': '#e5e5e5',
-           # 外围外壳、顶栏与左侧栏全线统一为 #fafafa（用户色样），与纯白 #ffffff 主画布干净分层。
+           # 外围外壳、顶栏与左侧栏全线统一为 #fafafa（用户色样），与 #feffff 主画布干净分层。
            'sidebar': '#fafafa',
            'sidebar_veil': '#fafafa',
            'sidebar_hover': '#f3f3f3',
@@ -83,14 +84,14 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'session_selected_border': '#e2e2e2',
            'sidebar_action_hover': '#dcdcdc',
            'sidebar_action_pressed': '#d2d2d2',
-           'session_title': '#363636',
+           'session_title': LIGHT_INK,
            'session_meta': '#8e8e8e',
            'sidebar_border': '#e3e3e3',
            'rail_surface': '#f6f6f7',
            'rail_border': '#ececee',
            'new_task_bg': '#ffffff',
-           'canvas': '#ffffff',
-           'canvas_veil': '#ffffff',
+           'canvas': '#feffff',
+           'canvas_veil': '#feffff',
            'sheet': '#ffffff',
            'sheet_alt': '#f7f7f7',
            # 镜像深色主题的卡片层级：画布(#ffffff) -> 卡片(#f7f7f7) -> 悬停(#efefef) -> 选中(#ececec) -> 悬停图标/次级胶囊(#e6e6e6)。
@@ -142,11 +143,11 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'danger_ink': '#e5484d',
            # 画布内卡片（工作台、插件、定时任务、设置卡等）的纯中性浅灰底：镜像深色主题的抬起卡面。
            'wash': '#f7f7f7',
-           'ink': '#363636',
-           'ink_soft': '#545454',
+           'ink': LIGHT_INK,
+           'ink_soft': '#4e5054',
            'muted': LIGHT_MUTED,
            'activity_ink': LIGHT_MUTED,
-           'activity_hover': '#363636',
+           'activity_hover': LIGHT_INK,
            'faint': '#969696',
            'accent': '#2563eb',
            'accent_strong': '#1d4ed8',
@@ -163,10 +164,12 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
            'danger_solid': '#c83f4c',
            'danger_soft': '#fdeeef',
            'focus': '#707070',
-           'code_bg': '#f7f7f7',
-           'code_border': '#e6e6e6',
-           'code_ink': '#363636',
-           'inline_code': '#383838',
+           'code_bg': '#f6f7f8',
+           'code_border': '#e6e8eb',
+           'code_ink': LIGHT_INK,
+           # Keep distinct from LIGHT_INK (#1a1c1f) so theme-switch color remapping
+           # maps inline code runs to dark `inline_code` rather than generic `DARK_INK`.
+           'inline_code': '#1c1e21',
            'inline_code_accent': '#2f62ab',
            'shadow': '#000000',
            'white': '#ffffff',
@@ -275,7 +278,7 @@ DESIGN_TOKENS = {'light': {'user_bg': '#f0f0f0', 'page': '#fafafa',
           'code_bg': '#0d0f14',
           'code_border': '#23252d',
           'code_ink': '#e8e8ea',
-          'inline_code': '#c8cdd6',
+          'inline_code': '#e2e4e8',
           'inline_code_accent': '#93b4ec',
           'shadow': '#000000',
           'white': '#ffffff',
@@ -298,6 +301,7 @@ for _mode, _palette in DESIGN_TOKENS.items():
     _palette['glass_edge'] = _palette['shell_border']
 
 _animation_theme = False
+_overlay_revision = 0
 ANIMATION_TOKENS: dict[str, dict[str, str]] = {LIGHT: {}, DARK: {}}
 _ANIMATION_PALETTES: dict[str, dict[str, str]] | None = None
 _OVERLAY_TOKEN_ALPHA: dict[str, int] = {}
@@ -308,13 +312,16 @@ def _clear_color_caches() -> None:
     _token_colors.clear()
     _paint_colors.clear()
     _surface_colors.clear()
+    _css_cached.cache_clear()
 
 
 def register_palette_overlay(overlay) -> None:
     """Register or clear the optional ThemePaletteOverlay supplied by a plugin."""
-    global _ANIMATION_PALETTES, _OVERLAY_TOKEN_ALPHA, _animation_theme
-    _clear_color_caches()
+    global _ANIMATION_PALETTES, _OVERLAY_TOKEN_ALPHA, _animation_theme, _overlay_revision
     if overlay is None:
+        if _ANIMATION_PALETTES is None:
+            return
+        _clear_color_caches()
         ANIMATION_TOKENS[LIGHT] = {}
         ANIMATION_TOKENS[DARK] = {}
         _ANIMATION_PALETTES = None
@@ -345,6 +352,12 @@ def register_palette_overlay(overlay) -> None:
                 _tint = QColor(_palette[_role])
                 _tint.setAlpha(_alpha)
                 _palette[_role] = _tint.name(QColor.NameFormat.HexArgb)
+    # Two enabled plugins can supply completely different colours. Re-registering
+    # the very same overlay (e.g. during window sync) must stay a no-op.
+    if palettes == _ANIMATION_PALETTES and overlay.token_alpha == _OVERLAY_TOKEN_ALPHA:
+        return
+    _overlay_revision += 1
+    _clear_color_caches()
     _ANIMATION_PALETTES = palettes
     _OVERLAY_TOKEN_ALPHA = dict(overlay.token_alpha)
     for _palette in palettes.values():
@@ -366,6 +379,11 @@ def all_palettes() -> tuple[dict[str, str], ...]:
 
 def animation_enabled() -> bool:
     return bool(_animation_theme and _ANIMATION_PALETTES is not None)
+
+
+def overlay_revision() -> int:
+    """Cache identity of the active overlay. Zero denotes the base palette."""
+    return _overlay_revision if animation_enabled() else 0
 
 
 _overlay_loader: Callable[[], None] | None = None
@@ -485,14 +503,16 @@ def paint_animation_surface(widget, painter, rect, radius=14, *, backdrop=False,
 
 def paint_sidebar_row_background(painter, rect, *, selected: bool = False):
     """Keep space and conversation row highlights on a clean, borderless pill hierarchy."""
+    frame = QRectF(rect)
+    radius = min(float(SIDEBAR_ROW_RADIUS), frame.height() / 2.0)
     if animation_enabled():
-        paint_surface(painter, rect, 7, fill=token_color('session_selected' if selected else 'sidebar_hover'),
+        paint_surface(painter, frame, radius, fill=token_color('session_selected' if selected else 'sidebar_hover'),
                       border='focus' if selected else None)
         return
     painter.save()
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(token_color('session_selected' if selected else 'sidebar_hover'))
-    painter.drawRoundedRect(rect, 7, 7)
+    painter.drawRoundedRect(frame, radius, radius)
     painter.restore()
 
 
@@ -930,6 +950,7 @@ _EXPLICIT: dict[tuple[int, int, int, int], tuple[int, int, int, int]] = {
 # 那个控件在深色档就会保持浅色（语法高亮与上下文环的状态色就栽过这个跟头）。
 _TEXT_DARK = {
     LIGHT_INK: DARK_INK,
+    "#363636": DARK_INK,
     "#202124": DARK_INK,
     LIGHT_MUTED: DARK_MUTED,
     "#747577": DARK_MUTED,
@@ -1590,7 +1611,7 @@ __all__ = [
     "refresh_widgets", "register_surface_refresher", "resolve", "set_theme", "settings_palette",
     "style_widget", "ThemeSlicer",
     "system_scheme_changed", "token", "token_color", "tokens", "border_pen", "outline_pen",
-    "ANIMATION_TOKENS", "all_palettes", "animation_enabled", "has_palette_overlay",
+    "ANIMATION_TOKENS", "all_palettes", "animation_enabled", "has_palette_overlay", "overlay_revision",
     "register_overlay_loader", "register_palette_overlay", "set_animation_theme",
     "animation_surface_color", "paint_animation_surface",
 ]
