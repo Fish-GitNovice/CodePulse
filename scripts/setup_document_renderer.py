@@ -6,15 +6,29 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 
 import httpx
 
 VERSION = '26.2.6'
-URL = f'https://download.documentfoundation.org/libreoffice/stable/{VERSION}/win/x86_64/LibreOffice_{VERSION}_Win_x86-64.msi'
+# The rolling stable/ directory removes older releases. The archived installer
+# has the build number in its filename and the same pinned release digest.
+BUILD = f'{VERSION}.3'
+URL = f'https://downloadarchive.documentfoundation.org/libreoffice/old/{BUILD}/win/x86_64/LibreOffice_{BUILD}_Win_x86-64.msi'
 SHA256 = 'f9877032fd908beb9c0ddf06df4af5c2e85f419c42e14876c4cce5aae5fb2660'
+
+
+def _installed(manifest: Path) -> bool:
+    # Keep the same absolute-path requirement as document_layout.renderer_executable.
+    try:
+        executable = Path(json.loads(manifest.read_text(encoding='utf-8'))['executable'])
+        return executable.is_absolute() and executable.is_file()
+    except FileNotFoundError:
+        return False
+    except (KeyError, TypeError, ValueError):
+        print('Invalid renderer manifest. Reinstalling from a verified package.', flush=True)
+        return False
 
 
 def main():
@@ -23,10 +37,11 @@ def main():
     args = parser.parse_args()
     if os.name != 'nt':
         parser.error('On Linux/macOS install LibreOffice and set CODEPULSE_SOFFICE to its absolute executable path')
-    root = Path.home() / '.codepulse' / 'runtimes'
+    home = os.environ.get('CODEPULSE_HOME', '').strip()
+    root = (Path(home).expanduser() if home else Path.home() / '.codepulse').resolve() / 'runtimes'
     root.mkdir(parents=True, exist_ok=True)
     manifest = root / 'document-renderer.json'
-    if manifest.is_file() and Path(json.loads(manifest.read_text(encoding='utf-8'))['executable']).is_file():
+    if _installed(manifest):
         print('Document renderer already available', flush=True)
         return
     # Administrative extraction only: no application registration, services or PATH changes.
@@ -50,8 +65,12 @@ def main():
         if digest.hexdigest() != SHA256:
             raise ValueError('Official MSI SHA-256 mismatch; installation aborted')
         destination = root / f'libreoffice-{VERSION}'
-        if destination.exists():
-            raise ValueError(f'Incomplete destination exists; inspect it before retrying: {destination}')
+        if os.path.lexists(destination):
+            # A previous setup may have stopped between extraction and publishing
+            # the manifest. Never reuse or overwrite the unverified directory.
+            suffix = temporary.name.removeprefix('document-setup-')
+            destination = root / f'libreoffice-{VERSION}-{suffix}'
+            print('Keeping previous renderer directory and installing alongside it.', flush=True)
         extracted = temporary / 'extracted'
         log = root / 'document-renderer-setup.log'
         print('Extracting private renderer...', flush=True)
@@ -64,9 +83,9 @@ def main():
         if len(matches) != 1:
             raise ValueError('Extracted package has no unique soffice.com executable')
         relative = matches[0].relative_to(extracted)
-        shutil.move(str(extracted), str(destination))
+        extracted.rename(destination)
         data = {'version': VERSION, 'executable': str(destination / relative), 'sha256': SHA256}
-        pending = manifest.with_suffix('.tmp')
+        pending = temporary / 'document-renderer.json'
         pending.write_text(json.dumps(data, indent=2), encoding='utf-8')
         pending.replace(manifest)
         print(f'Document renderer ready: {destination / relative}', flush=True)

@@ -37,9 +37,11 @@ NON_DESKTOP_ROOT_MODULES = (
     "doctor.py",
     "headless.py",
     "preferences.py",
+    "runtime_context.py",
     "runtime_services.py",
     "sessions.py",
     "sessions_codec.py",
+    "spec_constraints.py",
     "terminal_text.py",
     "tool_catalog.py",
 )

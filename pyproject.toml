@@ -4,9 +4,6 @@ version = "0.1.0"
 description = "CodePulse —— 面向研究、创作、文档、数据、本机任务与软件开发的通用 AI Agent"
 requires-python = ">=3.12"
 dependencies = [
-    "PySide6-Essentials>=6.8,<7",
-    "PySide6-Addons>=6.8,<7",
-    "PySide6-WebEngine>=6.12,<7; sys_platform == 'win32'",
     "pywinpty>=3,<4; sys_platform == 'win32'",
     "pyte>=0.8.2,<0.9",
     "ptyprocess>=0.7,<1; sys_platform != 'win32'",
@@ -43,8 +40,22 @@ dependencies = [
 codepulse = "codepulse.cli:main"
 codepulse-automation = "codepulse.automation.__main__:main"
 
+# Keep the standard source checkout desktop-ready. Core-only installs opt out with --no-group desktop.
+[dependency-groups]
+desktop = ["codepulse[desktop]"]
+
+[tool.uv]
+default-groups = ["desktop"]
+
 [project.optional-dependencies]
+desktop = [
+    "PySide6-Essentials>=6.8,<7",
+    "PySide6-Addons>=6.8,<7",
+    "PySide6-WebEngine>=6.12,<7; sys_platform == 'win32'",
+]
+
 release = [
+    "codepulse[desktop]",
     "pyinstaller==6.22.3",
     "PySide6-WebEngine==6.12.0.140; sys_platform == 'darwin'",
 ]
@@ -62,6 +73,7 @@ vertical = [
     "formulas>=1.3,<2",
 ]
 full = [
+    "codepulse[desktop]",
     "playwright>=1.58,<2",
     "starlette>=1.0,<2",
     "uvicorn>=0.30,<1",
@@ -72,6 +84,7 @@ full = [
     "formulas>=1.3,<2",
 ]
 test = [
+    "codepulse[desktop]",
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "pytest-xdist>=3.6",

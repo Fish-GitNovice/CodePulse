@@ -14,4 +14,9 @@ if not exist "%~dp0.venv\Scripts\pythonw.exe" (
     pause
     exit /b 1
 )
+if not exist "%~dp0.venv\Lib\site-packages\PySide6\QtWidgets.pyd" (
+    echo [CodePulse] Missing desktop dependencies. Run: uv sync --locked
+    pause
+    exit /b 1
+)
 start "CodePulse" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0scripts\launch_desktop.py"

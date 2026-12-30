@@ -16,6 +16,8 @@ def check(directory: Path) -> None:
         names = {PurePosixPath(*PurePosixPath(item.name).parts[1:]).as_posix()
                  for item in archive.getmembers() if item.isfile()}
     runtime_modules = {
+        'codepulse/agent/iteration_request.py', 'codepulse/agent/stream_retry.py',
+        'codepulse/agent/tool_markup.py',
         'codepulse/agent/decision_evidence.py', 'codepulse/config_secrets.py',
         'codepulse/desktop/chat/desktop_batches.py', 'codepulse/observability.py',
         'codepulse/runtime_logging.py', 'codepulse/server/_winpty_host.py',

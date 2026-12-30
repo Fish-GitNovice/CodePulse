@@ -81,7 +81,13 @@ CodePulse 是一个运行在本地电脑上的通用 Agent 工作台。你只需
 uv sync --locked
 ```
 
-在仓库根目录运行，uv 会创建项目虚拟环境。基础安装和标准桌面安装包不保证包含浏览器、Chromium 或 OCR。源码版可一次安装两项扩展，日后执行 `uv sync` 时需保留对应的扩展参数。
+在仓库根目录运行，uv 会创建项目虚拟环境，默认包含桌面端和终端端。
+
+只使用终端或无界面模式时，可以用 `uv sync --locked --no-group desktop` 跳过 Qt。后续同步或使用 `uv run` 时也要保留 `--no-group desktop`。要恢复桌面端，重新运行 `uv sync --locked` 即可。
+
+通过 pip 从源码安装时，`pip install ".[desktop]"` 包含桌面端，`pip install .` 只安装核心和终端依赖。测试、发布和完整安装扩展都会带上桌面依赖。
+
+基础安装和标准桌面安装包不保证包含浏览器、Chromium 或 OCR。源码版可一次安装两项扩展，日后执行 `uv sync` 时需保留对应的扩展参数。
 
 ```bash
 uv sync --locked --extra browser --extra ocr
