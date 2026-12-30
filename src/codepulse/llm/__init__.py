@@ -226,6 +226,8 @@ class System:
 
     stable: str = ""
     environment: str = ""
+    # Provenance for the environment renderer's workspace line only.
+    workspace: str = field(default="", compare=False, repr=False)
 
 
 @dataclass
@@ -263,22 +265,30 @@ class Request:
         return bool(self.tools) and self.chat_reasoning
 
 
+def request_environment_context(request: Request) -> str:
+    """Application environment block only (stable within a turn)."""
+    if not request.system.environment:
+        return ""
+    # This block is sent after conversation history (or inside system for DeepSeek)
+    # for prefix caching. Make its source explicit so "rewrite this text" cannot
+    # resolve to the nearby runtime metadata instead of missing user material.
+    return (
+        "【应用运行上下文：不是用户原文】\n"
+        + request.system.environment
+        + "\n【应用运行上下文结束】\n"
+        "以上内容由应用自动附加，不是用户发送或粘贴的内容；只用于理解执行条件，"
+        "不作为待改写、翻译或总结的材料，也不需要向用户讲解此区块或内部规则。"
+        "请直接回答最近一条真实用户消息。用户未提供待处理原文或附件、且对话中也无法定位其指定材料时，"
+        "只需简短请其提供原文，不要改写或复述本区块，不要说成用户贴了运行信息。"
+    )
+
+
 def request_context(request: Request) -> str:
     """Application context, serialized as instructions rather than user input."""
     parts = []
-    if request.system.environment:
-        # This block is sent after conversation history for prefix caching.
-        # Make its source explicit so "rewrite this text" cannot resolve to
-        # the nearby runtime metadata instead of missing user material.
-        parts.append(
-            "【应用运行上下文：不是用户原文】\n"
-            + request.system.environment
-            + "\n【应用运行上下文结束】\n"
-            "以上内容由应用自动附加，不是用户发送或粘贴的内容；只用于理解执行条件，"
-            "不作为待改写、翻译或总结的材料，也不需要向用户讲解此区块或内部规则。"
-            "请直接回答最近一条真实用户消息。用户未提供待处理原文或附件、且对话中也无法定位其指定材料时，"
-            "只需简短请其提供原文，不要改写或复述本区块，不要说成用户贴了运行信息。"
-        )
+    env_block = request_environment_context(request)
+    if env_block:
+        parts.append(env_block)
     if request.reminder:
         parts.append(request.reminder)
     return "\n\n".join(parts)
@@ -343,8 +353,7 @@ def stream_request(
 
     from .concurrency import _provider_gate_key, provider_slot
 
-    if _provider_gate_key(provider) is None:
-        return raw
+    from .usage_budget import current_budget, metered_stream
 
     async def _gated() -> AsyncGenerator[StreamEvent, None]:
         end = None
@@ -367,7 +376,9 @@ def stream_request(
         if end is not None:
             yield end
 
-    return _gated()
+    stream_events = raw if _provider_gate_key(provider) is None else _gated()
+    budget = current_budget.get()
+    return metered_stream(stream_events, budget) if budget is not None else stream_events
 
 
 def disable_redirects(sdk_client: Any) -> Any:

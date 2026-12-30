@@ -288,6 +288,23 @@ def probe_ui_content(path: Path, data: bytes) -> tuple[bool, bool]:
             suffix not in {'.css', '.scss'} and bool(_PRODUCT_GRAPHICS.search(text)))
 
 
+async def probe_published_file(project, path: str) -> tuple[bool, bool]:
+    import asyncio
+
+    suffix = Path(path).suffix.lower()
+    if suffix not in _UI_SUFFIXES | _SCRIPT_UI_SUFFIXES | _STYLE_SHADER_SUFFIXES:
+        return False, False
+
+    def probe():
+        return UIQuality(project)._fallback_probe(path, suffix)
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(probe), timeout=2.0)
+    except TimeoutError:
+        # Require a visual check for a page whose markup could not be inspected.
+        return suffix in _UI_SUFFIXES, False
+
+
 class UIQuality:
     def __init__(self, project):
         self.project = Path(project).resolve()

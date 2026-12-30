@@ -95,6 +95,9 @@ def test_violation_gets_exactly_one_bounded_repair(tmp_path):
     # 未满足项随下一轮请求下发，且带着本地实测结果而不是泛泛提醒
     assert '已核对出未满足项' in provider.requests[1].reminder
     assert '超过上限 3' in provider.requests[1].reminder
+    retry = provider.requests[1].messages
+    assert retry[-1].role == 'user'
+    assert retry[-2].role == 'assistant' and '- e' in retry[-2].content
     assert conversation.history[-1].content.startswith('精简后的要点')
 
 

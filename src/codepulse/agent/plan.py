@@ -1,6 +1,8 @@
 """Session-local planning metadata, independent from business verification."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -93,6 +95,30 @@ class PlanStore:
         if len(raw) > 32_768:
             raise ValueError('已保存的计划超过大小限制。')
         return PlanDoc.parse(json.loads(raw.decode('utf-8')))
+
+    @contextmanager
+    def rewinding(self, payload: dict[str, Any] | None) -> Iterator[None]:
+        """Roll the plan back together with the transcript, including on write failure."""
+        from ..mutations import file_lock
+        path = self._path()
+        with file_lock(path):
+            before = self.load()
+            target = PlanDoc.parse(payload) if payload is not None else None
+            if before == target:
+                yield
+                return
+            if target is None:
+                path.unlink(missing_ok=True)
+            else:
+                self.save(target)
+            try:
+                yield
+            except BaseException:
+                if before is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    self.save(before)
+                raise
 
     def update(self, args: dict[str, Any]) -> PlanDoc:
         from ..mutations import file_lock

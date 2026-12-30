@@ -11,32 +11,19 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence, cast
+from typing import Any, Callable, Sequence
 
-from . import __version__, sessions
-from .agent import Agent, AgentOptions, AgentRuntime, CoreSessionService, Event, PlanMode
+from . import __version__
+from .agent import Event, PlanMode
 from .agent.budget import TurnLimits
-from .agent.runner import make_hook_subagent_runner
-from .agent.agent_tool import SubAgentHost
 from .config import ConfigError, ProviderConfig, load_effective, select_provider as _select_provider
-from .conversation import Conversation
-from .hook import Event as HookEvent, load_with_pending as load_hooks_with_pending
 from .llm import ImageBlock, new_provider, summary_provider_for
-from .memory.context_trust import prompt_instructions
-from .memory.manager import MemoryManager
-from .permission import PermissionEngine
 from .permission.models import DECISION_UNAVAILABLE
 from .permission.settings import PERMISSION_MODES
-from .prompt import build_system_prompt, render_skills_catalog
 from .runtime_policy import MAX_AGENT_ITERATIONS
-from .runtime_services import close_provider, connect_background_mcp, snapshot_mcp
-from .session.backends import ProjectBackend
-from .session.controller import SessionController
-from .session.hooks import HookBinding
-from .skills import ActiveSkills, load_catalog_with_pending
-from .tool import LoadSkillTool, new_default_registry
+from .runtime_services import connect_background_mcp, snapshot_mcp
+from .session.runtime_pool import MCPConnectTimeoutError, SessionBuildSpec, abuild_session_service
 from .tool.images import MAX_IMAGE_BYTES, ReadImage, _media_type
-from .worktree import Manager as WorktreeManager
 
 
 @dataclass
@@ -254,190 +241,92 @@ async def run_headless_async(
 
     cfg = load_effective(cwd)
     provider_cfg = _select_provider(cfg.providers, options.model)
-    if options.reasoning:
-        from .reasoning import with_reasoning_level
-        provider_cfg = with_reasoning_level(provider_cfg, options.reasoning)
-    build_provider = provider_factory or new_provider
-    provider = build_provider(provider_cfg)
-    summary_provider = None
-    backend = None
-    mcp_manager = None
-    controller: SessionController | None = None
-    try:
-        summary_provider = (summary_factory or summary_provider_for)(provider_cfg)
+    blocked_tools: list[str] = []
 
-        hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
-        active_skills = ActiveSkills()
-        skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
+    async def no_interactive_approval(request: Any) -> str:
+        tool_name = str(getattr(request, "tool_name", "") or "")
+        if tool_name:
+            blocked_tools.append(tool_name)
+        return DECISION_UNAVAILABLE
 
-        registry = new_default_registry(cwd)
-        registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
-        try:
-            worktree_mgr: WorktreeManager | None = WorktreeManager(str(cwd))
-        except (ValueError, OSError):
-            worktree_mgr = None
-        backend = ProjectBackend(cwd, worktree_manager=worktree_mgr)
-        for tool in backend.agent_tools:
-            try:
-                registry.register(tool)
-            except ValueError:
-                pass
-
-        if not options.no_mcp:
-            policy = {"mcp_servers": snapshot_mcp(cwd)}
-            remaining = None if options.timeout is None else max(0.0, options.timeout - (time.monotonic() - started))
-            deadline = asyncio.timeout(remaining)
-            try:
-                async with deadline:
-                    mcp_manager, _mcp_problems = await connect_background_mcp(cwd, policy, registry)
-            except TimeoutError:
-                if not deadline.expired():
-                    raise
-                res = HeadlessResult(
-                    status="timeout", outcome="timeout", exit_code=124, session_id="",
-                    model=provider_cfg.model, cwd=str(cwd), answer="",
-                    error=f"连接 MCP 时执行超时（超过 {options.timeout:g} 秒）",
-                    duration_ms=(time.monotonic() - started) * 1000.0,
-                )
-                if options.output_format == "jsonl":
-                    _emit_jsonl({"type": "done", **res.to_dict()})
-                return res
-
-        perm_mode = cast(Literal["default", "acceptEdits", "plan", "bypassPermissions"], options.permission_mode)
-        engine = PermissionEngine(cwd, mode=perm_mode, sandbox=registry.sandbox)
-        for tool in backend.agent_tools:
-            engine.register_agent_tool(tool.name, bool(getattr(tool, "read_only", False)))
-        blocked_tools: list[str] = []
-
-        async def no_interactive_approval(request: Any) -> str:
-            tool_name = str(getattr(request, "tool_name", "") or "")
-            if tool_name:
-                blocked_tools.append(tool_name)
-            return DECISION_UNAVAILABLE
-
-        system = build_system_prompt(
-            instructions=prompt_instructions(cwd),
-            memory=MemoryManager(cwd).build_system_reminder(),
-            skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
-        )
-        if hook_engine is not None and hasattr(hook_engine, "set_subagent_runner"):
-            hook_engine.set_subagent_runner(make_hook_subagent_runner(
-                cwd=cwd,
-                provider=provider,
-                registry=registry,
-                system_prompt=system,
-                permission_engine=engine,
-                summary_provider=summary_provider,
-            ))
-
-        conversation: Conversation
-        session_id = ""
-        hook_binding: HookBinding | None = None
-        if not options.no_session:
-            controller = SessionController(cwd)
-            if options.resume:
-                meta, loaded_conv = sessions.load_session(str(cwd), options.resume)
-                controller.bind(
-                    cwd,
-                    loaded_conv,
-                    meta.session_id,
-                    active_skills=active_skills,
-                    hook_engine=hook_engine,
-                    synced=True,
-                )
-            else:
-                controller.bind(
-                    cwd,
-                    Conversation(),
-                    active_skills=active_skills,
-                    hook_engine=hook_engine,
-                )
-            conversation = controller.conversation
-            session_id = controller.runtime.session_id
-            if hook_engine is not None:
-                hook_binding = HookBinding(hook_engine, controller.runtime)
-                await hook_binding.dispatch(
-                    HookEvent.SESSION_START,
-                    {"session_id": session_id, "cwd": str(cwd), "source": "resume" if options.resume else "startup"},
-                )
-        else:
-            conversation = Conversation()
-
-        def _subagent_provider_factory(requested_model: str) -> Any:
-            if not requested_model:
-                return None
-            switched = provider_cfg.for_subagent_model(requested_model)
-            return build_provider(switched) if switched is not None else None
-
-        backend.host = SubAgentHost(
-            provider=provider,
-            registry=registry,
-            permission_engine=engine,
-            permission_prompt=no_interactive_approval,
-            hook_engine=hook_engine,
-            version=__version__,
-            cwd=str(cwd),
-            system_prompt=system,
-            max_iterations=options.max_turns,
-            file_history=getattr(controller, "file_history", None) if controller is not None else None,
-            provider_factory=_subagent_provider_factory,
-            summary_provider=summary_provider,
-        )
-
-        denied_tools = ["ask_user"]
-        allowed_tools = list(options.allowed_tools) if options.allowed_tools is not None else None
-        mode = PlanMode.PLAN if options.permission_mode == "plan" else PlanMode.NORMAL
-
-        env_limits = TurnLimits.from_env()
-        wall_limits: TurnLimits | None = env_limits
-        if options.timeout is not None:
-            remaining_wall = max(0.0, options.timeout - (time.monotonic() - started))
-            if remaining_wall >= 5.0:
-                eff_wall = (
-                    min(env_limits.task_wall_budget_s, remaining_wall)
-                    if env_limits.task_wall_budget_s is not None
-                    else remaining_wall
-                )
-                wall_limits = TurnLimits(
-                    task_wall_budget_s=eff_wall,
-                    max_thinking_tokens_per_request=env_limits.max_thinking_tokens_per_request,
-                )
-        agent_options = AgentOptions(
-            cwd=str(cwd),
-            max_iterations=options.max_turns,
-            allowed_tools=allowed_tools,
-            denied_tools=denied_tools,
-            turn_limits=wall_limits,
-        )
-        agent_runtime = AgentRuntime(
-            permission_engine=engine,
-            permission_prompt=no_interactive_approval,
-            active_skills=active_skills,
-            summary_provider=summary_provider,
-            hook_engine=hook_engine,
-        )
-        turn_start_index = len(conversation.history)
-        if controller is not None:
-            agent = controller.create_agent(
-                provider,
-                registry,
-                system,
-                options=agent_options,
-                runtime=agent_runtime,
+    env_limits = TurnLimits.from_env()
+    wall_limits: TurnLimits | None = env_limits
+    mcp_timeout: float | None = None
+    if options.timeout is not None:
+        remaining = max(0.0, options.timeout - (time.monotonic() - started))
+        mcp_timeout = remaining
+        if remaining >= 5.0:
+            eff_wall = (
+                min(env_limits.task_wall_budget_s, remaining)
+                if env_limits.task_wall_budget_s is not None
+                else remaining
             )
+            wall_limits = TurnLimits(
+                task_wall_budget_s=eff_wall,
+                max_thinking_tokens_per_request=env_limits.max_thinking_tokens_per_request,
+            )
+
+    spec = SessionBuildSpec(
+        cwd=cwd,
+        model=options.model,
+        permission_mode=options.permission_mode,
+        permission_prompt=no_interactive_approval,
+        max_turns=options.max_turns,
+        allowed_tools=list(options.allowed_tools) if options.allowed_tools is not None else None,
+        denied_tools=("ask_user",),
+        enable_subagents=True,
+        standalone_subagents=True,
+        enable_mcp=not options.no_mcp,
+        enable_session=not options.no_session,
+        resume_session_id=options.resume,
+        enable_reply_review=False,
+        dispatch_session_hooks=not options.no_session,
+        save_on_cleanup=False,
+        reasoning=options.reasoning,
+        turn_limits=wall_limits,
+        version=__version__,
+        mcp_timeout=mcp_timeout,
+        provider_config=provider_cfg,
+        provider_factory=provider_factory or new_provider,
+        summary_factory=summary_factory or summary_provider_for,
+        mcp_connector=connect_background_mcp,
+        mcp_snapshotter=snapshot_mcp,
+    )
+    try:
+        service, cleanup = await abuild_session_service(spec)
+    except MCPConnectTimeoutError:
+        res = HeadlessResult(
+            status="timeout",
+            outcome="timeout",
+            exit_code=124,
+            session_id="",
+            model=provider_cfg.model,
+            cwd=str(cwd),
+            answer="",
+            error=(
+                f"连接 MCP 时执行超时（超过 {options.timeout:g} 秒）"
+                if options.timeout is not None
+                else "连接 MCP 时执行超时"
+            ),
+            duration_ms=(time.monotonic() - started) * 1000.0,
+        )
+        if options.output_format == "jsonl":
+            _emit_jsonl({"type": "done", **res.to_dict()})
+        return res
+
+    try:
+        agent = service.agent
+        conversation = service.conversation
+        controller = service.controller
+        session_id = controller.runtime.session_id if controller is not None else ""
+        mode = PlanMode.PLAN if options.permission_mode == "plan" else PlanMode.NORMAL
+        if controller is not None:
             controller.submit_user(
                 options.prompt,
                 images=image_blocks or None,
                 defer_checkpoint=True,
             )
         else:
-            agent = Agent(
-                provider,
-                registry,
-                system,
-                options=agent_options,
-                runtime=agent_runtime,
-            )
             conversation.add_user(options.prompt, images=image_blocks or None)
 
         prior_usage = tuple(conversation.usage)
@@ -458,9 +347,8 @@ async def run_headless_async(
         async def consume_events() -> None:
             nonlocal outcome, stop_reason, error, input_tokens, output_tokens, cache_read, cache_write
             if controller is not None:
-                stream: Any = controller.run(agent, mode=mode)
+                stream: Any = controller.run(agent, mode=mode, service=service)
             else:
-                service = CoreSessionService(agent, conversation)
                 stream = service.run_turn(mode=mode)
             async with aclosing(stream):
                 async for event in stream:
@@ -527,8 +415,8 @@ async def run_headless_async(
                 timed_out = True
                 task.cancel()
 
-            remaining = max(0.0, options.timeout - (time.monotonic() - started))
-            timer = asyncio.get_running_loop().call_later(remaining, _on_timeout)
+            remaining_turn = max(0.0, options.timeout - (time.monotonic() - started))
+            timer = asyncio.get_running_loop().call_later(remaining_turn, _on_timeout)
         try:
             await task
         except asyncio.CancelledError:
@@ -544,14 +432,9 @@ async def run_headless_async(
         if timed_out:
             outcome = "timeout"
             error = f"执行超时（超过 {options.timeout:g} 秒）"
-        from .agent.runner_helpers import is_synthetic_text
+        from .agent.runner_helpers import extract_final_text
 
-        answers = [
-            m.content for m in conversation.history[turn_start_index:]
-            if m.role == "assistant" and m.turn_status != "repair_retry"
-            and m.content and not is_synthetic_text(m.content)
-        ]
-        answer = answers[-1] if answers else ""
+        answer = extract_final_text(conversation, execution_id=getattr(agent, 'execution_id', ''))
         if blocked_tools and answer.strip() == "模型没有返回可显示的文本。":
             answer = ""
         if controller is not None:
@@ -561,11 +444,6 @@ async def run_headless_async(
                 prior_usage[2] + cache_read,
                 prior_usage[3] + cache_write,
             ))
-            if hook_binding is not None:
-                await hook_binding.dispatch(
-                    HookEvent.SESSION_END,
-                    {"session_id": session_id, "cwd": str(cwd), "reason": "other"},
-                )
 
         effective_outcome = outcome
         if timed_out:
@@ -584,7 +462,9 @@ async def run_headless_async(
             status, exit_code = "blocked", 1
         else:
             from .verification import task_status
-            status = task_status(agent.completion_report, blocked=bool(blocked_tools))
+            status = task_status(agent.completion_report, blocked=bool(blocked_tools), answer=answer)
+            if status == "partial" and not answer.strip() and agent.completion_report.get("status") == "answered":
+                error = "本轮没有可交付的文本回答，请核对会话记录。"
             exit_code = 0 if status == "completed" else 1
 
         res = HeadlessResult(
@@ -613,14 +493,7 @@ async def run_headless_async(
             _emit_jsonl({"type": "done", **res.to_dict()})
         return res
     finally:
-        if backend is not None:
-            await backend.close()
-        if mcp_manager is not None:
-            await mcp_manager.close()
-        await close_provider(summary_provider)
-        await close_provider(provider)
-        if controller is not None:
-            controller.close(close_journals=True)
+        await cleanup()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

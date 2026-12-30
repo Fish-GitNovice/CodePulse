@@ -109,9 +109,9 @@ def test_inbox_opens_the_right_archive_and_acknowledges_current_session(window, 
 
 @pytest.mark.parametrize('outcome,reason,kind,label,status', [
     ('needs_input', 'needs_input', 'waiting', '补充', ''),
-    ('blocked', 'max_iterations', 'done', '已完成', ''),
+    ('blocked', 'max_iterations', 'error', '受阻', ''),
     ('answered', 'stop', 'error', '部分完成', 'partial'),
-    ('answered', 'stop', 'done', '已完成', 'blocked'),
+    ('answered', 'stop', 'error', '受阻', 'blocked'),
 ])
 def test_incomplete_background_turn_is_not_announced_as_completed(tmp_path, monkeypatch, outcome, reason, kind, label, status):
     monkeypatch.setattr(desktop_inbox, 'unseen_automation_runs', lambda *a, **kw: [])

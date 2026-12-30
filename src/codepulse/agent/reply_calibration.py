@@ -12,17 +12,15 @@ Design principles:
 """
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
-from contextlib import aclosing
 from dataclasses import dataclass
 import json
 import re
 import time
 from typing import Any
 
-from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
-from ..llm.errors import NetworkError, RateLimitError
+from ..llm import Message, Provider, Request, StreamEnd, System
+from ..llm.auxiliary import complete_auxiliary_text
 from ..prompt.reminder import TurnUxSpec, extract_turn_ux_spec
 from ..request_trace import TurnTrace
 
@@ -286,6 +284,7 @@ def audit_reply_ux(
                 "process_report_leak",
                 f"回复泄露了内部执行过程/工具状态（如“{snippet}”）；请删去工具名、读回核对、“已登记到产物面板”、中间搜索重试或错误码细节，仅保留最终结果、路径与实质未验证限制。",
                 target_chars=max(120, chars),
+                advisory=not spec.no_process_report and "读回" in snippet,
             ))
 
     # 5. Forbidden preamble/wrapper/closing (copy-ready replies)
@@ -468,71 +467,40 @@ async def calibrate_reply(
         routine_continuation=True,
     )
 
-    from ..request_trace import begin_auxiliary_trace
-
     record = lambda *args, **kwargs: None
     start = time.perf_counter()
-    answer = ""
     end: StreamEnd | None = None
-    try:
-        async with asyncio.timeout(CALIBRATION_TIMEOUT):
-            for attempt in range(2):
-                record = (
-                    begin_auxiliary_trace(
-                        trace,
-                        request,
-                        iteration,
-                        purpose="reply_review",
-                        model=str(getattr(provider, "model", "") or ""),
-                        provider=str(getattr(provider, "name", "") or ""),
-                    )
-                    or (lambda *args, **kwargs: None)
-                )
-                record(
-                    "reply_calibration",
-                    action="started",
-                    attempt=attempt + 1,
-                    codes=[v.code for v in violations],
-                )
-                try:
-                    async with aclosing(stream_request(provider, request)) as stream:
-                        async for event in stream:
-                            if isinstance(event, ToolCallComplete):
-                                raise ValueError("Calibration cannot call tools")
-                            if isinstance(event, TextDelta):
-                                answer += event.text
-                                if len(answer) > MAX_DRAFT_CHARS:
-                                    raise ValueError("Calibration exceeds output bound")
-                            elif isinstance(event, StreamEnd):
-                                end = event
-                                break
-                    break
-                except (NetworkError, RateLimitError) as exc:
-                    from ..request_trace import error_metadata
-                    record("request_error", **error_metadata(exc), purpose="reply_review")
-                    remaining = CALIBRATION_TIMEOUT - (time.perf_counter() - start)
-                    delay = max(0.1, getattr(exc, "retry_after", None) or 0.1)
-                    if attempt or remaining < delay + 0.8:
-                        raise
-                    await asyncio.sleep(delay)
-                    answer, end = "", None
 
-        if end is None or end.stop_reason not in {"stop", "end_turn", "stop_sequence"}:
-            raise ValueError("Incomplete calibration")
-        record(
-            "response",
-            stop_reason=end.stop_reason,
-            response_id=end.response_id,
-            response_model=end.response_model,
-            input_tokens=end.input_tokens,
-            output_tokens=end.output_tokens,
-            cache_read=end.cache_read,
-            cache_write=end.cache_creation or end.cache_write,
-            input_includes_cache=end.input_includes_cache,
-            usage_available=end.usage_available,
-            purpose="reply_review",
+    def _on_attempt_start(rec: Any, attempt_num: int) -> None:
+        nonlocal record
+        record = rec
+        rec(
+            "reply_calibration",
+            action="started",
+            attempt=attempt_num,
+            codes=[v.code for v in violations],
         )
-        revised = answer.strip()
+
+    try:
+        result = await complete_auxiliary_text(
+            provider,
+            request,
+            purpose="reply_calibration",
+            trace=trace,
+            iteration=iteration,
+            timeout=CALIBRATION_TIMEOUT,
+            max_output_chars=MAX_DRAFT_CHARS,
+            max_retries=1,
+            min_retry_margin=0.8,
+            on_attempt_start=_on_attempt_start,
+            tool_call_error=lambda: ValueError("Calibration cannot call tools"),
+            overflow_error=lambda: ValueError("Calibration exceeds output bound"),
+        )
+        end = result.end
+        record = result.record
+        if not result.complete or end is None:
+            raise ValueError("Incomplete calibration")
+        revised = result.text.strip()
         after = audit_reply_ux(messages, revised, spec=spec, skip_max_items=skip_max_items)
         after = [v for v in after if not v.advisory]
         elapsed_ms = (time.perf_counter() - start) * 1000.0

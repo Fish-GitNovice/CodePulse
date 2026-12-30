@@ -563,7 +563,8 @@ def test_git_goal_preloads_structured_git_tools_in_adaptive_mode(tmp_path):
     asyncio.run(_drain(agent, conv))
     exposed = {d["name"] for d in provider.requests[0].tools}
     assert {"git_status", "git_diff", "git_log", "git_stage", "git_unstage", "git_commit"} <= exposed
-    assert "优先使用结构化 git_* 工具" in provider.requests[0].system.environment
+    environment = provider.requests[0].system.environment
+    assert "优先用 git_* 工具" in environment and "提交前看 staged diff" in environment
 
     # Non-git goal keeps git write tools deferred
     provider2 = _ScriptedProvider([[TextDelta("ok"), StreamEnd()]])

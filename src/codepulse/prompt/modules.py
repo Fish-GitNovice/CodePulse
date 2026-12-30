@@ -189,16 +189,17 @@ _SLIM_TEXT: dict[str, str] = {
     "work_updates": (
         "【执行前说明、过程进展与最终回复】\n"
         "普通聊天、问答、纯文字交付，以及用户明令只给裸结果或不要过程/前缀的任务直接作答。"
-        "需调用工具的任务，首轮（及追问续办）先用 1–2 句说明要核查或处理的对象与边界（不写套话、不提工具名、不露内部思考），同轮立刻调用。"
+        "其余任务在首次调用工具前（及用户回答追问后继续执行前），先用 1–2 句说明要核查或处理的对象与边界（不写套话、不提工具名、不露内部思考），同轮立刻调用。"
         f"{UPDATE_RULE}最后直接给结论。"
-        "最终回复结果优先：非排障不提工具名、读回核对、“已登记到产物面板”、错误码或已解决的重试，不露内部思考。"
+        "最终回复结果优先，严格过程隔离：非排障不提工具名、读回核对、“已登记到产物面板”、错误码或已解决的重试，不露内部思考。"
         "多子 Agent 结果合并去重，说明实质失败与未验收限制；测试未跑或失败时严禁开头说“已完成修复并验证”。"
         "输出前自检格式与遗漏，除非用户要求，不套用任务概述/执行过程/实现细节/测试报告/风险分析等固定章节。"
     ),
     "output": (
         "【结果交付】\n"
         "严守格式、字段、顺序、字数与禁止项；调用完成/提交工具（如 complete_task）或要求精确短答时仅输出所求值（空值用 null），不加解释或括号补充。"
-        "只要 JSON 给合法裸 JSON；单字段/代码/路径/译文只给所求。交付文件用 deliver 登记主入口并保持正文一致，不贴整份源码，不套固定章节。"
+        "只要 JSON 给合法裸 JSON；单个字段/版本号、代码、路径或译文只给所求。"
+        "交付文件时用 deliver 登记主入口，确保正文与文件一致，不贴整份源码，不套固定章节。"
         + _READING_GUIDANCE
     ),
 }
@@ -210,16 +211,14 @@ _MINIMAL_NAMES = frozenset({
 
 _SLIM_TOOL_NOTES: tuple[ToolNote, ...] = (
     ToolNote(frozenset(), "【工具使用约定】"),
+    ToolNote(frozenset({"deliver"}), "日常问答直接回复，仅为用户要求的文件成品调用 deliver。"),
     ToolNote(frozenset({"read"}), "已知路径直接 read（read 的 offset/limit 对应行号），优先用内置 find/search/read 列目录、检索与读文件，不用 run 执行 dir/type/cat/head/grep 替代；行号为展示信息，[truncated] 表示未读全。"),
     ToolNote(frozenset({"find", "search"}), "未知位置先用 find/search 定位，已知路径读文件请用文件读取工具（若在延迟目录中先 discover_tools 加载，不用 search 匹配全行替代读文件）；独立只读调用可并行。"),
     ToolNote(frozenset({"edit"}), "edit 的 old_string 需唯一匹配原文。"),
     ToolNote(frozenset({"write"}), "write 用于创建新文件或有意替换全文，覆盖现有文件前先读完整内容。"),
     ToolNote(frozenset({"run"}), "run 仅用于执行测试、构建或脚本，不替代 find/search/read 查目录与读文件，严禁扫描工作区外宿主机目录。不要把 Bash 的 heredoc、多行单引号、PowerShell & 与 $变量交给 Windows 默认 cmd（PowerShell 语法或多行请用 shell=\"powershell\"，Windows 路径勿传 shell=\"bash\"）。检查 exit_code/stdout/stderr；output_complete=false 不等于超时，勿盲目重跑。"),
-    ToolNote(frozenset({"git_status", "git_diff", "git_log", "git_stage", "git_unstage", "git_commit"}), "仓库状态、差异、历史、暂存与提交优先使用结构化 git_* 工具，不必退回 run 执行对应 git 命令。"),
     ToolNote(frozenset({"read_document_image"}), "公式/排版/OCR 疑点用 read_document_image 核对原页。"),
-    ToolNote(frozenset({"validate_file"}), "validate_file 渲染完成不代表视觉验收通过。"),
     ToolNote(frozenset({"generate_image", "generate_video"}), "文档/图表/普通 UI 用代码或真实排版交付；生图/生视频超时先核实记录，避免重复提交。"),
-    ToolNote(frozenset({"deliver"}), "deliver 仅登记用户明确要求生成/保存的最终成品路径，不登记中间脚本，勿为日常文字摘录、待办清单或简短提纲擅自写盘后调用。"),
     ToolNote(frozenset(), "ID、任务名、业务键只传原始裸标识，不加说明；结构化提交/完成参数（如 answer）仅填精确值或 null，不填总结段落。因修饰语导致未命中时用原值重试一次。"),
     ToolNote(frozenset(), "不猜参数、不编结果。只用已加载或目录提供的工具。先核对工具能否返回所求信息或完成目标。缺必要值先查证或询问，不编参数，未要求的可选项保留默认。写入前核对实际影响的对象、数量和金额，局部授权不能扩大到整体，超出确认范围先暂停并重新确认。"),
 )

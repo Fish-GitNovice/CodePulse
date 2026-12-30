@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, deque
+from functools import lru_cache
 import gc
 import json
 import logging
@@ -84,19 +85,54 @@ def reset_request_window() -> None:
         _REQ_EVENTS.clear()
 
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    # ctypes caches pointer types. Defining the structure per sample would
+    # retain a new class (and all its field descriptors) on every poll.
+    class _ProcessMemoryCountersEx(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    @lru_cache(maxsize=1)
+    def _process_kernel32():
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetProcessHandleCount.restype = wintypes.BOOL
+        return kernel32
+
+    @lru_cache(maxsize=1)
+    def _process_memory_info():
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ProcessMemoryCountersEx),
+            wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        return psapi.GetProcessMemoryInfo
+
+
 def open_handle_count() -> int | None:
     """Best-effort open OS handle / file descriptor count without required third-party deps."""
     if os.name == "nt":
         try:
-            import ctypes
-            from ctypes import wintypes
-
             handle_count = wintypes.DWORD(0)
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-            kernel32.GetCurrentProcess.argtypes = []
-            kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            kernel32.GetProcessHandleCount.restype = wintypes.BOOL
+            kernel32 = _process_kernel32()
             if kernel32.GetProcessHandleCount(kernel32.GetCurrentProcess(), ctypes.byref(handle_count)):
                 return int(handle_count.value)
         except Exception:
@@ -116,37 +152,10 @@ def _windows_memory_counters() -> tuple[int, int] | None:
     if os.name != "nt":
         return None
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        class _ProcessMemoryCountersEx(ctypes.Structure):
-            _fields_ = [
-                ("cb", wintypes.DWORD),
-                ("PageFaultCount", wintypes.DWORD),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-                ("PrivateUsage", ctypes.c_size_t),
-            ]
-
         counters = _ProcessMemoryCountersEx()
         counters.cb = ctypes.sizeof(counters)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        kernel32.GetCurrentProcess.argtypes = []
-        psapi = ctypes.WinDLL("psapi", use_last_error=True)
-        psapi.GetProcessMemoryInfo.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(_ProcessMemoryCountersEx),
-            wintypes.DWORD,
-        ]
-        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-        if psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        get_memory_info = _process_memory_info()
+        if get_memory_info(_process_kernel32().GetCurrentProcess(), ctypes.byref(counters), counters.cb):
             return int(counters.WorkingSetSize), int(counters.PrivateUsage)
     except Exception:
         return None

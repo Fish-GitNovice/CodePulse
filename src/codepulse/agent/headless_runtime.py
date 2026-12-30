@@ -25,6 +25,7 @@ from ..secret_guard import redact, redact_json_value
 from ..child_env import filtered_environment
 from ..conversation import Conversation
 from ..llm import ImageBlock
+from ..runtime_policy import TURN_HARD_DEADLINE
 from .events import ToolEvent
 from .protocol import CoreAgentProtocol, TurnEventSink
 from .steering import SteerResult
@@ -76,7 +77,7 @@ def event_to_dict(event: Event) -> dict[str, Any]:
         or event.output_tokens
         or event.cache_read
         or event.cache_write
-        or event.stop_reason
+        or event.usage_available
     ):
         payload["usage"] = {
             "input_tokens": event.input_tokens,
@@ -124,6 +125,8 @@ def event_to_dict(event: Event) -> dict[str, Any]:
         if event.retry.phase:
             retry_payload["phase"] = event.retry.phase
         payload["retry"] = retry_payload
+    if event.assessment:
+        payload["assessment"] = event.assessment
     if event.task_status:
         payload["task_status"] = event.task_status
     if event.outcome:
@@ -175,10 +178,15 @@ def event_to_dict(event: Event) -> dict[str, Any]:
 class CoreSessionService:
     """Thin protocol-driven facade decoupling frontends from concrete ``Agent`` internals."""
 
-    def __init__(self, agent: CoreAgentProtocol, conv: Conversation, *, controller: Any = None) -> None:
+    def __init__(
+        self, agent: CoreAgentProtocol, conv: Conversation, *, controller: Any = None,
+        provider_config: Any = None, mcp_problems: Sequence[str] = (),
+    ) -> None:
         self.agent = agent
         self.conversation = conv
         self.controller = controller
+        self.provider_config = provider_config
+        self.mcp_problems = list(mcp_problems)
         self._active_task: asyncio.Task[Any] | None = None
 
     async def run_turn(
@@ -213,9 +221,17 @@ class CoreSessionService:
         self,
         mode: PlanMode = PlanMode.NORMAL,
     ) -> AsyncGenerator[dict[str, Any], None]:
-        """Yield normalized JSON-serializable event payloads for the active turn."""
+        """Keep per-request usage separate from the terminal aggregate."""
+        totals = dict.fromkeys(("input_tokens", "output_tokens", "cache_read", "cache_write"), 0)
+        measured = 0
         async for event in self.run_turn(mode):
             data = event_to_dict(event)
+            if "usage" in data:
+                measured += 1
+                for key in totals:
+                    totals[key] += data["usage"][key]
+            if event.done and measured:
+                data["turn_usage"] = {**totals, "measured_requests": measured}
             if data:
                 yield data
 
@@ -258,10 +274,10 @@ class HeadlessProtocolServer:
     def __init__(
         self,
         service: CoreSessionService,
-        writer: Callable[[dict[str, Any]], None],
+        writer: Callable[[dict[str, Any]], Awaitable[None] | None],
     ) -> None:
         self.service = service
-        self._write = lambda frame: writer(redact_json_value(frame))
+        self._writer = writer
         self._turn_task: asyncio.Task[None] | None = None
         self._active_req_id: Any = None
         self._running = True
@@ -269,12 +285,17 @@ class HeadlessProtocolServer:
         self._perm_seq = 0
         self.last_turn_ok: bool = True
 
-    def _emit_response(self, req_id: Any, *, ok: bool, **extra: Any) -> None:
+    async def _write(self, frame: dict[str, Any]) -> None:
+        pending = self._writer(redact_json_value(frame))
+        if pending is not None:
+            await pending
+
+    async def _emit_response(self, req_id: Any, *, ok: bool, **extra: Any) -> None:
         payload: dict[str, Any] = {"type": "response", "ok": ok}
         if req_id is not None:
             payload["id"] = req_id
         payload.update(extra)
-        self._write(payload)
+        await self._write(payload)
 
     def _resolve_all_permissions(self, decision: str) -> None:
         for perm_id, fut in list(self._pending_permissions.items()):
@@ -293,7 +314,7 @@ class HeadlessProtocolServer:
         command = str(getattr(req, "command", "") or args_dict.get("command") or "")
         path_val = str(getattr(req, "path", "") or args_dict.get("path") or args_dict.get("file_path") or "")
         from ..permission.models import APPROVAL_DECISIONS
-        self._write({
+        await self._write({
             "type": "permission_request",
             "id": self._active_req_id,
             "permission_id": perm_id,
@@ -318,20 +339,20 @@ class HeadlessProtocolServer:
         terminal = {}
         try:
             async for item in self.service.stream_json_events(mode):
-                self._write({"type": "event", "id": req_id, "event": item})
+                await self._write({"type": "event", "id": req_id, "event": item})
                 if isinstance(item, dict) and (item.get("error") or item.get("outcome") == "failed"):
                     turn_failed = True
                 if isinstance(item, dict) and item.get("done"):
-                    terminal = {key: item[key] for key in ("outcome", "task_status") if item.get(key)}
+                    terminal = {key: item[key] for key in ("outcome", "task_status", "assessment") if item.get(key)}
                     if item.get("stop_reason") == "cancelled" or item.get("outcome") == "interrupted":
                         turn_cancelled = True
             if turn_cancelled:
                 self.last_turn_ok = False
-                self._emit_response(req_id, ok=False, op="run_turn", error="cancelled", **terminal)
+                await self._emit_response(req_id, ok=False, op="run_turn", error="cancelled", **terminal)
             elif turn_failed:
                 self.last_turn_ok = False
                 terminal["outcome"] = "failed"
-                self._emit_response(req_id, ok=False, op="run_turn", error="turn_failed", **terminal)
+                await self._emit_response(req_id, ok=False, op="run_turn", error="turn_failed", **terminal)
             else:
                 t_status = str(terminal.get("task_status") or "")
                 outcome = str(terminal.get("outcome") or "")
@@ -342,16 +363,16 @@ class HeadlessProtocolServer:
                 if incomplete:
                     self.last_turn_ok = False
                     reason = t_status if t_status in {"partial", "blocked"} else outcome
-                    self._emit_response(req_id, ok=False, op="run_turn", error=reason, **terminal)
+                    await self._emit_response(req_id, ok=False, op="run_turn", error=reason, **terminal)
                 else:
                     self.last_turn_ok = True
-                    self._emit_response(req_id, ok=True, op="run_turn", **terminal)
+                    await self._emit_response(req_id, ok=True, op="run_turn", **terminal)
         except asyncio.CancelledError:
             self.last_turn_ok = False
-            self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
+            await self._emit_response(req_id, ok=False, op="run_turn", error="cancelled")
         except Exception as exc:
             self.last_turn_ok = False
-            self._emit_response(req_id, ok=False, op="run_turn", error=f"{type(exc).__name__}: {exc}")
+            await self._emit_response(req_id, ok=False, op="run_turn", error=f"{type(exc).__name__}: {exc}")
         finally:
             if self._active_req_id == req_id:
                 self._active_req_id = None
@@ -373,17 +394,17 @@ class HeadlessProtocolServer:
         try:
             msg = json.loads(line)
         except ValueError as exc:
-            self._emit_response(None, ok=False, error=f"invalid_json: {exc}")
+            await self._emit_response(None, ok=False, error=f"invalid_json: {exc}")
             return self._running
         if not isinstance(msg, dict):
-            self._emit_response(None, ok=False, error="invalid_request: expected JSON object")
+            await self._emit_response(None, ok=False, error="invalid_request: expected JSON object")
             return self._running
         req_id = msg.get("id")
         op = str(msg.get("op") or "").strip()
         if op == "ping":
-            self._emit_response(req_id, ok=True, op="ping", cwd=self.service.agent.cwd)
+            await self._emit_response(req_id, ok=True, op="ping", cwd=self.service.agent.cwd)
         elif op == "status":
-            self._emit_response(
+            await self._emit_response(
                 req_id,
                 ok=True,
                 op="status",
@@ -399,11 +420,11 @@ class HeadlessProtocolServer:
             matched = fut is not None and not fut.done()
             if fut is not None and not fut.done():
                 fut.set_result(decision)
-            self._emit_response(req_id, ok=matched, op="permission_reply", permission_id=perm_id)
+            await self._emit_response(req_id, ok=matched, op="permission_reply", permission_id=perm_id)
         elif op == "steer":
             text = str(msg.get("text") or "")
             res = self.service.steer(text, attachment_context=str(msg.get("attachment_context") or ""))
-            self._emit_response(
+            await self._emit_response(
                 req_id,
                 ok=res.steered,
                 op="steer",
@@ -412,8 +433,11 @@ class HeadlessProtocolServer:
             )
         elif op == "unsteer":
             ok = self.service.unsteer(str(msg.get("identity") or ""))
-            self._emit_response(req_id, ok=ok, op="unsteer")
+            await self._emit_response(req_id, ok=ok, op="unsteer")
         elif op == "cancel":
+            if "turn_id" in msg and msg["turn_id"] != self._active_req_id:
+                await self._emit_response(req_id, ok=True, op="cancel", cancelled=False)
+                return self._running
             self._resolve_all_permissions("deny")
             cancelled = self.service.cancel()
             # Only cancel _turn_task directly if service.cancel() did not already cancel it;
@@ -421,25 +445,26 @@ class HeadlessProtocolServer:
             if not cancelled and self._turn_task is not None and not self._turn_task.done():
                 self._turn_task.cancel()
                 cancelled = True
-            self._emit_response(req_id, ok=True, op="cancel", cancelled=cancelled)
+            await self._emit_response(req_id, ok=True, op="cancel", cancelled=cancelled)
         elif op == "run_turn":
             if self._turn_task is not None and not self._turn_task.done():
-                self._emit_response(req_id, ok=False, op="run_turn", error="turn_already_running")
+                await self._emit_response(req_id, ok=False, op="run_turn", error="turn_already_running")
                 return self._running
-            prompt = str(msg.get("prompt") or "").strip()
+            prompt = str(msg.get("prompt") or "")
             if prompt:
                 self.service.conversation.add_user(prompt)
             raw_mode = str(msg.get("mode") or "normal").lower()
             mode = PlanMode.PLAN if raw_mode == "plan" else PlanMode.NORMAL
+            self._active_req_id = req_id
             self._turn_task = asyncio.create_task(self._run_turn_task(req_id, mode))
             if await_turn:
                 await self._turn_task
         elif op == "shutdown":
             await self.wait_pending_turn(cancel=True)
             self._running = False
-            self._emit_response(req_id, ok=True, op="shutdown")
+            await self._emit_response(req_id, ok=True, op="shutdown")
         else:
-            self._emit_response(req_id, ok=False, error=f"unknown_op: {op}")
+            await self._emit_response(req_id, ok=False, error=f"unknown_op: {op}")
         return self._running
 
 
@@ -451,55 +476,19 @@ async def serve_jsonl(
     on_server: Callable[[HeadlessProtocolServer], None] | None = None,
 ) -> None:
     """Run :class:`HeadlessProtocolServer` concurrently over pipe text streams."""
-    import queue
-    import threading
+    from .jsonl_transport import JsonlTransport
 
-    _STOP = object()
-    out_q: queue.Queue[object] = queue.Queue(maxsize=4096)
-    write_failed = threading.Event()
-
-    def _writer_loop() -> None:
-        while True:
-            item = out_q.get()
-            if item is _STOP:
-                return
-            try:
-                writer.write(str(item))
-                writer.flush()
-            except OSError:
-                write_failed.set()
-                return
-
-    writer_thread = threading.Thread(target=_writer_loop, name="codepulse-headless-stdout", daemon=True)
-    writer_thread.start()
-
-    def _emit(payload: dict[str, Any]) -> None:
-        if write_failed.is_set():
-            return
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
-        try:
-            out_q.put_nowait(line)
-        except queue.Full:
-            # Drop only if the peer completely stopped draining stdout to prevent event-loop deadlock.
-            pass
-
-    server = HeadlessProtocolServer(service, _emit)
-    if on_server is not None:
-        on_server(server)
+    transport = JsonlTransport(reader, writer)
+    server = HeadlessProtocolServer(service, transport.send)
     try:
-        while True:
-            line = await asyncio.to_thread(reader.readline)
-            if not line:
-                break
+        if on_server is not None:
+            on_server(server)
+        while line := await transport.readline():
             if not await server.handle_line(line, await_turn=False):
                 break
     finally:
         await server.wait_pending_turn(cancel=True)
-        try:
-            out_q.put_nowait(_STOP)
-        except queue.Full:
-            pass
-        await asyncio.to_thread(writer_thread.join, 2.0)
+        await transport.close()
 
 
 class HeadlessSubprocessClient:
@@ -723,6 +712,14 @@ class HeadlessSubprocessClient:
                 if kind == "error":
                     raise payload
                 return dict(payload)
+        except TimeoutError:
+            # A delayed timeout must never cancel a newer turn in the same daemon.
+            if op == "run_turn":
+                try:
+                    self._send_frame("cancel", track_ignored=True, turn_id=req_id)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            raise
         finally:
             with self._state_lock:
                 self._inflight.pop(req_id, None)
@@ -734,8 +731,9 @@ class HeadlessSubprocessClient:
         mode: str = "normal",
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_permission: Callable[[dict[str, Any]], str] | None = None,
+        timeout: float | None = TURN_HARD_DEADLINE + 60.0,
     ) -> dict[str, Any]:
-        return self.call("run_turn", prompt=prompt, mode=mode, on_event=on_event, on_permission=on_permission)
+        return self.call("run_turn", timeout=timeout, prompt=prompt, mode=mode, on_event=on_event, on_permission=on_permission)
 
     def steer(self, text: str, *, attachment_context: str = "") -> dict[str, Any]:
         return self.request("steer", text=text, attachment_context=attachment_context)
@@ -798,6 +796,7 @@ def _build_daemon_service(
     conversation: Conversation | None = None,
     synced: bool = False,
     runtime_pool: Any = None,
+    enable_mcp: bool = False,
 ) -> tuple[CoreSessionService, Callable[[], Any]]:
     from ..session.runtime_pool import SessionBuildSpec, build_session_service
 
@@ -812,8 +811,44 @@ def _build_daemon_service(
         conversation=conversation,
         synced=synced,
         runtime_pool=runtime_pool,
+        enable_mcp=enable_mcp,
     )
     return build_session_service(spec)
+
+
+_DEFAULT_BUILD_DAEMON_SERVICE = _build_daemon_service
+
+
+async def _abuild_daemon_service(
+    cwd: Path,
+    *,
+    model: str = "",
+    permission_mode: str = "default",
+    permission_prompt: Callable[[Any], Awaitable[str]] | None = None,
+    max_turns: int | None = None,
+    allowed_tools: list[str] | None = None,
+    session_id: str | None = None,
+    conversation: Conversation | None = None,
+    synced: bool = False,
+    runtime_pool: Any = None,
+    enable_mcp: bool = False,
+) -> tuple[CoreSessionService, Callable[[], Awaitable[None]]]:
+    from ..session.runtime_pool import SessionBuildSpec, abuild_session_service
+
+    spec = SessionBuildSpec(
+        cwd=cwd,
+        model=model,
+        permission_mode=permission_mode,
+        permission_prompt=permission_prompt,
+        max_turns=max_turns,
+        allowed_tools=allowed_tools,
+        session_id=session_id,
+        conversation=conversation,
+        synced=synced,
+        runtime_pool=runtime_pool,
+        enable_mcp=enable_mcp,
+    )
+    return await abuild_session_service(spec)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -823,6 +858,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--permission-mode", default="default", help="Permission mode")
     parser.add_argument("--max-turns", type=int, default=None, help="Optional max tool turns per request")
     parser.add_argument("--allowed-tools", default="", help="Optional comma-separated allowed tool whitelist")
+    parser.add_argument(
+        "--enable-mcp",
+        action="store_true",
+        help="Connect configured trusted MCP servers asynchronously before serving",
+    )
     parser.add_argument(
         "--echo-only",
         action="store_true",
@@ -868,16 +908,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         return await server_holder[0].request_permission(req)
 
     allowed = [t.strip() for t in args.allowed_tools.split(",") if t.strip()] or None
-    service, cleanup = _build_daemon_service(
-        cwd,
-        model=args.model,
-        permission_mode=args.permission_mode,
-        permission_prompt=_rpc_permission if args.interactive_permissions else None,
-        max_turns=args.max_turns,
-        allowed_tools=allowed,
-    )
+    prompt_cb = _rpc_permission if args.interactive_permissions else None
 
     async def _serve() -> None:
+        if _build_daemon_service is not _DEFAULT_BUILD_DAEMON_SERVICE and not args.enable_mcp:
+            service, cleanup = _build_daemon_service(
+                cwd,
+                model=args.model,
+                permission_mode=args.permission_mode,
+                permission_prompt=prompt_cb,
+                max_turns=args.max_turns,
+                allowed_tools=allowed,
+            )
+        else:
+            service, cleanup = await _abuild_daemon_service(
+                cwd,
+                model=args.model,
+                permission_mode=args.permission_mode,
+                permission_prompt=prompt_cb,
+                max_turns=args.max_turns,
+                allowed_tools=allowed,
+                enable_mcp=bool(args.enable_mcp),
+            )
         try:
             await serve_jsonl(service, sys.stdin, sys.stdout, on_server=server_holder.append)
         finally:

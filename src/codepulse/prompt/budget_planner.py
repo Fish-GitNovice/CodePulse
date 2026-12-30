@@ -23,7 +23,8 @@ REMINDER_PRESSURE_TOKENS = 1_000
 TOOL_DIR_PRESSURE_TOKENS = 1_200
 SAFETY_MARGIN_TOKENS = 2_048
 
-_REMINDER_BLOCK_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+_REMINDER_BLOCK_RE = re.compile(r"<system-reminder(?:\s[^>\n]*)?>.*?</system-reminder>", re.S)
+_REMINDER_OPEN_TAG_RE = re.compile(r"^<system-reminder(?:\s[^>\n]*)?>", re.S)
 
 
 def _estimate_tokens(text: str, tokenizer: Any = None) -> int:
@@ -75,16 +76,21 @@ def bound_reminder_text(reminder: str, *, max_tokens: int = REMINDER_MAX_TOKENS,
     if not blocks:
         return "\n".join(kept), True
     priority = re.compile(r"输出契约|用户原始目标|原始任务|当前核心目标|用户补充|累积生效约束|output contract", re.I)
-    blocks.sort(key=lambda block: not priority.search(block))
-    opening, closing = "<system-reminder>\n", "\n</system-reminder>"
+    # Keep smaller instructions ahead of an oversized workflow block so
+    # clipping a single block cannot starve every subsequent constraint.
+    blocks.sort(key=lambda block: (not priority.search(block), _estimate_tokens(block, tokenizer) > max_tokens // 2))
+    closing = "\n</system-reminder>"
     for block in blocks:
         prefix = "\n".join(kept) + ("\n" if kept else "")
         if _estimate_tokens(prefix + block, tokenizer) <= max_tokens:
             kept.append(block)
             continue
+        open_match = _REMINDER_OPEN_TAG_RE.match(block)
+        open_tag = open_match.group(0) if open_match is not None else "<system-reminder>"
+        opening = f"{open_tag}\n"
         budget = max_tokens - _estimate_tokens(prefix + opening + closing, tokenizer) - 1
         if budget > 0:
-            inner = block[len("<system-reminder>"):-len("</system-reminder>")].strip()
+            inner = block[len(open_tag):-len("</system-reminder>")].strip()
             clipped = _trim_text_to_tokens(inner, budget, "[提醒超预算已截断]", tokenizer)
             if clipped and _estimate_tokens(prefix + opening + clipped + closing, tokenizer) <= max_tokens:
                 kept.append(opening + clipped + closing)

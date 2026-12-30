@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict
 
 from ..compact.manager import CompactEvent
 from ..llm import Provider, Request, StreamEnd, ThinkingBlock, ToolCallComplete
@@ -362,6 +362,8 @@ class Event:
     stream_elapsed_ms: float = field(default=0.0, compare=False)
     usage_purpose: str = field(default="", compare=False)
     task_status: str = field(default="", compare=False)
+    usage_available: bool = field(default=False, compare=False)
+    assessment: dict[str, object] = field(default_factory=dict, compare=False)
 
 
 @dataclass
@@ -421,3 +423,67 @@ class AgentRuntime:
     reply_review_provider: Provider | None = None
 
 
+class _LegacyAgentArgs(TypedDict, total=False):
+    """Keyword-only arguments accepted before AgentOptions and AgentRuntime."""
+
+    version: str
+    cwd: str | None
+    max_iterations: int
+    max_unknown_tool_rounds: int
+    max_turns: int
+    permission_mode: PermissionMode | None
+    dont_ask: bool
+    origin: Origin
+    allowed_tools: list[str] | None
+    denied_tools: list[str] | None
+    max_parallel_tools: int
+    output_contract: OutputContract | None
+    turn_limits: TurnLimits | None
+    stall_policy: StallPolicy | None
+    tool_loading: str | None
+    include_environment: bool
+    permission_engine: PermissionEngine | None
+    permission_prompt: PermissionPrompt | None
+    context_runtime: SessionRuntime | None
+    on_loop_complete: Callable[[Conversation], None] | None
+    file_history: FileHistory | None
+    active_skills: ActiveSkills | None
+    hook_engine: HookEngine | None
+    approval_upgrader: ApprovalUpgrader | None
+    notification_fn: Callable[[], list[str]] | None
+    tool_filter: Callable[[str], bool] | None
+    summary_provider: Provider | None
+    reply_review_provider: Provider | None
+
+
+_OPTION_DEFAULTS = {item.name: item.default for item in fields(AgentOptions)}
+
+
+def resolve_agent_config(
+    options: AgentOptions | None, runtime: AgentRuntime | None, legacy: _LegacyAgentArgs,
+) -> tuple[AgentOptions, AgentRuntime]:
+    """Non-default options and injected services take priority over legacy keywords."""
+    if options is None:
+        options = AgentOptions()
+    if runtime is None:
+        runtime = AgentRuntime()
+    if not legacy:
+        return options, runtime
+
+    fallbacks: dict[str, Any] = {}
+    services: dict[str, Any] = {}
+    for name, value in legacy.items():
+        if name not in _LegacyAgentArgs.__optional_keys__:
+            raise TypeError(f"Agent.__init__() got an unexpected keyword argument {name!r}")
+        if name in _OPTION_DEFAULTS:
+            default = _OPTION_DEFAULTS[name]
+            current = getattr(options, name)
+            if current is default or (default is not None and current == default):
+                fallbacks[name] = value
+        elif getattr(runtime, name) is None:
+            services[name] = value
+    if fallbacks:
+        options = replace(options, **fallbacks)
+    if services:
+        runtime = replace(runtime, **services)
+    return options, runtime

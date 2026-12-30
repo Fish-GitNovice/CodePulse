@@ -132,6 +132,10 @@ def test_headless_protocol_server_turn_permissions_cancel_and_serve_jsonl():
         await server.handle_line(json.dumps({"id": 5, "op": "status"}))
         assert frames[-1]["running"] is True and frames[-1]["pending_permissions"] == 1
 
+        # A late client timeout for a previous turn must not deny the current permission request.
+        await server.handle_line(json.dumps({"id": 50, "op": "cancel", "turn_id": 3}))
+        assert frames[-1]["cancelled"] is False
+
         # Reject duplicate concurrent run_turn cleanly
         await server.handle_line(json.dumps({"id": 6, "op": "run_turn", "prompt": "dup"}), await_turn=False)
         assert frames[-1]["error"] == "turn_already_running"

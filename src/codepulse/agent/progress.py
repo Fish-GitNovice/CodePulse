@@ -331,7 +331,18 @@ class ToolProgress:
                 img_digest = sha256(img.data.encode('utf-8')).digest() if len(img.data) > 4096 else img.data
                 image_token = [img.media_type, img.name, len(img.data),
                                img_digest.hex() if isinstance(img_digest, bytes) else img_digest]
-            payload = json.dumps([call.tool_name, call.arguments, result.content,
+            content = result.content
+            if call.tool_name in {'TaskGet', 'TaskList'} and isinstance(content, str):
+                try:
+                    rows = json.loads(content)
+                except (ValueError, RecursionError):
+                    pass  # A plain diagnostic is itself evidence.
+                else:
+                    for row in (rows if isinstance(rows, list) else [rows]):
+                        if isinstance(row, dict) and 'status' in row:
+                            row.pop('duration', None)
+                    content = json.dumps(rows, sort_keys=True, ensure_ascii=False)
+            payload = json.dumps([call.tool_name, call.arguments, content,
                                   result.is_error, image_token],
                                  sort_keys=True, ensure_ascii=False)
             key = sha256(payload.encode('utf-8')).digest()

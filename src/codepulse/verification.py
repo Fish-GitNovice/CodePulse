@@ -17,7 +17,7 @@ CHAR_BUDGET = 300
 TARGET_CHARS = 72
 
 
-def task_status(report: dict[str, object], *, blocked: bool = False) -> str:
+def task_status(report: dict[str, object], *, blocked: bool = False, answer: str | None = None) -> str:
     """Resolve goal completion separately from the model's stop reason."""
     status = report.get("status")
     if status in ("blocked", "needs_attention") or report.get("pending_steering"):
@@ -25,6 +25,9 @@ def task_status(report: dict[str, object], *, blocked: bool = False) -> str:
     if blocked and status != "completed":
         return "blocked"
     if status == "partial" or report.get("spec_violations") or report.get("unverified_operations"):
+        return "partial"
+    # An answer-only turn has no verified operation to deliver in place of its text.
+    if status == "answered" and answer is not None and not answer.strip():
         return "partial"
     if status in ("answered", "completed"):
         return "completed"
@@ -134,6 +137,11 @@ def _operation_text(operations):
 def _record_items(report):
     delivery = report.get('delivery') or {}
     items = []
+    acceptance = report.get('acceptance') or {}
+    if acceptance.get('status') in {'passed', 'failed', 'stale', 'unverified'}:
+        label = {'passed': '通过', 'failed': '失败', 'stale': '证据已过期', 'unverified': '未验证'}
+        detail = acceptance.get('reason') or acceptance.get('scope') or ''
+        items.append('业务验收' + label[acceptance['status']] + ' ' + _flatten(detail, 90))
     artifacts = [str(path) for path in delivery.get('artifacts') or []]
     if artifacts:
         items.append('产物 ' + '、'.join(_artifact_items(artifacts)))
@@ -930,6 +938,7 @@ class CompletionTracker:
         self.position = 0
         self._version = 0
         self._assessment_cache = None
+        self.acceptance = None
         self._delivered_paths: set[str] = set()
         self._created_paths: set[str] = set()
         self._deleted_paths: set[str] = set()
@@ -937,6 +946,7 @@ class CompletionTracker:
         self._git_reads: list[tuple[str, int, set[str]]] = []
         # Keep environment values out of persisted reports and model reminders.
         self._env_ids: dict[tuple[tuple[str, str], ...], int] = {(): 0}
+        self._alternative_reads: dict[str, tuple[int, str]] = {}
         self._encoding_failures: set[int] = set()
         self._utf8_retries: dict[int, int] = {}
         self._edit_positions: dict[str, int] = {}
@@ -974,6 +984,9 @@ class CompletionTracker:
     def observe(self, call, result, *, read_only):
         if result.code == 'user_steering_pending':
             return
+        if self.acceptance is not None and not read_only:
+            self.acceptance = None
+            self._assessment_cache = None
         self.ui.observe(call, result)
         self.position += 1
         target = next((call.arguments[key] for key in ('path', 'url', 'command', 'page_id', 'action')
@@ -1330,11 +1343,30 @@ class CompletionTracker:
             if edited_after_fail or case_match or tokens_covered:
                 latest_conditions[ckey] = True
 
+    def record_source_read(self, result):
+        if (result.code == 'ok' and not result.is_error and result.file_snapshot
+                and not result.truncated and not result.archive_path and result.data_version):
+            path, _ = result.file_snapshot
+            parts = result.data_version.split(':')
+            if len(parts) == 3 and len(parts[2]) == 64:
+                self._alternative_reads[str(path)] = (self.position, parts[2])
+
+    def assess_contract(self, agent, contract):
+        receipt = contract.evaluate(agent, self.acceptance)
+        if getattr(contract, 'read_alternatives', ()):
+            recovered = contract.recovered_reads(agent, receipt, self._alternative_reads, self.operations)
+            receipt = {**receipt, 'recovered_reads': recovered}
+        if receipt != self.acceptance:
+            self.acceptance = receipt
+            self._assessment_cache = None
+
     def assessment(self):
         key = self._state_key()
         cached = self._assessment_cache
         if cached is not None and cached[0] == key:
             return dict(cached[1])
+        receipt = self.acceptance
+        accepted = receipt['sha256'] if receipt and receipt['status'] == 'passed' else {}
         operations = list(self.operations.values())
         explicit = bool(self.checks) and self.checks[-1].get('status') == 'passed'
         # A later check of the same file supersedes old evidence, while checking
@@ -1412,6 +1444,13 @@ class CompletionTracker:
                 return True
             if code in _BLOCKED_FAILURE_CODES:
                 return False
+            if (accepted and code == 'file_not_found' and op['tool'] == 'read' and op['read_only']):
+                recovery = receipt.get('recovered_reads', {}).get(op['target'])
+                return bool(recovery and recovery['failure_position'] == fpos and recovery['tool_id'] == op['tool_id'])
+            if code in {'batch_unavailable', 'tool_unavailable'} and op['tool'] in {'apply_patch', 'write', 'edit'}:
+                return op['target'] in accepted and any(
+                    write['target'] == op['target'] and write['position'] > fpos for write in succeeded_writes
+                )
             if op['tool'] == 'run' and code == 'nonzero_exit':
                 context = execution_context(op)
                 cwd = Path(op['run_cwd']) if op.get('run_cwd') else self.project
@@ -1590,6 +1629,8 @@ class CompletionTracker:
                 target_path = _op_resolved_target(op)
                 if not target_path or target_path in failed_paths:
                     return False
+                if target_path in accepted:
+                    return True
                 # Temporary script/helper created and deleted within this turn.
                 if (target_path in self._created_paths and target_path in self._deleted_paths
                         and verified_file_latest_pos):
@@ -1618,6 +1659,8 @@ class CompletionTracker:
         status = ('needs_attention' if blocked else 'partial' if failures or failed_checks or unchecked
                   else 'completed' if has_succeeded_ops or self.checks else 'answered')
         ui = self.ui.assessment()
+        if receipt and receipt['status'] != 'passed' and not blocked:
+            status = 'partial'
         if ui['status'] == 'partial' and status not in {'needs_attention', 'partial'}:
             status = 'partial'
         verified = [op for op in operations if not op['failed'] and op not in unchecked]
@@ -1639,6 +1682,13 @@ class CompletionTracker:
             if (op.get('evidence') or {}).get('test_state') == 'partial_skipped'
         ]
         result = {'status': status, 'checks': self.checks[-20:], 'failed_operations': failures,
+                  'operation_counts': {'succeeded': sum(not op['failed'] for op in operations),
+                                       'unresolved': len(failures), 'unchecked': len(unchecked),
+                                       'blocked': sum(op['code'] in _BLOCKED_FAILURE_CODES for op in failures)},
+                  'acceptance': receipt or {'status': 'not_configured'},
+                  'evidence_status': ('incomplete' if failed_checks or unchecked or failures
+                                      or (receipt and not accepted) else 'verified' if verified or self.checks or accepted
+                                      else 'absent'),
                   'delivery': delivery,
                   'ui_quality': ui,
                   'unverified_operations': unchecked,
@@ -1671,6 +1721,8 @@ class CompletionTracker:
         Do not read outside the current grant here. Fresh checks go through
         the ordinary tool permissions and hooks in the resumed execution.
         """
+        self.acceptance = None
+        self._alternative_reads.clear()
         for report in self.checks:
             for check in report.get('checks', []):
                 if check.get('kind') != 'tool_result':

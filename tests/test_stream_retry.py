@@ -569,6 +569,29 @@ LEAKED_DSML_SCREENSHOT = (
 )
 
 
+def test_reply_retries_keep_diagnostics_on_the_same_turn(tmp_path, monkeypatch):
+    from codepulse.request_trace import TurnTrace
+
+    retries = []
+
+    def record(trace, event, **values):
+        if event in {"empty_reply_retry", "malformed_tool_markup_detected"}:
+            retries.append((trace, event, values["iteration"], values["attempt"]))
+
+    monkeypatch.setattr(TurnTrace, "write", record)
+    events, provider = run(tmp_path, [
+        [StreamEnd(stop_reason="stop")],
+        [TextDelta(LEAKED_DSML_SCREENSHOT), StreamEnd(stop_reason="stop")],
+        [TextDelta("ok"), StreamEnd(stop_reason="stop")],
+    ])
+    assert error_of(events) is None and provider.calls == 3
+    assert [entry[1:] for entry in retries] == [
+        ("empty_reply_retry", 1, 1),
+        ("malformed_tool_markup_detected", 1, 1),
+    ]
+    assert retries[0][0] is retries[1][0]
+
+
 def test_detect_leaked_tool_markup_variants_and_exclusions():
     from codepulse.agent.runner_stream import detect_leaked_tool_markup
 

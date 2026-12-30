@@ -11,18 +11,49 @@ import asyncio
 import csv
 import io
 import json
+import os
 import re
 import time
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
-from ..llm import Message, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
+from ..llm import Message, Request, StreamEnd, System, TextDelta, ToolCallComplete, ToolUseBlock, stream_request
 from ..llm.errors import ResponseIncompleteError
 from ..request_trace import begin_auxiliary_trace, error_metadata, record_stream_end
+from ..spec_constraints import strip_code_fences
 
-_OPT = re.compile(r"最优|更优|最大|最高|最佳|optimal|maximi[sz]|highest|best\b", re.I)
-_PROOF = re.compile(r"证明|解释|说明|排除|依据|论证|为何|为什么|prove|justify|explain|why\b", re.I)
+if TYPE_CHECKING:
+    from ..conversation import Conversation
+    from ..tool import Registry
+
+_LITERAL = re.compile(r"""`[^`\n]*`|“[^”\n]*”|「[^」\n]*」|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)""")
+_NEGATED_CLAUSE = re.compile(
+    r"(?:不(?:要|用|必|需|得|许|允许)|无[需须]|禁止|勿|避免|(?:^|[请，,。；;！？!?\s])别|"
+    r"\b(?:not|never|without|don't|no need to)\b)[^，,。；;！？!?.\n]*", re.I,
+)
+# An optional action can be declined on either side of the verb. Strip just
+# that phrase so a separate, affirmative instruction in the same sentence survives.
+_OPTIONAL_ACTION = r"(?:回读|读回|重新读取|证明|解释|说明|论证)"
+_OPTIONAL_NOUN = r"(?:proof|explanation|justification|read[ -]?back|re-?read)"
+_DECLINED_ACTION = re.compile(
+    rf"不\s*(?:再|做|作|提供|给出|进行)?\s*{_OPTIONAL_ACTION}"
+    rf"|{_OPTIONAL_ACTION}\s*(?:就|也|都)?\s*(?:不(?:用|必|需要)|无[需须])了?(?=\s*(?:$|[，,。；;！？!?.]))"
+    rf"|\bno\s+{_OPTIONAL_NOUN}(?:\s+is)?\s+(?:needed|required|necessary)\b"
+    rf"|\b{_OPTIONAL_NOUN}\s+(?:is\s+)?not\s+(?:needed|required|necessary)\b",
+    re.I,
+)
+
+
+def requested_prose(goal: str) -> str:
+    """Conservative signal for optional hints only. Never rewrite the actual user request."""
+    prose = strip_code_fences(goal, preserve_offsets=False)
+    prose = _DECLINED_ACTION.sub(" ", _LITERAL.sub(" ", prose))
+    return _NEGATED_CLAUSE.sub(" ", prose)
+
+
+_OPT = re.compile(r"最优|更优|最大|最高|最佳|\b(?:optimal(?:ity)?|maximi[sz]\w*|highest|best)\b", re.I)
+_PROOF = re.compile(r"证明|解释|说明|排除|依据|论证|为何|为什么|\b(?:prove|proof|justify|explain|why)\b", re.I)
 _ADD = re.compile(
     r"新增|追加|增加|增收|补入|补货|入库|收到|调高|上调|补充|存入|退回|到账|增加了|add(?:ed)?\b|received\b|deposit(?:ed)?\b",
     re.I,
@@ -250,14 +281,20 @@ def solve(options: list[Option], capacity: int, conflicts: list[list[str]], orde
     )
 
 
+def source_lines(text: str) -> list[str]:
+    """Remove the read tool's line-number gutter before treating digits as evidence."""
+    lines = text.strip("\r\n").splitlines()
+    if all(re.match(r"^\s*\d+\t", line) for line in lines):
+        return [line.split("\t", 1)[1] for line in lines]
+    return lines
+
+
 def read_table(text: str, *, min_columns: int = 3) -> list[list[str]] | None:
     if not 10 < len(text) <= 6000:
         return None
-    lines = text.strip("\r\n").splitlines()
+    lines = source_lines(text)
     if not 3 <= len(lines) <= 15:
         return None
-    if all(re.match(r"^\s*\d+\t", line) for line in lines):
-        lines = [line.split("\t", 1)[1] for line in lines]
     sep = "\t" if "\t" in lines[0] else ","
     try:
         rows = [
@@ -283,22 +320,23 @@ _CAPACITY = re.compile(
 )
 
 
-def _grounded_capacity(goal: str, capacity: int) -> bool:
+def _declared_capacity(goal: str) -> str | None:
     # Counts, prices and deadlines can all occur in the same sentence.
     # Never select one of several possible bounds without a matching label.
     limits = set(_CAPACITY.findall(goal))
     if limits:
-        return limits == {str(capacity)}
-    return _NUMBER.findall(goal) == [str(capacity)] and bool(
-        re.search(r"上限|不超过|至多|最多|at most|up to|≤", goal, re.I)
-    )
+        return next(iter(limits)) if len(limits) == 1 else None
+    numbers: list[str] = _NUMBER.findall(goal)
+    if len(numbers) == 1 and re.search(r"上限|不超过|至多|最多|at most|up to|≤", goal, re.I):
+        return numbers[0]
+    return None
 
 
 def certificate(table: list[list[str]], schema: dict[str, Any], goal: str) -> str:
     header = table[0]
     cap = schema["capacity"]
     ordered = schema["ordered"]
-    if type(cap) is not int or not _grounded_capacity(goal, cap) or type(ordered) is not bool:
+    if type(cap) is not int or _declared_capacity(goal) != str(cap) or type(ordered) is not bool:
         raise ValueError("ungrounded capacity")
     columns = [schema[k] for k in ("id", "cost", "benefit", "due", "requires") if schema.get(k) is not None]
     if len(columns) != len(set(columns)) or set(columns) != set(header):
@@ -387,35 +425,111 @@ capacity 填用户明确的整数总上限，ordered 为布尔值，执行顺序
 depends 为用户在表外明确要求的依赖二元数组列表，方向为 [依赖方,前置方]，excludes 为互斥二元数组列表。两者元素都用字符串，空列表填 []。"""
 
 
-def _source_tables(history: Sequence[Message], min_columns: int) -> list[list[list[str]]]:
-    reads: set[str] = set()
-    tables: list[list[list[str]]] = []
+def _source_key(path: str, cwd: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.join(cwd, path)))
+
+
+@dataclass(frozen=True)
+class TableSource:
+    path: str
+    version: str
+    rows: list[list[str]]
+
+    def same_file(self, other: TableSource, cwd: str) -> bool:
+        return bool(self.path and other.path and _source_key(self.path, cwd) == _source_key(other.path, cwd))
+
+    def current(self, registry: Registry, conv: Conversation) -> bool:
+        # Unversioned histories can only be checked against recorded mutations.
+        if not self.version:
+            return True
+        from ..tool.files import ReadFile
+
+        reader = registry.get("read")
+        return isinstance(reader, ReadFile) and reader.matches_read_version(conv, self.path, self.version)
+
+
+async def source_current(source: TableSource | None, registry: Registry, conv: Conversation) -> bool:
+    if source is None:
+        return False
+    return not source.version or await asyncio.to_thread(source.current, registry, conv)
+
+
+def _source_tables(history: Sequence[Message], cwd: str = "") -> list[TableSource]:
+    """Replay completed calls in order. A mutation is not evidence of the new rows."""
+    calls: dict[str, ToolUseBlock] = {}
+    tables: dict[str, TableSource] = {}
     for m in history[-40:]:
         if m.role == "user" and not m.tool_results:
-            reads.clear()
+            calls.clear()
             tables.clear()
-        reads.update(
-            c.tool_use_id
-            for c in m.tool_uses
-            if c.name == "read"
-            and not any(c.input.get(k) for k in ("limit", "offset", "outline", "count_rows", "stat"))
-        )
+        calls.update((c.tool_use_id, c) for c in m.tool_uses)
         for result in m.tool_results:
-            if not result.is_error and result.tool_use_id in reads:
-                rows = read_table(result.content, min_columns=min_columns)
-                if rows and rows not in tables:
-                    tables.append(rows)
-    return tables
+            call = calls.pop(result.tool_use_id, None)
+            if call is None or result.is_error:
+                continue
+            args = call.input
+            if call.name == "apply_patch" and tables:
+                from ..tool.apply_patch import extract_patch_targets
+                try:
+                    for _, target in extract_patch_targets(str(args.get("patch", ""))):
+                        tables.pop(_source_key(target, cwd), None)
+                except ValueError:
+                    # A compacted patch may no longer identify the changed files.
+                    tables.clear()
+                continue
+            path = args.get("path")
+            path = path if isinstance(path, str) else ""
+            if call.name in {"write", "edit"}:
+                if path:
+                    tables.pop(_source_key(path, cwd), None)
+                else:
+                    tables.clear()
+                continue
+            if call.name != "read":
+                continue
+            source = _source_key(path, cwd) if path else f"\0{call.tool_use_id}"
+            old = tables.get(source)
+            same_version = bool(old and result.data_version and result.data_version == old.version)
+            if "byte_offset" in args or any(args.get(k) for k in ("limit", "offset", "outline", "count_rows", "stat")):
+                if result.data_version and not same_version:
+                    tables.pop(source, None)
+                continue
+            rows = read_table(result.content, min_columns=2)
+            if rows:
+                tables[source] = TableSource(path, result.data_version, rows)
+            elif not same_version:
+                # An already-read receipt keeps the previous full result only
+                # when it carries exactly the same version.
+                tables.pop(source, None)
+    return list(tables.values())
 
 
-def evidence_table(goal: str, history: Sequence[Message]) -> list[list[str]] | None:
-    if len(goal) > 2000 or not (_OPT.search(goal) and _PROOF.search(goal) and _NUMBER.search(goal)):
+def evidence_table(
+    goal: str, history: Sequence[Message], *, prose: str | None = None,
+) -> list[list[str]] | None:
+    source = evidence_source(goal, history, prose=prose)
+    return source.rows if source else None
+
+
+def evidence_source(
+    goal: str, history: Sequence[Message], *, prose: str | None = None, cwd: str = "",
+) -> TableSource | None:
+    """Only request a projection for constraints the local verifier could certify."""
+    if len(goal) > 2000:
         return None
-    tables = _source_tables(history, 2)
-    return tables[0] if len(tables) == 1 and len(tables[0][0]) >= 3 else None
+    if prose is None:
+        prose = requested_prose(goal)
+    if not (_OPT.search(prose) and _PROOF.search(prose)):
+        return None
+    capacity = _declared_capacity(prose)
+    if capacity is None or (prose != goal and capacity != _declared_capacity(goal)):
+        return None
+    tables = _source_tables(history, cwd)
+    return tables[0] if len(tables) == 1 and len(tables[0].rows[0]) >= 3 else None
 
 
-def swapped_lookup(history: Sequence[Message], content: object) -> bool:
+def swapped_lookup(history: Sequence[Message], content: object, *, registry: Registry | None = None,
+                   conv: Conversation | None = None, cwd: str = "") -> bool:
     """Detect a complete key-for-label substitution, without guessing column names.
 
     Only warn when a referenced two-column lookup has a unique key shared
@@ -426,17 +540,17 @@ def swapped_lookup(history: Sequence[Message], content: object) -> bool:
     output = read_table(content, min_columns=2)
     if not output:
         return False
-    tables = _source_tables(history, 2)
-    for table in tables:
+    tables = _source_tables(history, cwd)
+    for source in tables:
+        table = source.rows
         if len(table[0]) != 2:
             continue
         for i, key in enumerate(table[0]):
             label = table[0][1 - i]
-            if (
-                label not in output[0]
-                or key in output[0]
-                or not any(key in other[0] and label not in other[0] for other in tables)
-            ):
+            if label not in output[0] or key in output[0]:
+                continue
+            related = [other for other in tables if key in other.rows[0] and label not in other.rows[0]]
+            if not related:
                 continue
             keys = {r[i] for r in table[1:]}
             labels = {r[1 - i] for r in table[1:]}
@@ -448,7 +562,10 @@ def swapped_lookup(history: Sequence[Message], content: object) -> bool:
                 and not values & labels
                 and "" not in values
             ):
-                return True
+                if registry is None or conv is None:
+                    return True
+                if source.current(registry, conv) and any(other.current(registry, conv) for other in related):
+                    return True
     return False
 
 

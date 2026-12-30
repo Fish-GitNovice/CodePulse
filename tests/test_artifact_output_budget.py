@@ -164,7 +164,7 @@ def test_explicit_output_budget_is_not_overridden_by_thinking_discovery(tmp_path
     provider._explicit_output_budget = True
 
     collect(provider, conv, tmp_path)
-    assert provider.budgets == [8192, 16_384]
+    assert [budget or provider._max_output_tokens for budget in provider.budgets] == [1024, 1024]
     assert provider._max_output_tokens == 1024
 
 

@@ -118,7 +118,7 @@ def test_parallel_history_instances_merge_and_refuse_stale_rewind(tmp_path):
     assert restored.rewind(1, restore_files=False)[1][0].content == "second"
 
 
-def test_summary_is_not_user_evidence_and_recovery_respects_cjk_budget():
+def test_summary_is_not_user_evidence_and_recovery_respects_cjk_budget(tmp_path):
     from codepulse.compact.const import FILE_SNAPSHOT_TOKEN_LIMIT
     from codepulse.compact.recovery import _snapshot_text
     from codepulse.conversation import Conversation, text_units
@@ -132,7 +132,8 @@ def test_summary_is_not_user_evidence_and_recovery_respects_cjk_budget():
     conversation.add_user("真实发言")
     assert json.loads(snapshot(conversation)) == [
         {"role": "assistant", "content": "done"}, {"role": "user", "content": "真实发言"}]
-    extractor = MemoryExtractor(object(), object())
+    from codepulse.memory.manager import MemoryManager
+    extractor = MemoryExtractor(object(), MemoryManager(tmp_path, user_dir=tmp_path / 'user'))
     assert asyncio.run(extractor.extract(json.dumps([{"role": "user", "content": summary}]), raise_errors=True)) == []
     for char in ("汉", "𠀀", "a"):
         snippet = _snapshot_text(char * 6000)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 import hashlib
 import os
 from contextlib import ExitStack, contextmanager
@@ -96,6 +97,7 @@ class MemoryFile:
     type: str
     body: str
     header: dict
+    version: str = ''
 
 
 class MemoryManager:
@@ -159,7 +161,8 @@ class MemoryManager:
                     if (not path.is_file() or stat.st_nlink != 1 or stat.st_size > MAX_NOTE_BYTES
                             or secret_file_name(str(path))):
                         continue
-                    header, body = parse_frontmatter(path.read_text(encoding="utf-8"))
+                    raw_note = path.read_bytes()
+                    header, body = parse_frontmatter(raw_note.decode("utf-8"))
                     deadline = _expiry(header.get("expires_at"))
                     if expired != (deadline is not None and deadline <= now):
                         continue
@@ -170,7 +173,7 @@ class MemoryManager:
                     name = str(header.get("name") or header.get("title") or path.stem)
                     desc = str(header.get("description") or next((line for line in body.splitlines() if line.strip()), ""))
                     memories.append(MemoryFile(path, scope, redact(name)[0][:200], redact(desc)[0][:300],
-                                               kind, body, header))
+                                               kind, body, header, hashlib.sha256(raw_note).hexdigest()))
                 except (OSError, ValueError, RuntimeError, yaml.YAMLError, AttributeError):
                     continue
         # Preserve deterministic order within ties without letting an ASCII
@@ -338,7 +341,22 @@ class MemoryManager:
             raise ValueError("记忆路径越界")
         return path
 
-    def apply(self, actions: list[dict]) -> list[str]:
+    def _generation(self, scope: str, directory: Path) -> str:
+        base = self._validated_dir(scope, directory)
+        if base is None:
+            raise ValueError("记忆目录越界")
+        try:
+            with plain_child(base, Path(".generation")).open("rb") as handle:
+                return handle.read(64).decode("ascii")
+        except FileNotFoundError:
+            return ""
+
+    def generations(self):
+        with self._write_guard():
+            return {scope: self._generation(scope, directory)
+                    for scope, directory in (("user", self.user_dir), ("project", self.project_dir))}
+
+    def apply(self, actions: list[dict], *, generations=None, versions=None) -> list[str]:
         saved = []
         changed: set[str] = set()
         with self._write_guard():
@@ -365,6 +383,12 @@ class MemoryManager:
                         continue
                     directory = self.user_dir if scope == "user" else self.project_dir
                     path = self._safe_path(directory, filename)
+                    if generations is not None and self._generation(scope, directory) != generations.get(scope):
+                        continue
+                    if operation in ("update", "delete") and versions is not None:
+                        expected = versions.get((scope, filename))
+                        if not expected or not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                            continue
                     old_header = {}
                     if path.exists():
                         if operation == "create":
@@ -460,6 +484,9 @@ class MemoryManager:
             return removed
 
     def clear(self, scope: str = "project") -> str:
+        return self.clear_result(scope)[1]
+
+    def clear_result(self, scope: str = "project") -> tuple[bool, str]:
         deleted = failed = 0
         if scope not in {"project", "user", "all"}:
             raise ValueError("scope must be project, user or all")
@@ -475,6 +502,8 @@ class MemoryManager:
                     failed += 1
                     continue
                 try:
+                    # Invalidate even pending creates, including for a currently empty scope.
+                    atomic_write(plain_child(base, Path(".generation")), uuid.uuid4().hex, mode=0o600)
                     files = list(directory.iterdir())
                 except FileNotFoundError:
                     continue
@@ -499,8 +528,8 @@ class MemoryManager:
             except OSError:
                 failed += 1
         if failed:
-            return f"未能完全清空 {scope} 范围的长期记忆。已删除 {deleted} 条笔记，{failed} 项操作失败，请检查文件权限后重试。"
-        return f"已清空 {scope} 范围的长期记忆。"
+            return False, f"未能完全清空 {scope} 范围的长期记忆。已删除 {deleted} 条笔记，{failed} 项操作失败，请检查文件权限后重试。"
+        return True, f"已清空 {scope} 范围的长期记忆。"
 
 class Manager(MemoryManager):
     """Compatibility facade matching the provider-aware API."""

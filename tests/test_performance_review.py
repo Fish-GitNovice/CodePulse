@@ -283,7 +283,7 @@ def test_merged_stream_keeps_individual_delivery_identities():
     from codepulse.stream_contract import initialState
 
     renderer = SimpleNamespace(_pending_ids=set(), _pending_events=[], state=initialState,
-                               replaying_history=False, requesting=SimpleNamespace(stop=lambda: None),
+                               replaying_history=False, _stop_requesting_timer=lambda: None,
                                timer=SimpleNamespace(isActive=lambda: True))
     a = {"t": "text.delta", "text": "a"}
     for event in (a, {"t": "text.delta", "text": "b"}):

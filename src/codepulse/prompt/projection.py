@@ -57,10 +57,23 @@ def _core(profile: str) -> str:
 
 
 @lru_cache(maxsize=4)
-def _stable_core(profile: str) -> str:
-    """工具集无关的稳定前缀：固定模块剔除全部随工具集变化的部分。"""
+def _stable_core(profile: str, can_ask: bool) -> str:
+    """Project the built-in policy onto the available confirmation channel."""
     from . import assemble_system
-    return str(assemble_system([m for m in fixed_modules() if m.name not in TOOL_SCOPED_MODULES]))
+    core = str(assemble_system([m for m in fixed_modules() if m.name not in TOOL_SCOPED_MODULES]))
+    if can_ask:
+        return core
+    # Only adapt bundled instructions. Never rewrite user policy or memory.
+    return (core.replace("同轮调用 ask_user 给出具体选项等待二次确认（有 ask_user 时勿仅用纯正文“请回复确认”收尾）",
+                         "在正文给出具体选项，暂停并等待用户明确二次确认")
+                .replace("同轮调用 ask_user 给出具体选项等待明确二次确认（有 ask_user 时勿仅用纯正文询问收尾）",
+                         "在正文给出具体选项，暂停并等待用户明确二次确认")
+                .replace("这类暂停用 ask_user 把回合停在等待态（选项写成“我已完成，继续”这类完成信号），"
+                         "不要写一段说明就结束回合——回合一旦结束，任务就断在这里，用户只能重新描述一遍",
+                         "说明所需操作并暂停，收到用户确认后继续")
+                .replace("不用 ask_user 索取", "不在正文索取权限")
+                .replace("用 ask_user", "用正文提问并暂停")
+                .replace("本轮 ask_user", "正文提问"))
 
 
 @lru_cache(maxsize=64)
@@ -79,16 +92,16 @@ def is_builtin_system_prompt(system: str) -> bool:
     return system.startswith(_core(_active_profile()))
 
 
-def project_system_prompt(system: str) -> str:
-    """工具集恒定的稳定前缀；自定义策略与指令/记忆/角色后缀原样保留。
+def project_system_prompt(system: str, *, can_ask: bool = True) -> str:
+    """按确认渠道选择内置规则，自定义策略与指令/记忆/角色后缀原样保留。
 
-    不再接受工具名：逐轮变化的工具边界已移到 ``render_tool_guidance``，留在稳定
+    逐轮变化的工具边界已移到 ``render_tool_guidance``，留在稳定
     前缀里会让每次工具集变化都打断整段缓存。"""
     profile = _active_profile()
     core = _core(profile)
     if not system.startswith(core):
         return system
-    return _stable_core(profile) + system[len(core):]
+    return _stable_core(profile, can_ask) + system[len(core):]
 
 
 def render_tool_guidance(tool_names: Iterable[str]) -> str:

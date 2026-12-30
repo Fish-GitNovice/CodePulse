@@ -154,7 +154,11 @@ def test_memory_extractor_skips_bracketed_prose_prefix(tmp_path):
         def _one_line(self, text):
             return text
 
-        def apply(self, actions):
+        def generations(self):
+            return {}
+
+        def apply(self, actions, *, generations, versions):
+            assert generations == versions == {}
             self.applied = actions
             return [a["title"] for a in actions]
 

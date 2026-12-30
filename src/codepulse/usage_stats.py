@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import math
 import os
@@ -82,6 +83,16 @@ class ModelPrice:
         return (max(0, fresh) * self.fresh + max(0, output) * self.output + max(0, cached) * self.cached) / 1_000_000
 
 
+@lru_cache(maxsize=512)
+def _static_model_price(low: str, currency: str) -> ModelPrice | None:
+    for patterns, (fresh, output, cached) in _MODEL_PRICING_PER_M:
+        if any(_model_matches_pattern(low, pat) for pat in patterns):
+            scale = _APPROX_CNY_PER_USD if currency == "CNY" else 1.0
+            basis = f"参考价 · 美元兑人民币约 {scale:g}" if currency == "CNY" else "参考价"
+            return ModelPrice(fresh * scale, output * scale, cached * scale, basis)
+    return None
+
+
 def model_price(model: str, currency: str, timestamp: float | None = None) -> ModelPrice | None:
     low = (model or "").strip().lower()
     if currency not in {"USD", "CNY"} or not low:
@@ -106,12 +117,7 @@ def model_price(model: str, currency: str, timestamp: float | None = None) -> Mo
             basis += "（未校正节假日）"
         fresh, output, cached = _DEEPSEEK_PEAK[series][currency]
         return ModelPrice(fresh * scale, output * scale, cached * scale, basis)
-    for patterns, (fresh, output, cached) in _MODEL_PRICING_PER_M:
-        if any(_model_matches_pattern(low, pat) for pat in patterns):
-            scale = _APPROX_CNY_PER_USD if currency == "CNY" else 1.0
-            basis = f"参考价 · 美元兑人民币约 {scale:g}" if currency == "CNY" else "参考价"
-            return ModelPrice(fresh * scale, output * scale, cached * scale, basis)
-    return None
+    return _static_model_price(low, currency)
 
 
 def estimate_event_cost_usd(

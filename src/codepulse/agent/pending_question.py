@@ -12,8 +12,30 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from .decision import Clarification
+
+if TYPE_CHECKING:
+    from ..llm import Request
+    from .runner import Agent
+    from .runner_helpers import _TurnRunState
+    from .types import _Response
+
+
+def supports_text_confirmation(
+    agent: Agent, state: _TurnRunState, request: Request, response: _Response,
+) -> bool:
+    """Only the built-in non-tool confirmation channel can pause a text-only reply."""
+    from ..prompt.projection import is_builtin_system_prompt
+
+    return (
+        not agent.dont_ask and not agent.is_subagent and state.turn_contract is None
+        and is_builtin_system_prompt(agent.system)
+        and response.end is not None and response.end.stop_reason != 'refusal'
+        and not any(tool.get("name") == "ask_user" for tool in request.tools)
+    )
+
 
 # 只看回复尾部：中间出现的"问题 + 编号"是解释的一部分，不是停下来等回答。
 TAIL_CHARS = 1600

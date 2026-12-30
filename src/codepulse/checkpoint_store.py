@@ -210,6 +210,25 @@ class MessageStore:
             tail = node["parent"]
         return list(reversed(messages))
 
+    def is_recent_prefix(self, prefix: str, tail: str | None) -> bool:
+        """Check adjacent snapshots across compaction without scanning older roots."""
+        # A usual turn adds a user/assistant pair and a few tool messages.
+        # For longer gaps or unreadable nodes let collect verify all roots.
+        if tail == prefix:
+            return True
+        for _ in range(8):
+            if tail is None:
+                break
+            try:
+                node = self._read(tail)
+                self._message_key(node)
+                tail = node["parent"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+            if tail == prefix:
+                return True
+        return False
+
     def chain_counts(self, tail):
         """沿消息链回溯，返回 `{节点key: 从该节点到根的消息条数}`。
 

@@ -162,6 +162,7 @@ def test_browser_navigation_error_surfaces_net_code_and_lru_evicts_headless(tmp_
             ("headless_oldest", True, now - 50),
             ("headless_mid", True, now - 20),
             ("headless_recent", True, now - 5),
+            *((f"visible_{i}", False, now) for i in range(browser_mod.MAX_CONTEXTS - 4)),
         ]
         for key, is_hl, ts in entries:
             worker.contexts[key] = make_ctx(key)

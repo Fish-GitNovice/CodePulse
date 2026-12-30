@@ -65,7 +65,6 @@ from .errors import (
 from .serialization import build_openai_input
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import canonical_deepseek_slug, resolve_context_window
-from ..request_trace import record_transport
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -165,6 +164,8 @@ class OpenAIProvider:
             if reasoning_opts.get('effort') != 'none':
                 reasoning_opts.setdefault('summary', 'auto')
             kwargs['reasoning'] = reasoning_opts
+
+        from ..request_trace import record_transport
 
         record_transport(req, kwargs, 'openai')
 

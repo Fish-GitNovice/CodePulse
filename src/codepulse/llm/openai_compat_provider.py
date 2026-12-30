@@ -61,7 +61,6 @@ from .errors import (
 from .serialization import build_chat_completion_messages
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import canonical_deepseek_slug, resolve_context_window
-from ..request_trace import record_transport
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -82,6 +81,12 @@ class OpenAICompatProvider:
         self._connection_id = str(getattr(cfg, "connection_id", "") or cfg.name or "")
         self._max_output_tokens = output_budget(cfg)
         self._explicit_output_budget = cfg.max_output_tokens is not None
+        # DashScope's dated snapshot documents 384 Ki output. Do not infer
+        # the same capacity for similarly named models on other relays.
+        self.retry_output_ceiling = (
+            393_216 if self._endpoint_host == "dashscope.aliyuncs.com"
+            and cfg.model == "deepseek-v4.1-flash-1214" else None
+        )
         # 思考与正文共用 max_tokens：能力档位与压缩摘要靠这两个数把额度抬回来。
         self._reasoning_active = reasoning_active(cfg)
         # 档位在构造期已经烘进 cfg（with_reasoning_level），这里只留个标签给环境块。
@@ -158,12 +163,13 @@ class OpenAICompatProvider:
         context_role = os.getenv("CODEPULSE_CONTEXT_ROLE", "auto").strip().lower()
         if context_role not in {"auto", "system", "user"}:
             raise ValueError("CODEPULSE_CONTEXT_ROLE must be auto, system or user")
-        # Use one leading system message on strict endpoints. Keep the existing
-        # cache layout for unknown relays unless the operator opts into system.
+        # Metadata belongs to the application. Never splice it into user
+        # input or tool data, even when that could improve prefix reuse.
         in_system = context_role == "system" or (context_role == "auto" and self.chat_reasoning)
+        system_tail = context if in_system else ""
         stable = req.system.stable
-        if context and in_system:
-            stable = "\n\n".join(filter(None, (stable, context)))
+        if system_tail and in_system:
+            stable = "\n\n".join(filter(None, (stable, system_tail)))
         if stable:
             content: Any = stable
             if self._prompt_cache == 'ephemeral':
@@ -171,8 +177,8 @@ class OpenAICompatProvider:
                 if req.system.stable:
                     content.append({'type': 'text', 'text': req.system.stable,
                                     'cache_control': {'type': 'ephemeral'}})
-                if context and in_system:
-                    content.append({'type': 'text', 'text': context})
+                if system_tail and in_system:
+                    content.append({'type': 'text', 'text': system_tail})
             messages.insert(0, {"role": "system", "content": content})
         if context and not in_system:
             messages.append({"role": "user", "content": context})
@@ -212,6 +218,8 @@ class OpenAICompatProvider:
             kwargs["tools"] = build_tool_definitions(req.tools, "openai-compat", strict=self.strict_tools)
         if self._sampling_changes and req.audit is not None:
             req.audit("sampling_policy", changes=self._sampling_changes, reason=self._sampling_reason)
+        from ..request_trace import record_transport
+
         record_transport(req, kwargs, 'openai-compat')
 
         stop_reason = None

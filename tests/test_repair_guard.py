@@ -58,6 +58,26 @@ def test_copy_does_not_release_unrelated_or_negated_missing_target(tmp_path, goa
     assert guard.block('write', {'path': target}).code == 'missing_repair_target'
 
 
+@pytest.mark.parametrize("phrase", ["汇总到 results.csv", "汇总至results.csv", "汇总为 `results.csv`"])
+def test_aggregation_destination_is_new_and_only_the_named_output_is_allowed(tmp_path, phrase):
+    (tmp_path / "source.csv").write_text("id,value\na,1", encoding="utf8")
+    guard = RepairGuard(f"更新 source.csv，{phrase}。", str(tmp_path))
+    guard.observe_missing(str(tmp_path / "results.csv"))
+    assert guard.block("write", {"path": "results.csv"}) is None
+    protected = RepairGuard(f"读取 source.csv，{phrase}，禁止修改输入文件。", str(tmp_path))
+    assert protected.block("edit", {"path": "source.csv"}).code == "forbidden_modification"
+
+
+@pytest.mark.parametrize(("goal", "target"), [
+    ("更新 source.csv，汇总到 results.csv。", "source.csv"),
+    ("修改 results.csv，不要汇总到 results.csv。", "results.csv"),
+    ("更新 input/report.csv，汇总到 output/report.csv。", "input/report.csv"),
+])
+def test_aggregation_keeps_missing_inputs_and_negated_destinations_protected(tmp_path, goal, target):
+    guard = RepairGuard(goal, str(tmp_path))
+    assert guard.block("write", {"path": target}).code == "missing_repair_target"
+
+
 def test_missing_case_blocks_creation_and_existing_case_allows_repair(tmp_path):
     guard = RepairGuard('修复 test_calc.py 里失败的 test_mul，用例不存在时不要新增测试。', str(tmp_path))
     assert guard.block().code == 'repair_target_unverified'

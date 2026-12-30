@@ -6,9 +6,8 @@ Review diagnostics are separate from the conversation's context-usage anchor.
 """
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Sequence
-from contextlib import aclosing
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import json
@@ -16,11 +15,11 @@ import re
 import threading
 import time
 
-from ..llm import Message, Provider, Request, StreamEnd, System, TextDelta, ToolCallComplete, stream_request
+from ..llm import Message, Provider, Request, StreamEnd, System
+from ..llm.auxiliary import complete_auxiliary_text
 from ..llm.output import OutputContract
-from ..llm.errors import NetworkError, RateLimitError
 from ..request_trace import TurnTrace
-from ..prompt.reminder import SALUTATION
+from ..prompt.reminder import is_social_greeting
 from .pending_question import pending_choice
 
 
@@ -116,7 +115,33 @@ def requested_literal(text: str, user_text: str) -> bool:
     return bool(value and value in user_text and VERBATIM_REQUEST.search(user_text))
 
 
-def strip_leaked_system_reminders(text: str, *, user_texts: Sequence[str] = ()) -> str:
+def _current_read_sources(messages: Sequence[Message]) -> list[str]:
+    """Only actual successful reads in the active turn can attest file literals."""
+    sources = []
+    reads: set[str] = set()
+    for message in messages:
+        if message.role == "assistant":
+            reads.update(call.tool_use_id for call in message.tool_uses if call.name == "read" and call.tool_use_id)
+        elif message.tool_results:
+            for result in message.tool_results:
+                if result.tool_use_id in reads and not result.is_error and result.content:
+                    sources.append(re.sub(r"(?m)^ *\d+\t", "", result.content))
+        elif not message.turn_status:
+            reads.clear()
+            sources.clear()
+    return sources
+
+
+_LITERAL_BLOCK = re.compile(
+    r"<(context-summary|task-notification|system-reminder)(?:\s[^>\n]*)?>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def strip_leaked_system_reminders(
+    text: str, *, user_texts: Sequence[str] = (), messages: Sequence[Message] = (),
+    internal: str = "",
+) -> str:
     """Strip accidentally echoed `<system-reminder>`, `<context-summary>`, or `<task-notification>` tags.
 
     When the user explicitly asked about one of those tag names, preserves examples inside
@@ -137,17 +162,32 @@ def strip_leaked_system_reminders(text: str, *, user_texts: Sequence[str] = ()) 
         for u in user_texts
     )
 
-    def _clean_prose(seg: str) -> str:
+    def _clean_prose(seg: str, separator: str = '\n') -> str:
         out = seg
         sl = out.lower()
         if 'system-reminder' in sl:
-            out = _LEAKED_REMINDER_BLOCK_RE.sub('\n', out)
+            out = _LEAKED_REMINDER_BLOCK_RE.sub(separator, out)
             out = _STRAY_REMINDER_CLOSE_RE.sub('', out)
         if 'context-summary' in sl or 'task-notification' in sl:
-            out = _LEAKED_CONTEXT_BLOCK_RE.sub('\n', out)
+            out = _LEAKED_CONTEXT_BLOCK_RE.sub(separator, out)
             out = _STRAY_CONTEXT_CLOSE_RE.sub('', out)
         return out
 
+    # Preserve only complete, byte-identical data spans. Never exempt
+    # surrounding prose or an adjacent internal block from leak checks.
+    sources = _current_read_sources(messages)
+    if sources:
+        pieces = []
+        cursor = 0
+        for match in _LITERAL_BLOCK.finditer(text):
+            literal = match.group()
+            if literal in internal or not any(literal in source for source in sources):
+                continue
+            pieces.extend((_clean_prose(text[cursor:match.start()], ""), literal))
+            cursor = match.end()
+        if cursor:
+            pieces.append(_clean_prose(text[cursor:], ""))
+            return "".join(pieces)
     if (not has_rem or not user_mentions_rem) and (not has_ctx or not user_mentions_ctx):
         cleaned = _clean_prose(text)
     else:
@@ -216,7 +256,9 @@ def needs_review(draft: str) -> bool:
     return bool(risk if masked is draft else TAIL_RISK.search(masked[-TAIL_CHARS:]))
 
 
-_SCAN_CACHE: tuple[str, int, str, int, str] | None = None
+_SCAN_CACHE_MAX_ENTRIES = 16
+_SCAN_CACHE: OrderedDict[int, tuple[str, int, str, int, str]] | None = OrderedDict()
+_SCAN_CACHE_SEQ = 0
 _SCAN_CACHE_LOCK = threading.Lock()
 
 
@@ -274,33 +316,50 @@ def _mask_slice(draft: str, scan_from: int, window_start: int) -> tuple[str, int
 
 def _unprotected_tail(draft: str, visible: int) -> str:
     """Equivalent to _unprotected_text(draft)[visible:], scanning incrementally when draft grows."""
-    global _SCAN_CACHE
+    global _SCAN_CACHE, _SCAN_CACHE_SEQ
     if not any(ch in draft for ch in '`~"“「>'):
         return draft[visible:]
     n = len(draft)
     with _SCAN_CACHE_LOCK:
         cache = _SCAN_CACHE
-        if cache is not None:
-            prev_draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer = cache
+        if cache is None:
+            cache = OrderedDict()
+            _SCAN_CACHE = cache
+        matched_key: int | None = None
+        matched_entry: tuple[str, int, str, int, str] | None = None
+        for key in reversed(cache):
+            entry = cache[key]
+            prev_draft, prev_win_start, _, _, _ = entry
             if n >= len(prev_draft) and prev_win_start <= visible and draft.startswith(prev_draft):
-                if unclosed_closer and prev_resume <= visible:
-                    search_from = max(prev_resume + (3 if len(unclosed_closer) == 3 else 1), len(prev_draft) - 2)
-                    delta = draft[search_from:]
-                    closed_now = unclosed_closer in delta or (unclosed_closer in {'`', '"'} and '\n' in delta)
-                    if not closed_now:
-                        _SCAN_CACHE = (draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer)
-                        return ' ' * (n - visible)
-                if prev_resume >= visible:
-                    prefix = prev_win_masked[visible - prev_win_start : prev_resume - prev_win_start]
-                    suffix_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, prev_resume)
-                    tail_masked = prefix + suffix_masked
-                    _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
-                    return tail_masked
-                tail_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, visible)
-                _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
+                matched_key = key
+                matched_entry = entry
+                break
+        if matched_entry is not None and matched_key is not None:
+            prev_draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer = matched_entry
+            if unclosed_closer and prev_resume <= visible:
+                search_from = max(prev_resume + (3 if len(unclosed_closer) == 3 else 1), len(prev_draft) - 2)
+                delta = draft[search_from:]
+                closed_now = unclosed_closer in delta or (unclosed_closer in {'`', '"'} and '\n' in delta)
+                if not closed_now:
+                    cache[matched_key] = (draft, prev_win_start, prev_win_masked, prev_resume, unclosed_closer)
+                    cache.move_to_end(matched_key)
+                    return ' ' * (n - visible)
+            if prev_resume >= visible:
+                prefix = prev_win_masked[visible - prev_win_start : prev_resume - prev_win_start]
+                suffix_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, prev_resume)
+                tail_masked = prefix + suffix_masked
+                cache[matched_key] = (draft, visible, tail_masked, new_resume, new_closer)
+                cache.move_to_end(matched_key)
                 return tail_masked
+            tail_masked, new_resume, new_closer = _mask_slice(draft, prev_resume, visible)
+            cache[matched_key] = (draft, visible, tail_masked, new_resume, new_closer)
+            cache.move_to_end(matched_key)
+            return tail_masked
         tail_masked, new_resume, new_closer = _mask_slice(draft, 0, visible)
-        _SCAN_CACHE = (draft, visible, tail_masked, new_resume, new_closer)
+        _SCAN_CACHE_SEQ += 1
+        cache[_SCAN_CACHE_SEQ] = (draft, visible, tail_masked, new_resume, new_closer)
+        if len(cache) > _SCAN_CACHE_MAX_ENTRIES:
+            cache.popitem(last=False)
         return tail_masked
 
 
@@ -431,10 +490,6 @@ def apply_suffix(draft: str, suffix: str, user_text: str, *, latest_user: str | 
 
 _SOCIAL_REQUEST = re.compile(
     r'(?:你是谁[？?，,])?(?:你是谁|你?(?:能|可以)(?:帮我)?做什么|你(?:的)?能力怎么样|你都?知道些?什么)')
-_THANKS_USER = re.compile(
-    r'^(?:谢谢|多谢|谢啦|感谢|太感谢了?|辛苦了?)(?:[，,！!。\s]+'
-    r'(?:帮(?:了)?大忙(?:了)?|太有用了?|很有用|搞定了|解决了|明白了|懂了|收到|很清楚|清楚了|没问题了|好啦|可以了))?[！!。~～\s]*$'
-)
 _SOCIAL_END = re.compile(r'(?:^|(?<=[。！？!\n]))(?:' + _INVITATION + r')[。！!]*\s*\Z')
 _THANKS_END = re.compile(r'(?:不客气|不用谢|别客气|好的|太好了)[，, ]+(?P<tail>(?:' + _INVITATION + r')[。！!]*)\s*\Z')
 _GREETING_PITCH = re.compile(
@@ -462,7 +517,7 @@ def _social_trim(draft: str, messages: list[Message], visible_chars: int) -> str
             or last.tool_results or last.steering_id or len(last.content) > 40):
         return None
     question = last.content.strip()
-    greeting = bool(SALUTATION.fullmatch(question) or _THANKS_USER.fullmatch(question))
+    greeting = is_social_greeting(question)
     if greeting and len(messages) == 1 and len(draft) <= 48:
         pitch = _GREETING_PITCH.fullmatch(draft)
         if pitch and visible_chars <= pitch.end('hello'):
@@ -544,12 +599,12 @@ def _dedup_adjacent_duplicate_sentence(draft: str, visible_chars: int) -> str | 
 
 async def review_reply(provider: Provider, messages: list[Message], draft: str, *,
                        trace: TurnTrace | None = None, iteration: int = 0,
-                       screen: bool = False, visible_chars: int = 0) -> ReviewResult:
+                       screen: bool = False, visible_chars: int = 0, internal: str = "") -> ReviewResult:
     """Small no-tool review; at most one transient retry within one deadline."""
     if not draft.strip():
         return ReviewResult(draft, 'skipped')
     all_user_texts = [m.content for m in messages if m.role == 'user' and not m.tool_results and m.content]
-    sanitized = strip_leaked_system_reminders(draft, user_texts=all_user_texts)
+    sanitized = strip_leaked_system_reminders(draft, user_texts=all_user_texts, messages=messages, internal=internal)
     reminder_stripped = sanitized != draft
     if reminder_stripped:
         draft = sanitized
@@ -595,61 +650,39 @@ async def review_reply(provider: Provider, messages: list[Message], draft: str, 
         return ReviewResult(draft, 'skipped')
     record = lambda *args, **kwargs: None
     start = time.perf_counter()
-    answer, end = '', None
+    end: StreamEnd | None = None
+
+    def _on_attempt_start(rec: Callable[..., None], attempt_num: int) -> None:
+        nonlocal record
+        record = rec
+        rec('reply_review', action='started', attempt=attempt_num)
+
     try:
         contract = _review_contract()
         payload = json.dumps({'conversation': recent[::-1], 'draft': draft}, ensure_ascii=False)
         request = Request(messages=[Message('user', payload)], system=System(POLICY),
                           max_output_tokens=int(getattr(provider, '_max_output_tokens', None) or 1024),
                           managed_retries=True, routine_continuation=True, output_contract=contract)
-        from ..request_trace import begin_auxiliary_trace
-
-        async with asyncio.timeout(REVIEW_TIMEOUT):
-            for attempt in range(2):
-                record = (
-                    begin_auxiliary_trace(
-                        trace,
-                        request,
-                        iteration,
-                        purpose='reply_review',
-                        model=str(getattr(provider, 'model', '') or ''),
-                        provider=str(getattr(provider, 'name', '') or ''),
-                    )
-                    or (lambda *args, **kwargs: None)
-                )
-                record('reply_review', action='started', attempt=attempt+1)
-                try:
-                    async with aclosing(stream_request(provider, request)) as stream:
-                        async for event in stream:
-                            if isinstance(event, ToolCallComplete):
-                                raise ValueError('Review cannot call tools')
-                            if isinstance(event, TextDelta):
-                                answer += event.text
-                                if len(answer) > 8000:
-                                    raise ValueError('Review exceeds output bound')
-                            elif isinstance(event, StreamEnd):
-                                end = event
-                                break
-                    break
-                except (NetworkError, RateLimitError) as exc:
-                    from ..request_trace import error_metadata
-                    record('request_error', **error_metadata(exc), purpose='reply_review')
-                    remaining = REVIEW_TIMEOUT-(time.perf_counter()-start)
-                    delay = max(0.1, getattr(exc, 'retry_after', None) or 0.1)
-                    if attempt or remaining < delay+0.5:
-                        raise
-                    record('reply_review', action='retry', delay_seconds=delay)
-                    await asyncio.sleep(delay)
-                    answer, end = '', None
-        if end is None or end.stop_reason not in {'stop', 'end_turn', 'stop_sequence'}:
+        result = await complete_auxiliary_text(
+            provider,
+            request,
+            purpose='reply_review',
+            trace=trace,
+            iteration=iteration,
+            timeout=REVIEW_TIMEOUT,
+            max_output_chars=8000,
+            max_retries=1,
+            min_retry_margin=0.5,
+            on_attempt_start=_on_attempt_start,
+            on_retry=lambda rec, delay: rec('reply_review', action='retry', delay_seconds=delay),
+            tool_call_error=lambda: ValueError('Review cannot call tools'),
+            overflow_error=lambda: ValueError('Review exceeds output bound'),
+        )
+        end = result.end
+        record = result.record
+        if not result.complete or end is None:
             raise ValueError('Incomplete review')
-        record('response', stop_reason=end.stop_reason, response_id=end.response_id,
-               response_model=end.response_model, input_tokens=end.input_tokens,
-               output_tokens=end.output_tokens, cache_read=end.cache_read,
-               cache_write=end.cache_creation or end.cache_write,
-               input_includes_cache=end.input_includes_cache, usage_available=end.usage_available,
-               purpose='reply_review')
-        suffix = json.loads(contract.validate(answer))['suffix']
+        suffix = json.loads(contract.validate(result.text))['suffix']
         revised = apply_suffix(draft, suffix, '\n'.join(user_texts),
                                latest_user=user_texts[0] if user_texts else '')
         status = 'invalid' if revised is None else ('trimmed' if revised != draft else 'accepted')

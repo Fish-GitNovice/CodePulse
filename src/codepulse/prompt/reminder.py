@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
+from ..spec_constraints import describes_input_length, strip_code_fences
+
 
 def system_reminder(body: str, *, role: str = "") -> str:
     # role 非空时输出 data-role 属性（如 message-queue），供模型侧按来源分类；
@@ -34,12 +36,17 @@ _PURE_THANKS_RE = re.compile(
 )
 
 
+def is_social_greeting(text: str) -> bool:
+    """Use the same full-message test before generation and during reply review."""
+    return bool(SALUTATION.fullmatch(text) or _PURE_THANKS_RE.fullmatch(text))
+
+
 def reply_focus(text: str) -> str:
     """Short first-round style cues. Never select tools or substitute a reply."""
     if len(text) > 160:
         return ''
     text = text.strip()
-    if SALUTATION.fullmatch(text) or _PURE_THANKS_RE.fullmatch(text):
+    if is_social_greeting(text):
         return '纯寒暄时只回一句短问候，如“你好！”，不追加问题。单纯致谢时只回礼，不重复回答、不追问、不加客套邀约。'
     if re.fullmatch(r'你都?知道些?什么[？?。]*', text):
         return '只用一两句日常用语概括熟悉的领域和需要现查的信息，不展开工具、权限、记忆机制或自我介绍。'
@@ -82,7 +89,6 @@ def plan_reminder(full: bool) -> str:
     return system_reminder(_PLAN_FULL if full else _PLAN_CONCISE)
 
 
-_FENCE_STRIP_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
 _PERM_PREF_RE = re.compile(
     r"(?:长期|永久|整个会话|整个对话|全程|接下来凡是|一直|始终|一律|"
     r"(?:默认都(?:用|以|按|给|回答|回复|输出|带|保持)|(?:回答|回复|输出|代码|对话)默认|默认有[一二两三四五\d]+个偏好)|"
@@ -163,7 +169,7 @@ _MAX_ITEMS_RE = re.compile(
     re.I,
 )
 _ONE_SENT_PER_ITEM_RE = re.compile(
-    r"每(?:步|条|项|点|行)\s*(?:一|1)\s*句话|分别(?:给出?|写|用|说明)?\s*(?:一|1)\s*句话",
+    r"每(?:步|条|项|点|行|段)\s*(?:总结成|概括成|用|写成)?\s*(?:一|1)\s*句话|分别(?:给出?|写|用|说明)?\s*(?:一|1)\s*句话",
     re.I,
 )
 _PER_ITEM_PREFIX_RE = re.compile(r"(?:每|单)(?:个|条|行|步|项|段|句|页|款|列)(?:要点|条目|标题|摘要|描述)?\s*(?:字数|长度)?\s*$")
@@ -194,7 +200,7 @@ _VERBATIM_TASK_RE = re.compile(r"原样保留|逐字|一字不改|一字不差|�
 _CODE_ONLY_RE = re.compile(
     r"(?:只|仅)(?:输出|给|返回|要)\s*(?:一个)?\s*(?:完整)?\s*"
     r"(?:Python|SQL|CSS|YAML|TypeScript|JS|Go|Rust|代码)?\s*代码块|"
-    r"(?:只要|只给)代码(?:块)?|绝不要在代码块外写",
+    r"(?:只要|只给)代码(?:块)?(?=[，,。！？!\s]|$)|绝不要在代码块外写",
     re.I,
 )
 _COPY_READY_RE = re.compile(
@@ -251,10 +257,6 @@ class TurnUxSpec:
     value_only: bool = False
     no_process_report: bool = False
     link_only: bool = False
-
-
-def _strip_code_fences(text: str) -> str:
-    return _FENCE_STRIP_RE.sub(" ", text)
 
 
 def _is_compacted_summary(msg: Any) -> bool:
@@ -355,7 +357,7 @@ def _parse_max_chars(texts: Sequence[str]) -> int | None:
     for t in texts:
         plain = re.sub(r"\*{1,2}|`", "", t)
         for m in _MAX_CHARS_RE.finditer(plain):
-            if _PER_ITEM_PREFIX_RE.search(plain[:m.start()]):
+            if _PER_ITEM_PREFIX_RE.search(plain[:m.start()]) or describes_input_length(plain[:m.start()]):
                 continue
             num_s = m.group(1) or m.group(2) or m.group(3)
             if num_s:
@@ -442,20 +444,20 @@ def _parse_required_keep_terms(texts: Sequence[str]) -> tuple[str, ...]:
 def _collect_active_constraints(active_prior: Sequence[str], latest: str) -> tuple[str, ...]:
     """Build compact carryover constraints from prior turns of the same task."""
     notes: list[str] = []
-    latest_exact, latest_max = _parse_item_counts([latest])
-    latest_has_count = (latest_exact is not None) or (latest_max is not None)
-
+    # Only the last explicit item count carries forward, and only if still current.
+    last_count = -1
+    count_note = ""
+    if _parse_item_counts([latest]) == (None, None):
+        for idx in reversed(range(len(active_prior))):
+            ex, mx = _parse_item_counts([active_prior[idx]])
+            if ex is not None or mx is not None:
+                last_count = idx
+                count_note = f"条数/步数限恰好 {ex} 项" if ex is not None else f"条数/步数不超过 {mx} 项"
+                break
     for idx, t in enumerate(active_prior):
         parts: list[str] = []
-        if not latest_has_count:
-            ex, mx = _parse_item_counts([t])
-            if ex is not None or mx is not None:
-                later_has_count = any(
-                    any(x is not None for x in _parse_item_counts([u]))
-                    for u in active_prior[idx + 1:]
-                )
-                if not later_has_count:
-                    parts.append(f"条数/步数限恰好 {ex} 项" if ex is not None else f"条数/步数不超过 {mx} 项")
+        if idx == last_count:
+            parts.append(count_note)
         if _ONE_SENT_PER_ITEM_RE.search(t):
             parts.append("每步/每条限一句话，独立分列")
         if _RETAIN_STEPS_RE.search(t):
@@ -474,11 +476,16 @@ def _collect_active_constraints(active_prior: Sequence[str], latest: str) -> tup
 
 def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
     """Extract the active turn's verifiable UX & multi-turn constraint specification."""
+    spec, _ = _turn_context(messages)
+    return spec
+
+
+def _turn_context(messages: Sequence[Any]) -> tuple[TurnUxSpec | None, list[str]]:
+    """Share one history pass without retaining preferences on the public spec."""
     user_msgs = _extract_user_texts(messages)
     if not user_msgs:
-        return None
-    latest = _strip_code_fences(user_msgs[-1]).strip()
-    prior = [_strip_code_fences(t).strip() for t in user_msgs[:-1]]
+        return None, []
+    *prior, latest = [strip_code_fences(t, preserve_offsets=False).strip() for t in user_msgs]
     is_task_switch = bool(prior and _TASK_SWITCH_RE.search(latest))
     active_prior = [] if is_task_switch or _CANCEL_PREF_RE.search(latest) else _active_task_prior(prior)
     persistent_prior = _active_preferences(prior, latest, messages)
@@ -493,10 +500,9 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         for t in [*persistent_prior, latest]
     ):
         explicit_max_chars = None
-    sent_sources = [t for t in persistent_prior if not _parse_item_counts([t])[0]] + [latest]
-    explicit_max_sentences = None if is_detailed else _parse_max_sentences(sent_sources)
-    latest_pref_has_items = any(_parse_item_counts([t])[0] for t in persistent_prior)
-    if latest_pref_has_items and explicit_max_sentences == 1 and not _ONE_SENTENCE_RE.search(latest):
+    sent_prefs = [t for t in persistent_prior if not _parse_item_counts([t])[0]]
+    explicit_max_sentences = None if is_detailed else _parse_max_sentences([*sent_prefs, latest])
+    if len(sent_prefs) < len(persistent_prior) and explicit_max_sentences == 1 and not _ONE_SENTENCE_RE.search(latest):
         explicit_max_sentences = None
     exact_items, max_items = _parse_item_counts(task_turns)
     if exact_items is None and max_items is None and persistent_prior and not is_detailed:
@@ -513,8 +519,13 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
             exact_items, max_items = p_ex, p_mx
     one_sent_per_item = any(_ONE_SENT_PER_ITEM_RE.search(t) for t in task_turns)
     command_only = bool(_COMMAND_ONLY_RE.search(latest))
-    code_only = bool(_CODE_ONLY_RE.search(latest))
-    value_only = bool(_VALUE_ONLY_RE.search(latest)) and not is_detailed and not command_only and not code_only
+    asks_for_explanation = bool(re.search(
+        r'(?:并且?|顺便|同时|还要|另外|附上|再给|请)[^，。！？\n]{0,10}(?:解释|说明|分析)', latest,
+    )) and not re.search(r'(?:不要|无需|禁止|不必)(?:任何)?(?:解释|说明)', latest)
+    code_only = bool(_CODE_ONLY_RE.search(latest)) and not asks_for_explanation
+    function_return = bool(re.search(r'(?:函数|方法|接口|function\b|def\s).{0,100}?(?:只|仅)返回', latest, re.I))
+    value_only = (bool(_VALUE_ONLY_RE.search(latest)) and not is_detailed and not command_only
+                  and not code_only and not asks_for_explanation and not function_return)
     link_only = bool(_LINK_ONLY_RE.search(latest)) and not is_detailed
     no_process_report = bool(_NO_PROCESS_REPORT_RE.search(latest)) and not is_detailed
     plain_text = any(_PLAIN_TEXT_RE.search(t) for t in task_turns) and not bool(
@@ -527,7 +538,7 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
     required_keep_terms = _parse_required_keep_terms(task_turns)
     active_constraints = _collect_active_constraints(active_prior, latest)
 
-    return TurnUxSpec(
+    spec = TurnUxSpec(
         latest_text=latest,
         active_prior=tuple(active_prior),
         is_task_switch=is_task_switch,
@@ -549,6 +560,7 @@ def extract_turn_ux_spec(messages: Sequence[Any]) -> TurnUxSpec | None:
         no_process_report=no_process_report,
         link_only=link_only,
     )
+    return spec, persistent_prior
 
 
 def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool = False) -> str:
@@ -561,23 +573,20 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
     explicit item/step structures without collapsing them, and reinforces corrections.
     Never modifies tools, permissions, or persisted conversation history.
     """
-    user_msgs = _extract_user_texts(messages)
-    if not user_msgs:
-        return ""
-    spec = extract_turn_ux_spec(messages)
+    spec, persistent_prior = _turn_context(messages)
     if spec is None:
         return ""
 
     latest = spec.latest_text
-    prior = [_strip_code_fences(t).strip() for t in user_msgs[:-1]]
+    copy_ready = bool(_COPY_READY_RE.search(latest))
     cues: list[str] = []
 
     # 1. Persistent session preferences (only active, non-superseded; safely parses <context-summary> sec 6)
-    persistent_notes = [t[:140] for t in _active_preferences(prior, latest, messages)]
+    persistent_notes = [t[:140] for t in persistent_prior[-2:]]
     if persistent_notes:
         cues.append(
             "【长期偏好】保持本会话当前生效的长期偏好（新偏好覆盖冲突旧偏好，除非本轮明确声明例外）："
-            + " | ".join(persistent_notes[-2:])
+            + " | ".join(persistent_notes)
         )
 
     # 2. Explicit task switch / temporary constraint isolation
@@ -625,7 +634,7 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
             cues.append("【纯代码块】仅输出单个代码块，代码块之外禁止任何文字、道歉、解释或调用示例。")
         elif spec.value_only:
             cues.append("【仅输出目标值】仅输出用户要求的那一个结果/版本号/数值本身，即便中途修正了路径或做了多步核对，也禁止附加解释、过程说明或前缀。")
-        elif _COPY_READY_RE.search(latest):
+        elif copy_ready:
             cues.append("【直接交付】仅输出用户要的成品本身，禁止加“好的/修改如下：/xxx如下。/抱歉”等前缀、多余引号或结语。")
 
         if spec.plain_text:
@@ -638,7 +647,7 @@ def reply_strategy_reminder(messages: Sequence[Any], *, has_json_contract: bool 
         cues.append("【负面约束】输出前逐条自检本轮及前轮所有“不要/禁止/不能出现/原样保留”条款，做到零违背。")
 
     # 5. Multi-turn refinement / correction continuity (prevent repeating mistakes)
-    if spec.active_prior and (_CORRECTION_SIGNAL_RE.search(latest) or _COPY_READY_RE.search(latest)):
+    if spec.active_prior and (_CORRECTION_SIGNAL_RE.search(latest) or copy_ready):
         chain = [t[:85] for t in spec.active_prior[-3:] if t]
         cues.append(
             "【多轮修正】同时满足本任务前序有效要求（"

@@ -27,7 +27,7 @@ _SUFFIXES = {
 }
 _RECENT_IMAGES = 8
 _FILENAME_HASH_LEN = 24
-MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_HISTORY_FILES = 256
 MAX_IMAGE_FILES = 8192
 
@@ -198,6 +198,52 @@ def _image_fields(row: dict[str, Any]) -> Iterator[dict[str, Any]]:
     for result in row.get('tool_results', []):
         if result.get('image') is not None:
             yield result['image']
+
+
+def prune_unreferenced_images(directory: Path, histories: list[Path], protected: str = "") -> None:
+    """Only retire generated blobs whose owning history was rotated away.
+
+    Run under the compaction transaction lock after a successful commit. A
+    malformed index or unreadable retained history must leave all blobs intact.
+    """
+    folder = directory / "images"
+    index = folder / "index.json"
+    if not index.is_file() or is_link(folder) or is_link(index):
+        return
+    records = json.loads(index.read_bytes())
+    if not isinstance(records, list) or not records:
+        return
+    filenames = re.compile(r'[0-9a-f]{24}\.(?:png|jpe?g|gif|webp)')
+    live = set(filenames.findall(protected))
+    for history in histories:
+        if is_link(history) or history.stat().st_size > MAX_ARCHIVE_BYTES:
+            return
+        # History contains both archive_image fields and recovery paths in text.
+        data = history.read_text(encoding="utf-8")
+        if not isinstance(json.loads(data), list):
+            return
+        live.update(filenames.findall(data))
+    retained = {history.name for history in histories}
+    candidates = set()
+    for record in records:
+        name = Path(record["path"]).name
+        owner = Path(record["history"])
+        if (not filenames.fullmatch(name) or not re.fullmatch(r'[0-9a-f]{64}', record["id"])
+                or not name.startswith(record["id"][:_FILENAME_HASH_LEN]) or owner.name in retained
+                or owner.suffix != '.json' or owner.parent.name != directory.name
+                or Path(record["path"]).parent.name != folder.name):
+            live.add(name)
+        else:
+            candidates.add(name)
+    stale = candidates - live
+    if not stale:
+        return
+    remaining = [r for r in records if Path(r["path"]).name not in stale]
+    atomic_write(index, json.dumps(remaining, ensure_ascii=False, indent=2))
+    for name in stale:
+        path = folder / name
+        if not is_link(path):
+            path.unlink(missing_ok=True)
 
 
 def load_compaction_history(path: Path) -> list[dict[str, Any]]:

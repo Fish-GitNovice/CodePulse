@@ -458,11 +458,11 @@ def test_p1_2_value_only_ux_spec_and_calibration_guard():
     assert audit_reply_ux(msgs, refusal, spec=spec) == []
 
 
-# ── P1-3: Thinking model explicit 8K cap jumps to 32K on thinking_exhausted ──
+# ── P1-3: Thinking model respects explicit 8K cap on thinking_exhausted ──
 
 
-def test_p1_3_thinking_exhausted_on_explicit_8k_jumps_to_32k_and_recovers(tmp_path):
-    """D1-011 regression: conventional max_output_tokens=8192 jumps to 32,768 on thinking exhaustion."""
+def test_p1_3_thinking_exhausted_on_explicit_cap_recovers_within_budget(tmp_path):
+    """D1-011 regression: retry may adjust guidance but must respect the explicit output limit."""
     thinking_chunk = "梳理在线迁移五个阶段与双写回滚细节。" * 40
 
     class _Thinking8KProvider:
@@ -496,7 +496,7 @@ def test_p1_3_thinking_exhausted_on_explicit_8k_jumps_to_32k_and_recovers(tmp_pa
 
     events = asyncio.run(_run())
     assert not any(ev.err for ev in events)
-    assert provider.budgets == [None, 32_768]
+    assert provider.budgets == [None, 8_192]
     assert provider._max_output_tokens == 8_192
     assert "迅速收敛思考" in provider.reminders[1]
     assert events[-1].done and events[-1].outcome == "answered"

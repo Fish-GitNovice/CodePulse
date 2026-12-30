@@ -72,7 +72,6 @@ from .serialization import build_anthropic_messages
 from .tools import build_tool_definitions, complete_tool_call
 from .validator import canonical_deepseek_slug, resolve_context_window
 from ..reasoning import output_budget, reasoning_active, reasoning_floor, reasoning_label, reasoning_reserve
-from ..request_trace import record_transport
 
 if TYPE_CHECKING:
     from ..conversation import Conversation
@@ -293,6 +292,8 @@ class AnthropicProvider:
         # 5. 工具 schema：浅拷贝打缓存断点（工具轮次才会用到）
         if req.tools:
             kwargs["tools"] = _mark_last_tool_for_cache(build_tool_definitions(req.tools, "anthropic"))
+        from ..request_trace import record_transport
+
         record_transport(req, kwargs, 'anthropic')
 
         # Deltas may interleave. Never share an argument or signature buffer between indices.

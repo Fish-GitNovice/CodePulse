@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Collection
 from dataclasses import dataclass, field
@@ -23,10 +24,22 @@ from .types import CANCELLED_NOTICE, MAX_ITERATIONS_NOTICE, Event, PlanMode, _Re
 if TYPE_CHECKING:  # pragma: no cover
     from ..llm.output import OutputContract
     from .budget import TurnBudget
+    from .decision_evidence import TableSource
     from .progress import ToolProgress
 
 DEFAULT_ESTIMATE_REQUEST = estimate_request
 _T = TypeVar("_T")
+
+
+def decision_evidence_enabled() -> bool:
+    """Enable legacy quantitative/DP decision guards only when opted in or in legacy profile."""
+    raw = os.getenv("CODEPULSE_DECISION_CHECK", "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    from ..harness_profile import is_legacy
+    return is_legacy()
 
 
 def pkg_symbol(name: str, fallback: _T) -> _T:
@@ -82,11 +95,13 @@ class _TurnRunState:
     auto_compaction_min_messages: int = 0
     auto_compaction_stalled_count: int = 0
     truthfulness_repair_used: bool = False
-    decision_table: list[list[str]] | None = None
+    decision_table: TableSource | None = None
+    decision_schema: dict[str, Any] | None = None
     decision_report: str = ""
     quantity_checkpoint: str = ""
     quantitative_review_used: bool = False
     active_response: _Response | None = None
+    repair_draft: str | None = None
     response_saved: bool = False
     pending_calls: list[ToolCallComplete] = field(default_factory=list)
     completed_results: list[ToolResultBlock] = field(default_factory=list)
@@ -236,10 +251,13 @@ def is_synthetic_text(text: str) -> bool:
     return text in _SYNTHETIC_TEXTS or text.startswith(MAX_ITERATIONS_NOTICE)
 
 
-def extract_final_text(conv: Conversation) -> str:
+def extract_final_text(conv: Conversation, *, execution_id: str = '') -> str:
+    """Use the latest user turn, even when compaction replaced its history prefix."""
     for message in reversed(conv.history):
         if message.role == "user" and not message.tool_results:
             break
+        if execution_id and message.execution_id and message.execution_id != execution_id:
+            continue
         if (message.role == "assistant" and message.turn_status != "repair_retry"
                 and message.content and not is_synthetic_text(message.content)):
             return message.content

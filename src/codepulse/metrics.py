@@ -53,7 +53,14 @@ def _prune_turn_metrics(directory: Path, *, max_files: int | None = None) -> Non
         pass
 
 CATEGORIES = ('system', 'environment', 'tools', 'reminder', 'history', 'skill_block')
-AUXILIARY_PURPOSES = frozenset({'reply_review', 'compact', 'ui_review', 'memory'})
+AUXILIARY_PURPOSES = frozenset({
+    'reply_review',
+    'reply_calibration',
+    'decision_check',
+    'compact',
+    'ui_review',
+    'memory',
+})
 KNOWN_PURPOSES = frozenset({'main', *AUXILIARY_PURPOSES})
 KNOWN_OUTCOMES = frozenset({'answered', 'blocked', 'failed', 'interrupted', 'needs_input'})
 KNOWN_STOP_REASONS = (

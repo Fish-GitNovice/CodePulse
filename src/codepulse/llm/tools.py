@@ -142,8 +142,6 @@ def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
-import threading
-
 _ACCEPTS_NULL_CACHE: dict[int, tuple[dict[str, Any], bool]] = {}
 _ACCEPTS_NULL_LOCK = threading.Lock()
 

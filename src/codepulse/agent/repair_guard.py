@@ -30,7 +30,7 @@ _NAME = r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*'
 # 「写 diagnosis.md」这类交付物措辞本身就是创建授权：用户点名要一个还不存在的
 # 文件时，把它当成"缺失需保护"的目标会让模型连它都写不出来（评测里连续三次
 # 被 missing_repair_target 挡下，最后只能把答案贴在聊天里）。
-_COPY_DEST = re.compile(r'复制[成到为至]|另存为')
+_NAMED_DEST = re.compile(r'复制[成到为至]|另存为|汇总[到至为成]')
 _COMPLETE_DELIVERABLE = (
     r'完成(?:[这该新]?(?:些|份|个)?)?'
     r'(?:包代码|源码|代码|模块|包|实现|测试(?:用例|文件)?|单测|脚本|报告|文档|工具|项目|程序|CLI)'
@@ -44,7 +44,7 @@ _CREATION = re.compile(
     r'新增|新建|创建|添加|补充|补上|补一份|补写|补齐|补全|加一个|加一项|补一个|补一项|实现|开发|搭建|制作|编写'
     r'|' + _COMPLETE_DELIVERABLE +
     r'|移到|移至|移动到|迁移到|拆分[为成出]|拆成|转成|转换为|转为|导出[为到成]'
-    r'|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|复制[成到为至]|另存为|生成|落盘'
+    rf'|写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|{_NAMED_DEST.pattern}|生成|落盘'
     r'|\b(?:add|create|implement|build|develop|write|save|output|generate|split\s+into|convert\s+to|export\s+to)\b', re.I)
 _NEGATED_CREATION_RE = re.compile(
     r"(?:不要|不许|禁止|无需|无须|不需要|不允许|不能|不可|不得|不准|切勿|勿|不必|不用|不是|并非|不|避免|别|"
@@ -52,7 +52,7 @@ _NEGATED_CREATION_RE = re.compile(
     r"(?:新建|新增|创建|添加|补充|补上|补一份|补写|补齐|补全|加一个|加一项|补一个|补一项|实现|"
     + _COMPLETE_DELIVERABLE + r"|"
     r"移到|移至|移动到|迁移到|拆分[为成出]|拆成|转成|转换为|转为|导出[为到成]|"
-    r"写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|复制[成到为至]|另存为|生成|落盘|"
+    rf"写到|写入|写进|写|输出为|输出到|输出|保存为|保存到|{_NAMED_DEST.pattern}|生成|落盘|"
     r"creat(?:e|ing)|add(?:ing)?|implement(?:ing)?|writ(?:e|ing)|sav(?:e|ing)|output|generat(?:e|ing)|split|convert|export)[^，,。;；\n]*",
     re.I,
 )
@@ -332,9 +332,9 @@ def _authorized(target: _Target, clauses: list[str]) -> bool:
     for part in clauses:
         action = _CREATION.search(part)
         tail = part[action.end():] if action else ''
-        # A copy authorizes only its named destination, never a source or
-        # another file sharing its basename. No symbol creation is implied.
-        if action and _COPY_DEST.fullmatch(action.group()):
+        # Copy and aggregation authorize only the named destination, never
+        # a source or another file sharing its basename.
+        if action and _NAMED_DEST.fullmatch(action.group()):
             destination = _PATH.match(tail.lstrip(" \t\x60'\"“"))
             if destination and target.kind == 'file' and Path(destination.group()) in (Path(target.name), target.path):
                 return True
@@ -388,7 +388,7 @@ def _scan_workspace_filenames(root: Path) -> dict[str, list[Path]]:
             name = entry.name
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if depth < _SCAN_MAX_DEPTH and name not in _SCAN_SKIP_DIRS:
+                    if depth < _SCAN_MAX_DEPTH and name not in _SCAN_SKIP_DIRS and not name.startswith('.venv'):
                         queue.append((Path(entry.path), depth + 1))
                 elif entry.is_file(follow_symlinks=False):
                     rel = Path(entry.path).relative_to(root)
@@ -455,12 +455,15 @@ class RepairGuard:
     def __init__(self, goal: str, cwd: str, *, tool_names: Collection[str] = ()) -> None:
         # Chinese verbs and file names are both \w. Split action prefixes
         # before matching paths, keeping the original message untouched.
-        if '复制' in goal or '另存为' in goal or '不改' in goal:
-            goal = re.sub(r'''(?<![A-Za-z0-9_/'"“\x60\\.-])(复制[成到为至]|另存为|不改(?!成|为|变)动?)(?=[\w./\\-])''',
+        if '不改' in goal or _NAMED_DEST.search(goal):
+            goal = re.sub(rf'''(?<![A-Za-z0-9_/'"“\x60\\.-])({_NAMED_DEST.pattern}|不改(?!成|为|变)动?)(?=[\w./\\-])''',
                           r'\1 ', goal)
         self._state: dict[_Target, str] = {}
         root = Path(cwd).resolve()
         self._root = root
+        self._verified_inherited: set[_Target] = set()
+        self._base_methods: dict[Path, dict[str, set[str]]] = {}
+        self._inherited: dict[_Target, list[tuple[Path, str, str]]] = {}
         self._forbidden_paths: set[Path] = set()
         self._forbidden_dirs: set[Path] = set()
         self._deliverable_paths: set[Path] = set()
@@ -551,10 +554,10 @@ class RepairGuard:
                             if (root / candidate).is_file() and not (root / relative).exists():
                                 relative = candidate
                     if relative.parent == Path('.') and not explicit_root and not (root / relative).exists():
-                        is_copy_dest = bool(
-                            pos >= 0 and re.search(r'(?:复制[成到为至]|另存为)\s*[`\'"]?$', goal[clause_lo:pos])
+                        is_named_dest = bool(
+                            pos >= 0 and re.search(rf'(?:{_NAMED_DEST.pattern})\s*[`\'"]?$', goal[clause_lo:pos])
                         )
-                        if not is_copy_dest:
+                        if not is_named_dest:
                             resolved_sub = resolve_bare_in_workspace(relative.name, sent_lo, clause_lo, pos)
                             if resolved_sub is not None:
                                 relative = resolved_sub
@@ -603,6 +606,11 @@ class RepairGuard:
             span_re = _tool_invocation_span_re(tool_names)
             key_context = span_re.sub(' ', clean)
             key_context = _REPLACEMENT_VALUE_RE.sub(' ', key_context)
+            # Error names describe symptoms, unless explicitly named as keys above.
+            key_context = re.sub(
+                r'(?<![A-Za-z0-9_.])' + _NAME + r'[\x60"’”]*\s*(?=报错|异常|错误信息|error\b)',
+                ' ', key_context, flags=re.I,
+            )
             inferred_keys = re.findall(
                 r'(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[A-Za-z][A-Za-z0-9_]*_[A-Za-z0-9_]+)(?![A-Za-z0-9_])',
                 key_context,
@@ -721,12 +729,12 @@ class RepairGuard:
             if pos < 0:
                 continue
             action = _CREATION.search(part)
-            copy = action and _COPY_DEST.fullmatch(action.group())
-            for match in _PATH.finditer(part, action.end() if action and copy else 0):
+            named_dest = action and _NAMED_DEST.fullmatch(action.group())
+            for match in _PATH.finditer(part, action.end() if action and named_dest else 0):
                 path = resolve_target(match.group(), pos + match.start())
                 if path is not None and path.is_relative_to(root):
                     self._deliverable_paths.add(path)
-                if copy:
+                if named_dest:
                     break
 
         def collect_dirs(segment: str) -> set[Path]:
@@ -949,6 +957,8 @@ class RepairGuard:
             resolved = Path(path).resolve()
         except (OSError, ValueError, RuntimeError):
             return
+        self._base_methods.pop(resolved, None)
+        self._verify_inherited_methods()
         for target, status in self._state.items():
             if target.path == resolved and status != 'authorized':
                 self._state[target] = 'missing'
@@ -980,9 +990,12 @@ class RepairGuard:
             resolved = Path(path).resolve()
         except (OSError, ValueError, RuntimeError):
             return
+        if resolved.suffix.lower() in {'.py', '.pyi'} and resolved.is_relative_to(self._root):
+            self._observe_inheritance(resolved, source)
         selected = [target for target, status in self._state.items()
                     if target.path == resolved and status != 'authorized']
         if not selected:
+            self._verify_inherited_methods()
             return
         for target in selected:
             if target.kind == 'file':
@@ -1004,6 +1017,54 @@ class RepairGuard:
             return
         for target in selected:
             self._state[target] = 'present' if target.kind == 'file' else states.get(target, 'unverified')
+
+        self._verify_inherited_methods()
+
+    def _observe_inheritance(self, path: Path, source: str) -> None:
+        # Resolve only direct sibling imports from full read snapshots. Never
+        # import project code or open additional files outside the read tool.
+        if not any(t.kind == 'symbol' for t in self._state):
+            return
+        self._base_methods.pop(path, None)
+        for target in list(self._inherited):
+            if target.path == path:
+                self._verified_inherited.discard(target)
+                del self._inherited[target]
+        try:
+            body = ast.parse(source).body
+        except (SyntaxError, ValueError, RecursionError):
+            return
+        imports = {
+            alias.asname or alias.name: (path.with_name(node.module + '.py'), alias.name)
+            for node in body if isinstance(node, ast.ImportFrom) and node.level <= 1
+            and node.module and '.' not in node.module
+            for alias in node.names
+        }
+        classes = [node for node in body if isinstance(node, ast.ClassDef)]
+        self._base_methods[path] = {
+            cls.name: {m.name for m in cls.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            for cls in classes
+        }
+        for target in self._state:
+            if target.path == path and target.kind == 'symbol':
+                owner, _, method = target.name.rpartition('.')
+                self._inherited[target] = [
+                    (*imports[base.id], method)
+                    for cls in classes if not owner or owner == cls.name
+                    for base in cls.bases if isinstance(base, ast.Name) and base.id in imports
+                ]
+
+    def _verify_inherited_methods(self) -> None:
+        for target, candidates in self._inherited.items():
+            status = self._state.get(target)
+            if status == 'unverified' or (target in self._verified_inherited and status == 'present'):
+                verified = any(method in self._base_methods.get(path, {}).get(cls, set())
+                               for path, cls, method in candidates)
+                self._state[target] = 'present' if verified else 'unverified'
+                if verified:
+                    self._verified_inherited.add(target)
+                else:
+                    self._verified_inherited.discard(target)
 
     @staticmethod
     def _python_names(source: str) -> tuple[set[str], bool]:
@@ -1224,6 +1285,8 @@ class RepairGuard:
         if stat_failed:
             reason = ('另外，以下目标连存在性探测都失败（多半被杀软/索引器占用或无权限），'
                       'read 大概率同样失败：' + ', '.join(sorted(set(stat_failed))) + '。')
+        if any(self._inherited.get(target) for target, _ in unresolved):
+            reason += '若目标方法继承自其他模块，请完整读取对应父类定义文件以核实。'
         return Result('操作前须先用 read 或当前可用的文件读取工具完整读取被指名的文件，确认目标确实存在；'
                       '局部读取只能确认可见声明，不能证明缺失。动态定义或无法解析时仍未核实，'
                       '请说明限制或由用户明确授权新增目标，不得补造对象。' + reason,
