@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import io
 from collections import OrderedDict
 from copy import deepcopy
 import hashlib
@@ -17,7 +18,7 @@ from zipfile import ZipFile
 
 from codepulse.child_env import filtered_environment
 from codepulse.worker_launch import worker_argv
-from .document_text import DOCUMENT_SIZE_LIMIT, _check_package
+from .document_text import DOCUMENT_SIZE_LIMIT, MAX_COLUMNS, MAX_ROWS, _check_package
 
 CALC_CELLS = 5000
 CALC_FORMULAS = 200
@@ -49,9 +50,23 @@ def _spreadsheet(path, report):
     report['sheets'] = []
     try:
         for sheet in book:
-            report['sheets'].append({'name': sheet.title, 'rows': sheet.max_row, 'columns': sheet.max_column})
-            for row_index, row in enumerate(sheet.iter_rows(max_row=min(sheet.max_row or 1, 5000), max_col=min(sheet.max_column or 1, 128)), 1):
+            # The optional worksheet dimension is a hint. Streaming writers may
+            # omit it, and other producers sometimes leave a stale A1:A1.
+            sheet.reset_dimensions()
+            extent = {'name': sheet.title, 'rows': 0, 'columns': 0}
+            report['sheets'].append(extent)
+            for row_index, row in enumerate(sheet.iter_rows(), 1):
+                extent['rows'] = row_index
+                extent['columns'] = max(extent['columns'], len(row))
+                if row_index > MAX_ROWS:
+                    report['calculation'] = {'status': 'unverified', 'reason': '数据范围超过预算'}
+                    report['warnings'].append('仅检查了部分单元格，未核算整个表格')
+                    return
                 for column_index, cell in enumerate(row, 1):
+                    if column_index > MAX_COLUMNS:
+                        report['calculation'] = {'status': 'unverified', 'reason': '数据范围超过预算'}
+                        report['warnings'].append('仅检查了部分单元格，未核算整个表格')
+                        return
                     visited += 1
                     if visited > CALC_CELLS:
                         report['warnings'].append('表格超过 5000 单元格的自动核算范围；请按任务用脚本处理所需范围')
@@ -74,30 +89,28 @@ def _spreadsheet(path, report):
                         cells[key] = None
                     else:
                         cells[key] = value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
-            if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 128:
-                report['calculation'] = {'status': 'unverified', 'reason': '数据范围超过预算'}
-                report['warnings'].append('仅检查了部分单元格，未核算整个表格')
-                return
-        report['cell_errors'] = errors[:30]
-        report['formula_count'] = len(targets)
-        if errors:
-            report['status'] = 'issues_found'
-            report['warnings'].append('发现 Excel 错误值，请修复后交付')
         if len(targets) > CALC_FORMULAS:
             report['calculation'] = {'status': 'unverified', 'reason': '超过 200 个公式的自动核算预算'}
         elif targets:
             report['calculation'] = _calculate(cells, targets)
             cache = load_workbook(path, read_only=True, keep_links=False, data_only=True)
             cached = {}
+            needed = set(targets)
             try:
                 for sheet in cache:
-                    for row in sheet.iter_rows(max_row=min(sheet.max_row or 1, 5000), max_col=min(sheet.max_column or 1, 128)):
+                    if not needed:
+                        break
+                    sheet.reset_dimensions()
+                    for index, row in enumerate(sheet.iter_rows(max_col=MAX_COLUMNS), 1):
+                        if index > MAX_ROWS or not needed:
+                            break
                         for cell in row:
                             if not hasattr(cell, 'coordinate'):
                                 continue
                             key = "'[BOOK.XLSX]" + sheet.title.replace("'", "''").upper() + "'!" + cell.coordinate
-                            if key in targets:
+                            if key in needed:
                                 cached[key] = cell.value
+                                needed.discard(key)
             finally:
                 cache.close()
             for entry in report['calculation'].get('results', []):
@@ -125,12 +138,17 @@ def _spreadsheet(path, report):
         else:
             report['calculation'] = {'status': 'not_needed', 'reason': '没有公式'}
     finally:
+        report['cell_errors'] = errors[:30]
+        report['formula_count'] = len(targets)
+        if errors:
+            report['status'] = 'issues_found'
+            report['warnings'].append('发现 Excel 错误值，请修复后交付')
         book.close()
         if cache is not None:
             cache.close()
 
 
-_VALIDATION_VERSION = 2
+_VALIDATION_VERSION = 3
 _VALIDATION_CACHE = OrderedDict()
 _CACHE_LOCK = threading.RLock()
 _VALIDATION_LOCKS = [threading.RLock() for _ in range(32)]
@@ -186,6 +204,7 @@ def validate_file(path, cancelled=None):
             report['status'] = 'invalid'
             report['warnings'].append('校验期间文件内容发生变化，必须重新校验')
             return report
+        report['content_sha256'] = digest.hex()
         complete = (report['status'] == 'structure_valid'
                     and report.get('layout', {}).get('status', 'rendered') == 'rendered'
                     and report.get('calculation', {}).get('status') in (None, 'not_needed', 'checked'))
@@ -285,7 +304,7 @@ def _validate_file(path, cancelled=None):
                 json.loads(raw)
             elif suffix in {'.jsonl', '.ndjson'}:
                 line_count = 0
-                for line_no, line in enumerate(raw.splitlines(), 1):
+                for line_no, line in enumerate(raw.split('\n'), 1):
                     stripped = line.strip()
                     if not stripped:
                         continue
@@ -302,7 +321,7 @@ def _validate_file(path, cancelled=None):
                 import tomllib
                 tomllib.loads(raw)
             elif suffix in {'.csv', '.tsv'}:
-                rows = csv.reader(raw.splitlines(), delimiter='\t' if suffix == '.tsv' else ',')
+                rows = csv.reader(io.StringIO(raw, newline=''), delimiter='\t' if suffix == '.tsv' else ',', strict=True)
                 report['rows'] = sum(1 for _ in rows)
             elif suffix == '.py':
                 compile(raw, str(path), 'exec')

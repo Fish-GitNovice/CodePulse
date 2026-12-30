@@ -385,6 +385,8 @@ class _TuiTranscriptMixin:
             synced=True,
         )
         self.context_runtime.reset_for_new_session()
+        if pending := self._task_inbox.pop(meta.session_id, []):
+            self.context_runtime.append_reminders(pending)
         reader = self.registry.get("read")
         if hasattr(reader, "clear_read_cache"):
             reader.clear_read_cache()

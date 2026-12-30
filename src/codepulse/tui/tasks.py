@@ -37,7 +37,12 @@ async def consume_task_done(app) -> None:
             continue
         if task.name.startswith("team:"):
             continue  # team mailbox delivers this result and wakes the lead
-        app.context_runtime.append_reminders([build_task_notification(task)])
+        notification = build_task_notification(task)
+        sid = getattr(task, "session_id", "")
+        if sid and sid != getattr(app.context_runtime, "session_id", ""):
+            app._task_inbox.setdefault(sid, []).append(notification)
+            continue
+        app.context_runtime.append_reminders([notification])
 
 
 __all__ = ["build_task_notification", "consume_task_done"]

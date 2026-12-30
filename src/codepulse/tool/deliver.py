@@ -35,7 +35,7 @@ class Deliver(BaseTool):
     timeout = 150
 
     async def _execute(self, args: dict[str, Any]) -> Result:
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         from ..artifacts import capture_artifact_snapshot, record_workspace_deliverable
         from ..permission.rule import secret_file_name
         caller = current_caller()
@@ -102,6 +102,11 @@ class Deliver(BaseTool):
                 if summary:
                     payload['summary'] = summary
             snapshot = capture_artifact_snapshot(path, session_dir) if (can_validate and session_dir is not None) else None
+            if can_validate and raw_report.get('content_sha256'):
+                digest = raw_report['content_sha256']
+                payload['content_sha256'] = digest
+                if snapshot is not None and snapshot.sha256 != digest:
+                    return Result("校验后文件已变化，请重新交付", True, "file_changed")
             if snapshot is not None:
                 payload['snapshot'] = snapshot.to_dict()
             if can_validate and session_id:

@@ -1,6 +1,7 @@
 """Document pagination, stale-cache protection, failure paths and real delivery samples."""
 import asyncio
 from concurrent.futures import CancelledError, ThreadPoolExecutor
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -193,6 +194,65 @@ def test_real_renderer_and_homework_delivery(tmp_path):
     assert report['word']['layout']['pages'] >= 3
     assert len(report['page_images']) == report['word']['layout']['pages']
     assert report['originals_unchanged'] and report['numeric_answers_checked']
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows private MSI installer')
+def test_renderer_setup_respects_runtime_home_and_rejects_bad_download(tmp_path, monkeypatch):
+    from scripts import setup_document_renderer as setup
+
+    home = tmp_path / 'private'
+    monkeypatch.setenv('CODEPULSE_HOME', str(home))
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path / 'default')
+    broken = tmp_path / 'incomplete.msi'
+    broken.write_bytes(b'incomplete download')
+    monkeypatch.setattr(sys, 'argv', ['setup_document_renderer.py', '--msi', str(broken)])
+    monkeypatch.setattr(setup.subprocess, 'run', lambda *a, **kw: pytest.fail('unverified MSI executed'))
+    with pytest.raises(ValueError, match='SHA-256 mismatch'):
+        setup.main()
+    assert (home / 'runtimes').is_dir()
+    assert not (home / 'runtimes/document-renderer.json').exists()
+    assert not (tmp_path / 'default').exists()
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows private MSI installer')
+@pytest.mark.parametrize('record', ['{', '{}', '{"executable":"relative.com"}', '{"executable":null}'])
+def test_renderer_setup_repairs_invalid_manifest_without_reusing_old_install(tmp_path, monkeypatch, record):
+    from scripts import setup_document_renderer as setup
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('CODEPULSE_HOME', str(tmp_path))
+    monkeypatch.delenv('CODEPULSE_SOFFICE', raising=False)
+    (tmp_path / 'relative.com').touch()
+    root = tmp_path / 'runtimes'
+    old = root / f'libreoffice-{setup.VERSION}' / 'program' / 'soffice.com'
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b'previous')
+    manifest = root / 'document-renderer.json'
+    manifest.write_text(record, encoding='utf-8')
+    package = tmp_path / 'test.msi'
+    package.write_bytes(b'test package')
+    monkeypatch.setattr(sys, 'argv', ['setup_document_renderer.py', '--msi', str(package)])
+    calls = []
+
+    def extract(command, **kwargs):
+        calls.append(command)
+        target = next(arg.removeprefix('TARGETDIR=') for arg in command if arg.startswith('TARGETDIR='))
+        binary = Path(target) / 'program' / 'soffice.com'
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b'new')
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(setup.subprocess, 'run', extract)
+    with pytest.raises(ValueError, match='SHA-256 mismatch'):
+        setup.main()
+    assert not calls and manifest.read_text(encoding='utf-8') == record
+    monkeypatch.setattr(setup, 'SHA256', setup.sha256(package.read_bytes()).hexdigest())
+    setup.main()
+    selected = layout.renderer_executable()
+    assert selected == Path(json.loads(manifest.read_text(encoding='utf-8'))['executable'])
+    assert selected.read_bytes() == b'new' and old.read_bytes() == b'previous'
+    setup.main()
+    assert len(calls) == 1
 
 
 def test_renderer_profile_is_shared_outside_the_conversion_temp_dir(tmp_path, monkeypatch):

@@ -1027,8 +1027,10 @@ def export_session(cwd: str | Path, session_id: str, destination: str | Path, *,
                 lines.extend((f"### 工具调用：{call.name}", "", "```json",
                               json.dumps(call.input, ensure_ascii=False, indent=2), "```", ""))
             for result in message.tool_results:
-                lines.extend((f"### 工具结果：{result.tool_use_id}", "", "```text",
-                              result.content, "```", ""))
+                longest = max((len(match[0]) for match in re.finditer(r"`+", result.content)), default=0)
+                fence = "`" * max(3, longest + 1)
+                lines.extend((f"### 工具结果：{result.tool_use_id}", "", fence + "text",
+                              result.content, fence, ""))
         content = "\n".join(lines)
         content, hits = redact(content)
         if hits:

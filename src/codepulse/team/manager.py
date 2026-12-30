@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -69,6 +70,41 @@ class Team:
     created_at: float = field(default_factory=time.time)
     members: dict[str, Member] = field(default_factory=dict)
     generation: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    _workers: ExitStack | None = field(default=None, init=False, repr=False, compare=False)
+
+    _observing: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def _worker_lock(self):
+        # This lock must outlive renames of the team directory. Process exit
+        # releases it even if the worker never wrote its final status.
+        return file_lock(self.directory.parent / f".{self.name}.workers.lock", timeout=0)
+
+    def foreign_workers(self) -> bool:
+        if self._workers is not None or self.backend != "in-process":
+            return False
+        try:
+            with self._worker_lock():
+                return False
+        except TimeoutError:
+            return True
+
+    def claim_workers(self) -> None:
+        if self.backend != "in-process" or self._workers is not None:
+            return
+        with self.lock_current():
+            stack = ExitStack()
+            try:
+                stack.enter_context(self._worker_lock())
+            except TimeoutError as exc:
+                raise ValueError("团队正在其他窗口运行，请回到原窗口操作") from exc
+            self._workers = stack
+            self._observing = False
+
+    def release_idle_workers(self) -> None:
+        if self._workers is not None and not any(m.active for m in self.members.values() if m.name != "lead"):
+            lease, self._workers = self._workers, None
+            lease.close()
 
     def resolve(self, name: str) -> Member:
         member = self.members.get(name) or next((m for m in self.members.values() if m.agent_id == name), None)
@@ -188,10 +224,12 @@ class TeamManager:
                         continue
                     team = Team(data["name"], path.parent, data["backend"], data["created_at"],
                                 generation=data.get("generation", ""))
+                    live = team.foreign_workers()
+                    team._observing = live
                     for item in data["members"]:
                         member = Member(**item)
                         # In-process workers cannot survive a parent process restart.
-                        if member.name != "lead" and member.backend_type == "in-process" and member.active:
+                        if member.name != "lead" and member.backend_type == "in-process" and member.active and not live:
                             member.status = "idle"
                         team.members[member.name] = member
                     team.resolve("lead")
@@ -241,12 +279,21 @@ class TeamManager:
             cfg_path = team.directory / "config.json"
             try:
                 cfg_mtime = cfg_path.stat().st_mtime_ns
-                if stamps.get("config") != cfg_mtime:
-                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
-                    for item in data["members"]:
-                        if item["name"] not in team.members:
-                            team.members[item["name"]] = Member(**item)
-                    stamps["config"] = cfg_mtime
+                changed = stamps.get("config") != cfg_mtime
+                if changed or team._observing:
+                    observing = team.foreign_workers()
+                    if changed or (team._observing and not observing):
+                        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        for item in data["members"]:
+                            if item["name"] not in team.members or (
+                                item["name"] != "lead" and (observing or team._observing)
+                            ):
+                                peer = Member(**item)
+                                if team._observing and not observing and peer.active:
+                                    peer.status = "idle"
+                                team.members[peer.name] = peer
+                        stamps["config"] = cfg_mtime
+                    team._observing = observing
             except (ValueError, KeyError, TypeError, OSError):
                 pass
             members = list(team.members.values())
@@ -293,6 +340,8 @@ class TeamManager:
         with self._lock:
             team = self.require(name)
             members = list(team.members.values())
+            if team.foreign_workers():
+                raise ValueError("其他窗口仍有活跃成员，请先在原窗口停止")
             if any(m.active for m in members if m.name != "lead") and not force:
                 raise ValueError("团队还有活跃成员，请先 shutdown 或使用 force")
             target = team.directory.resolve()
@@ -306,6 +355,8 @@ class TeamManager:
                 await self.runtime.stop_team(team)
             # The shared lock lives outside the removable directory.
             with team.lock_current():
+                if team.foreign_workers():
+                    raise ValueError("其他窗口仍有活跃成员，已取消删除")
                 detached = self.root / f".deleting-{uuid.uuid4().hex}"
                 target.rename(detached)
             shutil.rmtree(detached)
@@ -327,7 +378,8 @@ class TeamManager:
         if type == "shutdown_request" and sender != "lead":
             raise ValueError("只有 lead 可以关闭队员")
         with self._lock:
-            recipients = [m for m in team.members.values() if m.name != sender] if to == "*" else [team.resolve(to)]
+            recipients = ([m for m in team.members.values() if m.name != sender and m.status != "stopped"]
+                          if to == "*" else [team.resolve(to)])
         for member in recipients:
             if type == "plan_approval_request" and (sender == "lead" or member.name != "lead"):
                 raise ValueError("计划请求只能由队员发送给 lead")
@@ -339,11 +391,20 @@ class TeamManager:
                 raise ValueError("队员没有已完成且待审批的计划")
             if self.runtime and member.name != "lead" and type != "shutdown_request":
                 self.runtime.validate_wake(member, type)
+        delivered = []
         for member in recipients:
-            team.mailbox(member.name).send(sender, text, summary=summary, type=type, payload=payload)
+            box = team.mailbox(member.name)
+            message = box.send(sender, text, summary=summary, type=type, payload=payload)
             if self.runtime and member.name != "lead":
-                await self.runtime.wake(team, member, type, payload or {})
-        return [m.name for m in recipients]
+                try:
+                    await self.runtime.wake(team, member, type, payload or {})
+                except BaseException as exc:
+                    # Revoke just this delivery, never another sender's concurrent mail.
+                    # A worker that already claimed the id owns the instruction.
+                    if box.ack([message.id]) or not isinstance(exc, Exception):
+                        raise
+            delivered.append(member.name)
+        return delivered
 
     def _drain_team(self, team: Team, member: str = "lead") -> list[str]:
         exclude = ("shutdown_request",) if member != "lead" else ()
@@ -361,7 +422,13 @@ class TeamManager:
         return self._drain_team(self.require(name), member)
 
     def drain_leads(self) -> list[str]:
-        return [text for team in self.list() for text in self._drain_team(team)]
+        reports = []
+        for team in self.list():
+            try:
+                reports.extend(self._drain_team(team))
+            except (ValueError, OSError, KeyError, TypeError):
+                logging.getLogger(__name__).warning("团队 %s 的邮箱暂不可读，保留待重试", team.name)
+        return reports
 
     def tasks(self, team_name: str) -> list[dict]:
         team = self.require(team_name)

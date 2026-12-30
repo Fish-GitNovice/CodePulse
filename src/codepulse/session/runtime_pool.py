@@ -19,20 +19,21 @@ Layer 2 — ``build_session_service``:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, cast
-import weakref
+from typing import Any
 
-from ..conversation import Conversation
-from ..permission.models import PermissionMode
+from .assembler import (
+    MCPConnectTimeoutError,
+    SessionBuildSpec,
+    abuild_session_service,
+    build_session_service,
+    create_turn_agent,
+)
 from .backends import ProjectBackend
-from .controller import SessionController
 from .lease import active_project_lease_count
 
 _LOG = logging.getLogger(__name__)
@@ -261,256 +262,12 @@ class ProjectRuntimePool:
             await asyncio.gather(*(rt.close() for rt in runtimes), return_exceptions=True)
 
 
-@dataclass(frozen=True)
-class SessionBuildSpec:
-    """Normalized specification consumed by the single session runtime assembler."""
-
-    cwd: Path
-    model: str = ""
-    permission_mode: str = "default"
-    permission_prompt: Callable[[Any], Awaitable[str]] | None = None
-    max_turns: int | None = None
-    allowed_tools: list[str] | None = None
-    denied_tools: tuple[str, ...] = ("ask_user",)
-    session_id: str | None = None
-    conversation: Conversation | None = None
-    synced: bool = False
-    enable_subagents: bool = True
-    enable_mcp: bool = False
-    project_runtime: ProjectRuntime | None = None
-    runtime_pool: ProjectRuntimePool | None = None
-
-
-def build_session_service(spec: SessionBuildSpec) -> tuple[Any, Callable[[], Awaitable[None]]]:
-    """Single canonical assembler for headless/Web/daemon session services."""
-    from ..agent.agent_tool import SubAgentHost
-    from ..agent.headless_runtime import CoreSessionService
-    from ..agent.runner import make_hook_subagent_runner
-    from ..agent.types import AgentOptions, AgentRuntime, MAX_ITERATIONS
-    from ..config import load_effective, select_provider
-    from ..hook import load_with_pending as load_hooks_with_pending
-    from ..llm import lazy_reply_review_provider_for, lazy_summary_provider_for, new_provider
-    from ..memory.context_trust import prompt_instructions
-    from ..memory.manager import MemoryManager
-    from ..permission import PermissionEngine
-    from ..prompt import build_system_prompt, render_skills_catalog
-    from ..runtime_services import close_provider
-    from ..skills import ActiveSkills, load_catalog_with_pending
-    from ..tool import LoadSkillTool, new_default_registry
-
-    cwd = Path(spec.cwd).resolve()
-    providers = load_effective(cwd).providers
-    if not providers:
-        raise RuntimeError("尚未配置任何模型提供商")
-    selected = select_provider(providers, spec.model)
-
-    pooled_runtime = spec.project_runtime
-    evicted_runtimes: list[ProjectRuntime] = []
-    if pooled_runtime is None and spec.runtime_pool is not None:
-        pooled_runtime, evicted_runtimes = spec.runtime_pool.acquire(cwd)
-    if pooled_runtime is not None:
-        pooled_runtime.acquire_turn()
-
-    provider = None
-    summary_provider = None
-    reply_review_provider = None
-    controller: SessionController | None = None
-    hook_engine: Any = None
-    shared_hook_engine = pooled_runtime.hook_engine if pooled_runtime is not None else None
-    try:
-        provider = new_provider(selected)
-        summary_provider = lazy_summary_provider_for(selected)
-        reply_review_provider = lazy_reply_review_provider_for(selected)
-        registry = new_default_registry(cwd)
-        active_skills = ActiveSkills()
-        if pooled_runtime is not None:
-            skill_catalog = pooled_runtime.skill_catalog
-            base_hooks = pooled_runtime.hook_engine
-            hook_engine = (
-                base_hooks.for_session()
-                if base_hooks is not None and hasattr(base_hooks, "for_session")
-                else base_hooks
-            )
-            from ..user_scope import resolve_user_key
-
-            tid, uid = resolve_user_key()
-            rt_mem = pooled_runtime.memory_manager
-            if (getattr(rt_mem, "tenant_id", ""), getattr(rt_mem, "user_id", "")) == (tid, uid):
-                memory_manager = rt_mem
-            else:
-                memory_manager = MemoryManager(cwd)
-        else:
-            skill_catalog, _pending_skills = load_catalog_with_pending(cwd)
-            hook_engine, _pending_hooks = load_hooks_with_pending(cwd)
-            memory_manager = MemoryManager(cwd)
-        registry.register(LoadSkillTool(skill_catalog, active_skills, registry))
-
-        normalized_mode: PermissionMode = (
-            cast(PermissionMode, spec.permission_mode)
-            if spec.permission_mode in {"default", "acceptEdits", "plan", "bypassPermissions"}
-            else "default"
-        )
-        engine = PermissionEngine(cwd, mode=normalized_mode, sandbox=registry.sandbox)
-
-        async def _deny_prompt(_request: Any) -> str:
-            return "deny"
-
-        prompt_cb = spec.permission_prompt or _deny_prompt
-        system = build_system_prompt(
-            instructions=prompt_instructions(cwd),
-            memory=memory_manager.build_system_reminder(),
-            skills_catalog=render_skills_catalog(skill_catalog.to_prompt_records()),
-        )
-        if hook_engine is not None and hasattr(hook_engine, "set_subagent_runner"):
-            hook_engine.set_subagent_runner(
-                make_hook_subagent_runner(
-                    cwd=cwd,
-                    provider=provider,
-                    registry=registry,
-                    system_prompt=system,
-                    permission_engine=engine,
-                    summary_provider=summary_provider,
-                )
-            )
-        controller = SessionController(cwd)
-        conv = spec.conversation if spec.conversation is not None else Conversation()
-        controller.bind(
-            cwd,
-            conv,
-            session_id=spec.session_id,
-            active_skills=active_skills,
-            hook_engine=hook_engine,
-            synced=spec.synced,
-        )
-        session_host: SubAgentHost | None = None
-        if spec.enable_subagents and pooled_runtime is not None:
-            session_host = SubAgentHost(
-                provider=provider,
-                registry=registry,
-                permission_engine=engine,
-                permission_prompt=prompt_cb,
-                hook_engine=hook_engine,
-                cwd=str(cwd),
-                system_prompt=system,
-                max_iterations=spec.max_turns if spec.max_turns is not None and spec.max_turns > 0 else MAX_ITERATIONS,
-                file_history=controller.file_history,
-                summary_provider=summary_provider,
-                active_skills=active_skills,
-            )
-            session_host_ref = weakref.ref(session_host)
-
-            def _get_session_host() -> SubAgentHost | None:
-                return session_host_ref()
-
-            session_agent_tool = pooled_runtime.backend.agent_tool_for(_get_session_host)
-            if not registry.has_registered(session_agent_tool.name):
-                registry.register(session_agent_tool)
-            for extra_tool in (*pooled_runtime.backend.agent_tools, *pooled_runtime.backend.team_tools):
-                if extra_tool.name == session_agent_tool.name:
-                    continue
-                if not registry.has_registered(extra_tool.name):
-                    registry.register(extra_tool)
-
-        agent_options = AgentOptions(
-            cwd=str(cwd),
-            max_iterations=spec.max_turns if spec.max_turns is not None and spec.max_turns > 0 else MAX_ITERATIONS,
-            allowed_tools=spec.allowed_tools,
-            denied_tools=list(spec.denied_tools),
-        )
-        agent_runtime = AgentRuntime(
-            permission_engine=engine,
-            permission_prompt=prompt_cb,
-            active_skills=active_skills,
-            hook_engine=hook_engine,
-            summary_provider=summary_provider,
-            reply_review_provider=reply_review_provider,
-        )
-        agent = controller.create_agent(
-            provider,
-            registry,
-            system,
-            options=agent_options,
-            runtime=agent_runtime,
-        )
-        if session_host is not None and pooled_runtime is not None:
-            agent._subagent_host = session_host
-            agent._project_backend = pooled_runtime.backend
-            del session_host
-        service = CoreSessionService(agent, conv, controller=controller)
-    except BaseException:
-        if pooled_runtime is not None:
-            pooled_runtime.release_turn()
-        if hook_engine is not None and hook_engine is not shared_hook_engine and hasattr(hook_engine, "set_subagent_runner"):
-            hook_engine.set_subagent_runner(None)
-        if controller is not None:
-            controller.close(close_journals=True)
-        for res in (reply_review_provider, summary_provider, provider):
-            if res is not None:
-                try:
-                    asyncio.get_running_loop().create_task(close_provider(res))
-                except RuntimeError:
-                    close_sync = getattr(res, "close", None)
-                    if callable(close_sync):
-                        try:
-                            close_sync()
-                        except Exception:
-                            pass
-        raise
-
-    class _ProviderCloser:
-        def __init__(self, target: Any) -> None:
-            self._target = target
-
-        async def close(self) -> None:
-            await close_provider(self._target)
-
-    async def _cleanup() -> None:
-        try:
-            if controller.writer is not None or controller.persistence_error is not None:
-                try:
-                    await asyncio.to_thread(controller.save, model=selected.model, provider=selected.name)
-                except Exception as exc:
-                    controller.persistence_error = exc
-                    conv.persistence_error = exc
-                    _LOG.warning("会话收尾保存失败", exc_info=True)
-            if hook_engine is not None and hasattr(hook_engine, "drain_on_exit"):
-                try:
-                    await hook_engine.drain_on_exit()
-                except Exception:
-                    _LOG.debug("session hook_engine drain failed", exc_info=True)
-            if hook_engine is not None and hook_engine is not shared_hook_engine and hasattr(hook_engine, "set_subagent_runner"):
-                hook_engine.set_subagent_runner(None)
-            agent._subagent_host = None
-            agent._project_backend = None
-            if pooled_runtime is not None:
-                # Always go through release_resources so once background_active() drops to False,
-                # both current providers AND any earlier deferred providers are closed immediately.
-                await pooled_runtime.backend.release_resources(
-                    _ProviderCloser(reply_review_provider) if reply_review_provider is not None else None,
-                    _ProviderCloser(summary_provider) if summary_provider is not None else None,
-                    _ProviderCloser(provider) if provider is not None else None,
-                )
-                if evicted_runtimes:
-                    await asyncio.gather(*(rt.close() for rt in evicted_runtimes), return_exceptions=True)
-            else:
-                await asyncio.gather(
-                    close_provider(reply_review_provider),
-                    close_provider(summary_provider),
-                    close_provider(provider),
-                    *(rt.close() for rt in evicted_runtimes),
-                    return_exceptions=True,
-                )
-            controller.close(close_journals=True)
-        finally:
-            if pooled_runtime is not None:
-                pooled_runtime.release_turn()
-
-    return service, _cleanup
-
-
 __all__ = [
+    "MCPConnectTimeoutError",
     "ProjectRuntime",
     "ProjectRuntimePool",
     "SessionBuildSpec",
+    "abuild_session_service",
     "build_session_service",
+    "create_turn_agent",
 ]

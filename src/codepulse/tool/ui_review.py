@@ -159,7 +159,7 @@ class ReviewUI(BaseTool):
 
             trace = current_trace()
             if trace is None:
-                from ..agent.context import current_caller
+                from ..runtime_context import current_caller
 
                 caller = current_caller()
                 if caller is not None:

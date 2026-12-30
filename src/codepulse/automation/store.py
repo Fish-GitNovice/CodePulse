@@ -145,28 +145,29 @@ class Store:
                 decoded.append({**dict(row), 'spec': spec})
         return decoded
 
-    def tasks(self, project, *, user_id=None, tenant_id=None):
+    def tasks(self, project, *, user_id=None, tenant_id=None, offset=0):
         tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
+        scope = ' AND tenant_id=? AND user_id=?' if uid else ''
+        params = (str(project), tid, uid) if uid else (str(project),)
         with self.connect() as db:
-            if uid:
-                rows = db.execute(
-                    'SELECT * FROM tasks WHERE project=? AND tenant_id=? AND user_id=? ORDER BY created DESC LIMIT 200',
-                    (str(project), tid, uid),
-                ).fetchall()
-            else:
-                rows = db.execute('SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200', (str(project),)).fetchall()
+            rows = db.execute(
+                'SELECT * FROM tasks WHERE project=?' + scope +
+                " ORDER BY state IN ('active','paused') DESC, created DESC, id DESC LIMIT 200 OFFSET ?",
+                (*params, offset),
+            ).fetchall()
         return self._decode_rows(rows)
 
-    def count_tasks(self, project, *, user_id=None, tenant_id=None) -> int:
+    def count_tasks(self, project, *, user_id=None, tenant_id=None, live_only=False) -> int:
+        clause = " AND state IN ('active','paused')" if live_only else ""
         tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         with self.connect() as db:
             if uid:
                 row = db.execute(
-                    'SELECT COUNT(*) AS cnt FROM tasks WHERE project=? AND tenant_id=? AND user_id=?',
+                    'SELECT COUNT(*) AS cnt FROM tasks WHERE project=? AND tenant_id=? AND user_id=?' + clause,
                     (str(project), tid, uid),
                 ).fetchone()
             else:
-                row = db.execute('SELECT COUNT(*) AS cnt FROM tasks WHERE project=?', (str(project),)).fetchone()
+                row = db.execute('SELECT COUNT(*) AS cnt FROM tasks WHERE project=?' + clause, (str(project),)).fetchone()
         return int(row['cnt']) if row is not None else 0
 
     def all_tasks(self):
@@ -201,7 +202,7 @@ class Store:
                 db.execute('DELETE FROM tasks WHERE id=?', (task_id,))
             db.execute('DELETE FROM once_claims WHERE task_id=?', (task_id,))
 
-    def begin(self, task, *, scheduled=False):
+    def begin(self, task, *, scheduled=False, queued=False):
         run_id = uuid.uuid4().hex
         name = str(task['spec'].get('name') or '定时任务')
         task_tenant = str(task.get('tenant_id') or '')
@@ -223,10 +224,15 @@ class Store:
                         return None
             db.execute(
                 'INSERT INTO runs(id,task_id,project,name,started,status,tenant_id,user_id) VALUES (?,?,?,?,?,?,?,?)',
-                (run_id, task['id'], task['project'], name, utc_now(), 'running', task_tenant, task_user),
+                (run_id, task['id'], task['project'], name, utc_now(), 'queued' if queued else 'running', task_tenant, task_user),
             )
             db.execute('INSERT INTO run_specs VALUES (?,?)', (run_id, json.dumps(task['spec'], ensure_ascii=False)))
         return run_id
+
+    def mark_started(self, run_id):
+        with self.connect() as db:
+            return db.execute("UPDATE runs SET status='running',started=? WHERE id=? AND status='queued'",
+                              (utc_now(), run_id)).rowcount == 1
 
     def complete_once(self, task, *, missed=False):
         spec = task['spec']
@@ -254,11 +260,13 @@ class Store:
         return spec
 
     def finish(self, run_id, status, result, artifacts=()):
-        payload = json.dumps([{'path': str(item['path']), 'note': str(item.get('note') or '')}
-                              for item in artifacts], ensure_ascii=False)
+        payload = json.dumps([
+            {'path': str(item['path']), 'note': str(item.get('note') or ''),
+             **{k: item[k] for k in ('snapshot', 'summary', 'digest') if item.get(k)}}
+            for item in artifacts], ensure_ascii=False)
         with self.connect() as db:
             db.execute('UPDATE runs SET finished=?,status=?,result=?,artifacts=? WHERE id=?',
-                       (utc_now(), status, str(result)[:32000], payload, run_id))
+                       (utc_now(), status, str(result), payload, run_id))
             # Limit completed history per project and owner. A busy project must
             # not evict another project's history, or displace active runs.
             db.execute("""DELETE FROM runs WHERE id IN (
@@ -270,18 +278,22 @@ class Store:
             )""", (run_id,))
             db.execute('DELETE FROM run_specs WHERE run_id NOT IN (SELECT id FROM runs)')
 
-    def runs(self, project, task_id=None, *, user_id=None, tenant_id=None):
+    def runs(self, project, task_id=None, *, user_id=None, tenant_id=None, run_id=None, offset=0, limit=30):
         tid, uid = resolve_user_key(user_id=user_id, tenant_id=tenant_id)
         clause = ' WHERE project=?'
         params: list[object] = [str(project)]
         if task_id:
             clause += ' AND task_id=?'
             params.append(task_id)
+        if run_id is not None:
+            clause += ' AND id=?'
+            params.append(run_id)
         if uid:
             clause += ' AND tenant_id=? AND user_id=?'
             params.extend((tid, uid))
         with self.connect() as db:
-            rows = db.execute('SELECT * FROM runs' + clause + ' ORDER BY started DESC LIMIT 30', tuple(params)).fetchall()
+            rows = db.execute('SELECT * FROM runs' + clause + ' ORDER BY started DESC, rowid DESC LIMIT ? OFFSET ?',
+                              (*params, limit, offset)).fetchall()
         return [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in rows]
 
     def unseen(self, project, *, user_id=None, tenant_id=None):
@@ -292,11 +304,11 @@ class Store:
             db.execute('BEGIN IMMEDIATE')
             if uid:
                 rows = db.execute(
-                    "SELECT * FROM runs WHERE project=? AND tenant_id=? AND user_id=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20",
+                    "SELECT * FROM runs WHERE project=? AND tenant_id=? AND user_id=? AND seen=0 AND status NOT IN ('running','queued') ORDER BY started LIMIT 20",
                     (str(project), tid, uid),
                 ).fetchall()
             else:
-                rows = db.execute("SELECT * FROM runs WHERE project=? AND seen=0 AND status!='running' ORDER BY started LIMIT 20", (str(project),)).fetchall()
+                rows = db.execute("SELECT * FROM runs WHERE project=? AND seen=0 AND status NOT IN ('running','queued') ORDER BY started LIMIT 20", (str(project),)).fetchall()
             if rows:
                 db.executemany('UPDATE runs SET seen=1 WHERE id=?', [(row['id'],) for row in rows])
             db.execute('COMMIT')
@@ -316,7 +328,7 @@ class Store:
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             live = set()
-            running = db.execute("SELECT DISTINCT task_id FROM runs WHERE status='running'").fetchall()
+            running = db.execute("SELECT DISTINCT task_id FROM runs WHERE status IN ('running','queued')").fetchall()
             for item in running:
                 task_id = item['task_id']
                 if not isinstance(task_id, str) or not task_id.replace("-", "").replace("_", "").isalnum():
@@ -327,7 +339,7 @@ class Store:
                     with FileLock(str(lock_dir / f'{task_id}.lock'), timeout=0):
                         db.execute("UPDATE runs SET status='interrupted', finished=?, "
                                    "result='后台服务已重启；上次执行结果无法确认，未自动重试。' "
-                                   "WHERE status='running' AND task_id=?", (utc_now(), task_id))
+                                   "WHERE status IN ('running','queued') AND task_id=?", (utc_now(), task_id))
                 except (Timeout, OSError):
                     live.add(task_id)
             # A date job disappears from the scheduler as soon as it fires.

@@ -44,7 +44,8 @@ SCHEDULE_SCHEMA = obj({
     'seconds': {'type': 'integer', 'minimum': 60, 'maximum': 31536000},
     'cron': string('五段 crontab：分 时 日 月 周；周一=0、周日=6', maxLength=120),
     'timezone': string('IANA 时区，如 Asia/Shanghai；不传时使用本机 IANA 时区', maxLength=80),
-    'timeout_seconds': {'type': 'integer', 'minimum': 30, 'maximum': 1800},
+    'timeout_seconds': {'type': 'integer', 'minimum': 30, 'maximum': 3600, 'description': 'Agent 单次最长运行秒数，默认 900'},
+    'max_iterations': {'type': 'integer', 'minimum': 1, 'maximum': 200, 'description': '单次工具循环轮数，默认 60'},
     'max_tokens': {'type': 'integer', 'minimum': 10000, 'maximum': 5000000, 'description': '单次任务累计 Token 预算上限，默认 500000'},
     'terminate_running': {'type': 'boolean', 'description': 'delete/pause 时是否同时终止正在运行的任务子进程，默认 true'},
     'end_at': {'type': ['string', 'null'], 'maxLength': 80,
@@ -53,6 +54,10 @@ SCHEDULE_SCHEMA = obj({
 }, ['action'])
 SCHEDULE_READ_SCHEMA = obj({
     'task_id': string('可选；仅查看指定任务', pattern='^[a-f0-9]{32}$'),
+    'run_id': string('指定执行记录', pattern='^[a-f0-9]{32}$'),
+    'task_offset': {'type': 'integer', 'minimum': 0, 'maximum': 10000000},
+    'run_offset': {'type': 'integer', 'minimum': 0, 'maximum': 10000000},
+    'run_limit': {'type': 'integer', 'minimum': 1, 'maximum': 30},
 }, [])
 TOOL_SCHEMAS = {'browser': BROWSER_SCHEMA, 'browser_snapshot': BROWSER_READ_SCHEMA,
                 'schedule': SCHEDULE_SCHEMA, 'schedule_list': SCHEDULE_READ_SCHEMA}

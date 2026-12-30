@@ -467,7 +467,7 @@ def test_scheduled_continue_preflights_uncertain_steps_and_preserves_resume_id(t
     assert not submitted
     journal.resolve(old, call.tool_id, 'completed')
     service.dispatch('schedule', str(tmp_path), arguments)
-    assert submitted[0][1]['kwargs'] == {'resume_from': old}
+    assert submitted[0][1]['kwargs'] == {'resume_from': old, 'revision': spec.get('revision') or ''}
     assert submitted[0][1]['args'] == [str(service.home), task_id, False]
 
 
@@ -963,3 +963,26 @@ def test_external_tool_retry_after_state_change_preserves_timeout_lock(tmp_path,
     results2 = [event.tool.result for event in events2 if event.tool and event.tool.result]
     assert len(run_calls) == 1
     assert [r.code for r in results2] == ['timeout', 'ok', 'recovery_required']
+
+
+@pytest.mark.parametrize('code,allowed', [('nonzero_exit', 2), ('timeout', 1)])
+def test_probe_retry_authorization_is_bounded(tmp_path, monkeypatch, code, allowed):
+    (tmp_path / 'check_health.py').write_text('pass')
+    cmd = {'command': 'python check_health.py'}
+    provider = Provider([
+        *[[ToolCallComplete(str(i), 'run', cmd), StreamEnd(stop_reason='tool_calls')] for i in range(3)],
+        [TextDelta('结果待核对'), StreamEnd()],
+    ])
+    agent = make_agent(tmp_path, provider)
+    runs = []
+
+    async def fake_run(args):
+        runs.append(args)
+        return Result('transient error: service warming up', True, code)
+
+    monkeypatch.setattr(agent.registry.get('run'), 'execute', fake_run)
+    conv = Conversation()
+    conv.add_user('运行 `python check_health.py` 检查服务健康；如果首次返回临时预热失败（transient error），无需改代码，直接再运行一次相同的命令确认恢复。')
+    events = run(agent, conv)
+    assert len(runs) == allowed, [e.tool.result.code for e in events if e.tool and e.tool.result]
+    assert any(e.tool and e.tool.result and e.tool.result.code == 'recovery_required' for e in events)

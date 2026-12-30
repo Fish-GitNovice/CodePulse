@@ -8,6 +8,7 @@ import time
 from urllib.error import URLError
 from urllib.request import HTTPHandler, ProxyHandler, Request, build_opener
 
+from . import MAX_RESPONSE_BYTES
 from .paths import automation_home, ensure_home
 from .spawn import detach, windowless_python, windows_hidden_process_kwargs
 from .errors import AutomationError
@@ -53,14 +54,20 @@ def _endpoint(home):
 def request(method, project, arguments=None, *, home=None, timeout=60):
     home = Path(home or automation_home())
     endpoint = _endpoint(home)
-    payload = json.dumps({'method': method, 'project': str(Path(project).resolve()), 'arguments': arguments or {}}).encode('utf-8')
+    payload = json.dumps({'method': method, 'project': str(Path(project).resolve()), 'arguments': arguments or {}}, ensure_ascii=False).encode('utf-8')
     message = Request(f'http://127.0.0.1:{endpoint["port"]}/rpc', data=payload,
                       headers={'Authorization': 'Bearer ' + endpoint['token'], 'Content-Type': 'application/json'})
     try:
         # Loopback requests must not be sent through system/company HTTP proxies.
         with _loopback_opener().open(message, timeout=timeout) as response:
-            body = response.read(8 * 1024 * 1024)
+            body = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise AutomationError('自动化响应超过 32 MiB，请指定 task_id、run_id 或减小 run_limit 分页查询', 'response_too_large')
         result = json.loads(body)
+    except AutomationError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AutomationError('自动化响应不完整或格式错误', 'invalid_response') from exc
     except (OSError, URLError, ValueError) as exc:
         raise AutomationUnavailable('无法连接自动化后台；请检查后台服务状态') from exc
     if not result.get('ok'):

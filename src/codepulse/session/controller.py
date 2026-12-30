@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import logging
 import threading
 import uuid
@@ -9,6 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
+from ..checkpoint_snapshot import is_user_prompt
 from ..compact import SessionRuntime
 from ..conversation import Conversation
 from ..filehistory import FileHistory
@@ -46,13 +48,14 @@ class SessionController:
         self._file_history_lock = threading.Lock()
         self._writer_lock = threading.RLock()
         self._discarded = False
-        self._journals: dict[str, ExecutionJournal] = {}
+        self._journals: OrderedDict[str, ExecutionJournal] = OrderedDict()
+        self._max_open_journals = 4
         self._file_history: FileHistory | None = None
         self.auto_checkpoints_enabled: bool = True
         self.checkpoint_error: str | None = None
         self.permission_grants: set[tuple[str, str]] = set()
         self.mcp_session_grants: set[Any] = set()
-        self._pending_checkpoints: list[tuple[list[Message], str]] = []
+        self._pending_checkpoints: list[tuple[list[Message], str, int]] = []
         self._conversation = Conversation()
         self.bind(self.project, self._conversation)
 
@@ -326,16 +329,16 @@ class SessionController:
             raise RuntimeError("当前回复尚未结束")
         messages, label = self.conversation.messages(), checkpoint_text or text
         if defer_checkpoint:
-            self._pending_checkpoints.append((messages, label))
+            self._pending_checkpoints.append((messages, label, len(messages)))
         else:
-            self._make_checkpoint(messages, label)
+            self._make_checkpoint(messages, label, len(messages))
         self.conversation.add_user(text, images=images, attachment_context=attachment_context)
 
-    def _make_checkpoint(self, messages: list[Message], label: str) -> None:
+    def _make_checkpoint(self, messages: list[Message], label: str, anchor_index: int) -> None:
         if self._discarded or not getattr(self, "auto_checkpoints_enabled", True):
             return
         try:
-            self.file_history.make_snapshot(messages, label)
+            self.file_history.make_snapshot(messages, label, anchor_index)
         except (OSError, ValueError):
             self.checkpoint_error = "本轮检查点保存失败，无法保证回滚。请检查磁盘空间及目录写入权限。"
             logging.getLogger(__name__).warning("无法保存检查点", exc_info=True)
@@ -345,8 +348,8 @@ class SessionController:
         if not pending:
             return
         def save() -> None:
-            for messages, label in pending:
-                self._make_checkpoint(messages, label)
+            for messages, label, anchor_index in pending:
+                self._make_checkpoint(messages, label, anchor_index)
         work = asyncio.create_task(asyncio.to_thread(save))
         cancelled = False
         while not work.done():
@@ -360,7 +363,9 @@ class SessionController:
 
     async def checkpoint(self, label: str) -> str | None:
         """Capture command-driven work before a Skill can change project files."""
-        self._pending_checkpoints.append((self.conversation.messages(), label))
+        messages = self.conversation.messages()
+        anchor_index = len(messages) - 1 if messages and is_user_prompt(messages[-1]) else len(messages)
+        self._pending_checkpoints.append((messages, label, anchor_index))
         await self.flush_checkpoints()
         warning, self.checkpoint_error = self.checkpoint_error, None
         return warning
@@ -495,6 +500,16 @@ class SessionController:
         if journal is None:
             journal = ExecutionJournal(journal_root)
             self._journals[journal_root] = journal
+        self._journals.move_to_end(journal_root)
+        while len(self._journals) > self._max_open_journals:
+            old_root, old_journal = self._journals.popitem(last=False)
+            if old_root == journal_root:
+                self._journals[old_root] = old_journal
+                break
+            try:
+                old_journal.close()
+            except Exception:
+                logging.getLogger(__name__).debug("淘汰旧项目执行账本失败", exc_info=True)
         agent.execution_journal = journal
         return agent
 

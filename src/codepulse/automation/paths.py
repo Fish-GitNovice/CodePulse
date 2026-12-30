@@ -10,6 +10,13 @@ from ..child_env import runtime_environment
 
 
 _RESTRICTED_PATHS: dict[str, tuple[int, int, int]] = {}
+_MAX_RESTRICTED_PATHS = 256
+
+
+def _remember_restricted_path(cache_key: str, fingerprint: tuple[int, int, int]) -> None:
+    if len(_RESTRICTED_PATHS) >= _MAX_RESTRICTED_PATHS and cache_key not in _RESTRICTED_PATHS:
+        _RESTRICTED_PATHS.pop(next(iter(_RESTRICTED_PATHS)), None)
+    _RESTRICTED_PATHS[cache_key] = fingerprint
 
 
 def restrict_to_current_user(path: Path) -> None:
@@ -27,7 +34,7 @@ def restrict_to_current_user(path: Path) -> None:
         mode = 0o700 if resolved.is_dir() else 0o600
         resolved.chmod(mode)
         if cache_key and fingerprint is not None:
-            _RESTRICTED_PATHS[cache_key] = fingerprint
+            _remember_restricted_path(cache_key, fingerprint)
         return
     account = os.environ.get('USERNAME') or ''
     domain = os.environ.get('USERDOMAIN') or ''
@@ -55,7 +62,7 @@ def restrict_to_current_user(path: Path) -> None:
     if res.returncode != 0:
         raise PermissionError(f'无法收紧 {path} 的访问权限，icacls 退出码 {res.returncode}')
     if cache_key and fingerprint is not None:
-        _RESTRICTED_PATHS[cache_key] = fingerprint
+        _remember_restricted_path(cache_key, fingerprint)
 
 
 def automation_home() -> Path:

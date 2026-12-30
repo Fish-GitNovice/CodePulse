@@ -391,7 +391,11 @@ def test_execute_agent_max_tokens_budget_cancels_and_reports(tmp_path: Path, mon
 
         async def run(self, conv):
             seen_owner.append(os.environ.get("CODEPULSE_AUTOMATION_OWNER", ""))
-            conv.update_usage(6000, 6000)  # 12_000 > max_tokens=10_000
+            from codepulse.llm import StreamEnd
+            from codepulse.llm.usage_budget import current_budget
+            budget = current_budget.get()
+            assert budget is not None
+            budget.charge(StreamEnd(input_tokens=6000, output_tokens=6000))
             yield SimpleNamespace(err=None, outcome="answered", tool=None)
 
     class _FakeRegistry:

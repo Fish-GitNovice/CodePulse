@@ -55,13 +55,14 @@ class ReadFile(BaseTool):
     name = "read"
     read_only = True
     timeout = 120
-    description = "读取文本或提取PDF、Word、Excel文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒）；Excel附公式缓存与图表数据区域。原页图像用read_document_image，核算表格用validate_file。大型代码文件可先传 outline=true 获取类/函数/接口符号及精确行号范围，再用 offset/limit 精准分段读取。CSV/TSV：数据行数用count_rows=true；数值列最大/最小值及原始行号用stat=max/min和column列名。这些统计严格校验全文件，最多16 MiB，不受分页限制。表格预览默认40行、最多8K字符，不能据此统计全表；复杂汇总用严格解析的定向脚本。其他文本按行offset/limit分页，默认800行、48K字符。同一文件未变化时重复读取仅提示（force=true强制重读）。文本先search定位；独立文件可并行读取。"
+    description = "读取文本或提取PDF、Word、Excel文字与表格，文档最多32 MB、提取最多96 KB。扫描PDF自动本地OCR（最多20页/60秒）；Excel附公式缓存与图表数据区域。原页图像用read_document_image，核算表格用validate_file。大文件用 outline=true 定位符号行号，再用 offset/limit 分段。CSV/TSV：数据行数用count_rows=true；数值列最大/最小值及原始行号用stat=max/min和column列名。这些统计严格校验全文件，最多16 MiB，不受分页限制。表格预览默认40行、最多8K字符，不能据此统计全表；复杂汇总用严格解析的定向脚本。其他文本按行offset/limit分页，默认800行、48K字符。同文件未变用 force=true 重读。文本先 search 定位。"
     parameters = schema(["path"], path="文本、PDF、Word 或 Excel 文件路径")
     parameters["properties"].update({
         "offset": {"type": "integer", "minimum": 1, "maximum": 10000000, "description": "起始行号，默认 1"},
+        "byte_offset": {"type": "integer", "minimum": 0, "description": "归档字节游标，首次传 0"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "返回行数上限，文本默认800，CSV/TSV默认40且最多8K字符；仅在确有需要时扩大范围"},
         "force": {"type": "boolean", "description": "重复读取同一文件时强制返回内容，默认 False"},
-        "outline": {"type": "boolean", "description": "代码文件结构大纲模式：仅返回类、函数、方法、接口与类型定义的签名及精确行号范围，适合大型源码文件快速定位。"},
+        "outline": {"type": "boolean", "description": "仅列代码符号签名及行号范围。"},
         "count_rows": {"type": "boolean", "description": "CSV/TSV统计数据记录数（不含表头、忽略空行、支持引号内换行），先严格校验整个文件；最多16 MiB。此模式忽略offset/limit，始终统计全文件。"},
         "stat": {"type": "string", "enum": ["max", "min"], "description": "CSV/TSV数值列极值查询，须同时指定column；严格解析全文件并返回精确值、数据记录号与原始物理行号，最多16 MiB，不受分页限制。"},
         "column": {"type": "string", "description": "stat查询的列名，必须与唯一的表头精确匹配；该列每条记录都必须是非空有限数值。"},
@@ -77,6 +78,31 @@ class ReadFile(BaseTool):
         self._read_locks: WeakValueDictionary[tuple[Any, str], LockType] = WeakValueDictionary()
         self._read_generation = 0
 
+    @staticmethod
+    def _read_scope(conversation: Any) -> tuple[str, int]:
+        conv_id = getattr(conversation, "instance_id", None)
+        return ("conv", conv_id) if isinstance(conv_id, int) else ("obj", id(conversation))
+
+    def matches_read_version(self, conversation: Any, value: str, version: str) -> bool:
+        """Validate a prior full read without exposing new content or populating the cache."""
+        from ..safe_paths import open_verified_read
+
+        try:
+            path = self.path(value)
+            with self._reads_lock:
+                entry = self._reads.get((self._read_scope(conversation), str(path)))
+                if not entry or not entry["complete"] or not entry["digest"] or entry["version"] != version:
+                    return False
+                expected: str = entry["digest"]
+            assert_no_reparse_chain(path, self.sandbox)
+            stat = win_long_path(path).stat()
+            if (stat.st_mtime_ns, stat.st_size) != entry["stamp"]:
+                return False
+            with open_verified_read(path, self.sandbox, tool="read", check_secret=True) as handle:
+                return hashlib.sha256(handle.read(MAX_READ_BYTES + 1)).hexdigest() == expected
+        except (OSError, ValueError, RuntimeError):
+            return False
+
     def clear_read_cache(self, conversation: Any = None) -> None:
         """清空已读文件缓存（传 conversation 时仅清理该会话作用域，避免误伤并发会话）。"""
         with self._reads_lock:
@@ -84,13 +110,32 @@ class ReadFile(BaseTool):
                 self._reads.clear()
                 self._read_generation += 1
                 return
-            conv_id = getattr(conversation, "instance_id", None)
-            scope: Any = ("conv", conv_id) if isinstance(conv_id, int) else ("obj", id(conversation))
+            scope = self._read_scope(conversation)
             stale = [key for key in self._reads if key[0] == scope]
             for key in stale:
                 self._reads.pop(key, None)
             if stale:
                 self._read_generation += 1
+
+    def _archive_page(self, path: Path, start: int) -> Result:
+        """A byte cursor also works for compact JSON with one very long line."""
+        from ..safe_paths import open_verified_read
+
+        size = MAX_READ_OUTPUT_CHARS - 256
+        with open_verified_read(path, self.sandbox, tool="read", check_secret=True) as handle:
+            handle.seek(start)
+            data = handle.read(size + 1)
+        if not data:
+            return Result("归档已读到末尾。")
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        try:
+            body = decoder.decode(data[:size], final=len(data) <= size)
+        except UnicodeDecodeError:
+            return Result("字节位置未对齐 UTF-8 字符，请使用上页返回的 byte_offset。", True, 'invalid_offset')
+        more = len(data) > size
+        next_pos = start + min(size, len(data)) - len(decoder.getstate()[0])
+        suffix = f"\n[truncated] 下一页：byte_offset={next_pos}" if more else ""
+        return Result(_redact_output(body) + suffix, truncated=more)
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         def read() -> Result:
@@ -107,11 +152,15 @@ class ReadFile(BaseTool):
                 return self._count_rows(path, args.get('stat'), args.get('column'), self.sandbox)
             if args.get('outline'):
                 return self._read_outline(path, self.sandbox)
-            from ..agent.context import current_caller
+            from ..runtime_context import current_caller
             caller = current_caller()
             ctx_mgr = getattr(caller[0], "context_manager", None) if caller is not None else None
             archived = (ctx_mgr is not None and
                         path.is_relative_to(ctx_mgr.runtime.tool_results_dir.resolve()))
+            if 'byte_offset' in args:
+                if not archived or 'offset' in args:
+                    return Result("byte_offset 仅用于本会话工具归档，不能同时指定行号 offset。", True, 'invalid_argument')
+                return self._archive_page(path, args['byte_offset'])
             table = path.suffix.lower() in {'.csv', '.tsv'}
             offset = args.get('offset', 1)
             limit = args.get('limit', TABLE_PREVIEW_LINES if table else DEFAULT_READ_LINES)
@@ -119,11 +168,7 @@ class ReadFile(BaseTool):
                 return self._read_document(io_path, offset, limit)
             # 按当前 Conversation 实例隔离缓存键：主 Agent 与子 Agent 共享同一个 Registry，
             # 且不能用裸 id(conv)，否则会话回收重分配内存地址后新会话会误撞旧缓存。
-            if caller is not None:
-                conv_id = getattr(caller[1], "instance_id", None)
-                conv_scope: Any = ("conv", conv_id) if isinstance(conv_id, int) else ("obj", id(caller[1]))
-            else:
-                conv_scope = 0
+            conv_scope = self._read_scope(caller[1]) if caller is not None else 0
             key = (conv_scope, str(path))
             # Serialize cache fills only for the same conversation and file.
             # Re-stat after waiting; failed or incomplete reads are never reused.
@@ -228,7 +273,7 @@ class ReadFile(BaseTool):
             if table and (truncated or clipped_line):
                 content += '\n这是表格局部预览，不能据此推断全表统计；行数用 count_rows=true，极值和行号用 stat=max/min、column=列名；复杂汇总用严格解析全文件的定向脚本，只输出结果。'
             if archived:
-                content += "\n这是已归档的工具结果；需要完整原文时，请用 offset/limit 分段读取。"
+                content += "\n这是已归档的工具结果。需要完整原文时，使用 byte_offset=0 开始按字节连续读取。"
             content = _redact_output(content)
             snapshot = (str(path), text) if offset == 1 and not truncated and not clipped_line else None
             version = f"{stamp[0]}:{stamp[1]}" + (f":{digest}" if digest else "")
@@ -411,7 +456,7 @@ class WriteFile(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         import os
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         from ..artifacts import find_preexisting_space_deliverable, user_requested_file_replacement
         path = self.path(args["path"])
         caller = current_caller()
@@ -603,7 +648,7 @@ class EditFile(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         import os
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         from ..artifacts import find_preexisting_space_deliverable, user_requested_file_replacement
         hunks_or_err = self._normalize_hunks(args)
         if isinstance(hunks_or_err, Result):

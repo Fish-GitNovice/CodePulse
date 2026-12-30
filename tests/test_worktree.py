@@ -677,7 +677,7 @@ def test_six_core_tools_follow_ctx_cwd(repo):
     # read 保留缓存、代码结构大纲，以及严格的全表记录计数与数值极值查询。
     # run 多两个显式参数：run_in_background 与它的显示名 description（后台任务面板）。
     assert registry.get("read").parameters["properties"].keys() == {
-        "path", "offset", "limit", "force", "outline", "count_rows", "stat", "column"}
+        "path", "offset", "byte_offset", "limit", "force", "outline", "count_rows", "stat", "column"}
     assert registry.get("run").parameters["properties"].keys() == {
         "command", "shell", "timeout", "env", "expected_exit_codes", "run_in_background", "description"}
 

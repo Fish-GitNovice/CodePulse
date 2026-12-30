@@ -30,7 +30,7 @@ class UpdatePlan:
     is_system = True
 
     async def execute(self, args: str | dict[str, Any]) -> Result:
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         from ..agent.plan import PlanExplanationRequired
         caller = current_caller()
         if caller is None:

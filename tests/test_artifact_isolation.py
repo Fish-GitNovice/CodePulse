@@ -145,6 +145,8 @@ def test_artifact_card_falls_back_to_snapshot_when_disk_file_overwritten_or_dele
         ToolEvent("d1", "deliver", {"path": str(html)}, ToolPhase.END, result),
         immediate=True,
     )
+    assert row.artifacts is None
+    row.set_artifacts([(html, "", snap)])
     card = row.artifacts.cards[0]
     assert card.path == html
     assert card.resolved_path == html

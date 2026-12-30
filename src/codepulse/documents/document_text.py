@@ -240,10 +240,15 @@ def _excel(path, text, cancelled):
         for sheet in workbook.worksheets:
             _check_cancel(cancelled)
             heading = False
-            rows = min(sheet.max_row or MAX_ROWS, MAX_ROWS)
-            columns = min(sheet.max_column or MAX_COLUMNS, MAX_COLUMNS)
-            for index, cells in enumerate(sheet.iter_rows(max_row=rows, max_col=columns), 1):
+            sheet.reset_dimensions()
+            for index, cells in enumerate(sheet.iter_rows(), 1):
                 _check_cancel(cancelled)
+                if index > MAX_ROWS:
+                    text.truncated = True
+                    break
+                if len(cells) > MAX_COLUMNS:
+                    text.truncated = True
+                    cells = cells[:MAX_COLUMNS]
                 values = [cell.value for cell in cells]
                 visited += len(values)
                 if visited > MAX_CELLS:
@@ -262,8 +267,6 @@ def _excel(path, text, cancelled):
                     if cell.data_type == 'f' and len(formula_details) < 100:
                         # Cache sheets are streamed separately below to avoid one XML scan per formula.
                         formula_details.append((sheet.title, cell.coordinate, str(cell.value)))
-            if (sheet.max_row or 0) > MAX_ROWS or (sheet.max_column or 0) > MAX_COLUMNS:
-                text.truncated = True
     finally:
         workbook.close()
     try:
@@ -274,11 +277,15 @@ def _excel(path, text, cancelled):
             for sheet in cache.worksheets:
                 if not any(name == sheet.title for name, _ in needed):
                     continue
-                for row in sheet.iter_rows(max_row=min(sheet.max_row or MAX_ROWS, MAX_ROWS), max_col=min(sheet.max_column or MAX_COLUMNS, MAX_COLUMNS)):
+                sheet.reset_dimensions()
+                for index, row in enumerate(sheet.iter_rows(max_col=MAX_COLUMNS), 1):
+                    if index > MAX_ROWS or not needed:
+                        break
                     _check_cancel(cancelled)
                     for cell in row:
                         if (sheet.title, getattr(cell, 'coordinate', None)) in needed:
                             cached[sheet.title, cell.coordinate] = cell.value
+                            needed.discard((sheet.title, cell.coordinate))
             text.add('## 公式与缓存值（最多列出 100 项；缓存不代表已重算或已验证）')
             for sheet, coordinate, formula in formula_details:
                 value = cached.get((sheet, coordinate))

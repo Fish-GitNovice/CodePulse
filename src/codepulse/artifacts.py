@@ -56,6 +56,11 @@ class ArtifactRecord:
     note: str = ''
     snapshot: ArtifactSnapshot | None = None
     summary: str = ''
+    digest: str = ''
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'path': str(self.path), 'note': self.note, 'summary': self.summary,
+                'digest': self.digest, 'snapshot': self.snapshot.to_dict() if self.snapshot else None}
 
 
 def file_sha256(path: Path, *, max_bytes: int = MAX_ARTIFACT_SNAPSHOT_BYTES) -> tuple[str, int] | None:
@@ -111,10 +116,9 @@ def capture_artifact_snapshot(path: Path, session_dir: Path) -> ArtifactSnapshot
         return None
 
 
-def artifact_snapshot(content: Any) -> ArtifactSnapshot | None:
-    """Extract optional snapshot metadata from a tool result payload."""
+def _artifact_payload(content: Any):
     try:
-        data = json.loads(content)
+        data = content if isinstance(content, dict) else json.loads(content)
     except (TypeError, ValueError):
         return None
     if isinstance(data, dict) and 'content' in data and isinstance(data['content'], str):
@@ -124,7 +128,18 @@ def artifact_snapshot(content: Any) -> ArtifactSnapshot | None:
                 data = inner
         except (TypeError, ValueError):
             pass
-    if not isinstance(data, dict):
+    return data if isinstance(data, dict) else None
+
+
+def artifact_digest(content: Any) -> str:
+    data = _artifact_payload(content)
+    return str(data.get('content_sha256') or '') if data else ''
+
+
+def artifact_snapshot(content: Any) -> ArtifactSnapshot | None:
+    """Extract optional snapshot metadata from a tool result payload."""
+    data = _artifact_payload(content)
+    if data is None:
         return None
     raw = data.get('snapshot')
     if not isinstance(raw, dict):
@@ -197,14 +212,25 @@ def resolve_artifact_source(
     to the immutable session snapshot if the disk path was overwritten by
     another session/task or removed.
     """
+    target, saved, _ = checked_artifact_source(path, snapshot, workspace_root=workspace_root)
+    return target, saved
+
+
+def checked_artifact_source(path: Path, snapshot: ArtifactSnapshot | None, *,
+                            workspace_root: Path | None = None, digest: str = '') -> tuple[Path, bool, bool]:
+    """Resolve once and tell callers whether the selected file matches the delivery."""
     if snapshot is None:
-        return path, False
+        if not digest:
+            return path, False, True  # Legacy path-only record, no version to compare.
+        from .documents.document_text import DOCUMENT_SIZE_LIMIT
+        current = file_sha256(path, max_bytes=DOCUMENT_SIZE_LIMIT) if path.is_file() else None
+        return path, False, current is not None and current[0] == digest
     try:
         io_live = win_long_path(path)
         if io_live.is_file() and io_live.stat().st_size == snapshot.size:
             current = file_sha256(path)
             if current is not None and current[0] == snapshot.sha256:
-                return path, False
+                return path, False, True
     except OSError:
         pass
     try:
@@ -225,11 +251,12 @@ def resolve_artifact_source(
         if (
             _is_valid_snapshot_path(resolved_snap, workspace_root=effective_root)
             and win_long_path(resolved_snap).is_file()
+            and file_sha256(resolved_snap) == (snapshot.sha256, snapshot.size)
         ):
-            return resolved_snap, True
+            return resolved_snap, True, True
     except OSError:
         pass
-    return path, False
+    return path, False, False
 
 
 def _deliverables_index_path(root: Path) -> Path:
@@ -884,6 +911,29 @@ def validation_updates(name, arguments, content, root):
         return []
 
 
+def verification_matches(content, path, snapshot, *, digest=None, root=None):
+    """Do not transfer a later verdict to a different delivered version."""
+    expected = snapshot.sha256 if snapshot else digest
+    if not expected:  # Legacy entries without a snapshot had only a live path.
+        return True
+    try:
+        data = _artifact_payload(content)
+        if not data:
+            return False
+        if 'checks' not in data:
+            return data.get('content_sha256') == expected
+        for check in data['checks']:
+            evidence = check.get('evidence') or {}
+            if check.get('kind') != 'file' or not evidence.get('path'):
+                continue
+            candidate = (Path(root or '.') / evidence['path']).resolve()
+            if candidate == path:
+                return evidence.get('content_sha256') == expected
+        return False
+    except (AttributeError, TypeError, ValueError, OSError):
+        return False
+
+
 def history_artifact_records(history, root) -> list[ArtifactRecord]:
     """按出现顺序返回 ``ArtifactRecord(路径, 标注, 快照)``；同一路径只留最后一次。"""
     calls: dict[str, Any] = {}
@@ -915,8 +965,10 @@ def history_artifact_records(history, root) -> list[ArtifactRecord]:
             for path, note in updates:
                 if path in entries:
                     prev = entries[path]
+                    if not verification_matches(content, path, prev.snapshot, digest=prev.digest, root=resolved_root):
+                        continue
                     entries[path] = ArtifactRecord(
-                        path=prev.path, note=note, snapshot=prev.snapshot, summary=prev.summary,
+                        path=prev.path, note=note, snapshot=prev.snapshot, summary=prev.summary, digest=prev.digest,
                     )
             if updates:
                 continue
@@ -924,13 +976,9 @@ def history_artifact_records(history, root) -> list[ArtifactRecord]:
             if path is not None:
                 snap = artifact_snapshot(content)
                 summary = artifact_summary(call.name, call.input, content)
-                prev = entries.get(path)
-                if snap is None and prev is not None:
-                    snap = prev.snapshot
-                if not summary and prev is not None:
-                    summary = prev.summary
+                digest = artifact_digest(content)
                 entries[path] = ArtifactRecord(
-                    path=path, note=verification_note(content), snapshot=snap, summary=summary,
+                    path=path, note=verification_note(content), snapshot=snap, summary=summary, digest=digest,
                 )
     return list(entries.values())
 
@@ -941,7 +989,11 @@ def history_artifact_entries(history, root):
     定时任务要把标注一起存下来（后台进程没有界面，重开时只能靠存下的数据
     还原卡片），工作台只要路径。
     """
-    return [(record.path, record.note) for record in history_artifact_records(history, root)]
+    # This two-field compatibility format cannot carry a snapshot reference.
+    return [(record.snapshot.path if record.snapshot and
+             _is_valid_snapshot_path(record.snapshot.path, workspace_root=Path(root)) and
+             file_sha256(record.snapshot.path) == (record.snapshot.sha256, record.snapshot.size)
+             else record.path, record.note) for record in history_artifact_records(history, root)]
 
 
 def history_artifacts(history, root):

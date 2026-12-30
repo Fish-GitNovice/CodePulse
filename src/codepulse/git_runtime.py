@@ -313,7 +313,7 @@ class GitRepository:
             result.append(full.relative_to(root).as_posix() or '.')
         return result
 
-    async def status(self, root: Path, *, untracked: bool = True) -> dict[str, Any]:
+    async def status(self, root: Path, *, untracked: bool = True, review: bool = False) -> dict[str, Any]:
         untracked_flag = '--untracked-files=all' if untracked else '--untracked-files=no'
         try:
             raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', untracked_flag, limit=4*1024*1024)
@@ -321,6 +321,7 @@ class GitRepository:
             fallback = '--untracked-files=normal' if untracked else '--untracked-files=no'
             raw = await self.text(root, 'status', '--porcelain=v2', '-z', '--branch', fallback, limit=4*1024*1024)
         records = iter(raw.split('\0'))
+        staged, working = [], []
         payload: dict[str, Any] = {'root': str(root), 'branch': '', 'head': '', 'upstream': '',
                                    'ahead': 0, 'behind': 0, 'files': [], 'staged_count': 0,
                                    'unstaged_count': 0, 'conflict_count': 0, 'untracked_count': 0,
@@ -362,6 +363,17 @@ class GitRepository:
                 payload['conflict_count'] += record[0] == 'u'
             else:
                 continue
+            if review:
+                if index not in ('.', '?'):
+                    # Include the index object id and mode, independent of working tree edits.
+                    staged.append((index, name, original, parts[3], parts[4], parts[6], parts[7]))
+                if worktree != '.':
+                    try:
+                        st = (root / name).lstat()
+                        stamp = (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
+                    except FileNotFoundError:
+                        stamp = None
+                    working.append((name, worktree, stamp))
             payload['clean'] = False
             row = {'path': name, 'index': index, 'worktree': worktree, 'original_path': original}
             size = len(json.dumps(row, ensure_ascii=False))
@@ -370,6 +382,8 @@ class GitRepository:
                 used += size
             else:
                 payload['omitted_files'] += 1
+        if review:
+            payload['review'] = ((str(root), payload['branch'], payload['head']), tuple(staged), tuple(working))
         return payload
 
     async def branch_name(self, root: Path, name: str) -> None:
@@ -502,7 +516,7 @@ class GitRepository:
                     pass
         return await self._network_options(urls)
 
-    async def execute(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def execute(self, name: str, args: dict[str, Any], *, expected_ref=None) -> dict[str, Any]:
         boundary = self.sandbox.worktree_execution_error(name)
         if boundary:
             raise GitError('worktree_boundary', boundary)
@@ -529,9 +543,9 @@ class GitRepository:
         root = await self.root(args.get('path', '.'))
         # Agent mutations and desktop requests are serialized by their caller;
         # Git's own index/ref locks arbitrate other clients and processes.
-        return await self._execute(root, name, args)
+        return await self._execute(root, name, args, expected_ref=expected_ref)
 
-    async def _execute(self, root: Path, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def _execute(self, root: Path, name: str, args: dict[str, Any], *, expected_ref=None) -> dict[str, Any]:
         paths = self.paths(root, args.get('paths', []))
         if name == 'git_status':
             return await self.status(root)
@@ -591,6 +605,8 @@ class GitRepository:
             command = (['restore', '--staged', '--', *paths] if state['head'] else
                        ['rm', '--cached', '-r', '-f', '--ignore-unmatch', '--', *paths])
         elif name == 'git_commit':
+            if expected_ref is not None and expected_ref != (str(root), state['branch'], state['head']):
+                raise GitError('git_changed', '提交目标已变化，请重新核对暂存区。')
             if not state['staged_count']:
                 raise GitError('git_nothing_staged', '暂存区为空；请先查看差异并暂存要提交的明确文件。')
             if state['conflict_count']:
@@ -663,13 +679,15 @@ class GitRepository:
             payload['commit'] = (payload.get('status') or {}).get('head', '')
         return payload
 
-    async def amend_commit(self, root: Path, message: str) -> dict[str, Any]:
+    async def amend_commit(self, root: Path, message: str, *, expected_ref=None) -> dict[str, Any]:
         """Amend the current HEAD commit with optional already-staged changes."""
         if self.sandbox.root_only:
             raise GitError('worktree_boundary', '隔离 Worktree 不允许改写提交。')
         if not isinstance(message, str) or not message.strip() or '\0' in message:
             raise ValueError('提交说明必须为非空字符串且不包含空字符')
         state = await self.status(root)
+        if expected_ref is not None and expected_ref != (str(root), state['branch'], state['head']):
+            raise GitError('git_changed', '追加目标已变化，请重新查看提交。')
         if not state['head']:
             raise GitError('git_no_head', '当前分支尚无提交记录，无法追加提交。')
         if state['conflict_count']:

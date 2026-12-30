@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import codecs
+from contextlib import contextmanager
+import time
 from datetime import datetime, timezone
 import logging
 import os
@@ -185,6 +187,35 @@ class ServiceWorkers:
                 del self._services[self.home]
 
 
+MAX_QUEUE_SECONDS = 300
+
+
+class _SkippedRun(Exception):
+    pass
+
+
+@contextmanager
+def _execution_slot(workers, end_at):
+    """Do not let a busy process pool turn stale jobs into late side effects."""
+    until = time.monotonic() + MAX_QUEUE_SECONDS
+    while True:
+        if workers.stopping:
+            raise _SkippedRun('服务正在停止，未启动排队任务。')
+        remaining = until - time.monotonic()
+        if end_at is not None:
+            remaining = min(remaining, (end_at - datetime.now(timezone.utc)).total_seconds())
+        if remaining <= 0:
+            raise _SkippedRun('排队超过等待时限或任务有效期，已跳过。')
+        if _GLOBAL_AGENT_SEMAPHORE.acquire(timeout=min(1.0, remaining)):
+            break
+    try:
+        if time.monotonic() >= until:
+            raise _SkippedRun('排队超过等待时限，已跳过。')
+        yield
+    finally:
+        _GLOBAL_AGENT_SEMAPHORE.release()
+
+
 def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | None = None,
              resume_from: str | None = None, paused_at: str | None = None):
     store = Store(Path(home))
@@ -207,6 +238,8 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                 return
             # A manual request may explicitly target a paused task. A later pause cancels it.
             def can_start(current):
+                if revision is not None and (current['spec'].get('revision') or '') != revision:
+                    return False
                 if scheduled:
                     return current['state'] == 'active' and current['spec'].get('revision') == revision
                 return current['state'] != 'paused' or current['updated'] == paused_at
@@ -221,18 +254,19 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     raise ValueError('续做记录与任务不匹配')
                 spec = store.run_spec(resume_from)
                 task = {**task, 'spec': spec}
+            end_at = None
             end_raw = spec.get('end_at')
             if scheduled and isinstance(end_raw, str) and end_raw.strip():
                 try:
                     end_at = datetime.fromisoformat(end_raw)
                 except (ValueError, TypeError):
-                    end_at = None
+                    return  # A malformed expiry cannot authorize a scheduled launch.
                 if end_at is not None:
                     if end_at.tzinfo is None:
                         end_at = end_at.replace(tzinfo=timezone.utc)
                     if end_at < datetime.now(timezone.utc):
                         return
-            run_id = store.begin(task, scheduled=scheduled)
+            run_id = store.begin(task, scheduled=scheduled, queued=spec['kind'] == 'agent')
             if run_id is None:
                 return
             if spec['kind'] == 'reminder':
@@ -270,7 +304,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                     child_env = task_environment(config_paths)
                     child_env['CODEPULSE_AUTOMATION_OWNER'] = 'scheduled'
                     pump_thread = None
-                    with _GLOBAL_AGENT_SEMAPHORE:
+                    with _execution_slot(workers, end_at):
                         try:
                             latest_task = store.get(task_id)
                         except ValueError:
@@ -278,6 +312,10 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                             return
                         if not can_start(latest_task):
                             store.finish(run_id, 'interrupted', '任务在排队等待期间已被暂停或停用，未启动。')
+                            return
+                        if end_at is not None and datetime.now(timezone.utc) >= end_at:
+                            raise _SkippedRun('任务排队期间有效期已结束，已跳过。')
+                        if not store.mark_started(run_id):
                             return
                         process = workers.start(
                             run_id,
@@ -301,7 +339,7 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                             )
                             pump_thread.start()
                         try:
-                            process.wait(timeout=spec.get('timeout_seconds', 300))
+                            process.wait(timeout=spec.get('timeout_seconds', 900))
                         except subprocess.TimeoutExpired:
                             # 整树终止并回收；超时预算与兜底统一走共享实现。
                             kill_process_tree_sync(process)
@@ -322,8 +360,10 @@ def run_task(home: str, task_id: str, scheduled: bool = True, revision: str | No
                             own_run = db.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()
                         if own_run is not None and own_run['status'] == 'running':
                             store.finish(run_id, 'failed', '后台进程未保存执行报告，请检查日志：' + str(logfile))
+                except _SkippedRun as exc:
+                    store.finish(run_id, 'skipped', str(exc))
                 except subprocess.TimeoutExpired:
-                    store.finish(run_id, 'timeout', f'任务超过 {spec.get("timeout_seconds", 300)} 秒，已停止 Agent 进程。已提交的外部操作可能仍在执行，请核对后再重试。')
+                    store.finish(run_id, 'timeout', f'任务超过 {spec.get("timeout_seconds", 900)} 秒，已停止 Agent 进程。已提交的外部操作可能仍在执行，请核对后再重试。')
                 except Exception as exc:
                     logging.getLogger(__name__).exception("后台任务调度执行失败 (%s)", run_id)
                     store.finish(run_id, 'failed', f'{type(exc).__name__}：后台任务运行异常；请检查工作目录和运行日志 {logfile}。')
@@ -469,6 +509,11 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
                                      memory=MemoryManager(project, user_id=run_user or None, tenant_id=run_tenant or None).build_system_reminder(),
                                      skills_catalog=render_skills_catalog(catalog.to_prompt_records()))
         hook_engine, _ = load_hooks_with_pending(project)
+        from ..agent.budget import TurnLimits
+        defaults = TurnLimits.from_env()
+        timeout = int(spec.get('timeout_seconds', 900))
+        wall = min(timeout, defaults.task_wall_budget_s or timeout)
+        limits = TurnLimits(task_wall_budget_s=wall, max_thinking_tokens_per_request=defaults.max_thinking_tokens_per_request)
         agent = Agent(
             provider,
             registry,
@@ -477,7 +522,8 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
                 cwd=project,
                 allowed_tools=allowed,
                 denied_tools=denied,
-                max_iterations=30,
+                max_iterations=max(1, min(200, int(spec.get('max_iterations', 60)))),
+                turn_limits=limits,
             ),
             runtime=AgentRuntime(
                 active_skills=active,
@@ -494,63 +540,56 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
         else:
             conversation = Conversation()
             conversation.add_user('这是用户授权的定时任务。只完成下述目标；无人值守，需要人工确认时说明阻碍，不能扩大授权或创建新的定时任务。\n\n' + spec['prompt'])
-        turn_start_index = len(conversation.history)
+        prev_owner = os.environ.get('CODEPULSE_AUTOMATION_OWNER')
         os.environ['CODEPULSE_AUTOMATION_OWNER'] = 'scheduled'
         max_tokens = int(spec.get('max_tokens') or DEFAULT_MAX_TASK_TOKENS)
         max_tokens = max(10_000, min(5_000_000, max_tokens))
-        spent_tokens = 0
-        budget_exceeded = False
-        orig_update_usage = getattr(conversation, 'update_usage', None)
-        if callable(orig_update_usage):
-            def _tracked_update_usage(*args, **kwargs):
-                nonlocal spent_tokens, budget_exceeded
-                in_tok = int(args[0] if len(args) > 0 else kwargs.get('input_tokens', 0) or 0)
-                out_tok = int(args[1] if len(args) > 1 else kwargs.get('output_tokens', 0) or 0)
-                cache_read = int(args[2] if len(args) > 2 else kwargs.get('cache_read', 0) or 0)
-                cache_creation = int(args[3] if len(args) > 3 else kwargs.get('cache_creation', 0) or 0)
-                input_includes_cache = bool(kwargs.get('input_includes_cache', False))
-                cache_extra = 0 if input_includes_cache else max(0, cache_read) + max(0, cache_creation)
-                spent_tokens += max(0, in_tok) + max(0, out_tok) + cache_extra
-                if spent_tokens > max_tokens and not budget_exceeded:
-                    budget_exceeded = True
-                    cancel_fn = getattr(agent, 'cancel', None)
-                    if callable(cancel_fn):
-                        cancel_fn()
-                return orig_update_usage(*args, **kwargs)
-            conversation.update_usage = _tracked_update_usage
+        from ..llm.usage_budget import track_usage
+
         error = None
         outcome = 'failed'
         from contextlib import aclosing
-        async with aclosing(agent.run(conversation)) as stream:
-            async for event in stream:
-                if event.err:
-                    error = event.err
-                if event.outcome:
-                    outcome = event.outcome
-                if (event.tool and event.tool.result and event.tool.result.is_error
-                        and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable', 'path_outside_project'}):
-                    blocked.append(event.tool.name)
-                if budget_exceeded:
-                    break
-        from ..agent.runner_helpers import is_synthetic_text
+        try:
+            with track_usage(max_tokens) as budget:
+                async with aclosing(agent.run(conversation)) as stream:
+                    async for event in stream:
+                        if event.err:
+                            error = event.err
+                        if event.outcome:
+                            outcome = event.outcome
+                        if (event.tool and event.tool.result and event.tool.result.is_error
+                                and event.tool.result.code in {'permission_denied', 'rule', 'tool_filtered', 'vision_unavailable', 'path_outside_project'}):
+                            blocked.append(event.tool.name)
+                        if budget.exhausted:
+                            cancel = getattr(agent, 'cancel', None)
+                            if callable(cancel):
+                                cancel()
+                            break
+        finally:
+            if prev_owner is None:
+                os.environ.pop('CODEPULSE_AUTOMATION_OWNER', None)
+            else:
+                os.environ['CODEPULSE_AUTOMATION_OWNER'] = prev_owner
+        budget_exceeded = budget.exhausted
+        spent_tokens = budget.spent
+        from ..agent.runner_helpers import extract_final_text
 
-        answers = [
-            message.content for message in conversation.history[turn_start_index:]
-            if message.role == 'assistant' and message.content and not is_synthetic_text(message.content)
-        ]
-        text = answers[-1] if answers else '任务未产生可交付的文本结果。'
+        answer = extract_final_text(conversation, execution_id=run_id)
+        text = answer or '任务未产生可交付的文本结果。'
         report = agent.completion_report
         from ..verification import task_status
-        status = task_status(report, blocked=bool(blocked))
-        if error:
-            status = 'failed'
-        elif budget_exceeded:
+        status = task_status(report, blocked=bool(blocked), answer=answer)
+        if budget_exceeded:
             status = 'needs_attention'
+        elif error:
+            status = 'failed'
         elif outcome != 'answered' or status == 'blocked' or mcp_problems:
             status = 'needs_attention'
         text += '\n\n执行记录：' + run_id + '\n验收状态：' + status
         if budget_exceeded:
-            text += f'\n已超出单次任务 Token 预算（累计 {spent_tokens} / 上限 {max_tokens}），任务已中止。'
+            text += f'\n已达到单次任务 Token 预算（累计 {spent_tokens} / 上限 {max_tokens}），任务已中止。'
+        if budget.unreported:
+            text += f'\n另有 {budget.unreported} 次模型请求未报告 Token 用量，累计值不包含这些请求。'
         if report.get('unverified_operations'):
             text += '\n仍有步骤未经成果验收。'
         if blocked:
@@ -559,10 +598,10 @@ async def execute_agent(home: Path, task_id: str, run_id: str, *, resume_from: s
             text += '\n\n模型或执行流程失败，请检查模型配置和后台日志。'
         # 无人值守没人看过程区：成品路径得连同这次执行一起存下来，
         # 任务详情页才能像聊天一样把卡片摆出来。
-        from ..artifacts import history_artifact_entries
-        store.finish(run_id, status, text,
-                     [{'path': str(path), 'note': note}
-                      for path, note in history_artifact_entries(conversation.history, project)])
+        from ..artifacts import history_artifact_records
+        store.finish(run_id, status, text, [
+            rec.to_dict() for rec in history_artifact_records(conversation.history, project)
+        ])
     except RecoveryBlocked as exc:
         store.finish(run_id, 'needs_attention', str(exc))
     except Exception as exc:

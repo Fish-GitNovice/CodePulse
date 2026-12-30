@@ -15,7 +15,16 @@ from ..permission.sandbox import PathSandbox
 if TYPE_CHECKING:  # pragma: no cover
     from .search import ScanBudget
 
-_Stamp = tuple[int, int, int, int]
+_Metadata = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _RecentDirectory:
+    metadata: _Metadata
+    names: frozenset[str]
+
+
+_Stamp = _Metadata | _RecentDirectory
 
 
 def _local_git_directory(base: Path, raw: str) -> Path | None:
@@ -30,12 +39,37 @@ def _local_git_directory(base: Path, raw: str) -> Path | None:
     return None if str(path).replace("\\", "/").startswith("//") else path
 
 
-def _stamp(path: Path) -> _Stamp | None:
+def _stamp(path: Path) -> _Metadata | None:
     try:
         stat = path.stat()
         return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
     except OSError:
         return None
+
+
+def _unchanged(path: Path, stamp: _Stamp | None) -> bool:
+    current = _stamp(path)
+    if not isinstance(stamp, _RecentDirectory):
+        return current == stamp
+    directory = getattr(os, 'O_DIRECTORY', None)
+    nofollow = getattr(os, 'O_NOFOLLOW', None)
+    if current != stamp.metadata or directory is None or nofollow is None:
+        return False
+    # Do not follow a directory replaced with a symlink after the metadata check.
+    try:
+        fd = os.open(path, os.O_RDONLY | directory | nofollow)
+        try:
+            count = 0
+            with os.scandir(fd) as entries:
+                for item in entries:
+                    if item.name not in stamp.names:
+                        return False
+                    count += 1
+            return count == len(stamp.names)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 @dataclass
@@ -109,11 +143,25 @@ class FileListCache:
         # not change the Git index or its more distant ancestors' mtimes.
         def fail(error: OSError) -> NoReturn:
             raise error
-        for directory, dirs, _files in os.walk(root, followlinks=False, onerror=fail):
+        name_bytes = 0
+        for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
             path = Path(directory)
             if len(watched) // 2 >= self.max_directories:
                 return None  # Keep very large trees on the uncached path.
-            watched[path] = _stamp(path)
+            stamp = _stamp(path)
+            if stamp is None:
+                return None
+            # POSIX directory stamps can stay identical through a burst of
+            # creates and deletes in one clock tick. Keep membership only for
+            # recently changed directories, using the walk we already performed.
+            if os.name == 'posix' and abs(time.time_ns() - stamp[0]) < 1_000_000_000:
+                names = frozenset(dirs).union(files)
+                name_bytes += sum(len(os.fsencode(name)) + 64 for name in names)
+                if name_bytes > self.max_bytes:
+                    return None
+                watched[path] = _RecentDirectory(stamp, names)
+            else:
+                watched[path] = stamp
             watched[path / '.gitignore'] = _stamp(path / '.gitignore')
             dirs[:] = [name for name in dirs if name not in ignored and _is_safe_subdir(path / name)]
         for parent in (root, *root.parents):
@@ -167,7 +215,7 @@ class FileListCache:
     @staticmethod
     def _fresh_paths(entry: _Entry) -> tuple[Path, ...] | None:
         if (entry.expires > time.monotonic() and entry.watched
-                and all(_stamp(path) == stamp for path, stamp in entry.watched.items())):
+                and all(_unchanged(path, stamp) for path, stamp in entry.watched.items())):
             return entry.paths
         return None
 
@@ -186,7 +234,7 @@ class FileListCache:
         complete = (budget is None or not (budget.reasons or budget.skipped)) and not (limit and len(paths) >= limit)
         if (complete and watched
                 and sum(len(os.fsencode(path)) for path in paths) <= self.max_bytes
-                and all(_stamp(path) == stamp for path, stamp in watched.items())):
+                and all(_unchanged(path, stamp) for path, stamp in watched.items())):
             if store_locked:
                 entry.paths, entry.watched = result, watched
                 entry.expires = time.monotonic() + self.ttl

@@ -20,13 +20,37 @@ class ResourceLease:
 
 
 class ConnectionPool:
-    def __init__(self) -> None:
+    def __init__(self, background_active: Callable[[], bool] | None = None) -> None:
         self._entries: list[ResourceLease] = []
         self._current: dict[str, ResourceLease] = {}
         self._creation_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._evict_generation: dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._closed = False
+        self._background_active = False
+        self._is_active = background_active
+        self._retirement: asyncio.Task[None] | None = None
+
+    def _defer_retirement(self) -> bool:
+        if self._is_active is None:
+            return self._background_active
+        if not self._is_active():
+            return False
+        # Schedule only while an idle retired connection is still in use by a
+        # child task. The last child may finish without another foreground turn.
+        if self._retirement is None or self._retirement.done():
+            self._retirement = asyncio.create_task(self._wait_for_idle(self._is_active))
+        return True
+
+    async def _wait_for_idle(self, is_active: Callable[[], bool]) -> None:
+        while not self._closed:
+            await asyncio.sleep(0.25)
+            if self._closed:
+                return
+            if not is_active():
+                self._retirement = None
+                await self.release([])
+                return
 
     def _creation_lock(self, kind: str, key: str) -> asyncio.Lock:
         if len(self._creation_locks) > 64:
@@ -91,16 +115,21 @@ class ConnectionPool:
     async def release(self, leases: list[ResourceLease] | tuple[ResourceLease, ...], *, background_active: bool = False) -> None:
         obsolete: list[ResourceLease] = []
         async with self._lock:
+            self._background_active = background_active
             for entry in leases:
                 entry.users = max(0, entry.users - 1)
-            if not background_active:
-                obsolete = [entry for entry in self._entries if entry.retired and not entry.users and not entry.closed]
-                for entry in obsolete:
-                    entry.closed = True
-                if obsolete:
-                    self._entries = [entry for entry in self._entries if not entry.closed]
+            obsolete = self._collect_retired()
         if obsolete:
             await asyncio.gather(*(entry.resource.close() for entry in obsolete), return_exceptions=True)
+
+    def _collect_retired(self) -> list[ResourceLease]:
+        idle = [entry for entry in self._entries if entry.retired and not entry.users and not entry.closed]
+        if not idle or self._defer_retirement():
+            return []
+        for entry in idle:
+            entry.closed = True
+        self._entries = [entry for entry in self._entries if not entry.closed]
+        return idle
 
     async def evict(self, kind: str) -> int:
         """Retire pooled resources of *kind* and close any idle ones immediately.
@@ -117,11 +146,7 @@ class ConnectionPool:
             for entry in self._entries:
                 if entry.kind == kind and not entry.closed:
                     entry.retired = True
-                    if entry.users == 0:
-                        entry.closed = True
-                        to_close.append(entry)
-            if to_close:
-                self._entries = [entry for entry in self._entries if not entry.closed]
+            to_close = self._collect_retired()
         if to_close:
             await asyncio.gather(*(entry.resource.close() for entry in to_close), return_exceptions=True)
         return len(to_close)
@@ -135,11 +160,16 @@ class ConnectionPool:
     async def close(self) -> None:
         async with self._lock:
             self._closed = True
+            self._is_active = None
             entries = [entry for entry in self._entries if not entry.closed]
             for entry in entries:
                 entry.closed = True
             self._entries.clear()
             self._current.clear()
             self._creation_locks.clear()
+        if self._retirement is not None:
+            self._retirement.cancel()
+            await asyncio.gather(self._retirement, return_exceptions=True)
+            self._retirement = None
         if entries:
             await asyncio.gather(*(entry.resource.close() for entry in entries), return_exceptions=True)

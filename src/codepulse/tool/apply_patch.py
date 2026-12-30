@@ -324,7 +324,7 @@ class ApplyPatch(BaseTool):
     requires_permission = True
 
     async def _execute(self, args: dict[str, Any]) -> Result:
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         from ..artifacts import find_preexisting_space_deliverable, user_requested_file_replacement
 
         try:

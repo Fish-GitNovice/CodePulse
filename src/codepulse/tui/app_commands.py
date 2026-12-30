@@ -482,7 +482,8 @@ class _TuiCommandsMixin:
             return
         if clear_history:
             self._clear_and_new_session()
-        self.preferences = replace(self.preferences, provider_index=index)
+        from ..model_identity import model_key
+        self.preferences = replace(self.preferences, provider_index=index, provider_key=model_key(self.providers[index]))
         self._save_preferences()
         self._setup_provider(index)
         config = self.providers[index]

@@ -1,6 +1,7 @@
 """Search freshness, reusable subprocesses, cancellation and recovery."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import os
 import subprocess
 import threading
 import time
@@ -103,6 +104,22 @@ def test_new_file_in_existing_empty_directory_and_deletion_are_immediate(tmp_pat
     path.unlink()
     assert list(search.iter_files(tmp_path)) == []
     assert cached_search.call_count == 3
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Exercises the POSIX directory clock-tick guard')
+def test_same_tick_membership_change_invalidates_listing(tmp_path, cached_search, monkeypatch):
+    from codepulse.tool import search_cache
+
+    (tmp_path / 'old.txt').write_text('old', encoding='utf-8')
+    stamp = search_cache._stamp
+    fixed = (time.time_ns(), 1, 4096, 1)
+    monkeypatch.setattr(search_cache, '_stamp', lambda path: fixed if path == tmp_path else stamp(path))
+    assert [p.name for p in search.iter_files(tmp_path)] == ['old.txt']
+    assert [p.name for p in search.iter_files(tmp_path)] == ['old.txt']
+    assert cached_search.call_count == 1
+    (tmp_path / 'old.txt').rename(tmp_path / 'new.txt')
+    assert [p.name for p in search.iter_files(tmp_path)] == ['new.txt']
+    assert cached_search.call_count == 2
 
 
 def test_nested_ignore_rules_index_and_info_exclude_invalidate(tmp_path, cached_search):

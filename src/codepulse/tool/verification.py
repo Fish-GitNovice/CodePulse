@@ -72,7 +72,53 @@ def _ensure_file_verify_access(
         return
     if tool_name == 'read' and sandbox.contains_resolved(path) and _has_alternative_read_tool(agent):
         return
-    raise SandboxViolation(f'{denied_message}（当前环境未启用文件读取工具，无需更换路径重试）')
+    raise SandboxViolation(f'{denied_message}（当前环境未启用 {tool_name}，无需更换路径重试）')
+
+
+def project_verification(agent: Any, definitions: list[dict[str, Any]]) -> None:
+    """Narrow only the per-request schema. Runtime path and approval checks still apply."""
+    item = next((d for d in definitions if d['name'] == 'verify_task'), None)
+    if item is None or type(agent.registry.get('verify_task')) is not VerifyTask:
+        return
+    available = {d['name'] for d in definitions}
+    kinds = item['input_schema']['properties']['checks']['items']['properties']['kind']
+    enabled = {'tool_result'}
+    if 'validate_file' in available:
+        enabled.add('file')
+    if 'browser_snapshot' in available:
+        enabled.add('browser')
+    if 'read' in available or _has_alternative_read_tool(agent):
+        enabled.update(('file_contains', 'json_value', 'presentation', 'ui'))
+    if enabled.issuperset(kinds['enum']):
+        return
+    kinds['enum'] = [kind for kind in kinds['enum'] if kind in enabled]
+    props = item['input_schema']['properties']['checks']['items']['properties']
+    if 'file_contains' not in enabled:
+        props['contains']['description'] = 'tool_result 必填，校验 run 时匹配 stdout/stderr 正文'
+        props['tool_id']['description'] = 'tool_result 必填，引用已成功的工具步骤'
+    if 'browser' not in enabled:
+        for field in ('page_id', 'url', 'locator', 'offset', 'limit', 'snapshot_id'):
+            props.pop(field, None)
+    if 'presentation' not in enabled:
+        for field in ('rules', 'slide'):
+            props.pop(field, None)
+    if 'json_value' not in enabled:
+        for field in ('key', 'expected'):
+            props.pop(field, None)
+    if 'file_contains' not in enabled and 'file' not in enabled:
+        props.pop('path', None)
+    hints = {
+        'file': 'file 格式校验（validate_file）',
+        'file_contains': 'file_contains 文件文字',
+        'json_value': 'json_value 字段值',
+        'presentation': 'presentation 用 rules 验收 PPTX，slide 从 1 开始',
+        'ui': 'ui 需要实际 run 的 CODEPULSE_UI_TEST 回执和截图',
+        'browser': 'browser 当前页面状态',
+        'tool_result': 'tool_result 需要 tool_id 与非空 contains，run 只匹配 stdout/stderr 正文',
+    }
+    item['description'] = '按用户要求验收，不能用无关成功代替。可用检查为' + '、'.join(
+        hints[kind] for kind in kinds['enum']
+    )
 
 
 class VerifyTask(BaseTool):
@@ -123,7 +169,7 @@ class VerifyTask(BaseTool):
         return ''
 
     async def _execute(self, args: dict[str, Any]) -> Result:
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         caller = current_caller()
         from ..secret_guard import redact_json_value
         reports = []
@@ -288,7 +334,8 @@ class VerifyTask(BaseTool):
                 if len(raw) > 8000:
                     import hashlib
                     from ..secret_guard import redact
-                    evidence = {'path': evidence.get('path'), 'status': evidence.get('status'), 'tool_id': evidence.get('tool_id'),
+                    evidence = {'path': evidence.get('path'), 'content_sha256': evidence.get('content_sha256'),
+                                'status': evidence.get('status'), 'tool_id': evidence.get('tool_id'),
                                 'details_truncated': True, 'sha256': hashlib.sha256(raw.encode()).hexdigest(),
                                 'preview': redact(raw)[0][:4000]}
                 item = {'kind': kind, 'passed': bool(passed), 'evidence': evidence, 'condition': condition}

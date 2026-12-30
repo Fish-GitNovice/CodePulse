@@ -252,6 +252,7 @@ class TeamRuntime:
                 member.status = "planning" if member.plan_mode_required else "running"
                 group.save()
                 return {"team": group.name, **asdict(member)}
+            group.claim_workers()
             agent = self._make_agent(group, member)
             member.provider_name = str(getattr(agent.provider, "name", "") or member.provider_name)
             member.provider_model = str(getattr(agent.provider, "model", "") or member.provider_model)
@@ -285,6 +286,7 @@ class TeamRuntime:
                 except Exception:
                     _LOG.debug("团队成员 %s 启动回滚关闭窗格失败", name, exc_info=True)
             self.manager.pop_member(group, name)
+            group.release_idle_workers()
             try:
                 group.save()
             except Exception:
@@ -323,7 +325,9 @@ class TeamRuntime:
                 except Exception:
                     _LOG.debug("团队成员 %s 后台任务执行异常", member.name, exc_info=True)
                 async with self._member_lock(member.agent_id):
-                    if (self.closing or bt.handle is not handle or member.task_id != bt.id
+                    # Manager clears its finished handle to release frames. A
+                    # reassignment reuses the id, but creates a new task record.
+                    if (self.closing or self.tasks.get(bt.id) is not bt or member.task_id != bt.id
                             or self.manager.get(team.name) is not team
                             or team.members.get(member.name) is not member or member.status == "stopped"):
                         return
@@ -344,6 +348,8 @@ class TeamRuntime:
                 raise
             except Exception:
                 _LOG.warning("团队成员 %s 状态监控回调失败", member.name, exc_info=True)
+            finally:
+                team.release_idle_workers()
         watcher = asyncio.create_task(watch())
         self.watchers.add(watcher)
         watcher.add_done_callback(self.watchers.discard)
@@ -381,7 +387,11 @@ class TeamRuntime:
             team.mailbox("lead").send(member.name, "Shutdown acknowledged", type="shutdown_response")
             return
         async with self._member_lock(member.agent_id):
-            await self._wake_locked(team, member, message_type, payload)
+            team.claim_workers()
+            try:
+                await self._wake_locked(team, member, message_type, payload)
+            finally:
+                team.release_idle_workers()
 
     async def _wake_locked(self, team, member, message_type, payload):
         if self.closing:
@@ -455,6 +465,8 @@ class TeamRuntime:
         self._watch(team, member)
 
     async def stop_member(self, team, member):
+        if team.foreign_workers():
+            raise ValueError("请在运行该团队的窗口停止队员")
         async with self._member_lock(member.agent_id):
             if member.backend_type == "in-process":
                 member.status = "stopped"
@@ -475,6 +487,7 @@ class TeamRuntime:
             if writer:
                 writer.close()
             team.save()
+        team.release_idle_workers()
         lock = self._member_locks.get(member.agent_id)
         if lock is not None and not lock.locked():
             self._member_locks.pop(member.agent_id, None)
@@ -492,6 +505,8 @@ class TeamRuntime:
         self.closing = True
         try:
             for team in self.manager.list():
+                if team.foreign_workers():
+                    continue
                 with self.manager._lock:
                     members = list(team.members.values())
                 for member in members:

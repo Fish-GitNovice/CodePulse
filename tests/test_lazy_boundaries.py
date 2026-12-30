@@ -5,6 +5,22 @@ import subprocess
 import sys
 
 
+def test_terminal_and_headless_work_without_desktop_packages():
+    code = """
+import sys
+sys.modules["PySide6"] = None
+sys.modules["shiboken6"] = None
+import codepulse.agent
+import codepulse.headless
+import codepulse.tui.app
+from codepulse import cli
+assert cli._launch_desktop([]) == 1
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert b"codepulse[desktop]" in result.stderr
+
+
 def test_core_and_desktop_imports_defer_heavy_optional_dependencies():
     code = """
 import sys

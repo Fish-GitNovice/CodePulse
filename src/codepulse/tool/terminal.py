@@ -51,7 +51,7 @@ class TerminalScreenshot(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         validate_terminal(args)
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
 
         caller = current_caller()
         if caller is not None:

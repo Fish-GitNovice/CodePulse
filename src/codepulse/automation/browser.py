@@ -19,7 +19,7 @@ from .errors import AutomationError, AutomationPreconditionError
 
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
-MAX_CONTEXTS = 4
+MAX_CONTEXTS = 6
 IDLE_TTL_SECONDS = 600.0
 REAP_INTERVAL_SECONDS = 60.0
 PROFILE_MAX_AGE_SECONDS = 30 * 86400
@@ -665,13 +665,13 @@ class BrowserWorker:
         self._reap_idle_and_profiles()
         if len(self.contexts) < MAX_CONTEXTS:
             return True
-        # 3) Evict the least-recently-used context, preferring headless contexts over
-        #    visible user login windows so active desktop sessions stay intact.
+        # Visible login windows belong to the user. Never evict them just
+        # because another workspace requested an additional context.
         while len(self.contexts) >= MAX_CONTEXTS and self.contexts:
-            victim_key = min(
-                self.contexts,
-                key=lambda k: (0 if self.headless.get(k, True) else 1, self.last_used.get(k, 0.0)),
-            )
+            candidates = [key for key in self.contexts if self.headless.get(key, True)]
+            if not candidates:
+                return False
+            victim_key = min(candidates, key=lambda key: self.last_used.get(key, 0.0))
             victim_ctx = self.contexts.get(victim_key)
             if victim_ctx is None:
                 break
@@ -691,7 +691,7 @@ class BrowserWorker:
             self.last_used[project] = time.monotonic()
             return context
         if len(self.contexts) >= MAX_CONTEXTS and not self._evict_lru_context():
-            raise AutomationPreconditionError('最多同时打开四个工作区浏览器，请先关闭不再使用的工作区浏览器')
+            raise AutomationPreconditionError(f'最多同时打开 {MAX_CONTEXTS} 个工作区浏览器，请先关闭不再使用的工作区浏览器')
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:

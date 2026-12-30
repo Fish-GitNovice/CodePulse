@@ -14,9 +14,10 @@ import asyncio
 from contextlib import aclosing
 import time
 
-from ..agent import Agent, AgentOptions, AgentRuntime, ToolPhase
+from ..agent import Agent, ToolPhase
 from ..background import background_scope
 from ..permission.sandbox import scoped_worktree_sandbox
+from ..session.runtime_pool import create_turn_agent
 from ..tool import with_cwd
 from ..verification import display_outcome
 from .transcript import Transcript
@@ -59,25 +60,22 @@ async def consume_stream(app) -> None:
                 active_cfg,
                 enabled=bool(getattr(getattr(app, "preferences", None), "reply_review_enabled", True)),
             )
-        agent = app.session_controller.create_agent(
-            app.provider,
-            app.registry,
-            system,
-            options=AgentOptions(
-                version=app.version,
-                cwd=app.effective_cwd(),
-                max_iterations=app.preferences.max_iterations,
-            ),
-            runtime=AgentRuntime(
-                permission_engine=app.permission_engine,
-                permission_prompt=app.permission_prompt,
-                on_loop_complete=app.on_loop_complete,
-                active_skills=app.active_skills,
-                hook_engine=app.hook_engine,
-                tool_filter=app.team_tool_filter,
-                summary_provider=getattr(app, "summary_provider", None),
-                reply_review_provider=reply_review_provider,
-            ),
+        agent = create_turn_agent(
+            provider=app.provider,
+            registry=app.registry,
+            system=system,
+            cwd=app.effective_cwd(),
+            permission_engine=app.permission_engine,
+            permission_prompt=app.permission_prompt,
+            controller=app.session_controller,
+            max_iterations=app.preferences.max_iterations,
+            version=app.version,
+            active_skills=app.active_skills,
+            hook_engine=app.hook_engine,
+            tool_filter=app.team_tool_filter,
+            on_loop_complete=app.on_loop_complete,
+            summary_provider=getattr(app, "summary_provider", None),
+            reply_review_provider=reply_review_provider,
             agent_factory=Agent,
         )
         from ..model_scope import execution_source

@@ -1009,7 +1009,7 @@ class _PageText(HTMLParser):
 
 
 def _caller_supports_vision() -> bool:
-    from ..agent.context import current_caller
+    from ..runtime_context import current_caller
     caller = current_caller()
     if caller is None:
         return True
@@ -1039,7 +1039,7 @@ async def _try_browser_fallback(url: str, fallback_cwd: Path) -> tuple[str, str,
     if raw_flag in {"0", "false", "no", "off"}:
         return None
     force_enabled = raw_flag in {"1", "true", "yes", "on"}
-    from ..agent.context import current_caller
+    from ..runtime_context import current_caller
     from ..automation.client import AutomationUnavailable, call as automation_call
     from ..automation.errors import AutomationError
     from ..background import current_scope

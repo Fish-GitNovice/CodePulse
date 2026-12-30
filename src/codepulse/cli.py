@@ -106,6 +106,10 @@ def _launch_desktop(argv: list[str]) -> int:
         # 延迟动态加载桌面启动入口，维持非桌面层对 PySide6/desktop 包的解耦边界。
         desktop_launch = importlib.import_module("codepulse.desktop.shell.desktop_launch")
     except ImportError as exc:
+        if exc.name and exc.name.partition(".")[0] in {"PySide6", "shiboken6"}:
+            print("[codepulse] 缺少桌面依赖。请在源码目录运行 uv sync --locked，"
+                  "或使用 pip install \"codepulse[desktop]\" 安装桌面端。", file=sys.stderr)
+            return 1
         print(f"[codepulse] 无法启动桌面端（缺少 GUI 依赖或桌面模块）：{exc}", file=sys.stderr)
         return 1
     desktop_launch.main()

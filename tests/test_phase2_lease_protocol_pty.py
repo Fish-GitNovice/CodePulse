@@ -371,7 +371,7 @@ def test_reply_permission_scope_check_and_non_blocking_add_user(tmp_path):
 
 def test_stream_terminal_heartbeat_and_truncated_event(tmp_path, monkeypatch):
     async def run():
-        import codepulse.server.app as app_mod
+        import codepulse.server.routes_terminal as app_mod
 
         monkeypatch.setattr(app_mod, "HEARTBEAT_SECONDS", 0.05)
         state = ServerState(token="tok", extra_projects=[tmp_path])

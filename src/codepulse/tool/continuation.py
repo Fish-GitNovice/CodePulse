@@ -18,7 +18,7 @@ class TaskExecutions(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..execution import ExecutionJournal
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         from .ctx import cwd_from_ctx
         caller = current_caller()
         parent = caller[0] if caller else None
@@ -43,7 +43,7 @@ class ContinueTask(BaseTool):
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         from ..agent import Agent
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         from ..execution import ExecutionJournal, RecoveryBlocked
         from ..permission import PermissionEngine
         from ..runtime_services import snapshot_mcp

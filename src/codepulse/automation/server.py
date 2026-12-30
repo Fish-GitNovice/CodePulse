@@ -23,6 +23,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from filelock import FileLock, Timeout
 from sqlalchemy import URL
 
+from . import MAX_RESPONSE_BYTES
 from .browser import BrowserWorker
 from .errors import AutomationError
 from .paths import ensure_home, restrict_to_current_user
@@ -33,6 +34,25 @@ from .store import Store, task_preview
 from .triggers import build_trigger, normalize_spec
 
 _restrict_to_current_user = restrict_to_current_user
+
+
+def _encode_response(payload, request) -> bytes:
+    """Fit whole rows in a list page, preserving the next unread offset."""
+    encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    if len(encoded) <= MAX_RESPONSE_BYTES or not payload.get('ok') or request['method'] != 'schedule_list':
+        return encoded
+    result = dict(payload['result'])
+    for records, cursor in (('runs', 'run_offset'), ('tasks', 'task_offset')):
+        while len(result[records]) > 1:
+            count = len(result[records]) // 2
+            result[records] = result[records][:count]
+            result['next_' + cursor] = request['arguments'].get(cursor, 0) + count
+            encoded = json.dumps({**payload, 'result': result}, ensure_ascii=False).encode('utf-8')
+            if len(encoded) <= MAX_RESPONSE_BYTES:
+                return encoded
+    # A single oversized record cannot be paged safely. Leave its data on disk.
+    return json.dumps({'ok': False, 'code': 'response_too_large',
+                       'error': '单条任务或执行记录超过响应上限，请按 ID 查询其他记录。'}).encode('utf-8')
 
 
 class _StreamToLogger:
@@ -184,6 +204,16 @@ class AutomationService:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed
 
+    def _check_capacity(self, project):
+        if self.store.count_tasks(project, live_only=True) < 200:
+            return
+        # Expiry normally runs when the list is opened. Unattended creation
+        # must reclaim expired slots even when no client opened that list.
+        for task in self.store.tasks(project):
+            self._expire(task)
+        if self.store.count_tasks(project, live_only=True) >= 200:
+            raise ValueError('当前工作区已有 200 个生效或暂停的任务，请先清理不再需要的任务')
+
     def _expire(self, task):
         end = self._parse_utc(task['spec'].get('end_at'))
         if task['state'] in {'active', 'paused'} and end is not None and end < datetime.now(timezone.utc):
@@ -233,20 +263,26 @@ class AutomationService:
         with self.lock:
             if method == 'schedule_list':
                 task_id = arguments.get('task_id')
-                tasks = [self.store.get(task_id, project)] if task_id else self.store.tasks(project)
+                task_offset = arguments.get('task_offset', 0)
+                tasks = [self.store.get(task_id, project)] if task_id else self.store.tasks(project, offset=task_offset)
                 for task in tasks:
                     self._expire(task)
                     _annotate_risk(task)
                     job = self.scheduler.get_job(task['id'])
-                    task['next_run_time'] = job.next_run_time.isoformat() if job and job.next_run_time else None
+                    task['next_run_time'] = job.next_run_time.isoformat() if getattr(job, 'next_run_time', None) else None
                 if not task_id:
                     tasks = [task_preview(task) for task in tasks]
-                return {'status': 'ok', 'tasks': tasks, 'runs': self.store.runs(project, arguments.get('task_id')),
+                limit = arguments.get('run_limit', 30)
+                offset = arguments.get('run_offset', 0)
+                runs = self.store.runs(project, task_id, run_id=arguments.get('run_id'), offset=offset, limit=limit + 1)
+                return {'status': 'ok', 'tasks': tasks, 'runs': runs[:limit],
+                        'next_run_offset': offset + limit if len(runs) > limit else None,
+                        'next_task_offset': (task_offset + len(tasks) if not task_id
+                                             and self.store.count_tasks(project) > task_offset + len(tasks) else None),
                         'service_pid': os.getpid(), 'runs_after_app_exit': True}
             action = arguments['action']
             if action == 'create':
-                if self.store.count_tasks(project) >= 200:
-                    raise ValueError('当前工作区最多保留200个任务，请删除不再需要的任务')
+                self._check_capacity(project)
                 task_id = uuid.uuid4().hex
                 spec = {key: value for key, value in arguments.items() if key != 'action'}
                 spec = normalize_spec(spec)
@@ -263,6 +299,8 @@ class AutomationService:
                 task = _annotate_risk(self.store.get(task_id, project))
                 spec = task['spec']
                 if action == 'update':
+                    if task['state'] not in {'active', 'paused'}:
+                        self._check_capacity(project)
                     if expected_revision is not None and expected_revision != spec.get('revision'):
                         raise ValueError('任务已被其他操作修改，请重新打开最新详情后再保存')
                     merged = {**spec, **{key: value for key, value in arguments.items() if key not in {'action', 'task_id'}}}
@@ -281,10 +319,15 @@ class AutomationService:
                         self.store.put(task_id, project, spec, task['state'])
                         raise
                 elif action == 'delete':
+                    # Persist first. Even a trigger already dequeued must re-read
+                    # the task before it can run.
+                    self.store.delete(task_id)
                     for job in list(self.scheduler.get_jobs()):
                         if job.id == task_id or job.id.startswith(task_id + ':'):
-                            self.scheduler.remove_job(job.id)
-                    self.store.delete(task_id)
+                            try:
+                                self.scheduler.remove_job(job.id)
+                            except Exception:
+                                logging.getLogger(__name__).warning("清理已删除任务的触发器失败 %s", job.id, exc_info=True)
                     if bool(arguments.get('terminate_running', True)):
                         stop_after_lock_task_id = task_id
                     delete_response = {
@@ -295,15 +338,18 @@ class AutomationService:
                         'running_may_continue': False,
                     }
                 elif action == 'run_now':
-                    job_kwargs = {'paused_at': task['updated']} if task['state'] == 'paused' else {}
+                    # Empty string pins legacy specs that predate revision ids.
+                    job_kwargs = {'revision': spec.get('revision') or ''}
+                    if task['state'] == 'paused':
+                        job_kwargs['paused_at'] = task['updated']
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
                                            kwargs=job_kwargs,
                                            executor=self._executor(task['spec']),
                                            id=f'{task_id}:manual:run:{uuid.uuid4().hex[:8]}',
                                            run_date=datetime.now(timezone.utc))
                 elif action == 'continue_run':
-                    runs = self.store.runs(project, task_id)
-                    previous = next((run for run in runs if run['id'] == arguments.get('run_id')), None) if arguments.get('run_id') else (runs[0] if runs else None)
+                    runs = self.store.runs(project, task_id, run_id=arguments.get('run_id'), limit=1)
+                    previous = runs[0] if runs else None
                     if not previous or previous['status'] not in RESUMABLE:
                         raise ValueError('没有可以续做的中断执行记录')
                     from ..execution import ExecutionJournal
@@ -312,7 +358,7 @@ class AutomationService:
                         journal.restore(previous['id'])
                     finally:
                         journal.close()
-                    job_kwargs = {'resume_from': previous['id']}
+                    job_kwargs = {'resume_from': previous['id'], 'revision': spec.get('revision') or ''}
                     if task['state'] == 'paused':
                         job_kwargs['paused_at'] = task['updated']
                     self.scheduler.add_job(run_task, 'date', args=[str(self.home), task_id, False],
@@ -320,12 +366,18 @@ class AutomationService:
                                            id=f'{task_id}:manual:continue:{uuid.uuid4().hex[:8]}',
                                            run_date=datetime.now(timezone.utc))
                 elif action == 'pause':
-                    if self.scheduler.get_job(task_id):
-                        self.scheduler.pause_job(task_id)
                     self.store.state(task_id, 'paused')
+                    try:
+                        if self.scheduler.get_job(task_id):
+                            self.scheduler.pause_job(task_id)
+                    except Exception:
+                        self.store.state(task_id, task['state'])
+                        raise
                     if bool(arguments.get('terminate_running', True)):
                         stop_after_lock_task_id = task_id
                 elif action == 'resume':
+                    if task['state'] not in {'active', 'paused'}:
+                        self._check_capacity(project)
                     end_at = self._parse_utc(spec.get('end_at'))
                     if end_at is not None and end_at <= datetime.now(timezone.utc):
                         raise ValueError('任务有效期已结束，请先更新结束时间')
@@ -333,18 +385,22 @@ class AutomationService:
                         run_at = self._parse_utc(spec.get('run_at'))
                         if run_at is not None and run_at <= datetime.now(timezone.utc):
                             raise ValueError('一次性时间已过去，请更新 run_at 或显式 run_now')
-                    if self.scheduler.get_job(task_id):
-                        self.scheduler.resume_job(task_id)
-                    else:
-                        self._add(task_id, spec)
                     self.store.state(task_id, 'active')
+                    try:
+                        if self.scheduler.get_job(task_id):
+                            self.scheduler.resume_job(task_id)
+                        else:
+                            self._add(task_id, spec)
+                    except Exception:
+                        self.store.state(task_id, task['state'])
+                        raise
             if delete_response is None:
                 task = _annotate_risk(self.store.get(task_id, project))
                 job = self.scheduler.get_job(task_id)
                 result_payload = {
                     'status': 'ok',
                     'task': task,
-                    'next_run_time': job.next_run_time.isoformat() if job and job.next_run_time else None,
+                    'next_run_time': job.next_run_time.isoformat() if getattr(job, 'next_run_time', None) else None,
                     'service_pid': os.getpid(),
                     'runs_after_app_exit': True,
                 }
@@ -477,7 +533,7 @@ def _serve_locked(home):
                 payload = {'ok': False, 'error': message[:2000]}
                 if isinstance(exc, AutomationError):
                     payload['code'] = exc.code
-            encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            encoded = _encode_response(payload, data)
             self.send_response(200)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(encoded)))

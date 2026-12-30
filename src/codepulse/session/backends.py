@@ -30,8 +30,13 @@ class ProjectBackend:
         # children inherit only the parent turn's provider and permissions.
         self._host: ContextVar[Any] = ContextVar(f"subagent_host_{id(self)}", default=None)
         self._resources: list[Any] = []
-        self.connections = ConnectionPool()
         backend_ref = weakref.ref(self)
+
+        def _is_background_active() -> bool:
+            backend = backend_ref()
+            return False if backend is None else backend.background_active()
+
+        self.connections = ConnectionPool(_is_background_active)
 
         def _get_host() -> Any:
             backend = backend_ref()

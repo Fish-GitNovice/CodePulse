@@ -1,6 +1,6 @@
 """Shared automation outcomes for history, notification routing and continuation."""
 
-RUN_STATES = {'running': '执行中', 'completed': '已完成', 'partial': '部分完成', 'failed': '失败',
+RUN_STATES = {'queued': '排队中', 'running': '执行中', 'completed': '已完成', 'partial': '部分完成', 'failed': '失败',
               'needs_attention': '需要处理', 'missed': '已错过', 'interrupted': '已中断',
               'skipped': '已跳过', 'timeout': '超时'}
 

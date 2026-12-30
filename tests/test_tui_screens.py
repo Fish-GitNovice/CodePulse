@@ -264,10 +264,17 @@ def test_slash_rewind_restores_code_only(monkeypatch, tmp_path):
             await pilot.pause()
             await pilot.press("down", "down")          # 仅恢复代码
             await pilot.press("enter")
-            await pilot.pause()
+            # 文件写回早于后台任务结束，等终端显示完成提示再检查结果。
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5
+            while True:
+                await pilot.pause()
+                screen = app.export_screenshot()
+                if "已回滚到检查点" in screen or loop.time() >= deadline:
+                    break
 
             assert note.read_text(encoding="utf-8") == "原始内容\n"
-            assert "已回滚到检查点" in app.export_screenshot()
+            assert "已回滚到检查点" in screen
 
     asyncio.run(check())
 

@@ -63,7 +63,7 @@ def normalize_spec(spec, *, now=None):
             raise ValueError('有效期内没有可执行的时间，请调整重复设置或结束时间')
     if trigger == 'cron' and not spec.get('end_at') and build_trigger(spec).get_next_fire_time(None, now) is None:
         raise ValueError('该 Cron 表达式没有可执行时间，请检查日期和月份')
-    spec.setdefault('timeout_seconds', 300)
+    spec.setdefault('timeout_seconds', 900 if spec.get('kind') == 'agent' else 300)
     return spec
 
 

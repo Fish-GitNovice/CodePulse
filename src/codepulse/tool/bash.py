@@ -627,7 +627,7 @@ class Bash(BaseTool):
                 return Result(boundary or "当前工作目录超出隔离工作树", True, "worktree_boundary")
         explicit_shell = args.get("shell")
         shell = explicit_shell or native_shell()
-        from ..agent.context import current_caller
+        from ..runtime_context import current_caller
         caller = current_caller()
         caller_engine = getattr(caller[0], "permission_engine", None) if caller else None
 

@@ -19,6 +19,7 @@ import secrets
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 import json
 from dataclasses import asdict, dataclass, field, replace
@@ -186,7 +187,7 @@ class BackgroundTask:
 
     id: str
     name: str
-    sub_agent: Agent
+    sub_agent: Agent | None
     conv: Conversation
     task: str
     status: Status = Status.RUNNING
@@ -240,6 +241,8 @@ class Manager:
         # 完成通知队列不设上限：有界队列在积压时 put_nowait 丢帧，主 Agent 会
         # 永远错过"任务已完成"这件事。消费循环只取 id、开销极低，无界安全。
         self._done: asyncio.Queue[str] = asyncio.Queue()
+        # A task keeps its execution permit even when its UI switches to background.
+        self._execution_slots = asyncio.Semaphore(max(1, max_running))
         self._bg_slots = asyncio.Semaphore(max(1, max_running - 1))
         self._inline_slots = asyncio.Semaphore(2)
         self.max_pending = max(1, max_pending)
@@ -657,7 +660,7 @@ class Manager:
     async def _run(self, bt, task):
         if bt.cancel_requested:
             raise asyncio.CancelledError
-        async with self._bg_slots:
+        async with self._bg_slots, self._execution_slots:
             bt.status = Status.RUNNING
             self._sync_snapshot(bt)
             await self._persist(bt)
@@ -684,11 +687,12 @@ class Manager:
             else:
                 inline_bt._inline_slot_held = True
         try:
-            if inline_bt is not None and inline_bt.status is Status.QUEUED:
-                inline_bt.status = Status.RUNNING
-                self._sync_snapshot(inline_bt)
-            work = agent.run_to_completion(conv, task, events)
-            return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
+            async with self._execution_slots:
+                if inline_bt is not None and inline_bt.status is Status.QUEUED:
+                    inline_bt.status = Status.RUNNING
+                    self._sync_snapshot(inline_bt)
+                work = agent.run_to_completion(conv, task, events)
+                return await asyncio.wait_for(work, self.task_timeout) if self.task_timeout else await work
         finally:
             if inline_bt is not None:
                 if inline_bt._inline_slot_held:
@@ -838,11 +842,23 @@ class Manager:
             note_fn = getattr(bt.sub_agent, "permission_note", None)
             if callable(note_fn):
                 bt.note = str(note_fn() or "")
-        if bt.status in (Status.FAILED, Status.CANCELLED):
+        if bt.status in (Status.FAILED, Status.CANCELLED, Status.INTERRUPTED):
             provider = self._claim_provider_close(bt)
             if provider is not None:
                 from ..runtime_services import close_provider
                 await asyncio.gather(close_provider(provider), return_exceptions=True)
+            bt.sub_agent = None
+            if bt.err is not None:
+                if bt.err.__traceback__ is not None:
+                    traceback.clear_frames(bt.err.__traceback__)
+                bt.err = bt.err.with_traceback(None)
+        # Release finished asyncio tasks/queues so retained terminal records do not
+        # keep coroutine frames, event queues, and loop callbacks alive in memory.
+        bt.events = None
+        bt.work = None
+        bt._inline_aggregator = None
+        # Keep the handle visible to wait_all and send_message until the final
+        # persistence and completion notification are both committed.
         async with self._lock:
             try:
                 await self._persist(bt)
@@ -852,6 +868,7 @@ class Manager:
             self._prune()
         self._sync_snapshot(bt)
         self._publish(bt.id)
+        bt.handle = None
 
     async def _aggregate(self, bt: BackgroundTask) -> None:
         if bt.events is None:

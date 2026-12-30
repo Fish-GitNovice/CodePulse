@@ -8,6 +8,7 @@ import pytest
 
 from codepulse.conversation import Conversation
 from codepulse.desktop.desktop_events import EventQueue, EventScope, Finished, ModelEvent, PermissionNeeded
+from codepulse.filehistory import FileHistory
 from codepulse.hook import DispatchResult, Event as HookEvent
 from codepulse.llm import Message, TextDelta
 from codepulse.session.controller import SessionController
@@ -39,6 +40,30 @@ def test_controller_loads_checkpoints_only_when_needed(tmp_path, monkeypatch):
     assert opened == ["existing"]
     assert controller.file_history.directory.parent.name == "another"
     assert opened == ["existing", "another"]
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("post_insert", [False, True])
+def test_adjacent_identical_users_do_not_share_a_checkpoint(tmp_path, deferred, post_insert):
+    controller = SessionController(tmp_path)
+    try:
+        controller.auto_checkpoints_enabled = False
+        controller.submit_user("same")
+        controller.auto_checkpoints_enabled = True
+        if post_insert:
+            assert asyncio.run(controller.checkpoint("same")) is None
+        controller.auto_checkpoints_enabled = not post_insert
+        controller.submit_user("same", defer_checkpoint=deferred)
+        asyncio.run(controller.flush_checkpoints())
+        history = FileHistory(tmp_path, controller.session_id)
+        expected = 0 if post_insert else 1
+        assert history.snapshot_for_history_index(1 - expected) is None
+        preview = history.preview_rewind(expected, for_message=True)
+        committed = []
+        history.rewind(preview, restore_files=False, commit_messages=committed.append)
+        assert [[m.content for m in row] for row in committed] == [["same"] * expected]
+    finally:
+        controller.close()
 
 
 def test_restoring_runtime_preserves_context_but_not_old_event_generation(tmp_path):

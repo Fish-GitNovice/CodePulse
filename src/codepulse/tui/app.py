@@ -62,6 +62,7 @@ from ..compact.layer1 import meter_history
 from ..compact.manager import set_auto_compact_enabled
 from ..hook import Engine as HookEngine, Event as HookEvent
 from ..preferences import load_preferences, save_preferences
+from ..model_identity import model_index, model_key
 from ..llm import Provider, ThinkingBlock, new_provider, summary_provider_for
 from ..subagent import Catalog as SubAgentCatalog
 from ..team import TeamManager
@@ -373,9 +374,10 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         set_auto_compact_enabled(self.preferences.auto_compact_enabled)
         # 钳制到当前 providers 范围：preferences 里可能残留被删掉的 provider 序号
         # （config 从 3 条减到 1 条后旧 index=2 会在启动时 IndexError）。
-        self.current_provider_index = (
-            min(max(self.preferences.provider_index, 0), len(providers) - 1) if providers else 0
-        )
+        self.current_provider_index = model_index(providers, self.preferences)
+        self.preferences = replace(self.preferences, provider_index=self.current_provider_index)
+        self._saved_preferences = self.preferences
+        self._task_inbox: dict[str, list[str]] = {}
         # 性能挡位：与权限模式一样，是"应用级偏好"，跨会话 / 换项目保持不变。
         self.capability_mode = normalize_capability(self.preferences.capability_mode)
         # 权限切换回显条的自动消失计时器：同一时间最多一个（新切换会覆盖旧的）。
@@ -919,6 +921,9 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         self._apply_settings_now(values, clear_history=clear_history)
 
     def _apply_settings_now(self, values: SettingsResult, clear_history: bool = False) -> None:
+        if self.providers and not 0 <= values.provider_index < len(self.providers):
+            self.show_notice("模型列表已更新，请重新选择。")
+            return
         if clear_history:
             self._clear_and_new_session()
         provider_changed = values.provider_index != self.current_provider_index
@@ -926,6 +931,8 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
         self.preferences = replace(
             self.preferences,
             provider_index=values.provider_index,
+            provider_key=(model_key(self.providers[values.provider_index])
+                          if self.providers and provider_changed else self.preferences.provider_key),
             show_usage=values.show_usage,
             theme=values.theme,
             max_iterations=values.max_iterations,
@@ -1280,13 +1287,19 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
             flush = getattr(self, "_flush_save_tasks", None)
             if callable(flush):
                 await flush()
+            controller = getattr(self, "session_controller", None)
+            commit = controller.commit_rewind if mode != "code" and controller is not None else None
+            options = {"commit_messages": commit} if commit is not None else {}
             changed, messages = await asyncio.to_thread(
-                self.file_history.rewind, index, restore_files=mode != "conversation"
+                self.file_history.rewind, index, restore_files=mode != "conversation", **options
             )
             if getattr(self, "_session_closing", False) or self.conversation is not expected_conv:
                 return
             if mode != "code":
-                self.conversation.replace_messages(messages)
+                if commit is None:
+                    self.conversation.replace_messages(messages)
+                else:
+                    self.conversation.replace_messages(messages, persisted=True)
                 # 回滚后的上下文回到检查点，自动压缩的连续失败计数一并清零：
                 # 否则 tripped 状态会让回滚后的会话永久失去 auto-compact。
                 # 注意 auto_compact 挂在 SessionRuntime 上，不在 Agent 的
@@ -1377,7 +1390,15 @@ class CodePulseApp(_TuiCommandsMixin, _TuiExtensionsMixin, _TuiTranscriptMixin, 
 
     def _save_preferences(self) -> None:
         try:
-            save_preferences(self.preferences_path, self.preferences, include_permission_mode=False)
+            from dataclasses import fields
+            changed = {f.name for f in fields(self.preferences)
+                       if getattr(self.preferences, f.name) != getattr(self._saved_preferences, f.name)}
+            if changed & {"provider_index", "provider_key"}:
+                changed.update(("provider_index", "provider_key"))
+            if changed:
+                save_preferences(self.preferences_path, self.preferences, include_permission_mode=False,
+                                 changed_fields=changed)
+                self._saved_preferences = self.preferences
         except OSError as exc:
             print(f"[preferences] warning: 无法保存偏好设置：{exc}", file=sys.stderr)
 

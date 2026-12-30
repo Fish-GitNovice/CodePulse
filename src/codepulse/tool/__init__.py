@@ -365,7 +365,18 @@ class Registry:
         # 才切后台），bash 要跑构建 / 测试这类长命令，30 秒的默认值会把它们误杀。
         limit = timeout if timeout is not None else float(getattr(tool, "timeout", DEFAULT_TIMEOUT))
         try:
-            return await asyncio.wait_for(tool.execute(parsed), limit)
+            # When Registry.validate_arguments already validated (either here or
+            # in Agent._execute_guarded before calling validate=False), avoid
+            # running BaseTool's redundant recursive _validate_value pass on
+            # standard BaseTool subclasses that do not override execute().
+            execute = tool.execute
+            if (getattr(execute, "__func__", None) is BaseTool.execute
+                    and getattr(execute, "__self__", None) is tool
+                    and isinstance(tool, BaseTool) and isinstance(parsed, dict)):
+                coro = tool._execute_checked(parsed, skip_schema_validation=True)
+            else:
+                coro = execute(parsed)
+            return await asyncio.wait_for(coro, limit)
         except TimeoutError:
             return Result(f"工具 {name} 执行超过 {limit:g} 秒，已超时", True, "timeout")
         except Exception as exc:

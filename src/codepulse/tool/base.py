@@ -22,7 +22,7 @@ DEFAULT_TIMEOUT = 30.0
 # 命令类工具的长任务预算。构建 / 测试 / 安装这类命令经常超过 30 秒，被硬超时
 # 打断后模型只能把同一条命令拆成多次重跑，每次重跑都多出一整轮模型往返——
 # 这是"检查一个项目要跑好几分钟"的主要来源，所以给 bash 单独放宽预算。
-DEFAULT_BASH_TIMEOUT = 120.0
+DEFAULT_BASH_TIMEOUT = 300.0
 MAX_BASH_TIMEOUT = 1800.0
 MAX_CONTENT = 256 * 1024
 MAX_EDIT_BYTES = 16 * 1024 * 1024
@@ -58,6 +58,7 @@ class Result:
     raw_size: int | None = field(default=None, repr=False)
     returned_size: int | None = field(default=None, repr=False)
     archive_path: str = field(default="", repr=False)
+    raw_hash: str = field(default="", repr=False)
     data_version: str = field(default="", repr=False)
     ui_probe: tuple[bool, bool] | None = field(default=None, repr=False, compare=False)
     # Computed from the intended edit, independently of the Agent's disk read.
@@ -71,7 +72,7 @@ class Result:
         """Project a live result or a durable receipt into the same history format."""
         return ToolResultBlock(
             tool_id, self.to_content(), self.is_error, self.image, status,
-            data_version=self.data_version, env_key=env_key, archive_path=self.archive_path,
+            raw_hash=self.raw_hash, data_version=self.data_version, env_key=env_key, archive_path=self.archive_path,
         )
 
     def to_content(self) -> str:
@@ -158,7 +159,7 @@ def _validate_value(name: str, value: Any, spec: dict[str, Any]) -> None:
 
 
 TOOL_RESULTS_MAX_AGE_SECONDS = 14 * 86400
-TOOL_RESULTS_MAX_BYTES = 50 * 1024 * 1024
+TOOL_RESULTS_MAX_BYTES = 128 * 1024 * 1024
 
 
 def _prune_tool_results(directory: Path) -> None:
@@ -191,19 +192,18 @@ def _prune_tool_results(directory: Path) -> None:
         pass
 
 
-def archive_redacted_text(text: str) -> str:
-    """Persist a masked result in the active session only, verifying its bytes before advertising it."""
-    from ..agent.context import current_caller
+def _archive_redacted_text_with_hash(text: str) -> tuple[str, str]:
+    """Persist a masked result in the active session, returning (archive_path, full_sha256)."""
+    from ..runtime_context import current_archive_runtime
     from ..safe_paths import plain_child
 
-    caller = current_caller()
-    manager = getattr(caller[0], "context_manager", None) if caller else None
-    runtime = getattr(manager, "runtime", None)
-    if runtime is None or getattr(runtime, "preview_only", False):
-        return ""
+    runtime = current_archive_runtime()
+    if runtime is None:
+        return "", ""
     try:
         encoded = text.encode("utf-8")
-        digest = hashlib.sha256(encoded).hexdigest()[:24]
+        full_hash = hashlib.sha256(encoded).hexdigest()
+        digest = full_hash[:24]
         root = Path(runtime.root)
         relative = Path(runtime.session_dir).relative_to(root) / "tool-results" / f"raw-{digest}"
         # Check ancestors before creating the archive directory. Never traverse
@@ -214,10 +214,16 @@ def archive_redacted_text(text: str) -> str:
             atomic_write(path, text, mode=0o600)
             _prune_tool_results(path.parent)
         if target.is_file() and target.stat().st_size == len(encoded) and target.read_bytes() == encoded:
-            return str(path)
+            return str(path), full_hash
     except (OSError, ValueError, RuntimeError, AttributeError, TypeError):
         pass
-    return ""
+    return "", ""
+
+
+def archive_redacted_text(text: str) -> str:
+    """Persist a masked result in the active session only, verifying its bytes before advertising it."""
+    path, _ = _archive_redacted_text_with_hash(text)
+    return path
 
 
 def _limit_large_result(result: Result) -> None:
@@ -236,7 +242,10 @@ def _limit_large_result(result: Result) -> None:
     if not structured:
         text = redact(text)[0]
     if not result.archive_path:
-        result.archive_path = archive_redacted_text(text)
+        archive_path, raw_hash = _archive_redacted_text_with_hash(text)
+        result.archive_path = archive_path
+        if raw_hash and not result.raw_hash:
+            result.raw_hash = raw_hash
     if structured:
         # A clipped fragment is a string, never a partially valid tool response.
         preview_chars = min(len(text), 32768)
@@ -248,7 +257,7 @@ def _limit_large_result(result: Result) -> None:
         }
         if result.archive_path:
             preview["archive_path"] = result.archive_path
-            preview["how_to_read"] = "完整内容已归档；请用 read(path=archive_path, offset=..., limit=...) 分段读取。"
+            preview["how_to_read"] = "完整内容已归档。用 read(path=archive_path, byte_offset=0) 逐段读取，按返回的 byte_offset 继续。"
         result.content = json.dumps(preview, ensure_ascii=False)
     else:
         suffix = "\n[truncated]"
@@ -311,20 +320,21 @@ class BaseTool:
             return self.sandbox.resolve(target)
         raise SandboxViolation(f"{self.sandbox.check(target)}（也可在确认弹窗中允许）")
 
-    async def execute(self, args: str | dict[str, Any]) -> Result:
+    async def _execute_checked(self, args: str | dict[str, Any], *, skip_schema_validation: bool = False) -> Result:
         try:
             if isinstance(args, str):
                 args = json.loads(args or "{}")
             if not isinstance(args, dict):
                 raise ValueError("工具参数必须是 JSON 对象")
-            properties = self.parameters.get("properties", {})
-            for name in self.parameters.get("required", []):
-                if name not in args:
-                    raise ValueError(f"缺少必填参数：{name}")
-            for name, value in args.items():
-                if name not in properties:
-                    raise ValueError(f"未知参数：{name}")
-                _validate_value(name, value, properties[name])
+            if not skip_schema_validation:
+                properties = self.parameters.get("properties", {})
+                for name in self.parameters.get("required", []):
+                    if name not in args:
+                        raise ValueError(f"缺少必填参数：{name}")
+                for name, value in args.items():
+                    if name not in properties:
+                        raise ValueError(f"未知参数：{name}")
+                    _validate_value(name, value, properties[name])
             for name in ("path", "command"):
                 if name in args and isinstance(args[name], str) and not args[name].strip():
                     raise ValueError(f"{name} 不能为空")
@@ -343,6 +353,9 @@ class BaseTool:
             safe_tb = redact(traceback.format_exc())[0]
             logging.getLogger(__name__).warning("工具 %s 执行异常（%s）\n%s", self.name, type(exc).__name__, safe_tb)
             return Result(f"{type(exc).__name__}: {exc}", True, "execution_error")
+
+    async def execute(self, args: str | dict[str, Any]) -> Result:
+        return await self._execute_checked(args, skip_schema_validation=False)
 
     async def _execute(self, args: dict[str, Any]) -> Result:
         raise NotImplementedError

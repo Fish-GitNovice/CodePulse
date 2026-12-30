@@ -25,7 +25,7 @@ class AutomationTool(BaseTool):
             if self.name == 'browser' and args.get('path'):
                 args['path'] = str(self.path(args['path']))
             if self.name == 'schedule' and args['action'] in {'create', 'update'}:
-                from ..agent.context import current_caller
+                from ..runtime_context import current_caller
                 caller = current_caller()
                 if caller:
                     agent, _ = caller
@@ -39,7 +39,7 @@ class AutomationTool(BaseTool):
         # RPC errors must not be mislabeled as pre-execution argument failures.
         try:
             from .ctx import cwd_from_ctx
-            from ..agent.context import current_caller
+            from ..runtime_context import current_caller
             from ..background import current_scope
             caller = current_caller()
             project = caller[0].cwd if caller is not None else cwd_from_ctx() or self.cwd

@@ -9,7 +9,7 @@ import logging
 import os
 import re
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import threading
 import time
 from pathlib import Path
@@ -17,30 +17,12 @@ from pathlib import Path
 from .llm import Message
 from .mutations import atomic_write, atomic_write_bytes, file_lock, win_long_path
 from .permission.rule import secret_file_name
-from .sessions import _message_from_dict, _message_to_dict, get_session_file_path
+from .sessions import _message_to_dict, get_session_file_path
+from .checkpoint_snapshot import PLAN_NOT_RECORDED as _PLAN_NOT_RECORDED, Snapshot, load_anchors
 from .checkpoint_store import MessageStore
 from .tool.base import MAX_EDIT_BYTES
 
 MAX_SNAPSHOTS = 100
-
-
-class Snapshot:
-    def __init__(self, label, messages=None, backups=None, *, message_ref=None, message_count=None, store=None, compacted=False, skipped=()):
-        self.label = label
-        self.backups = dict(backups or {})
-        self.skipped = set(skipped)
-        self._messages = messages
-        self.message_ref = message_ref
-        # 快照创建时的消息条数：桌面端“编辑消息 → 弹文件改动确认框”靠它定位
-        # 锚点检查点，不必沿消息链读盘数一遍。旧索引里没有这个字段（2026-11
-        # 加入），保持 None，由 FileHistory._message_count 延迟补算。
-        self.message_count = len(messages) if messages is not None else message_count
-        self.store = store
-        self.compacted = bool(compacted)
-
-    @property
-    def messages(self):
-        return self._messages if self._messages is not None else self.store.load(self.message_ref)
 
 
 @dataclass(frozen=True)
@@ -51,6 +33,8 @@ class RewindPreview:
     backups: dict[str, str | None]
     versions: dict[Path, str | None]
     changes: tuple[tuple[str, int, int], ...]
+    message_index: int | None = None
+    target: Message | None = None
 
 
 class FileHistory:
@@ -159,6 +143,7 @@ class FileHistory:
                 if snapshot.message_ref is not None and not re.fullmatch(r"[0-9a-f]{64}", snapshot.message_ref):
                     raise ValueError("消息引用无效")
                 loaded.append(snapshot)
+            load_anchors(data, loaded)
         except (KeyError, TypeError, ValueError):
             self._index_error = True
             logging.getLogger(__name__).warning("检查点索引不完整，已保留原件与备份", exc_info=True)
@@ -318,11 +303,11 @@ class FileHistory:
         atomic_write_bytes(backup, content)
         return name
 
-    def make_snapshot(self, messages: list[Message], user_text: str) -> None:
+    def make_snapshot(self, messages: list[Message], user_text: str, anchor_index: int | None = None) -> None:
         with self._transaction():
-            self._make_snapshot(messages, user_text)
+            self._make_snapshot(messages, user_text, anchor_index)
 
-    def _make_snapshot(self, messages, user_text):
+    def _make_snapshot(self, messages, user_text, anchor_index):
         self._require_index()
         # A new user turn starts from the current disk contents. ``tracked``
         # still contains pre-edit bytes from the preceding turn.
@@ -348,8 +333,19 @@ class FileHistory:
         label = " ".join(user_text.split())
         messages_list = list(messages)
         reference = self._save_message_chain(messages_list)
-        self.snapshots.append(Snapshot(label[:60] + ("…" if len(label) > 60 else ""), backups=backups,
-                                       message_ref=reference, message_count=len(messages), store=self.store, skipped=skipped))
+        from .agent.plan import PlanStore
+        try:
+            current_plan = PlanStore(self.root, self.session_id).load()
+        except (ValueError, OSError):
+            logging.getLogger(__name__).warning("检查点未能读取计划，回滚时将保留现有计划", exc_info=True)
+            plan = _PLAN_NOT_RECORDED
+        else:
+            plan = current_plan.payload() if current_plan is not None else None
+        snapshot = Snapshot(label[:60] + ("…" if len(label) > 60 else ""), backups=backups,
+                            message_ref=reference, message_count=len(messages_list), store=self.store,
+                            skipped=skipped, plan=plan)
+        snapshot.bind_anchor(anchor_index)
+        self.snapshots.append(snapshot)
         evicted = self.snapshots[0] if len(self.snapshots) > MAX_SNAPSHOTS else None
         self.snapshots = self.snapshots[-MAX_SNAPSHOTS:]
         self.tracked = dict(backups)
@@ -358,12 +354,12 @@ class FileHistory:
             logging.getLogger(__name__).warning(
                 "检查点本轮未覆盖 %d 个文件：%s", len(skipped), ", ".join(skipped))
         if evicted is not None:
-            # A retained prefix is reachable through the latest tail. Compare
-            # one node at its known depth, falling back to GC for legacy chains.
+            # After compaction the next oldest snapshot may still retain the old chain.
             chain = self._chain_prefix[1]
             depth = evicted.message_count
             if evicted.message_ref and not (
-                isinstance(depth, int) and 0 < depth <= len(chain) and chain[depth - 1][1] == evicted.message_ref
+                (isinstance(depth, int) and 0 < depth <= len(chain) and chain[depth - 1][1] == evicted.message_ref)
+                or self.store.is_recent_prefix(evicted.message_ref, self.snapshots[0].message_ref)
             ):
                 self.store.collect(s.message_ref for s in self.snapshots)
             if any(evicted.backups.values()):
@@ -510,15 +506,18 @@ class FileHistory:
     def snapshot_for_history_index(self, index: int) -> int | None:
         """定位“第 index 条历史消息发出前”的那个检查点，找不到返回 None。
 
-        检查点在每轮用户消息入列前创建，因此消息数恰为 index 的快照就是
-        目标；恰为 index + 1 的是消息已入列才补建的兜底。桌面端“编辑消息
-        → 弹文件改动确认框”用它找锚点。老会话的索引里没有 message_count，
+        优先使用入列前的快照，入列后补建的快照只作兜底。有明确锚点时，
+        不能把下一轮的快照借给上一条消息。撤回再发会复用
+        消息下标，同一类匹配只取最新的。老会话的索引里没有 message_count，
         这里沿消息链补数（结果按引用缓存，同一条链只走一遍磁盘）。
         """
+        if index < 0:
+            return None
         with self._lock:
             fallback = None
-            for idx, snapshot in enumerate(self.snapshots):
-                if getattr(snapshot, "compacted", False):
+            for idx in range(len(self.snapshots) - 1, -1, -1):
+                snapshot = self.snapshots[idx]
+                if snapshot.compacted or snapshot.detached or snapshot.anchor_index not in (None, index):
                     continue
                 count = self._message_count(snapshot)
                 if count is None:
@@ -547,10 +546,12 @@ class FileHistory:
             snapshot.message_count = counts
         return counts
 
-    def preview_rewind(self, index: int, *, for_message=False, count_lines=True) -> RewindPreview | None:
+    def preview_rewind(self, index: int, *, for_message=False, count_lines=True,
+                       target: Message | None = None) -> RewindPreview | None:
         """Pin checkpoint and preimages together. Absent, empty and unreadable are distinct."""
         with self._lock:
             self._require_index()
+            message_index = index if for_message else None
             if for_message:
                 index = self.snapshot_for_history_index(index)
                 if index is None:
@@ -578,7 +579,7 @@ class FileHistory:
                         added += j2 - j1
                         removed += i2 - i1
             changes.append((name, added, removed))
-        return RewindPreview(index, snapshot, stamp, backups, versions, tuple(changes))
+        return RewindPreview(index, snapshot, stamp, backups, versions, tuple(changes), message_index, target)
 
     def summarize_changes(self, index: int) -> list[tuple[str, int, int]]:
         with self._lock:
@@ -601,9 +602,7 @@ class FileHistory:
                     logging.getLogger(__name__).warning("回滚保留未备份文件：%s", "、".join(sorted(self.snapshots[index].skipped)))
                 for name in sorted(self.snapshots[index].backups):
                     locks.enter_context(file_lock(self._path(name)))
-            return self._rewind(index, restore_files=restore_files,
-                                versions=preview.versions if preview and restore_files else None,
-                                commit_messages=commit_messages)
+            return self._rewind(index, restore_files=restore_files, preview=preview, commit_messages=commit_messages)
 
     def _read_backup(self, name: str) -> bytes:
         if not isinstance(name, str) or not re.fullmatch(r"[0-9a-f]{64}\.bak", name):
@@ -655,11 +654,10 @@ class FileHistory:
             if created and not failed:
                 self._collect_orphan_backups(created)
 
-    def _rewind(self, index, *, restore_files, versions=None, commit_messages=None):
+    def _rewind(self, index, *, restore_files, preview=None, commit_messages=None):
         snapshot = self.snapshots[index]
-        messages = [_message_from_dict(d) for d in snapshot.messages]
-        if snapshot.message_count is not None and len(messages) != snapshot.message_count:
-            raise ValueError("检查点消息数量不一致，未恢复任何文件")
+        messages = snapshot.rewind_messages(preview.message_index if preview else None, preview.target if preview else None)
+        versions = preview.versions if preview and restore_files else None
         targets: dict[Path, str | None] = {}
         if restore_files:
             # Validate every path and backup before making changes.
@@ -682,31 +680,62 @@ class FileHistory:
             index += len(self.snapshots)
         retired = {bak for item in self.snapshots[index + 1:] for bak in item.backups.values() if bak}
         retired.update(bak for bak in self.tracked.values() if bak)
-        with self._restore_files(targets.items(), versions) as changes:
-            previous = self.snapshots, self.tracked
-            try:
-                self.snapshots = self.snapshots[:index + 1]
-                self.tracked = dict(snapshot.backups)
-                self.save()
-            except BaseException:
-                self.snapshots, self.tracked = previous
-                raise
-            # The old chain and preimages remain available until the archive commits.
+        count = len(messages) if commit_messages is not None else None
+        with self._restore_files(targets.items(), versions) as changes, self._rewind_index(index, count):
             if commit_messages is not None:
-                try:
+                from .agent.plan import PlanStore
+                plan_rewind = (nullcontext() if snapshot.plan is _PLAN_NOT_RECORDED
+                               else PlanStore(self.root, self.session_id).rewinding(snapshot.plan))
+                with plan_rewind:
                     commit_messages(messages)
-                except BaseException:
-                    self.snapshots, self.tracked = previous
-                    try:
-                        self.save()
-                    except Exception as exc:
-                        self._index_error = True
-                        raise OSError("会话未保存，检查点索引恢复失败，请核对备份目录 " + str(self.directory)) from exc
-                    raise
         self._chain_prefix = ([], [])
         self.store.collect(s.message_ref for s in self.snapshots)
         self._collect_orphan_backups(retired)
         return changes, messages
+
+    def truncate_conversation(self, messages, *, commit_messages):
+        """No matching checkpoint: shorten the archive without touching files or plans."""
+        with self._transaction(rewind=True), self._rewind_index(None, len(messages)):
+            commit_messages(messages)
+
+    @contextmanager
+    def _rewind_index(self, index, message_count):
+        # Retain manual recovery points, but never bind a removed turn to a new
+        # message at the same position, even if the next checkpoint is disabled.
+        kept = self.snapshots if index is None else self.snapshots[:index + 1]
+        detached = []
+        if message_count is not None:
+            # The newest legacy chain also supplies counts for its prefixes.
+            for snapshot in reversed(kept):
+                if snapshot.compacted or snapshot.detached:
+                    continue
+                anchor = snapshot.anchor_index if snapshot.anchor_index is not None else self._message_count(snapshot)
+                if anchor is not None and anchor >= message_count:
+                    detached.append(snapshot)
+        if index is None and not detached:
+            yield
+            return
+        previous = self.snapshots, self.tracked
+        published = False
+        try:
+            if index is not None:
+                self.snapshots, self.tracked = kept, dict(kept[-1].backups)
+            for snapshot in detached:
+                snapshot.detached = True
+            self.save()
+            published = True
+            yield
+        except BaseException:
+            self.snapshots, self.tracked = previous
+            for snapshot in detached:
+                snapshot.detached = False
+            if published:
+                try:
+                    self.save()
+                except Exception as exc:
+                    self._index_error = True
+                    raise OSError("会话未保存，检查点索引恢复失败，请核对备份目录 " + str(self.directory)) from exc
+            raise
 
     def save(self) -> None:
         with file_lock(self.root), self._lock:
@@ -721,13 +750,21 @@ class FileHistory:
                     snapshot._messages = None
                 record = {"label": snapshot.label, "message_ref": snapshot.message_ref,
                           "message_count": snapshot.message_count, "backups": snapshot.backups}
+                if snapshot.plan is not _PLAN_NOT_RECORDED:
+                    record["plan"] = snapshot.plan
                 if snapshot.skipped:
                     record["skipped"] = sorted(snapshot.skipped)
                 if snapshot.compacted:
                     record["compacted"] = True
                 records.append(record)
-            atomic_write(self.directory / "checkpoints.json", json.dumps(
-                {"version": 2, "tracked": self.tracked, "snapshots": records}, ensure_ascii=False))
+            data = {"version": 2, "tracked": self.tracked, "snapshots": records}
+            anchors = [snapshot.anchor_index for snapshot in self.snapshots]
+            if any(anchor is not None for anchor in anchors):
+                data["message_anchors"] = anchors
+            detached = [idx for idx, snapshot in enumerate(self.snapshots) if snapshot.detached]
+            if detached:
+                data["detached_anchors"] = detached
+            atomic_write(self.directory / "checkpoints.json", json.dumps(data, ensure_ascii=False))
             self._indexed = True
             try:
                 self._stamp = self._index_stamp()

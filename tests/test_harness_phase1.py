@@ -50,10 +50,11 @@ def test_repo_map_single_file_marks_truncation(tmp_path):
     assert 'truncated' in res.content.lower() or 'outline=true' in res.content
 
 
-def test_base_tool_allows_whitespace_pattern_and_expands_json_preview(tmp_path, monkeypatch):
-    import codepulse.tool.base as base_mod
-
-    monkeypatch.setattr(base_mod, 'archive_redacted_text', lambda text: str(tmp_path / 'archive.json'))
+def test_base_tool_allows_whitespace_pattern_and_expands_json_preview(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from codepulse.agent.context import active_agent
+    from codepulse.compact.state import new_session_runtime
 
     class EchoPattern(BaseTool):
         name = 'echo_pat'
@@ -74,11 +75,14 @@ def test_base_tool_allows_whitespace_pattern_and_expands_json_preview(tmp_path, 
             payload = {'items': ['x' * 500 for _ in range(700)]}
             return Result(json.dumps(payload))
 
-    res = asyncio.run(BigJson(tmp_path).execute({}))
+    runtime = new_session_runtime(tmp_path)
+    with active_agent(SimpleNamespace(context_manager=SimpleNamespace(runtime=runtime)), None):
+        res = asyncio.run(BigJson(tmp_path).execute({}))
     parsed = json.loads(res.content)
     assert parsed['truncated'] is True
     assert parsed['preview_chars'] == 32768
-    assert 'how_to_read' in parsed
+    assert 'byte_offset=0' in parsed['how_to_read']
+    assert json.loads(Path(parsed['archive_path']).read_bytes())['items'] == ['x' * 500] * 700
 
 
 def test_bash_bound_stream_preserves_head_and_tail():
