@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTextBrowser,
     QTextEdit,
@@ -290,6 +291,13 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
     # 右键菜单开关：用户消息把它关掉（复制/编辑在页脚常驻），助手正文保留
     # 复制/全选/链接这些纯文本操作。
     suppress_context_menu = False
+    # 嵌套在无自身滚动条的外层 QScrollArea（如 ChatTranscript）里时，左键拖选越过
+    # 外层视口上下缘后按固定节拍滚动外层容器并延伸选区（像素/拍）。
+    _DRAG_AUTOSCROLL_INTERVAL_MS = 16
+    _DRAG_AUTOSCROLL_MIN_STEP = 3
+    _DRAG_AUTOSCROLL_MAX_STEP = 48
+    _DRAG_AUTOSCROLL_DISTANCE_SCALE = 0.25
+    _DRAG_AUTOSCROLL_EDGE_CLEARANCE = 28
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -304,9 +312,278 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         self._last_reflow_width = None
         self._owner_message_ref = None
         self._cards_sig_cache = None
+        self._drag_anchor = None
+        self._drag_initial_span = None
+        self._drag_vp_point = None
+        self._drag_area_ref = None
+        self._drag_via_viewport = False
+        self._applying_drag_scroll = False
+        self._drag_timer_obj: QTimer | None = None
         self.anchorClicked.connect(lambda url: open_workspace_link(self, url))
 
+    @property
+    def _drag_timer(self) -> QTimer:
+        timer = self._drag_timer_obj
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(self._DRAG_AUTOSCROLL_INTERVAL_MS)
+            timer.timeout.connect(self._on_drag_autoscroll_tick)
+            self._drag_timer_obj = timer
+        return timer
+
+    def _drag_timer_active(self) -> bool:
+        return bool(self._drag_timer_obj is not None and self._drag_timer_obj.isActive())
+
+    def _drag_scroll_area(self):
+        """Return the enclosing QScrollArea when this browser does not scroll itself."""
+        own_bar = self.verticalScrollBar()
+        if (self.verticalScrollBarPolicy() != Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+                and own_bar is not None
+                and own_bar.maximum() > own_bar.minimum()):
+            return None
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                area_bar = parent.verticalScrollBar()
+                if area_bar is not None and area_bar.maximum() > area_bar.minimum():
+                    return parent
+            parent = parent.parentWidget()
+        return None
+
+    def _active_drag_area(self):
+        ref = self._drag_area_ref
+        if ref is not None:
+            area = ref()
+            if area is not None and isValid(area) and area.isAncestorOf(self):
+                bar = area.verticalScrollBar()
+                if bar is not None and bar.maximum() > bar.minimum():
+                    return area
+        area = self._drag_scroll_area()
+        self._drag_area_ref = weakref.ref(area) if area is not None else None
+        return area
+
+    @staticmethod
+    def _set_area_drag_scrolling(area, active: bool) -> None:
+        if area is not None and isValid(area) and hasattr(area, "_drag_scrolling"):
+            area._drag_scrolling = bool(active)
+
+    def _map_to_area_viewport(self, area: QScrollArea, local_point: QPoint) -> QPoint:
+        area_vp = area.viewport()
+        browser_vp = self.viewport()
+        if area_vp.isAncestorOf(browser_vp):
+            return browser_vp.mapTo(area_vp, local_point)
+        return area_vp.mapFromGlobal(browser_vp.mapToGlobal(local_point))
+
+    def _map_from_area_viewport(self, area: QScrollArea, vp_point: QPoint) -> QPoint:
+        area_vp = area.viewport()
+        browser_vp = self.viewport()
+        if area_vp.isAncestorOf(browser_vp):
+            return browser_vp.mapFrom(area_vp, vp_point)
+        return browser_vp.mapFromGlobal(area_vp.mapToGlobal(vp_point))
+
+    @staticmethod
+    def _is_edge_message(messages, owner, *, first: bool) -> bool:
+        seq = messages if first else reversed(messages)
+        for msg in seq:
+            if isValid(msg) and not msg.isHidden():
+                return msg is owner
+        return False
+
+    def _drag_scroll_room(self, area: QScrollArea, *, above: bool) -> int:
+        """How many pixels `area` may scroll to reveal more of this browser."""
+        bar = area.verticalScrollBar()
+        if bar is None:
+            return 0
+        vp_h = area.viewport().height()
+        if vp_h <= 0:
+            return 0
+        clearance = min(self._DRAG_AUTOSCROLL_EDGE_CLEARANCE, max(0, vp_h // 6))
+        messages = getattr(area, "messages", None)
+        owner = self._owner_message() if messages else None
+        if above:
+            available = bar.value() - bar.minimum()
+            if available <= 0:
+                return 0
+            if (owner is not None and owner._body is self
+                    and self._is_edge_message(messages, owner, first=True)
+                    and (owner.activity is None or owner.activity.isHidden())):
+                return available
+            top_in_vp = self._map_to_area_viewport(area, QPoint(0, 0)).y()
+            return max(0, min(available, clearance - top_in_vp))
+        available = bar.maximum() - bar.value()
+        if available <= 0:
+            return 0
+        if (owner is not None and owner._body is self
+                and self._is_edge_message(messages, owner, first=False)):
+            has_lower_card = (
+                (owner.artifacts is not None and not owner.artifacts.isHidden())
+                or (owner.summary_card is not None and not owner.summary_card.isHidden())
+                or (getattr(owner, "failure_card", None) is not None and not owner.failure_card.isHidden())
+                or (owner.clarification_prompt is not None and not owner.clarification_prompt.isHidden())
+            )
+            if not has_lower_card:
+                return available
+        bottom_in_vp = self._map_to_area_viewport(area, QPoint(0, self.viewport().height())).y()
+        return max(0, min(available, bottom_in_vp - (vp_h - clearance)))
+
+    def _begin_drag_selection(self, *, is_span: bool) -> None:
+        cursor = self.textCursor()
+        self._drag_anchor = cursor.anchor()
+        if is_span and cursor.hasSelection():
+            self._drag_initial_span = (cursor.selectionStart(), cursor.selectionEnd())
+        else:
+            self._drag_initial_span = None
+
+    def _set_drag_selection_to(self, target_pos: int) -> None:
+        doc = self.document()
+        max_pos = max(0, doc.characterCount() - 1)
+        pos = max(0, min(int(target_pos), max_pos))
+        span = self._drag_initial_span
+        if span is not None:
+            sel_start = max(0, min(span[0], max_pos))
+            sel_end = max(0, min(span[1], max_pos))
+            if pos >= sel_start:
+                anchor, end = sel_start, max(pos, sel_end)
+            else:
+                anchor, end = sel_end, pos
+        else:
+            if self._drag_anchor is None:
+                return
+            anchor = max(0, min(self._drag_anchor, max_pos))
+            end = pos
+        cursor = self.textCursor()
+        if cursor.anchor() == anchor and cursor.position() == end:
+            return
+        cursor.setPosition(anchor)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(cursor)
+
+    def _apply_drag_edge_selection(self, area: QScrollArea, vp_point: QPoint, *, above: bool) -> None:
+        area_vp = area.viewport()
+        browser_vp = self.viewport()
+        if area_vp.height() <= 0 or browser_vp.width() <= 0 or browser_vp.height() <= 0:
+            return
+        bar = area.verticalScrollBar()
+        if above:
+            top_in_vp = self._map_to_area_viewport(area, QPoint(0, 0)).y()
+            if top_in_vp >= 0 or (bar is not None and bar.value() <= bar.minimum() and top_in_vp >= -4):
+                self._set_drag_selection_to(0)
+                return
+            edge_local = self._map_from_area_viewport(area, QPoint(vp_point.x(), 0))
+        else:
+            bottom_in_vp = self._map_to_area_viewport(area, QPoint(0, browser_vp.height())).y()
+            if (bottom_in_vp <= area_vp.height()
+                    or (bar is not None and bar.value() >= bar.maximum()
+                        and bottom_in_vp <= area_vp.height() + 4)):
+                self._set_drag_selection_to(max(0, self.document().characterCount() - 1))
+                return
+            edge_local = self._map_from_area_viewport(area, QPoint(vp_point.x(), area_vp.height() - 1))
+        x = max(0, min(edge_local.x(), browser_vp.width() - 1))
+        y = max(0, min(edge_local.y(), browser_vp.height() - 1))
+        self._set_drag_selection_to(self.cursorForPosition(QPoint(x, y)).position())
+
+    def _step_drag_autoscroll(self) -> bool:
+        area = self._active_drag_area()
+        vp_point = self._drag_vp_point
+        if area is None or vp_point is None or self._drag_anchor is None:
+            return False
+        vp_h = area.viewport().height()
+        if vp_h <= 0:
+            return False
+        above = vp_point.y() < 0
+        below = vp_point.y() >= vp_h
+        if not above and not below:
+            return False
+        distance = (-vp_point.y()) if above else (vp_point.y() - (vp_h - 1))
+        step = max(
+            self._DRAG_AUTOSCROLL_MIN_STEP,
+            min(
+                self._DRAG_AUTOSCROLL_MAX_STEP,
+                round(self._DRAG_AUTOSCROLL_MIN_STEP + distance * self._DRAG_AUTOSCROLL_DISTANCE_SCALE),
+            ),
+        )
+        room = self._drag_scroll_room(area, above=above)
+        bar = area.verticalScrollBar()
+        moved = False
+        if bar is not None and room > 0:
+            delta = min(step, room)
+            value = bar.value()
+            target = max(bar.minimum(), value - delta) if above else min(bar.maximum(), value + delta)
+            if target != value:
+                wheel = getattr(area, "_wheel_scroll", None)
+                if wheel is not None and hasattr(wheel, "stop"):
+                    wheel.stop()
+                self._set_area_drag_scrolling(area, True)
+                prev_scroll_up = getattr(area, "_user_scroll_up", False)
+                if above:
+                    if hasattr(area, "follow_bottom"):
+                        area.follow_bottom = False
+                    scroll_timer = getattr(area, "_scroll_timer", None)
+                    if scroll_timer is not None:
+                        scroll_timer.stop()
+                    if hasattr(area, "_user_scroll_up"):
+                        area._user_scroll_up = True
+                self._applying_drag_scroll = True
+                try:
+                    bar.setValue(target)
+                finally:
+                    self._applying_drag_scroll = False
+                    if above and hasattr(area, "_user_scroll_up"):
+                        area._user_scroll_up = prev_scroll_up
+                moved = bar.value() != value
+        self._apply_drag_edge_selection(area, vp_point, above=above)
+        return moved
+
+    def _on_drag_autoscroll_tick(self) -> None:
+        if not self.isVisible() or self._drag_anchor is None:
+            self._end_drag_autoscroll()
+            return
+        if not self._step_drag_autoscroll():
+            self._stop_drag_timer()
+
+    def _stop_drag_timer(self) -> None:
+        if self._drag_timer_active():
+            assert self._drag_timer_obj is not None
+            self._drag_timer_obj.stop()
+        ref = self._drag_area_ref
+        if ref is not None:
+            self._set_area_drag_scrolling(ref(), False)
+
+    def _end_drag_autoscroll(self) -> None:
+        self._stop_drag_timer()
+        self._drag_anchor = None
+        self._drag_initial_span = None
+        self._drag_vp_point = None
+        self._drag_area_ref = None
+        self._drag_via_viewport = False
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.MouseMove:
+            vp = self.viewport()
+            mapped = vp.mapFromGlobal(event.globalPosition().toPoint())
+            local = event.position().toPoint()
+            self._drag_via_viewport = (
+                abs(mapped.x() - local.x()) <= 1
+                and abs(mapped.y() - local.y()) <= 1
+            )
+        return super().viewportEvent(event)
+
+    def focusOutEvent(self, event):
+        self._end_drag_autoscroll()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        self._end_drag_autoscroll()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.ParentChange:
+            self._end_drag_autoscroll()
+        super().changeEvent(event)
+
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._end_drag_autoscroll()
         if event.button() == Qt.MouseButton.LeftButton and self._shift_selecting:
             self._shift_selecting = False
             if self._shift_handled_anchor:
@@ -329,6 +606,8 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
         return None
 
     def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._end_drag_autoscroll()
         # 每一轮按下的默认预期是"这一下只是点链接"，拖动/双击/三击/Shift扩选保留选区。
         interval = max(0.25, QApplication.doubleClickInterval() / 1000.0)
         is_triple_click = (
@@ -339,6 +618,14 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             event.button() == Qt.MouseButton.LeftButton
             and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         )
+        pressed_inside_existing_selection = False
+        if (event.button() == Qt.MouseButton.LeftButton
+                and not is_shift_extend and not is_triple_click):
+            prev_cursor = self.textCursor()
+            if prev_cursor.hasSelection():
+                hit = self.cursorForPosition(event.position().toPoint()).position()
+                if prev_cursor.selectionStart() <= hit <= prev_cursor.selectionEnd():
+                    pressed_inside_existing_selection = True
         self._shift_selecting = is_shift_extend
         self._shift_handled_anchor = False
         self._shift_drag_anchor = None
@@ -355,15 +642,42 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
                     QTextCursor.MoveMode.KeepAnchor,
                 )
                 self.setTextCursor(cursor)
+                self._begin_drag_selection(is_span=False)
                 event.accept()
                 return
             QTextEdit.mousePressEvent(self, event)
+            self._begin_drag_selection(is_span=False)
             return
         super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            if pressed_inside_existing_selection and self.textCursor().hasSelection():
+                return
+            self._begin_drag_selection(is_span=is_triple_click)
 
     def mouseMoveEvent(self, event):
+        via_viewport = self._drag_via_viewport
+        self._drag_via_viewport = False
         if event.buttons() & Qt.MouseButton.LeftButton:
+            if self._applying_drag_scroll or (self._drag_timer_active() and not via_viewport):
+                event.accept()
+                return
             self._selection_is_intentional = True
+            if self._drag_anchor is not None:
+                area = self._active_drag_area()
+                if area is not None:
+                    local_pt = event.position().toPoint()
+                    vp_point = self._map_to_area_viewport(area, local_pt)
+                    vp_h = area.viewport().height()
+                    if vp_h > 0 and (vp_point.y() < 0 or vp_point.y() >= vp_h):
+                        self._drag_vp_point = vp_point
+                        self._set_hover_link(None)
+                        if self._drag_timer_active():
+                            self._apply_drag_edge_selection(area, vp_point, above=vp_point.y() < 0)
+                        elif self._step_drag_autoscroll():
+                            self._drag_timer.start()
+                        event.accept()
+                        return
+                    self._stop_drag_timer()
             if getattr(self, "_shift_handled_anchor", False) and self._shift_drag_anchor is not None:
                 cursor = self.textCursor()
                 cursor.setPosition(self._shift_drag_anchor)
@@ -378,6 +692,8 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
             super().mouseMoveEvent(event)
             self._set_hover_link(None)
             return
+        if self._drag_timer_active():
+            self._end_drag_autoscroll()
         super().mouseMoveEvent(event)
         self._sync_hover_link(event.position().toPoint())
 
@@ -554,9 +870,12 @@ class ChatTextBrowser(ContainWheelMixin, _SelectableEditor, QTextBrowser):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._end_drag_autoscroll()
             self._selection_is_intentional = True
             self._last_double_click_at = time.monotonic()
         super().mouseDoubleClickEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._begin_drag_selection(is_span=True)
 
     def anchor_stop(self, position):
         """`position` 落在某个锚点里时返回它右侧边界，否则 None。"""
@@ -1776,9 +2095,17 @@ class MessageAction(QPushButton):
         self.title = title
         self.setToolTip(title)
         self.setAccessibleName(title)
-        self._confirmation = QTimer(self)
-        self._confirmation.setSingleShot(True)
-        self._confirmation.timeout.connect(self._reset)
+        self._confirmation_timer: QTimer | None = None
+
+    @property
+    def _confirmation(self) -> QTimer:
+        timer = self._confirmation_timer
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._reset)
+            self._confirmation_timer = timer
+        return timer
 
     def _reset(self):
         self.copied = False

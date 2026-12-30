@@ -668,6 +668,7 @@ class WorkspaceTerminal(QWidget):
         self._pty_size = None
         self._bash = False
         self._pending = []
+        self._starting_input: list[str] = []
         self._metadata = ''
         self._rendered_lines = []
         self._rendered_dark = None
@@ -752,7 +753,7 @@ class WorkspaceTerminal(QWidget):
         formatted = self._format_cwd(self.cwd)
         if self._cwd_label.text() != formatted:
             self._cwd_label.setText(formatted)
-            self._cwd_label.setToolTip(str(self.cwd))
+        self._cwd_label.setToolTip(str(self.cwd))
 
     def _create_screen(self):
         # Use a weakref write proxy so TerminalScreen never forms a strong
@@ -830,11 +831,15 @@ class WorkspaceTerminal(QWidget):
             self._status_dot.set_alive(True)
             self._pty_size = worker.size
             self._resize_pty()
+            pending, self._starting_input = self._starting_input, []
+            if pending:
+                self.write(''.join(pending))
 
     def _finished(self, worker, error):
         if worker is not self.worker:
             return
         self._flush()
+        self._starting_input.clear()
         self.worker = None
         if hasattr(worker, 'cleanup_done') and not worker.cleanup_done.is_set():
             self._retired_workers.append(worker)
@@ -860,6 +865,9 @@ class WorkspaceTerminal(QWidget):
             self.start_timer.start(0)
 
     def write(self, text):
+        if self.process is None and (self.worker is not None or self.start_timer.isActive()):
+            self._starting_input.append(text)
+            return
         if self.process is not None:
             try:
                 if self._bash:
@@ -1197,6 +1205,10 @@ class WorkspaceTerminal(QWidget):
             self._render()
 
     def clear(self):
+        # Consume pending control sequences before erasing the display.
+        if self._pending:
+            self.render_timer.stop()
+            self._flush()
         self.screen.history.top.clear()
         self.screen.history.bottom.clear()
         self.screen.erase_in_display(2)
@@ -1211,6 +1223,7 @@ class WorkspaceTerminal(QWidget):
         self.focus_input()
 
     def shutdown(self, *, wait=False):
+        self._starting_input.clear()
         if self.worker is not None:
             worker, self.worker = self.worker, None
             worker.stop_async()

@@ -6,13 +6,13 @@
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFontMetricsF, QPainter
+from PySide6.QtGui import QDesktopServices, QFontMetricsF, QPainter
 from PySide6.QtWidgets import QApplication, QGridLayout, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from codepulse.artifacts import (
     ARTIFACT_TOOLS, IMPLICIT_ARTIFACT_TOOLS, artifact_path, artifact_snapshot, artifact_summary,
     history_artifact_entries, history_artifact_records, history_artifacts,
-    resolve_artifact_source, verification_note,
+    checked_artifact_source, resolve_artifact_source, verification_note,
 )
 from codepulse.desktop.theme import desktop_theme as theme
 from codepulse.desktop.theme import desktop_typography as typography
@@ -120,15 +120,11 @@ class _ArtifactMoreButton(QPushButton):
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             if pressed or hovered:
-                radius = ui_px(8)
+                radius = self.height() / 2.0
                 fill = theme.token_color('artifact_pressed' if pressed else 'artifact_pill_hover')
-                if theme.animation_enabled():
-                    border = theme.token_color('artifact_border')
-                elif theme.is_dark():
-                    border = QColor(255, 255, 255, 14 if pressed else 10)
-                else:
-                    border = QColor(0, 0, 0, 16 if pressed else 12)
-                theme.paint_surface(painter, self.rect(), radius, fill=fill, border=border, width=1.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(fill)
+                painter.drawRoundedRect(self.rect(), radius, radius)
             dot_color = theme.token_color('ink' if (hovered or pressed) else 'muted')
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(dot_color)
@@ -144,14 +140,15 @@ class _ArtifactMoreButton(QPushButton):
 class ArtifactCard(QPushButton):
     COMPACT_HEIGHT = 48
 
-    def __init__(self, path, parent=None, note='', snapshot=None, *, summary='', root=None):
+    def __init__(self, path, parent=None, note='', snapshot=None, *, summary='', root=None, digest=''):
         super().__init__(parent)
         self.path = Path(path)
         self.snapshot = snapshot
         self.resolved_path = self.path
         self.is_snapshot = False
         self.size_text = ''
-        self.note = note
+        self._delivery_note = note
+        self.digest = digest
         self.summary = ' '.join(str(summary or '').split()).strip()
         self.root = Path(root) if root is not None else None
         self.setObjectName('artifactCard')
@@ -177,7 +174,8 @@ class ArtifactCard(QPushButton):
         self._sync_controls()
 
     def _refresh_source(self):
-        target, is_snapshot = resolve_artifact_source(self.path, self.snapshot)
+        target, is_snapshot, matches = checked_artifact_source(self.path, self.snapshot, digest=self.digest)
+        self.note = self._delivery_note if matches else '原始交付副本不可用，当前文件未经核验'
         self.resolved_path = target
         self.is_snapshot = is_snapshot
         new_size = file_size(target)
@@ -188,6 +186,8 @@ class ArtifactCard(QPushButton):
         tooltip_lines = [str(self.path)]
         if self.summary:
             tooltip_lines.append(self.summary)
+        if not matches:
+            tooltip_lines.append(self.note)
         if is_snapshot:
             tooltip_lines.append('原文件已变动，打开交付快照')
         self.setToolTip('\n'.join(tooltip_lines))
@@ -217,7 +217,7 @@ class ArtifactCard(QPushButton):
             self._controls_key = key
             self.more_button.setIcon(icon('more', theme.token('muted'), dpr, more_px))
             self.more_button.setIconSize(QSize(more_px, more_px))
-        more_x = max(ui_px(10), self.width() - ui_px(12) - pill_h)
+        more_x = max(ui_px(10), self.width() - (self.height() - pill_h) // 2 - pill_h)
         self.more_button.move(more_x, (self.height() - pill_h) // 2)
 
     def changeEvent(self, event):
@@ -319,18 +319,19 @@ class ArtifactCard(QPushButton):
         pressed = self.isDown()
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            radius = ui_px(12)
-            if not theme.paint_animation_surface(self, painter, self.rect(), radius,
-                                                 hover=hovered, pressed=pressed):
-                fill_token = ('artifact_pressed' if pressed else 'artifact_hover'
-                              if hovered else 'artifact_bg')
-                border_token = 'artifact_border_hover' if (hovered or pressed) else 'artifact_border'
-                theme.paint_surface(painter, self.rect(), radius, fill=fill_token, border=border_token)
+            radius = self.height() / 2.0
+            if hovered or pressed:
+                if not theme.paint_animation_surface(self, painter, self.rect(), radius,
+                                                     hover=hovered, pressed=pressed):
+                    fill_token = 'artifact_pressed' if pressed else 'artifact_hover'
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(theme.token_color(fill_token))
+                    painter.drawRoundedRect(self.rect(), radius, radius)
             icon_size = ui_px(20)
             paint_icon(painter, artifact_icon(self.path), theme.token('muted'),
-                       QRect(ui_px(14), (self.height() - icon_size) // 2, icon_size, icon_size))
-            reserved_right = self.more_button.width() + ui_px(16)
-            text_left = ui_px(42)
+                       QRect(ui_px(18), (self.height() - icon_size) // 2, icon_size, icon_size))
+            reserved_right = self.more_button.width() + ui_px(20)
+            text_left = ui_px(46)
             avail_width = max(0, self.width() - text_left - reserved_right)
             name_font = control_font(14)
             size_font = control_font(13)
@@ -356,9 +357,8 @@ class ArtifactCard(QPushButton):
                 painter.drawText(QPointF(size_x, baseline_y), self.size_text)
 
     def set_note(self, note):
-        if note == self.note:
-            return
-        self.note = note
+        self._delivery_note = note
+        self._refresh_source()
         self.update()
 
 
@@ -369,6 +369,7 @@ class ArtifactPanel(QWidget):
         super().__init__(parent)
         self.paths, self.cards = [], []
         self._snapshots = {}
+        self._digests = {}
         self.root = None
         self.columns = 0
         self.setMinimumWidth(0)
@@ -390,31 +391,34 @@ class ArtifactPanel(QWidget):
             'QPushButton#artifactShowAll:hover { color:@ink; }',
         )
 
-    def add_path(self, path, note='', snapshot=None, *, summary='', root=None):
+    def add_path(self, path, note='', snapshot=None, *, summary='', root=None, verification_only=False, digest=''):
         path = Path(path)
         if root is not None:
             self.root = Path(root)
+        if not verification_only:
+            self._digests[path] = digest
         if snapshot is not None:
             self._snapshots[path] = snapshot
+        elif not verification_only:
+            self._snapshots.pop(path, None)
         clean_summary = ' '.join(str(summary or '').split()).strip()
         if path in self.paths:
             for card in self.cards:
                 if card.path == path:
-                    if snapshot is not None:
+                    if not verification_only:
                         card.snapshot = snapshot
-                    if clean_summary:
+                        card.digest = digest
                         card.summary = clean_summary
                     if root is not None:
                         card.root = Path(root)
-                    card._refresh_source()
-                    card.set_note(note or card.note)
+                    card.set_note(note if not verification_only else note or card._delivery_note)
             return
         self.paths.append(path)
         if len(self.cards) < 4:
             self.cards.append(
                 ArtifactCard(
                     path, self, note, snapshot=snapshot,
-                    summary=clean_summary, root=root or self.root,
+                    summary=clean_summary, root=root or self.root, digest=digest,
                 )
             )
         self.all_button.setText(f'查看所有产物 ({len(self.paths)}) ›')
@@ -430,6 +434,7 @@ class ArtifactPanel(QWidget):
             card.deleteLater()
         self.cards, self.paths = [], []
         self._snapshots = {}
+        self._digests = {}
         self.all_button.hide()
         self.changed.emit()
 

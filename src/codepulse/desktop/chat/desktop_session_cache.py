@@ -144,8 +144,13 @@ class SessionPageCache:
 
     @staticmethod
     def dispose(page):
-        page.transcript.hide()
-        page.transcript.deleteLater()
+        transcript = page.transcript
+        dispose_fn = getattr(transcript, "dispose_resources", None)
+        if callable(dispose_fn):
+            dispose_fn()
+        else:
+            transcript.hide()
+            transcript.deleteLater()
 
     def take(self, project, session_id):
         page = self.pages.pop(session_key(project, session_id), None)
@@ -166,6 +171,9 @@ class SessionPageCache:
         if old is not None and old.transcript is not page.transcript:
             self.dispose(old)
         self.pages[page.key] = page
+        release_fn = getattr(page.transcript, "release_idle_buffers", None)
+        if callable(release_fn):
+            release_fn()
         while (len(self.pages) > self.max_pages
                or sum(item.cost for item in self.pages.values()) > self.max_bytes):
             self.dispose(self.pages.popitem(last=False)[1])

@@ -8,7 +8,7 @@ import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QTextBlockFormat, QTextCharFormat,
     QTextCursor, QTextFormat, QTextOption,
@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QSizePolicy, QTextBrowser, QVBoxLayout, QWidget,
 )
 
-from codepulse.agent_events import ToolPhase
 # 行数增减估算与终端版共用（终端也要在工具行 / 回合汇总里显示 +A -D）；
 # 放在独立模块避免终端为了一个纯函数把 PySide6 拖进来。
 from codepulse.desktop.workspace.desktop_tables import reflow_tables
@@ -98,7 +97,10 @@ def natural_text_width(browser):
     key = (document.revision(), document.defaultFont().toString(), document.documentMargin())
     cached = getattr(browser, "_natural_width_cache", None)
     if cached is None or cached[0] != key:
-        measured = document.clone()
+        # A parentless clone can outlive its Python wrapper. Own it only for
+        # this measurement, even if the browser stays in the session cache.
+        measurement = QObject()
+        measured = document.clone(measurement)
         measured.setTextWidth(-1)
         width = math.ceil(measured.idealWidth())
         browser._natural_width_cache = (key, width)
@@ -362,6 +364,7 @@ class ChatMessage(CodeCardMixin, QWidget):
         self._deferred_artifacts = []
         self._deferred_artifact_snapshots = {}
         self._deferred_artifact_summaries = {}
+        self._deferred_artifact_digests = {}
         self.artifact_root = Path.cwd()
         self._show_elapsed = True
         self._available_width = 0
@@ -2165,16 +2168,16 @@ class ChatMessage(CodeCardMixin, QWidget):
         if not self.body.toPlainText().strip() and not (pending_full and pending_full.strip()):
             return
         self._append_markdown("", done=True)
-        document = self.body.document().clone()
         text = self.body.toPlainText()
-        if pending_full and len(pending_full) > len(text):
-            from codepulse.history_window import ASSISTANT_PREVIEW_CHARS
-            if len(pending_full) > ASSISTANT_PREVIEW_CHARS:
-                panel = self.add_activity()
-                panel.seal_run(pending_full, preview_limit=panel._runs_visible_length + ASSISTANT_PREVIEW_CHARS, at=at)
-            else:
-                self.add_activity().seal_run(text, document=document, at=at)
+        from codepulse.history_window import ASSISTANT_PREVIEW_CHARS
+        if pending_full and len(pending_full) > max(len(text), ASSISTANT_PREVIEW_CHARS):
+            panel = self.add_activity()
+            panel.seal_run(pending_full, preview_limit=panel._runs_visible_length + ASSISTANT_PREVIEW_CHARS, at=at)
         else:
+            # Only a full run needs a rich copy. The run's browser takes
+            # ownership in seal_run. Unused copies die with this local owner.
+            owner = QObject()
+            document = self.body.document().clone(owner)
             self.add_activity().seal_run(text, document=document, at=at)
         self.reset_body(keep_stream=True)
         self.body.hide()
@@ -2244,85 +2247,61 @@ class ChatMessage(CodeCardMixin, QWidget):
             return self.column_layout.indexOf(self.artifacts)
         return self._artifact_slot()
 
-    def _defer_artifact(self, path, note='', snapshot=None, summary=''):
+    def _defer_artifact(self, path, note='', snapshot=None, summary='', digest=''):
         """本轮还在跑：交付物先记账，收尾时一次落屏。
 
         卡片落在页脚正上方，是这条回复的「落点」。运行中就把它建出来，用户
         看到的画面是「正文结束 → 成品卡片 → 正在准备工具调用…」——成品像是
         已经定稿，底下却还挂着进行中的阶段行，分不清任务到底跑完没有。
         """
+        self._deferred_artifact_digests[path] = digest
+        self._deferred_artifact_snapshots.pop(path, None)
+        self._deferred_artifact_summaries.pop(path, None)
         if snapshot is not None:
             self._deferred_artifact_snapshots[path] = snapshot
         if summary:
             self._deferred_artifact_summaries[path] = summary
-        for index, (known, old_note) in enumerate(self._deferred_artifacts):
+        for index, (known, _) in enumerate(self._deferred_artifacts):
             if known == path:
-                self._deferred_artifacts[index] = (known, note or old_note)
+                self._deferred_artifacts[index] = (known, note)
                 return
         self._deferred_artifacts.append((path, note))
 
-    def note_artifact(self, path, note=''):
+    def note_artifact(self, path, note='', *, evidence=None):
         """后续校验只更新已有产物（卡片或待建条目），绝不新造一个。
 
         返回是否命中：命中说明这条路径确实由本行交付过。
         """
         if self.artifacts is not None and path in self.artifacts.paths:
-            self.artifacts.add_path(path, note, root=self.artifact_root)
+            from codepulse.artifacts import verification_matches
+            snap = self.artifacts._snapshots.get(path)
+            if verification_matches(evidence, path, snap, digest=self.artifacts._digests.get(path),
+                                    root=self.artifact_root):
+                self.artifacts.add_path(path, note, snapshot=snap, root=self.artifact_root, verification_only=True)
             return True
         for index, (known, old_note) in enumerate(self._deferred_artifacts):
             if known == path:
-                self._deferred_artifacts[index] = (known, note or old_note)
+                from codepulse.artifacts import verification_matches
+                if verification_matches(evidence, path, self._deferred_artifact_snapshots.get(path),
+                                        digest=self._deferred_artifact_digests.get(path), root=self.artifact_root):
+                    self._deferred_artifacts[index] = (known, note or old_note)
                 return True
         return False
 
     def reveal_artifacts(self):
-        """本轮结束：把攒下的交付物一次性建卡。
+        """清空本轮缓存的交付记录：普通对话底部不再展示独立产物卡片。
 
-        正常结束、被用户停止、出错都算「这一轮过去了」——文件确实交付过，
-        这时不亮卡片，用户就再也找不到入口了。
+        成品入口统一由正文蓝色文件链接、顶栏任务概览角标/产物分区与右侧工作台承接；
+        定时任务详情页仍可通过 :meth:`set_artifacts` 展示历史执行产物。
         """
-        entries, self._deferred_artifacts = self._deferred_artifacts, []
-        snapshots, self._deferred_artifact_snapshots = self._deferred_artifact_snapshots, {}
-        summaries, self._deferred_artifact_summaries = self._deferred_artifact_summaries, {}
-        if not entries:
-            return
-        panel = self._artifact_panel()
-        panel.show()
-        for path, note in entries:
-            panel.add_path(
-                path, note, snapshot=snapshots.get(path),
-                summary=summaries.get(path, ''), root=self.artifact_root,
-            )
-        if self._available_width and not self.defer_width:
-            self.set_width(self._available_width)
-        self.changed.emit()
+        self._deferred_artifacts = []
+        self._deferred_artifact_snapshots = {}
+        self._deferred_artifact_summaries = {}
+        self._deferred_artifact_digests = {}
 
     def observe_artifact(self, event):
-        from codepulse.artifacts import validation_updates
-        from codepulse.desktop.workspace.desktop_artifacts import (
-            artifact_note, event_artifact, event_artifact_snapshot, event_artifact_summary,
-        )
-        if self.role == 'assistant' and event.phase == ToolPhase.END and event.result is not None:
-            updates = validation_updates(event.name, event.arguments, event.result.content, self.artifact_root)
-            for update in updates:
-                owner = getattr(self, 'artifact_transcript', None)
-                for row in reversed(owner.messages if owner is not None else [self]):
-                    if row.note_artifact(*update):
-                        break
-            if updates:
-                return
-        path = event_artifact(event, self.artifact_root)
-        if self.role != 'assistant' or path is None:
-            return
-        snapshot = event_artifact_snapshot(event)
-        summary = event_artifact_summary(event)
-        if self._generating:
-            # 本轮的成品要等这一轮说完再出现，见 `reveal_artifacts`。
-            self._defer_artifact(path, artifact_note(event), snapshot=snapshot, summary=summary)
-            return
-        self._artifact_panel().add_path(
-            path, artifact_note(event), snapshot=snapshot, summary=summary, root=self.artifact_root,
-        )
+        """普通对话流不再在消息底部挂载产物卡片，保留钩子以兼容流式调用点。"""
+        return
 
     def set_artifacts(self, entries):
         """用已存下的 (路径, 标注[, 快照[, 简介]]) 重建产物区。
@@ -2339,9 +2318,8 @@ class ChatMessage(CodeCardMixin, QWidget):
                 path, note, snapshot, summary = Path(item[0]), item[1], item[2], ''
             else:
                 path, note, snapshot, summary = Path(item[0]), item[1], None, ''
-            effective, _ = resolve_artifact_source(path, snapshot)
-            if effective.is_file():
-                normalized.append((path, note, snapshot, summary))
+            if path.is_file() or resolve_artifact_source(path, snapshot)[0].is_file():
+                normalized.append((path, note, snapshot, summary, item[4] if len(item) > 4 else ''))
         if self.artifacts is not None:
             self.artifacts.reset()
         if not normalized:
@@ -2349,8 +2327,9 @@ class ChatMessage(CodeCardMixin, QWidget):
                 self.artifacts.hide()
             return
         self._artifact_panel().show()
-        for path, note, snapshot, summary in normalized:
-            self.artifacts.add_path(path, note, snapshot=snapshot, summary=summary, root=self.artifact_root)
+        for path, note, snapshot, summary, digest in normalized:
+            self.artifacts.add_path(path, note, snapshot=snapshot, summary=summary, root=self.artifact_root,
+                                    digest=digest)
 
     def _capture_turn_summary_snapshot(self, card, files):
         from codepulse.desktop.workspace.desktop_workspace_data import read_change_text

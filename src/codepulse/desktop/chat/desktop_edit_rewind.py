@@ -64,14 +64,14 @@ class EditRewindController:
         # “这条消息之后改了哪些文件”要在工作线程里比对：备份读盘加全文
         # difflib，大仓库会卡住 UI。结果回来后再决定弹确认框还是直接编辑。
         self._app._edit_probe = (message, index, target_content, target_images, "edit", self._app.conversation, dict(extract_attached_files(target_msg.attachment_context)))
-        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index))
+        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index, target_msg))
         job.signals.completed.connect(self._edit_probe_finished, Qt.ConnectionType.QueuedConnection)
         self._app._edit_probe_job = job
         QThreadPool.globalInstance().start(job)
 
-    def _probe_checkpoint(self, history, index):
+    def _probe_checkpoint(self, history, index, target=None):
         """工作线程入口：定位检查点并汇总其后文件改动，不碰任何 Qt 对象。"""
-        preview = history.preview_rewind(index, for_message=True)
+        preview = history.preview_rewind(index, for_message=True, target=target)
         return preview, list(preview.changes) if preview else []
 
     def _recall_message(self, message):
@@ -111,7 +111,7 @@ class EditRewindController:
             message, index, target_content, target_images, "recall",
             self._app.conversation, dict(extract_attached_files(target_msg.attachment_context)),
         )
-        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index))
+        job = WorkspaceJob("edit_probe", 0, lambda cancelled: self._probe_checkpoint(history, index, target_msg))
         job.signals.completed.connect(self._edit_probe_finished, Qt.ConnectionType.QueuedConnection)
         self._app._edit_probe_job = job
         QThreadPool.globalInstance().start(job)
@@ -228,7 +228,13 @@ class EditRewindController:
         else:
             changes = []
             if commit is not None:
-                commit(messages)
+                # Without a checkpoint we cannot tell when the plan was created.
+                # Only a checkpoint that recorded an empty plan may clear it.
+                history = getattr(w, "file_history", None)
+                if history is not None and history.snapshots:
+                    history.truncate_conversation(messages, commit_messages=commit)
+                else:
+                    commit(messages)
         self._finish_rewind(messages, changes, persisted=commit is not None)
         return changes
 

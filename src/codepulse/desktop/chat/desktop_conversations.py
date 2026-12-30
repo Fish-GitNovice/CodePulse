@@ -710,7 +710,11 @@ class DesktopConversationView(_ConversationSessionsMixin, _ConversationRestoreMi
             self._connect_session_actions(w.transcript)
             w.transcript.hide()
         if not retained and previous is not w.transcript:
-            previous.deleteLater()
+            dispose_fn = getattr(previous, "dispose_resources", None)
+            if callable(dispose_fn):
+                dispose_fn()
+            else:
+                previous.deleteLater()
         w.stage.transcript = w.transcript
         w.transcript.setGeometry(previous.geometry())
         self._view_conversation = conversation

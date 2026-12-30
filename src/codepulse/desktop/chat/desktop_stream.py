@@ -1054,24 +1054,63 @@ class StreamRenderer(QObject):
         self.settling = False
         self.replaying_history = False
         self.defer_history_details = False
-        self.finish_timer = QTimer(self)
-        self.finish_timer.setSingleShot(True)
-        self.finish_timer.setInterval(250)
-        self.finish_timer.timeout.connect(self._settled)
-        self.requesting = QTimer(self)
-        self.requesting.setSingleShot(True)
-        self.requesting.setInterval(600)
-        self.requesting.timeout.connect(lambda: self.apply({'t': 'phase', 'phase': 'model_requesting'}))
-        self._hydrate_timer = QTimer(self)
-        self._hydrate_timer.setSingleShot(True)
-        self._hydrate_timer.setInterval(0)
-        self._hydrate_timer.timeout.connect(self._hydrate_next_batch)
+        self._finish_timer_obj: QTimer | None = None
+        self._requesting_timer_obj: QTimer | None = None
+        self._hydrate_timer_obj: QTimer | None = None
         self._hydrate_state = None
         self._hydrate_skip_ids = set()
         self._hydrating = False
         self._pending_events = []
         self._pending_ids = set()
         self.deferred_tool_ids: set[str] = set()
+
+    @property
+    def finish_timer(self) -> QTimer:
+        timer = self._finish_timer_obj
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(250)
+            timer.timeout.connect(self._settled)
+            self._finish_timer_obj = timer
+        return timer
+
+    @property
+    def requesting(self) -> QTimer:
+        timer = self._requesting_timer_obj
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(600)
+            timer.timeout.connect(lambda: self.apply({'t': 'phase', 'phase': 'model_requesting'}))
+            self._requesting_timer_obj = timer
+        return timer
+
+    @property
+    def _hydrate_timer(self) -> QTimer:
+        timer = self._hydrate_timer_obj
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(0)
+            timer.timeout.connect(self._hydrate_next_batch)
+            self._hydrate_timer_obj = timer
+        return timer
+
+    def _stop_finish_timer(self) -> None:
+        if self._finish_timer_obj is not None:
+            self._finish_timer_obj.stop()
+
+    def _stop_requesting_timer(self) -> None:
+        if self._requesting_timer_obj is not None:
+            self._requesting_timer_obj.stop()
+
+    def _stop_hydrate_timer(self) -> None:
+        if self._hydrate_timer_obj is not None:
+            self._hydrate_timer_obj.stop()
+
+    def _finish_timer_active(self) -> bool:
+        return bool(self._finish_timer_obj is not None and self._finish_timer_obj.isActive())
 
     def _settled(self):
         self.settling = False
@@ -1151,7 +1190,7 @@ class StreamRenderer(QObject):
         if event['t'] == 'phase' and event['phase'] == 'preparing':
             self.requesting.start()
         elif event['t'] in {'text.delta', 'thought.delta', 'tool.start', 'tool.update', 'turn.end'}:
-            self.requesting.stop()
+            self._stop_requesting_timer()
         if not self.timer.isActive():
             self.timer.start()
 
@@ -1231,14 +1270,14 @@ class StreamRenderer(QObject):
         if any(e['t'] == 'turn.end' and e['reason'] != 'end_turn' for e in events):
             self.finishing = False
             self.settling = False
-            self.finish_timer.stop()
+            self._stop_finish_timer()
             self.flush()
 
     def transport_error(self, message):
         self._finish_decoders()
         if self.adapter.stopped:
             self.finishing = self.settling = False
-            self.finish_timer.stop()
+            self._stop_finish_timer()
             self.feed([{'t': 'error', 'message': message}, {'t': 'turn.end', 'reason': 'error'}])
             self.marker = False
             self.flush()
@@ -1284,7 +1323,7 @@ class StreamRenderer(QObject):
         # 动效关掉时没有"逐字追上"的过程，收尾就没什么可等的——直接落屏。
         revealed = not self.pending()
         self.finishing = reason == 'end' and self.animated and self.animation
-        self.requesting.stop()
+        self._stop_requesting_timer()
         self.feed(self.adapter.stop(reason, error))
         if not self.replaying_history:
             self._drain_pending(track_deliveries=not self.defer_history_details)
@@ -1295,7 +1334,7 @@ class StreamRenderer(QObject):
         if self.finishing and revealed:
             self.flush()
         if not self.finishing:
-            self.finish_timer.stop()
+            self._stop_finish_timer()
             self.settling = False
             self.flush()
 
@@ -1308,7 +1347,7 @@ class StreamRenderer(QObject):
 
     def reset(self):
         self.deferred_tool_ids.clear()
-        self._hydrate_timer.stop()
+        self._stop_hydrate_timer()
         self._hydrate_state = None
         self._hydrate_skip_ids = set()
         self._hydrating = False
@@ -1325,8 +1364,8 @@ class StreamRenderer(QObject):
         self._full_sealed_texts.clear()
         self._thought_durations.clear()
         self.decoders.clear()
-        self.requesting.stop()
-        self.finish_timer.stop()
+        self._stop_requesting_timer()
+        self._stop_finish_timer()
         self.animated = self.finishing = self.settling = False
         self._hydrate_skip_ids.clear()
         self.replaying_history = self.defer_history_details = False
@@ -1382,7 +1421,7 @@ class StreamRenderer(QObject):
         """Replay hidden process widgets only when their disclosure is opened."""
         if self._hydrating:
             return
-        self._hydrate_timer.stop()
+        self._stop_hydrate_timer()
         if not self.defer_history_details and not self.deferred_tool_ids and self._hydrate_state is None:
             return
         row = self.row
@@ -1567,13 +1606,13 @@ class StreamRenderer(QObject):
         ):
             for block, _ in dirty:
                 self.rendered[block.id] = block
-            if self.finishing and not self.settling and not self.finish_timer.isActive():
+            if self.finishing and not self.settling and not self._finish_timer_active():
                 self.settling = True
                 self.finish_timer.start()
             return
         if not dirty and presentation == self.presented and (self.state.phase not in {'cancelled', 'error'} or self.marker):
             # Finishing an already revealed answer still needs the settle tick.
-            if self.finishing and not self.settling and not self.finish_timer.isActive():
+            if self.finishing and not self.settling and not self._finish_timer_active():
                 self.settling = True
                 self.finish_timer.start()
             return
@@ -1719,7 +1758,7 @@ class StreamRenderer(QObject):
             # would bypass the batch limit and skip still-deferred receipts.
             if not self._hydrating:
                 self.timer.schedule()
-        elif self.finishing and not self.finish_timer.isActive() and not self.settling:
+        elif self.finishing and not self._finish_timer_active() and not self.settling:
             self.settling = True
             self.finish_timer.start()
 

@@ -706,11 +706,21 @@ class WorkspaceChangesController:
             else:
                 self._ws.host._set_status('该文件已删除，仍可在变更视图查看原有内容', timeout_ms=3600)
 
-    def _attach_text(self, key, content):
+    def _attach_text(self, key, content, *, selection=False):
         host = self._ws.host
         if host.busy or host._input_locked:
             host._set_status('等待当前任务完成后可加入下一轮对话', timeout_ms=2600)
             return
+        if selection:
+            # The display label (notably a line span) is not a selection id.
+            if content in host._attached_files.values():
+                host._set_status('该选区已在当前对话中', timeout_ms=2200)
+                return
+            original = key
+            number = 2
+            while key in host._attached_files:
+                key = f'{original} #{number}'
+                number += 1
         other = [value for name, value in host._attached_files.items() if name != key]
         if len(other) >= 4 or len(content.encode('utf-8')) > 96_000 or sum(len(value.encode('utf-8')) for value in other) + len(content.encode('utf-8')) > 192_000:
             host._set_status('引用超出附件容量，请缩小选区或减少附件', timeout_ms=3200)
@@ -737,7 +747,7 @@ class WorkspaceChangesController:
                     hasattr(self._ws, 'paginated_preview') and page is self._ws.paginated_preview else
                     editor.textCursor().selectedText().replace('\u2029', '\n') if editor is self._ws.document_text else '')
         if selected:
-            self._attach_text(str(self._ws.active_path) + ' (文档选区)', f'文件：{self._ws.active_path}\n\n{selected}')
+            self._attach_text(str(self._ws.active_path) + ' (文档选区)', f'文件：{self._ws.active_path}\n\n{selected}', selection=True)
             return
         if page is self._ws.document_preview:
             cursor = self._ws.document_preview.textCursor()
@@ -745,7 +755,7 @@ class WorkspaceChangesController:
                 key = str(self._ws.active_path) + ' (预览选区)'
                 content = (f'文件：{self._ws.active_path}\n来源：Markdown 预览选区\n\n'
                            + cursor.selectedText().replace('\u2029', '\n'))
-                self._attach_text(key, content)
+                self._attach_text(key, content, selection=True)
                 return
         cursor = self._ws.text.textCursor()
         if self._ws._preview_kind == 'text' and page is self._ws.text and cursor.hasSelection():
@@ -754,7 +764,7 @@ class WorkspaceChangesController:
             end = document.findBlock(max(cursor.selectionStart(), cursor.selectionEnd() - 1)).blockNumber() + 1
             key = str(self._ws.active_path) + f' (L{start}–L{end})'
             content = f'文件：{self._ws.active_path}\n行号：{start}–{end}\n\n' + cursor.selectedText().replace('\u2029', '\n')
-            self._attach_text(key, content)
+            self._attach_text(key, content, selection=True)
         elif self._ws._preview_kind == 'text' and self._ws.metadata.text().endswith('仅显示前 2 MB'):
             self._ws.host._set_status('文件较大，请选取需要讨论的代码后加入对话', timeout_ms=2600)
         else:

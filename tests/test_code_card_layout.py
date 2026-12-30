@@ -37,7 +37,7 @@ REFLOW_CODE = (
 )
 CHECK_RESULTS = ('查重拦截(相同ISBN)  → OK\n'
                  '归还借书(ID=33)    → OK\n'
-                 '删除有借阅的图书   → OK (返回"存在借阅记录，无法删除")\n'
+                 '删除有借阅的图书   → OK (返回"存在借阅记录，无法删除"，图书和原有借阅记录均保留)\n'
                  '编辑图书不重置库存 → OK (可借2册保持2册)')
 
 
@@ -111,6 +111,7 @@ def right_edge(widget, ancestor):
 def test_result_card_has_balanced_vertical_padding(qapp, language, palette, streamed, prefix):
     from codepulse.desktop.theme import desktop_theme as theme
     from codepulse.desktop.chat.desktop_chat import ChatMessage
+    from codepulse.desktop.chat.desktop_transcript import ChatTranscript
     from PySide6.QtGui import QTextCursor
 
     before = theme.current()
@@ -172,10 +173,15 @@ def test_result_card_has_balanced_vertical_padding(qapp, language, palette, stre
         message._copy_code_block(button)
         assert qapp.clipboard().text().strip() == CHECK_RESULTS
         wide_width = card.width()
+        wide_lines = laid_out_line_count(message)
         message.set_width(400)
+        # A standalone row has no transcript to commit its nested Qt layouts.
+        ChatTranscript._commit_row_geometry(message)
         settle(qapp)
         narrow, = cards_and_buttons(message)[0]
+        assert message.body.viewport().width() == 400
         assert narrow.width() < wide_width
+        assert laid_out_line_count(message) > wide_lines
         assert narrow.height() > card.height()
         assert_text_fits(message)
     finally:

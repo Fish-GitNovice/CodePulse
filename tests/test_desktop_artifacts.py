@@ -1,6 +1,5 @@
 """Successful tool outputs remain accessible in replies and clean previews."""
 import json
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -171,11 +170,16 @@ def test_delivery_verification_note_comes_from_the_declaration():
 def test_checked_delivery_shows_evidence_backed_label_live_and_after_restore(window):
     import asyncio
     from codepulse.tool import new_default_registry
+    from codepulse.desktop.workspace.desktop_artifacts import artifact_note
     path = window.project / 'checked.md'
     path.write_text('# 检查报告\n正文', encoding='utf-8')
     result = asyncio.run(new_default_registry(window.project).execute('deliver', {'path': str(path)}))
+    event = ToolEvent('d', 'deliver', {'path': str(path)}, ToolPhase.END, result)
     row = window.transcript.start_message('assistant', '交付文件。')
-    row.stream.tool(ToolEvent('d', 'deliver', {'path': str(path)}, ToolPhase.END, result), immediate=True)
+    row.stream.tool(event, immediate=True)
+    assert row.artifacts is None
+    assert artifact_note(event) == '文件检查通过'
+    row.set_artifacts([(path, artifact_note(event))])
     assert row.artifacts.cards[0].note == '文件检查通过'
     assert '文件检查通过' not in row.artifacts.cards[0].accessibleName()
     history = [
@@ -195,11 +199,14 @@ def test_passed_label_requires_actual_file_validation_evidence(checks):
 
 @pytest.mark.parametrize('tool', ['validate_file', 'verify_task'])
 def test_explicit_validation_in_a_later_turn_updates_the_existing_card(window, tool):
+    from codepulse.artifacts import validation_updates
     path = window.project / 'report.md'
     path.write_text('# Report', encoding='utf-8')
     declaration = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}})
     row = window.transcript.start_message('assistant', '交付文件。')
     row.stream.tool(output(path, content=declaration), immediate=True)
+    assert row.artifacts is None
+    row.set_artifacts([(path, '内容未校验')])
     card = row.artifacts.cards[0]
     later = window.transcript.start_message('assistant', '补做检查。')
     def checked(status):
@@ -212,15 +219,20 @@ def test_explicit_validation_in_a_later_turn_updates_the_existing_card(window, t
                 {'kind': 'file', 'path': str(path)}]}
     report, arguments = checked('structure_valid')
     later.stream.tool(ToolEvent('check', tool, arguments, ToolPhase.END, Result(report)), immediate=True)
+    for target, note in validation_updates(tool, arguments, report, window.project):
+        row.note_artifact(target, note, evidence=report)
     assert card.note == '文件检查通过'
     assert later.artifacts is None
     report, arguments = checked('invalid')
     later.stream.tool(ToolEvent('failed-check', tool, arguments, ToolPhase.END,
                                 Result(report, True)), immediate=True)
+    for target, note in validation_updates(tool, arguments, report, window.project):
+        row.note_artifact(target, note, evidence=report)
     assert card.note == '校验未通过'
 
 
 def test_later_validation_card_update_survives_history_replay(window):
+    from codepulse.artifacts import history_artifact_entries
     path = window.project / 'report.md'
     path.write_text('# Report', encoding='utf-8')
     declaration = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}})
@@ -234,26 +246,24 @@ def test_later_validation_card_update_survives_history_replay(window):
         Message('user', '', tool_results=[ToolResultBlock('v', report)]),
     ]
     window.conversation_view._build_conversation()
-    cards = [card for row in window.transcript.messages if row.artifacts for card in row.artifacts.cards]
-    assert len(cards) == 1
-    assert cards[0].note == '文件检查通过'
+    assert all(row.artifacts is None for row in window.transcript.messages)
+    assert history_artifact_entries(window.conversation.history, window.project) == [(path, '文件检查通过')]
 
 
 def test_failed_validation_keeps_the_card_instead_of_hiding_the_file(window):
-    """成品生成了但结构没通过：文件还是用户要的那个，入口不能连文件名一起消失。
-
-    以前 is_error 一刀切不出卡片，用户只看到一句「部分完成」，不知道是哪个文件、
-    也没法打开看看坏在哪。
-    """
+    """成品生成了但结构没通过：文件依然登记在产物记录里，不因校验失败把路径丢掉。"""
+    from codepulse.desktop.workspace.desktop_artifacts import artifact_note
     path = window.project / '作业.docx'
     path.write_bytes(b'pk')
     content = json.dumps({'path': str(path), 'verification': {'status': 'failed'}},
                          ensure_ascii=False)
+    event = ToolEvent(str(path), 'deliver', {'path': str(path)}, ToolPhase.END,
+                      Result(content, True, 'verification_failed'))
     row = window.transcript.start_message('assistant', '成品结构有问题。')
-    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, ToolPhase.END,
-                              Result(content, True, 'verification_failed')), immediate=True)
-    assert row.artifacts.paths == [path]
-    assert row.artifacts.cards[0].note == '校验未通过'
+    row.stream.tool(event, immediate=True)
+    assert row.artifacts is None
+    assert event_artifact(event, window.project) == path
+    assert artifact_note(event) == '校验未通过'
     # 重开会话时也一样：失败结果的 to_content 带 envelope，解包后仍要认出这是产物。
     history = [
         Message('assistant', '', tool_uses=[ToolUseBlock('d', 'deliver', {'path': str(path)})]),
@@ -272,11 +282,15 @@ def test_missing_file_delivery_still_shows_no_card(window):
 
 
 def test_unverified_delivery_keeps_internal_note_out_of_card_labels(window):
+    from codepulse.desktop.workspace.desktop_artifacts import artifact_note
     path = window.project / '作业.docx'
     path.write_bytes(b'pk')
     content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
+    event = ToolEvent(str(path), 'deliver', {'path': str(path)}, ToolPhase.END, Result(content))
     row = window.transcript.start_message('assistant', '已交付。')
-    row.stream.tool(ToolEvent(str(path), 'deliver', {'path': str(path)}, ToolPhase.END, Result(content)), immediate=True)
+    row.stream.tool(event, immediate=True)
+    assert row.artifacts is None
+    row.set_artifacts([(path, artifact_note(event))])
     assert row.artifacts.paths == [path]
     card = row.artifacts.cards[0]
     assert card.note == '内容未校验'
@@ -285,7 +299,8 @@ def test_unverified_delivery_keeps_internal_note_out_of_card_labels(window):
 
 
 def test_restored_delivery_keeps_the_unverified_note(window):
-    """重开会话时标注还在：历史重放走的是同一条产物路径。"""
+    """重开会话时标注与产物面板仍能还原，对话流底部不再挂产物卡片。"""
+    from codepulse.artifacts import history_artifact_entries
     path = window.project / '报告.docx'
     path.write_bytes(b'pk')
     content = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}}, ensure_ascii=False)
@@ -296,8 +311,8 @@ def test_restored_delivery_keeps_the_unverified_note(window):
     ]
     window.conversation_view._build_conversation()
     row = next(row for row in window.transcript.messages if row.role == 'assistant')
-    assert row.artifacts.paths == [path]
-    assert row.artifacts.cards[0].note == '内容未校验'
+    assert row.artifacts is None
+    assert history_artifact_entries(window.conversation.history, window.project) == [(path, '内容未校验')]
 
 
 def test_stored_artifacts_rebuild_as_cards_without_a_live_stream(window):
@@ -361,19 +376,15 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
         path.write_text(f'# Output {index}', encoding='utf-8')
         paths.append(path)
         row.stream.tool(output(path), immediate=True)
+    assert row.artifacts is None
     paths[0].write_bytes(b'x' * 2000)
-    # A second delivery of the same path is a new call. A replay of the
-    # original completed tool ID is intentionally ignored by the stream.
-    redelivery = replace(output(paths[0]), tool_id='deliver-updated-file')
-    row.stream.tool(redelivery, immediate=True)
-    row.stream.tool(redelivery, immediate=True)
+    row.set_artifacts([(path, '') for path in paths])
     panel = row.artifacts
     assert panel.cards[0].size_text == '2.0 KB'
     assert panel.paths == paths
     assert len(panel.cards) == 4
     assert panel.all_button.text() == '查看所有产物 (5) ›'
     assert workspace.isHidden()
-    # 产物排在回复正文之后、页脚之前（用户要求：放在对话的最后）。
     assert row.column_layout.indexOf(row.body) < row.column_layout.indexOf(panel)
     assert row.column_layout.indexOf(panel) < row.column_layout.indexOf(row.footer_slot)
     panel.cards[0].click()
@@ -387,11 +398,11 @@ def test_reply_cards_open_files_and_show_all_without_auto_expansion(window, qapp
 
 
 def test_artifacts_sit_at_the_end_after_the_change_summary(window, qapp):
-    """产物卡片是这条回复的落点：正文 → 变更卡片 → 产物 → 页脚。"""
+    """显式 set_artifacts 时的槽位顺序保持：正文 → 变更卡片 → 产物 → 页脚。"""
     row = window.transcript.start_message('assistant', '文件已生成。')
     path = window.project / 'tail.md'
     path.write_text('# tail', encoding='utf-8')
-    row.stream.tool(output(path), immediate=True)
+    row.set_artifacts([(path, '')])
     row.add_change_summary([(str(path), 1, 0)])
     panel, card = row.artifacts, row.summary_card
     assert row.column_layout.indexOf(row.body) < row.column_layout.indexOf(card)
@@ -411,7 +422,7 @@ def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
     gone.write_text('# gone', encoding='utf-8')
     row.stream.tool(output(kept), immediate=True)
     row.stream.tool(output(gone), immediate=True)
-    assert row.artifacts.paths == [kept, gone]
+    assert row.artifacts is None
     workspace.show_artifacts([kept, gone])
     assert workspace.pages.currentWidget() is workspace.home
     assert workspace.home.artifact_paths == [kept, gone]
@@ -425,7 +436,7 @@ def test_workbench_artifacts_drop_locally_deleted_files(window, qapp):
 
 @pytest.mark.parametrize('mode', ['light', 'dark'])
 def test_artifact_chip_spans_column_width_on_hover_and_selection(window, qapp, mode, request):
-    """常驻浅底色与细描边，悬停/选中加深，底色宽度与整列（动作卡）保持一致。"""
+    """工作台产物行常态透明无底框，悬停/选中呈现无描边全圆角胶囊，且与上方动作卡等宽对齐。"""
     from PySide6.QtGui import QImage, QPainter
     from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
     from codepulse.desktop.theme import desktop_theme as theme
@@ -442,26 +453,36 @@ def test_artifact_chip_spans_column_width_on_hover_and_selection(window, qapp, m
     for _ in range(6):
         QApplication.processEvents()
     assert lst.isVisible()
+    assert lst.width() == workspace.home.block.width()
     option = QStyleOptionViewItem()
     option.initFrom(lst)
     option.rect = lst.visualItemRect(lst.item(0))
-    rest_fill = 'field'
-    for state, fill_token, border_token in (
-        (QStyle.StateFlag.State_None, rest_fill, 'artifact_border'),
-        (QStyle.StateFlag.State_MouseOver, 'hover', 'artifact_border_hover'),
-        (QStyle.StateFlag.State_Selected, 'selected', 'artifact_border_hover'),
+    background = theme.token_color('canvas')
+    # 常态无底框：文字外空白区保持透明露底。
+    option.state = QStyle.StateFlag.State_Enabled | QStyle.StateFlag.State_None
+    idle_img = QImage(lst.viewport().size(), QImage.Format.Format_ARGB32_Premultiplied)
+    idle_img.fill(background)
+    painter = QPainter(idle_img)
+    lst.itemDelegate().paint(painter, option, lst.model().index(0, 0))
+    painter.end()
+    assert idle_img.pixelColor(option.rect.x() + 30, option.rect.y() + 4) == background
+    assert idle_img.pixelColor(option.rect.x() + 30, option.rect.y() + 10) == background
+
+    for state, fill_token in (
+        (QStyle.StateFlag.State_MouseOver, 'hover'),
+        (QStyle.StateFlag.State_Selected, 'selected'),
     ):
         option.state = QStyle.StateFlag.State_Enabled | state
         image = QImage(lst.viewport().size(), QImage.Format.Format_ARGB32_Premultiplied)
-        image.fill(theme.token_color('canvas'))
+        image.fill(background)
         painter = QPainter(image)
         lst.itemDelegate().paint(painter, option, lst.model().index(0, 0))
         painter.end()
-        background = theme.token_color('canvas')
-        # Above the icon and below the rounded top edge, inside the chip.
-        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 5) == theme.token_color(fill_token)
-        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 1) == theme.token_color(border_token)
-        right = max(x for x in range(image.width()) for y in (8, 16, 24)
+        # 悬停/选中时外角透明露底（全圆角胶囊），内部与顶缘无硬描边均为纯填色。
+        assert image.pixelColor(option.rect.x() + 1, option.rect.y() + 3) == background
+        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 4) == theme.token_color(fill_token)
+        assert image.pixelColor(option.rect.x() + 30, option.rect.y() + 10) == theme.token_color(fill_token)
+        right = max(x for x in range(image.width()) for y in (12, 20, 28)
                     if image.pixelColor(x, y) != background)
         assert right >= option.rect.right() - 4
     workspace.show_artifacts([])
@@ -498,7 +519,10 @@ def test_workbench_artifact_click_does_not_leave_selected_tint_after_closing_fil
     assert lst.currentRow() == -1
     img = lst.viewport().grab().toImage()
     dpr = img.devicePixelRatio()
-    assert img.pixelColor(round((rect.x() + 30) * dpr), round((rect.y() + 5) * dpr)) == theme.token_color('field')
+    assert img.pixelColor(round((rect.x() + 30) * dpr), round((rect.y() + 5) * dpr)) not in (
+        theme.token_color('hover'),
+        theme.token_color('selected'),
+    )
     workspace.show_artifacts([])
 
 
@@ -513,12 +537,17 @@ def test_history_reply_restores_artifacts_without_expanding_tool_details(window)
     ]
     window.conversation_view._build_conversation()
     row = next(row for row in window.transcript.messages if row.role == 'assistant')
-    assert row.artifacts.paths == [path]
+    assert row.artifacts is None
+    window.overview_store.refresh(force=True)
+    assert [Path(item.path) for item in window.overview_store.snapshot.artifacts] == [path]
+    assert window.overview_controller.topbar_button.artifact_badge_count == 1
     workspace = window.file_workspace
     workspace.set_open(True)
     workspace.new_tab()
     assert workspace.home.artifact_paths == [path]
     window.conversation.history = []
+    window.overview_store.refresh(force=True)
+    assert window.overview_controller.topbar_button.artifact_badge_count == 0
     workspace.new_tab()
     assert workspace.home.artifact_paths == []
     assert workspace.home.artifact_section.isHidden()
@@ -539,7 +568,9 @@ def test_staged_history_uses_its_target_project_and_live_rows_follow_current_pro
     with page.restore_batch():
         list(window.conversation_view._iter_build_conversation(transcript=page, conversation=conversation))
     historical = next(row for row in page.messages if row.role == 'assistant')
-    assert historical.artifacts.paths == [path]
+    assert historical.artifacts is None
+    assert historical.artifact_root == target
+    assert history_artifacts(conversation.history, target) == [path]
     assert page.start_message('assistant').artifact_root == window.project
     page.deleteLater()
 
@@ -649,7 +680,7 @@ def test_artifact_more_menu_can_be_cancelled_reopened_and_closed_with_card(qapp,
 
 
 def test_artifact_and_summary_cards_use_compact_bordered_white_idle_and_grey_hover(qapp, tmp_path, request):
-    from PySide6.QtGui import QCursor
+    from PySide6.QtGui import QColor, QCursor, QPalette
     from codepulse.desktop.chat.desktop_chat import TurnSummaryCard
     from codepulse.desktop.theme import desktop_theme as theme
 
@@ -664,6 +695,11 @@ def test_artifact_and_summary_cards_use_compact_bordered_white_idle_and_grey_hov
     summary = TurnSummaryCard([('index.html', 12, 3)])
     card.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
     summary.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    # The offscreen platform's default Window color can equal artifact_hover.
+    canvas = QColor('#fdfbf8')
+    palette = card.palette()
+    palette.setColor(QPalette.ColorRole.Window, canvas)
+    card.setPalette(palette)
     card.move(0, 0)
     summary.move(0, 80)
     card.resize(480, ArtifactCard.COMPACT_HEIGHT)
@@ -675,16 +711,16 @@ def test_artifact_and_summary_cards_use_compact_bordered_white_idle_and_grey_hov
         assert card.height() == ArtifactCard.COMPACT_HEIGHT == 48
         assert not card.underMouse() and not card._keyboard_focus
         idle_img = card.grab().toImage()
-        # 顶边 1px 为细腻边缘线（非纯白），卡片内部留白区为纯白底。
-        assert idle_img.pixelColor(240, 0) == theme.token_color('artifact_border')
-        assert idle_img.pixelColor(240, 24) == theme.token_color('artifact_bg')
+        # 常态无底框：留白区不绘制胶囊底色；悬停时浮现全圆角胶囊底色。
+        assert idle_img.pixelColor(240, 24) == canvas
 
         card._keyboard_focus = True
         card.update()
         qapp.processEvents()
         hover_img = card.grab().toImage()
-        assert hover_img.pixelColor(240, 0) == theme.token_color('artifact_border_hover')
+        assert hover_img.pixelColor(240, 2) == theme.token_color('artifact_hover')
         assert hover_img.pixelColor(240, 24) == theme.token_color('artifact_hover')
+        assert hover_img.pixelColor(1, 1) != theme.token_color('artifact_hover')
 
         assert not summary.underMouse()
         s_idle = summary.grab().toImage()
@@ -709,7 +745,7 @@ def test_artifact_view_button_opens_preview_and_copy_path_action_works(window, q
     path = window.project / 'preview-target.md'
     path.write_text('# Preview\nHello', encoding='utf-8')
     row = window.transcript.start_message('assistant', '已生成。')
-    row.stream.tool(output(path), immediate=True)
+    row.set_artifacts([(path, '')])
     card = row.artifacts.cards[0]
     card.click()
     wait_until(lambda: window.file_workspace._preview_kind == 'text')
@@ -856,26 +892,21 @@ def test_preview_folder_action_opens_active_files_parent(window, monkeypatch):
 
 
 def test_deliverable_card_waits_until_the_turn_ends(window):
-    """运行中交付的成品先记账，收尾才建卡。
-
-    卡片排在页脚正上方，是这条回复的落点。中途亮出来，画面就是
-    「正文结束 → 成品卡片 → 正在准备工具调用…」：成品像已经定稿，底下却还挂着
-    进行中的阶段行，用户没法判断任务到底跑完没有。
-    """
+    """普通对话流无论进行中还是收尾后都不在消息底部渲染产物卡片。"""
     path = window.project / 'index.html'
     path.write_text('<html></html>', encoding='utf-8')
     row = window.transcript.start_message('assistant', '生成页面。')
     window.transcript.set_busy(True)
     row.stream.tool(output(path), immediate=True)
-    assert row.artifacts is None                      # 还没结束：连容器都不建
-    assert row._deferred_artifacts == [(path, '')]
+    assert row.artifacts is None
+    assert row._deferred_artifacts == []
     window.transcript.set_busy(False)
-    assert row.artifacts.paths == [path]
-    assert row.column_layout.indexOf(row.artifacts) < row.column_layout.indexOf(row.footer_slot)
+    assert row.artifacts is None
 
 
 def test_mid_turn_validation_updates_the_buffered_card(window):
-    """同一轮里的校验结果要落在待建条目上，不能因为还没建卡就丢掉标注。"""
+    """普通对话流的校验事件不会在消息底部建卡，且显式 set_artifacts 卡片仍可接收 note_artifact 更新。"""
+    from codepulse.artifacts import validation_updates
     path = window.project / 'report.md'
     path.write_text('# Report', encoding='utf-8')
     declaration = json.dumps({'path': str(path), 'verification': {'status': 'unverified'}})
@@ -886,13 +917,16 @@ def test_mid_turn_validation_updates_the_buffered_card(window):
     row.stream.tool(ToolEvent('v', 'validate_file', {'path': str(path)}, ToolPhase.END,
                               Result(report)), immediate=True)
     assert row.artifacts is None
-    assert row._deferred_artifacts == [(path, '文件检查通过')]
     row.set_generating(False)
+    assert row.artifacts is None
+    row.set_artifacts([(path, '内容未校验')])
+    for target, note in validation_updates('validate_file', {'path': str(path)}, report, window.project):
+        row.note_artifact(target, note, evidence=report)
     assert row.artifacts.cards[0].note == '文件检查通过'
 
 
 def test_artifact_card_and_more_button_render_crisp_single_pixel_hairline(qapp, tmp_path, request):
-    """奇数位置/宽高的产物卡及其「更多」按钮描边必须严格对齐 1 物理像素，不跨行发虚。"""
+    """产物卡及其「更多」按钮均采用无描边全圆角胶囊与同心圆形按钮，边缘干净无硬框。"""
     from PySide6.QtCore import QPointF
     from PySide6.QtGui import QEnterEvent
     from PySide6.QtWidgets import QWidget
@@ -925,25 +959,14 @@ def test_artifact_card_and_more_button_render_crisp_single_pixel_hairline(qapp, 
         btn_fill = theme.token_color('artifact_pill_hover')
 
         mid_x = img.width() // 2
-        card_top_rows = [
-            y for y in range(round(15 * dpr) - 3, round(15 * dpr) + 5)
-            if img.pixelColor(mid_x, y) not in (bg, card_fill)
-        ]
-        card_bot_rows = [
-            y for y in range(round((15 + card.height()) * dpr) - 5, round((15 + card.height()) * dpr) + 3)
-            if img.pixelColor(mid_x, y) not in (bg, card_fill)
-        ]
-        assert len(card_top_rows) == 1
-        assert len(card_bot_rows) == 1
+        assert img.pixelColor(mid_x, round((15 + 4) * dpr)) == card_fill
+        assert img.pixelColor(round((11 + 2) * dpr), round((15 + 2) * dpr)) == bg
 
         mb = card.more_button.geometry()
-        mb_cx = round((11 + mb.center().x()) * dpr)
-        mb_top_y = round((15 + mb.top()) * dpr)
-        btn_top_rows = [
-            y for y in range(mb_top_y - 3, mb_top_y + 4)
-            if img.pixelColor(mb_cx, y) not in (card_fill, btn_fill)
-        ]
-        assert len(btn_top_rows) == 1
+        assert mb.width() == mb.height()
+        # 同心右圆弧：按钮上下与右侧边距保持一致。
+        assert abs((card.width() - mb.right() - 1) - mb.top()) <= 1
+        assert img.pixelColor(round((11 + mb.left() + 6) * dpr), round((15 + mb.top() + 6) * dpr)) == btn_fill
     finally:
         host.close()
         host.deleteLater()
@@ -971,8 +994,7 @@ def test_deliver_summary_and_history_records_flow(window, qapp):
                   ToolPhase.END, Result(img_payload)),
         immediate=True,
     )
-    assert len(row1.artifacts.cards) == 1
-    assert row1.artifacts.cards[0].summary == '霓虹赛博城市夜景横幅'
+    assert row1.artifacts is None
 
     window.conversation.history = [
         Message('user', '先画张图'),
@@ -996,11 +1018,11 @@ def test_deliver_summary_and_history_records_flow(window, qapp):
     )
     assert row2.artifacts is None
     row2.set_generating(False)
-    assert row2.artifacts is not None
-    assert len(row2.artifacts.cards) == 1
-    assert row2.artifacts.cards[0].summary == '完整可交互的产品落地页入口'
+    assert row2.artifacts is None
 
     records = history_artifact_records(window.conversation.history, window.project)
     assert [r.summary for r in records] == ['霓虹赛博城市夜景横幅', '完整可交互的产品落地页入口']
+    row2.set_artifacts([(r.path, r.note, r.snapshot, r.summary, r.digest) for r in records])
+    assert [c.summary for c in row2.artifacts.cards] == ['霓虹赛博城市夜景横幅', '完整可交互的产品落地页入口']
 
 

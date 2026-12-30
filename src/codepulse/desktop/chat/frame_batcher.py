@@ -24,17 +24,34 @@ class FrameBatcher(QObject):
         self.last_frame = 0.0
         self.last_finished = 0.0
         self.last_cost = 0.0
-        self.window = QTimer(self)
-        self.frame = QTimer(self)
-        for timer in (self.window, self.frame):
+        self._window: QTimer | None = None
+        self._frame: QTimer | None = None
+
+    @property
+    def window(self) -> QTimer:
+        timer = self._window
+        if timer is None:
+            timer = QTimer(self)
             timer.setSingleShot(True)
             timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.window.setInterval(10)
-        self.window.timeout.connect(self._request_frame)
-        self.frame.timeout.connect(self._commit)
+            timer.setInterval(10)
+            timer.timeout.connect(self._request_frame)
+            self._window = timer
+        return timer
+
+    @property
+    def frame(self) -> QTimer:
+        timer = self._frame
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setTimerType(Qt.TimerType.PreciseTimer)
+            timer.timeout.connect(self._commit)
+            self._frame = timer
+        return timer
 
     def schedule(self):
-        if not self.window.isActive() and not self.frame.isActive():
+        if not self.isActive():
             self.window.start()
 
     def _request_frame(self):
@@ -57,11 +74,16 @@ class FrameBatcher(QObject):
             self.last_cost = max(0.0, self.last_finished - self.last_frame)
 
     def stop(self):
-        self.window.stop()
-        self.frame.stop()
+        if self._window is not None:
+            self._window.stop()
+        if self._frame is not None:
+            self._frame.stop()
 
     def isActive(self):
-        return self.window.isActive() or self.frame.isActive()
+        return bool(
+            (self._window is not None and self._window.isActive())
+            or (self._frame is not None and self._frame.isActive())
+        )
 
     start = schedule
 

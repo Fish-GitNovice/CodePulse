@@ -176,6 +176,8 @@ def _row_optical_metrics(font: QFont) -> tuple[float, float, float, float]:
     else:
         glyph_mid = -metrics.capHeight() / 2.0
     result = (line_height, ascent, glyph_mid, typography.visual_centre_shift(font))
+    if len(_ROW_OPTICAL_CACHE) >= 128:
+        _ROW_OPTICAL_CACHE.clear()
     _ROW_OPTICAL_CACHE[key] = result
     return result
 

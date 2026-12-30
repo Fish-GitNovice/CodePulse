@@ -139,14 +139,16 @@ def test_selection_has_contrasting_foreground_in_text_and_code(window, qapp, mod
 
 
 def test_delivered_docx_shows_only_a_compact_artifact_card(window):
-    """交付的 Word 只出紧凑产物卡片：内嵌图片不再铺成大图。"""
+    """交付的 Word 不在对话底部挂卡片，显式 set_artifacts 仍保持单行紧凑卡片（不铺内嵌大图）。"""
     from test_desktop_artifacts import output
     path = homework(window.project / 'report.docx')
     window._set_chat_mode(True)
     row = window.transcript.start_message('assistant', 'Rewritten homework')
     row.stream.tool(output(path), immediate=True)
+    assert row.artifacts is None
+    row.set_artifacts([(path, '')])
     panel = row.artifacts
     assert [card.path for card in panel.cards] == [path]
     assert not hasattr(panel, 'document_figures')
-    # 卡片 76px 高、单行排列；铺内嵌图时这里会是几百像素。
+    # 卡片 48px 高、单行排列；铺内嵌图时这里会是几百像素。
     assert panel.sizeHint().height() < 200

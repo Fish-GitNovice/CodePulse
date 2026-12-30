@@ -388,6 +388,9 @@ class CommitDialog(GlassDialog):
         enter_shortcut.activated.connect(self._submit)
 
         self.apply_palette()
+        self._review = None
+        self.include_unstaged.toggled.connect(self._refresh_review_stats)
+        self.submit_button.setEnabled(False)
         self._probe_repository()
 
     def apply_palette(self):
@@ -499,26 +502,51 @@ class CommitDialog(GlassDialog):
                 repo = await service.root('.')
             except (GitError, SandboxViolation):
                 return {'is_repo': False, 'branch': 'main', 'has_head': False, 'last_message': ''}
-            state = await service.status(repo)
+            state = await service.status(repo, review=True)
             has_head = bool(state.get('head'))
             last_message = ''
             if want_message and has_head:
                 try:
-                    last_message = (await service.text(repo, 'log', '-1', '--pretty=%B')).rstrip('\n')
+                    last_message = (await service.text(repo, 'log', '-1', '--pretty=%B', state['head'])).rstrip('\n')
                 except GitError:
                     last_message = ''
             return {
                 'is_repo': True,
                 'branch': state.get('branch') or 'main',
                 'has_head': has_head,
+                'review': state['review'],
                 'last_message': last_message,
             }
 
         self._run_job('probe', lambda _cancel: asyncio.run(probe()))
 
-    def _submit(self):
-        if self._busy or self._dismissed:
+    def _review_rows(self):
+        if self._review is None:
+            return self._change_rows
+        _, staged, working = self._review
+        names = dict.fromkeys(item[1] for item in staged)
+        if self.include_unstaged.isChecked():
+            names.update(dict.fromkeys(item[0] for item in working))
+        known = {str(row[0]).replace('\\', '/'): row for row in self._change_rows}
+        return [known.get(name, (name, 0, 0)) for name in names]
+
+    def _refresh_review_stats(self):
+        if self._review is None:
             return
+        rows = self._review_rows()
+        # Workspace line counts may include unstaged edits or only one session.
+        # Show them only when they cover exactly the selected scope.
+        original = {str(row[0]).replace('\\', '/') for row in self._change_rows}
+        exact = self.include_unstaged.isChecked() and original == {str(row[0]).replace('\\', '/') for row in rows}
+        added = sum(int(row[1] or 0) for row in rows) if exact else 0
+        removed = sum(int(row[2] or 0) for row in rows) if exact else 0
+        self.stats_label.setText(format_diff_stats(added, removed, file_count=len(rows)) or
+                                 ('修改最近一次提交' if self._amend else '0 个文件'))
+
+    def _submit(self):
+        if self._busy or self._dismissed or not self.submit_button.isEnabled():
+            return
+        review = self._review
         self._busy = True
         self.error_label.hide()
         self.submit_button.setEnabled(False)
@@ -527,7 +555,7 @@ class CommitDialog(GlassDialog):
         include_unstaged = self.include_unstaged.isChecked()
         amend = self._amend
         raw_message = self.message.toPlainText().strip()
-        commit_msg = raw_message or auto_commit_message(self._change_rows)
+        commit_msg = raw_message or auto_commit_message(self._review_rows())
 
         async def perform():
             sandbox = PathSandbox(find_git_root(root) or root)
@@ -535,23 +563,34 @@ class CommitDialog(GlassDialog):
             try:
                 repo = await service.root('.')
             except GitError as exc:
-                if exc.code != 'not_a_repository' or amend:
+                if exc.code != 'not_a_repository' or amend or review is not None:
                     raise
                 init_res = await execute_git('git_init', {'path': '.', 'branch': 'main'}, root, sandbox)
                 if init_res.get('exit_code', 1) != 0:
                     raise GitError('git_error', init_res.get('stderr') or '初始化 Git 仓库失败') from exc
                 repo = await service.root('.')
-            service._exclude_internal_paths(repo)
-            if include_unstaged:
-                status_now = await service.status(repo)
-                if status_now.get('unstaged_count') or status_now.get('untracked_count'):
-                    stage_res = await execute_git('git_stage', {'paths': ['.']}, repo, sandbox)
-                    if stage_res.get('exit_code', 1) != 0:
-                        raise GitError('git_error', stage_res.get('stderr') or '暂存更改失败')
-            if amend:
-                commit_res = await service.amend_commit(repo, commit_msg)
             else:
-                commit_res = await execute_git('git_commit', {'message': commit_msg}, repo, sandbox)
+                if review is None:
+                    raise GitError('git_changed', '仓库已变化，请重新打开提交窗口。')
+            service._exclude_internal_paths(repo)
+            state = await service.status(repo, review=True)
+            if state['conflict_count']:
+                raise GitError('git_conflict', '请先解决合并冲突并手动暂存已解决的文件。')
+            current = state['review']
+            if review is not None and (review[:2] != current[:2] or (include_unstaged and review[2] != current[2])):
+                raise GitError('git_changed', '分支、提交或文件已变化，请重新打开提交窗口核对。')
+            if include_unstaged and current[2]:
+                # A literal path list excludes files created after the comparison.
+                names = [name for name, _, _ in current[2]]
+                if any(path.endswith('/') for path in names):
+                    raise GitError('git_changed', '无法逐项核对未跟踪文件，请手动暂存后提交。')
+                await service.text(repo, 'add', '--pathspec-from-file=-', '--pathspec-file-nul',
+                                   literal_pathspecs=True, read_only=False, allow_hooks=False,
+                                   stdin=('\0'.join(names) + '\0').encode('utf-8'), timeout=60)
+            if amend:
+                commit_res = await service.amend_commit(repo, commit_msg, expected_ref=current[0])
+            else:
+                commit_res = await service.execute('git_commit', {'message': commit_msg}, expected_ref=current[0])
             if commit_res.get('exit_code', 1) != 0:
                 detail = (commit_res.get('stderr') or commit_res.get('stdout') or '').strip()
                 raise GitError('git_error', detail or ('追加提交失败' if amend else '提交失败'))
@@ -566,7 +605,14 @@ class CommitDialog(GlassDialog):
         if self._dismissed or not isValid(self):
             return
         if kind == 'probe':
+            if error:
+                self.error_label.setText(str(error))
+                self.error_label.show()
+                return
             if isinstance(value, dict):
+                self._review = value.get('review')
+                self._refresh_review_stats()
+                self.submit_button.setEnabled(True)
                 self._is_repo = bool(value.get('is_repo'))
                 self._has_head = bool(value.get('has_head'))
                 self._branch_name = str(value.get('branch') or 'main')

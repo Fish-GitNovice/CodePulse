@@ -428,6 +428,7 @@ class ChatTranscript(QScrollArea):
         self._laid_out_width = None
         self._last_scroll_value = 0
         self._user_scroll_up = False
+        self._drag_scrolling = False
         self._freeze_scroll_hydrated = False
         # 分隔条拖动期间的过渡态：只排可见行，松手再全量收口（见 begin_live_resize）。
         self._live_resize = False
@@ -471,7 +472,10 @@ class ChatTranscript(QScrollArea):
         self._solid_fade_key = None
         self.content = _TranscriptContent(self)
         self.content.setProperty('_codepulseDeferredTheme', True)
-        self.content._typography_visible_children = lambda: list(self._visible_messages())
+        self_ref = weakref.ref(self)
+        self.content._typography_visible_children = lambda ref=self_ref: (
+            list(t._visible_messages()) if (t := ref()) is not None else []
+        )
         # Keep edge fades as children of `self.content` pinned to the viewport's
         # top/bottom edges instead of siblings overlapping `self.viewport()`.
         # Sibling overlays make Qt's backing-store scroll-blit bail out to a
@@ -711,7 +715,8 @@ class ChatTranscript(QScrollArea):
         ):
             self._relayout_rows(changed=(), transient=True)
         self._sync_viewport_freeze()
-        for message in self.messages:
+        hovered_targets = self._visible_messages()
+        for message in hovered_targets:
             body = getattr(message, '_body', None)
             if body is not None and getattr(body, '_hover_link', None) is not None:
                 body.sync_hover_from_cursor()
@@ -731,13 +736,17 @@ class ChatTranscript(QScrollArea):
         QTimer.singleShot(0, self, self._request_earlier_history)
 
     def is_scrolling(self) -> bool:
-        """用户手正放在滚动上（滚轮缓动中或拖住滚动条）。
+        """用户手正放在滚动上（滚轮缓动中、拖住滚动条或拖选外缘自动滚动）。
 
         历史分页要按这个让路：造一条消息约 20ms，正好落在读者往上滚的那几帧里，
         表现就是"滑到顶部附近卡一下"。
         """
         wheel = getattr(self, '_wheel_scroll', None)
-        return self.verticalScrollBar().isSliderDown() or (wheel is not None and wheel.timer.isActive())
+        return (
+            self.verticalScrollBar().isSliderDown()
+            or bool(getattr(self, '_drag_scrolling', False))
+            or (wheel is not None and wheel.timer.isActive())
+        )
 
     def _request_earlier_history(self):
         self._earlier_scheduled = False
@@ -1194,6 +1203,50 @@ class ChatTranscript(QScrollArea):
         browser.setMaximumHeight(16777215)
         browser.setParent(None)
         self._browser_pool.append(browser)
+
+    def release_idle_buffers(self) -> None:
+        """Drop transient offscreen browser pool and backdrop pixmaps while parked."""
+        while self._browser_pool:
+            browser = self._browser_pool.pop()
+            if isValid(browser):
+                browser.hide()
+                browser.setParent(None)
+                browser.deleteLater()
+        vp = self.viewport()
+        if vp is not None and hasattr(vp, "_ground"):
+            vp._ground = None
+            vp._ground_key = None
+        for attr in ("_top_fade", "_bottom_fade"):
+            fade = getattr(self, attr, None)
+            if fade is not None and hasattr(fade, "_band"):
+                fade._band = None
+                fade._band_key = None
+
+    def dispose_resources(self) -> None:
+        """Stop background timers, clear transient pools/references, and schedule deletion."""
+        for attr in (
+            "_freeze_sync_timer",
+            "_relayout_slice_timer",
+            "_prewarm_slice_timer",
+            "_scroll_timer",
+            "_appearance_slice_timer",
+        ):
+            timer = getattr(self, attr, None)
+            if timer is not None and isValid(timer):
+                timer.stop()
+        wheel = getattr(self, "_wheel_scroll", None)
+        if wheel is not None and hasattr(wheel, "timer") and isValid(wheel.timer):
+            wheel.timer.stop()
+        self._relayout_slice_queue.clear()
+        self._prewarm_slice_queue.clear()
+        self._appearance_slice_queue = None
+        self._earlier_history = None
+        if hasattr(self, "_session_file_history"):
+            self._session_file_history = None
+        self.release_idle_buffers()
+        self.hide()
+        self.setParent(None)
+        self.deleteLater()
 
     def virtualization_stats(self) -> dict[str, int]:
         total = len(self.messages)

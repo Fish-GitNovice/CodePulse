@@ -755,9 +755,11 @@ class WorkspaceResults(_NoFocusRing, RevealListWidget):
 
 
 class ArtifactChipDelegate(QStyledItemDelegate):
-    """产物条目使用主题原生中性底色与细描边，悬停/选中加深，右侧附缓存文件大小。"""
+    """与工作台入口同源的无描边全圆角胶囊产物行：与上方动作行严格等宽对齐，悬停加深并亮出右箭头。"""
 
-    ROW_HEIGHT = 34
+    ROW_HEIGHT = 40
+    PILL_HEIGHT = 36
+    GLYPH = 16
 
     def sizeHint(self, option, index):
         return QSize(0, self.ROW_HEIGHT)
@@ -765,44 +767,58 @@ class ArtifactChipDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         from codepulse.desktop.workspace.desktop_file_icons import file_icon_kind
         from codepulse.desktop.workspace.desktop_workspace import paint_icon
+
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        row = option.rect.adjusted(0, 1, 0, -1)
+        row = QRectF(option.rect).adjusted(0.0, 2.0, 0.0, -2.0)
+        cy = row.center().y()
+        pad_x = 14.0
+        radius = row.height() / 2.0
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        fill_token = 'selected' if selected else ('hover' if hovered else 'field')
-        border_token = 'artifact_border_hover' if (selected or hovered) else 'artifact_border'
-        theme.paint_surface(painter, QRectF(row), 8, fill=fill_token, border=border_token)
+        active = selected or hovered
+
+        if active:
+            fill_token = 'selected' if selected else 'hover'
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(theme.token_color(fill_token))
+            painter.drawRoundedRect(row, radius, radius)
 
         decoration = index.data(Qt.ItemDataRole.DecorationRole)
         path = index.data(Qt.ItemDataRole.UserRole)
-        icon_rect = QRect(row.x() + 10, row.center().y() - 9, 18, 18)
+        icon_rect = QRectF(row.left() + pad_x, cy - self.GLYPH * 0.5, float(self.GLYPH), float(self.GLYPH))
         if path is not None:
-            paint_icon(painter, file_icon_kind(path), theme.token('ink_soft' if (selected or hovered) else 'muted'), icon_rect)
+            paint_icon(painter, file_icon_kind(path), theme.token('ink' if active else 'muted'), icon_rect)
         elif isinstance(decoration, QIcon):
-            decoration.paint(painter, icon_rect)
+            decoration.paint(painter, icon_rect.toRect())
+
+        chev_x = row.right() - pad_x - 3.0
+        if active:
+            draw_chevron(painter, QPointF(chev_x, cy), direction='right', size=3.0, color=theme.token('muted'))
 
         size_label = str(index.data(Qt.ItemDataRole.UserRole + 1) or '')
         size_w = 0.0
+        size_right = (chev_x - 10.0) if active else (row.right() - pad_x)
         if size_label and row.width() > 210:
-            size_font = workbench_ui_font(11.0, 400)
+            size_font = workbench_ui_font(11.5, 400)
             size_w = QFontMetricsF(size_font).horizontalAdvance(size_label)
             painter.setFont(size_font)
             painter.setPen(theme.token_color('muted'))
             draw_text_centred(
                 painter,
-                QRectF(row.right() - 12 - size_w - 2, row.top(), size_w + 4, row.height()),
+                QRectF(size_right - size_w - 2.0, row.top(), size_w + 4.0, row.height()),
                 size_label,
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
             )
 
-        right_pad = 12 + (int(size_w) + 12 if size_w > 0.0 else 0)
-        available = max(24, row.width() - 36 - right_pad)
-        font = workbench_ui_font(12.5, 500)
+        title_left = icon_rect.right() + 12.0
+        text_right = (size_right - size_w - 10.0) if size_w > 0.0 else size_right
+        available = max(24.0, text_right - title_left)
+        font = workbench_ui_font(13.5, 500)
         painter.setFont(font)
-        text = painter.fontMetrics().elidedText(index.data() or '', Qt.TextElideMode.ElideMiddle, available)
+        text = QFontMetricsF(font).elidedText(index.data() or '', Qt.TextElideMode.ElideMiddle, available)
         painter.setPen(theme.token_color('ink'))
-        draw_text_centred(painter, row.adjusted(36, 0, -right_pad, 0), text)
+        draw_text_centred(painter, QRectF(title_left, row.top(), available, row.height()), text)
         painter.restore()
 
 
@@ -1111,13 +1127,18 @@ class WorkbenchHome(QFrame):
         outer.addWidget(self.block, 0, Qt.AlignmentFlag.AlignHCenter)
         self.artifact_section = QWidget()
         artifacts = QVBoxLayout(self.artifact_section)
-        artifacts.setContentsMargins(12, 24, 12, 0)
-        artifacts.setSpacing(8)
+        artifacts.setContentsMargins(0, 24, 0, 0)
+        artifacts.setSpacing(6)
+        heading_row = QHBoxLayout()
+        heading_row.setContentsMargins(14, 0, 14, 0)
+        heading_row.setSpacing(0)
         self.artifact_heading = SectionHeading()
         self.artifact_heading.setObjectName('workbenchArtifactHeading')
         self.artifact_heading.setChecked(True)
         self.artifact_heading.toggled.connect(self._toggle_artifacts)
-        artifacts.addWidget(self.artifact_heading, 0, Qt.AlignmentFlag.AlignLeft)
+        heading_row.addWidget(self.artifact_heading, 0, Qt.AlignmentFlag.AlignLeft)
+        heading_row.addStretch(1)
+        artifacts.addLayout(heading_row)
         self.artifact_list = WorkspaceResults()
         self.artifact_list.setObjectName('workbenchArtifacts')
         self.artifact_list.setFrameShape(QFrame.Shape.NoFrame)
@@ -1125,8 +1146,9 @@ class WorkbenchHome(QFrame):
         self.artifact_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.artifact_list.setCursor(Qt.CursorShape.PointingHandCursor)
         self.artifact_list.setItemDelegate(ArtifactChipDelegate(self.artifact_list))
-        self.artifact_list.setIconSize(QSize(18, 18))
-        self.artifact_list.setSpacing(4)
+        self.artifact_list.setIconSize(QSize(16, 16))
+        self.artifact_list.setSpacing(0)
+        self.artifact_list.setContentsMargins(0, 0, 0, 0)
         self.artifact_list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.artifact_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.artifact_list.itemClicked.connect(self._open_artifact)

@@ -9,7 +9,7 @@ from collections import deque
 from codepulse.desktop.chat.desktop_pending_messages import PendingMessage, PendingMessageRow
 from codepulse.desktop.theme.desktop_typography import ui_px
 
-PROMPT_QUEUE_LIMIT = 19
+PROMPT_QUEUE_LIMIT = 32
 
 
 class DesktopPendingQueue:

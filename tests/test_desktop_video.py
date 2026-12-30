@@ -19,7 +19,7 @@ from codepulse.media.image_generation import read_mapping
 from codepulse.llm import Message, ToolUseBlock, ToolResultBlock
 from codepulse.tool.base import Result
 from test_comfyui_video import video_settings, mp4  # noqa: F401
-from test_desktop_model_settings import qapp, window, open_models_page  # noqa: F401
+from test_desktop_model_settings import qapp, window  # noqa: F401
 
 
 def wait_for(predicate, timeout=5):

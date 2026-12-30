@@ -1,6 +1,7 @@
 """Regression tests for hidden UX, status toast, and cross-panel state-sync fixes."""
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 import json
 import threading
@@ -161,12 +162,12 @@ def test_mcp_add_and_probe_success_show_ok_feedback_not_save_failed(window, tmp_
 
 def test_status_toasts_are_visible_for_user_feedback_calls(window):
     window.input.setPlainText("草稿")
-    # 超过 4 张图片限制
-    for i in range(4):
+    from codepulse.desktop.chat.desktop_attachments import MAX_IMAGES
+    for i in range(MAX_IMAGES):
         window._attached_images[f"k{i}"] = object()
     window._paste_image(QImage(10, 10, QImage.Format.Format_RGBA8888))
     assert not window.status_toast.isVisible()
-    assert "最多添加 4 张图片" in window.status.text()
+    assert f"最多添加 {MAX_IMAGES} 张图片" in window.status.text()
 
     # 空会话点反馈
     window._attached_images.clear()
@@ -236,6 +237,175 @@ def test_turn_summary_card_undo_and_diff_target_specific_turn(window, monkeypatc
     assert rewinds == ["0"]
     card2.undo_button.click()
     assert rewinds == ["0", "1"]
+
+
+@pytest.mark.parametrize("earlier_checkpoint", [False, True])
+def test_recall_without_matching_checkpoint_keeps_prior_plan(window, monkeypatch, earlier_checkpoint):
+    from codepulse.agent.plan import PlanStore
+    from codepulse.sessions import load_session
+
+    controller = window.session_controller
+    controller.auto_checkpoints_enabled = earlier_checkpoint
+    controller.submit_user("拟定计划")
+    window.conversation.add_assistant("已拟定")
+    controller.save()
+    sid = window.session_id
+    plans = PlanStore(window.project, sid)
+    before = plans.update({"steps": [{"title": "核对预算", "status": "in_progress"}]})
+
+    controller.auto_checkpoints_enabled = False
+    controller.submit_user("查询日期")
+    window.conversation.add_assistant("日期已确认")
+    controller.save()
+    assert window.file_history.snapshot_for_history_index(2) is None
+    window._render_conversation()
+    row = next(m for m in window.transcript.messages if m.history_index == 2)
+    monkeypatch.setattr(window, "_confirm", lambda *_a, **_k: True)
+    window._recall_message(row)
+    assert _wait_until(window, lambda: len(window.conversation.history) == 2)
+    _, reopened = load_session(str(window.project), sid)
+    assert [m.content for m in reopened.messages()] == ["拟定计划", "已拟定"]
+    assert plans.load() == before
+
+
+def test_recall_without_checkpoint_retires_later_turns_only_after_commit(window, monkeypatch):
+    from codepulse.filehistory import FileHistory
+
+    controller = window.session_controller
+    controller.auto_checkpoints_enabled = False
+    controller.submit_user("first")
+    window.conversation.add_assistant("one")
+    controller.auto_checkpoints_enabled = True
+    controller.submit_user("second")
+    window.conversation.add_assistant("two")
+    controller.save()
+    sid = window.session_id
+    assert window.file_history.snapshot_for_history_index(0) is None
+    assert window.file_history.snapshot_for_history_index(2) == 0
+
+    def fail(messages):
+        raise OSError("archive write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(controller, "commit_rewind", fail)
+        with pytest.raises(OSError, match="archive write failed"):
+            window._edit_rewind._commit_rewind(messages=[])
+    assert len(window.conversation.history) == 4
+    assert FileHistory(window.project, sid).snapshot_for_history_index(2) == 0
+
+    window._recall_truncate(0)
+    assert not window.conversation.history
+    reopened = FileHistory(window.project, sid)
+    assert reopened.snapshot_for_history_index(2) is None
+    assert reopened.preview_rewind(0).snapshot.label == "second"
+
+
+@pytest.mark.parametrize("post_insert", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize("second_checkpoint", [True, False])
+def test_recall_again_after_keeping_files_uses_only_the_new_turn(window, monkeypatch, second_checkpoint, post_insert):
+    from PySide6.QtCore import QTimer
+    from codepulse.agent.plan import PlanStore
+    from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
+    from codepulse.sessions import load_session
+
+    controller = window.session_controller
+    window.conversation.add_user("准备预算")
+    window.conversation.add_assistant("已准备")
+    controller.save()
+    sid = window.session_id
+    plans = PlanStore(window.project, sid)
+    target = window.project / "budget.txt"
+    target.write_bytes(b"A")
+    choices = []
+    execute = UndoConfirmDialog.exec
+
+    def confirm(dialog):
+        restore = bool(choices)
+        choices.append(restore)
+        dialog.restore_checkbox.setChecked(restore)
+        QTimer.singleShot(0, dialog, dialog.confirm_button.click)
+        return execute(dialog)
+
+    monkeypatch.setattr(UndoConfirmDialog, "exec", confirm)
+    monkeypatch.setattr(window, "_confirm", lambda *_a, **_k: True)
+
+    def edit_and_recall(content, enabled):
+        controller.auto_checkpoints_enabled = enabled and not post_insert
+        controller.submit_user("修改预算")
+        if enabled and post_insert:
+            controller.auto_checkpoints_enabled = True
+            assert asyncio.run(controller.checkpoint("修改预算")) is None
+        if enabled:
+            window.file_history.track_edit(target.name)
+        target.write_bytes(content)
+        window.conversation.add_assistant("已修改")
+        controller.save()
+        window._render_conversation()
+        window._set_chat_mode(True)
+        window.input.setPlainText("未发送的草稿")
+        row = next(m for m in window.transcript.messages if m.history_index == 2)
+        row.recall_button.click()
+        assert _wait_until(window, lambda: len(window.conversation.history) == 2)
+        assert window.input.toPlainText() == "未发送的草稿"
+        _, reopened = load_session(str(window.project), sid)
+        assert [m.content for m in reopened.messages()] == ["准备预算", "已准备"]
+
+    edit_and_recall(b"B", enabled=True)
+    assert target.read_bytes() == b"B"
+    before = plans.update({"steps": [{"title": "复核", "status": "pending"}]})
+    edit_and_recall(b"C", enabled=second_checkpoint)
+    assert choices == ([False, True] if second_checkpoint else [False])
+    assert target.read_bytes() == (b"B" if second_checkpoint else b"C")
+    assert plans.load() == before
+
+
+def test_post_insert_cancel_then_restore_and_edit_first_turn(window, monkeypatch):
+    from PySide6.QtCore import QTimer
+    from codepulse.desktop.chat.desktop_undo_dialog import UndoConfirmDialog
+    from codepulse.sessions import load_session
+
+    controller = window.session_controller
+    controller.auto_checkpoints_enabled = False
+    context = "用户添加的文件：\n" + json.dumps([{"path": "doc.md", "content": "参考文档"}], ensure_ascii=False)
+    controller.submit_user("带附件的提问", attachment_context=context)
+    controller.auto_checkpoints_enabled = True
+    assert asyncio.run(controller.checkpoint("补建")) is None
+    target = window.project / "note.txt"
+    window.file_history.track_edit(target.name)
+    target.write_bytes(b"created")
+    window.conversation.add_assistant("已修改")
+    controller.save()
+    sid = window.session_id
+    window._render_conversation()
+    window._set_chat_mode(True)
+    window.input.setPlainText("原草稿")
+    execute = UndoConfirmDialog.exec
+    choices = []
+
+    def respond(dialog):
+        button = dialog.confirm_button if choices else dialog.cancel_button
+        choices.append(button is dialog.confirm_button)
+        dialog.restore_checkbox.setChecked(True)
+        QTimer.singleShot(0, dialog, button.click)
+        return execute(dialog)
+
+    monkeypatch.setattr(UndoConfirmDialog, "exec", respond)
+    row = window.transcript.messages[0]
+    row.recall_button.click()
+    assert _wait_until(window, lambda: choices == [False] and window._edit_probe_job is None)
+    assert target.read_bytes() == b"created"
+    assert window.input.toPlainText() == "原草稿"
+    assert len(window.conversation.history) == 2
+    assert len(load_session(str(window.project), sid)[1].messages()) == 2
+
+    row.edit_button.click()
+    assert _wait_until(window, lambda: choices == [False, True] and not window.conversation.history)
+    assert not target.exists()
+    assert not window.transcript.messages
+    assert not load_session(str(window.project), sid)[1].messages()
+    assert window.input.toPlainText() == "带附件的提问"
+    assert window._attached_files == {"doc.md": "参考文档"}
+    assert [(m.kind, m.text) for m in window._pending_prompt_queue] == [("held", "原草稿")]
 
 
 def test_rewind_clears_overview_turn_diff_and_clarification_card(window, monkeypatch):

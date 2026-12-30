@@ -24,7 +24,7 @@ from codepulse.desktop.theme.desktop_ui import HoverTrackMixin, mark_hover_passt
 from codepulse.font_catalog import UI_FONT_STACK_CSS
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
-MAX_IMAGES = 4
+MAX_IMAGES = 8
 _MAX_DIM = 2048
 _MAX_PIXELS = 40_000_000
 _MAX_PNG_BYTES = 5_000_000

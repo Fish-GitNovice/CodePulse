@@ -532,7 +532,8 @@ def _measure_tag_pill(font, text: str, dpr: float, pad_x: int, pad_y: int) -> tu
             probe.setFont(font)
             probe.setPen(QColor(255, 255, 255))
             probe.drawText(QPointF(ox_phys / scale, oy_phys / scale), text)
-        bounds = _ink_bounds_2d(image, 48)
+        # Ignore faint antialiasing fringes when centring the muted badge label.
+        bounds = _ink_bounds_2d(image, 96)
         if bounds is not None:
             ink_w = bounds[2] - bounds[0] + 1
             ink_h = bounds[3] - bounds[1] + 1
@@ -553,6 +554,8 @@ def _measure_tag_pill(font, text: str, dpr: float, pad_x: int, pad_y: int) -> tu
     draw_x_rel = (pill_w_phys / scale) / 2.0 - tight.center().x()
     draw_y_rel = (pill_h_phys / scale) / 2.0 - tight.center().y()
     result = (pill_w_phys, pill_h_phys, draw_x_rel, draw_y_rel)
+    if len(_TAG_PILL_CACHE) > 64:
+        _TAG_PILL_CACHE.clear()
     _TAG_PILL_CACHE[key] = result
     return result
 
@@ -850,7 +853,8 @@ class ClarificationOptionButton(_HoverButton):
                     painter.restore()
 
                 if self._tag:
-                    dpr = painter.device().devicePixelRatioF() or 1.0
+                    # QWidget.render() can target a different scale from the widget's display.
+                    dpr = abs(painter.deviceTransform().m11()) or painter.device().devicePixelRatioF() or 1.0
                     tag_font = ui_font(10, 500)
                     pw_phys, ph_phys, draw_x_rel, draw_y_rel = _measure_tag_pill(
                         tag_font, self._tag, dpr, ui_px(6), ui_px(4),
