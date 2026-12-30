@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from codepulse.agent import Agent
 from codepulse.conversation import Conversation
 from codepulse.llm import StreamEnd, TextDelta, ToolCallComplete
@@ -202,3 +204,32 @@ def test_agent_options_and_runtime_configure_agent_and_keep_open_preview_builtin
     assert agent.permission_prompt is prompt
     assert "open_preview" not in engine.skill_tools
     assert engine.check("open_preview", {"url": "http://localhost:5173"}).code == "automation_confirmation"
+
+
+def test_agent_mixed_arguments_preserve_precedence_without_mutating_inputs(tmp_path):
+    from codepulse.agent import AgentOptions, AgentRuntime
+
+    registry = new_default_registry(tmp_path)
+    engine = PermissionEngine(tmp_path, user_dir=tmp_path / "user", sandbox=registry.sandbox)
+    options = AgentOptions(max_iterations=7, include_environment=False, allowed_tools=[], approval_ttl_seconds=9)
+    runtime = AgentRuntime(permission_engine=engine)
+
+    async def prompt(_request):
+        return "deny"
+
+    agent = Agent(
+        Provider([]), registry, "old", system_prompt="new", options=options, runtime=runtime,
+        version="legacy", max_iterations=3, max_parallel_tools=2, dont_ask=True,
+        include_environment=True, allowed_tools=["write"], permission_engine=object(), permission_prompt=prompt,
+    )
+    assert (agent.system, agent.version, agent.max_iterations, agent.max_parallel_tools) == ("new", "legacy", 7, 2)
+    assert agent.dont_ask and not agent.include_environment
+    assert agent.allowed_tools == [] and agent.approval_ttl_seconds == 9
+    assert agent.permission_engine is engine and agent.permission_prompt is prompt
+    assert options.version == "" and not options.dont_ask and runtime.permission_prompt is None
+
+
+def test_agent_rejects_unknown_or_options_only_keywords(tmp_path):
+    for key in ("permission_promt", "stop_after_tool_batch", "approval_ttl_seconds"):
+        with pytest.raises(TypeError, match=key):
+            Agent(Provider([]), new_default_registry(tmp_path), **{key: True})

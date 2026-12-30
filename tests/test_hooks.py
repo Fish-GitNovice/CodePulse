@@ -1249,7 +1249,8 @@ hooks:
 """)
         engine = trusted_load(tmp_path, user_dir=tmp_path / "no-user")
         app = make_app(monkeypatch, tmp_path, TuiProvider(), engine)
-        async with app.run_test(size=(110, 32)) as pilot:
+        # Leave room for the absolute source path without wrapping it across SVG elements.
+        async with app.run_test(size=(max(110, len(str(tmp_path)) + 64), 32)) as pilot:
             await submit(app, pilot, "/hooks")
             screen = screen_text(app)
             assert "Loaded hooks (2)" in screen

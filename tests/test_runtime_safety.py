@@ -594,12 +594,12 @@ def test_inline_children_share_background_concurrency_limit():
         await manager.launch(agent, Conversation(), "background", "work")
         foreground = asyncio.create_task(manager.run_inline(agent, Conversation(), "work", asyncio.Queue()))
         await asyncio.sleep(.02)
-        # Round 4 reserves dedicated inline slots so slow background tasks cannot starve foreground children.
-        assert counters[0] == counters[1] == 2
+        # A one-slot manager may never run two jobs, even across foreground adoption.
+        assert counters[0] == counters[1] == 1
         release.set()
         await foreground
         await manager.wait_all()
-        assert counters[1] == 2
+        assert counters == [0, 1]
     asyncio.run(check())
 
 

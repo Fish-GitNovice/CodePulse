@@ -22,6 +22,7 @@ from .sandbox import PathSandbox
 
 OS_SANDBOX_ENV = "CODEPULSE_OS_SANDBOX"
 OS_SANDBOX_NET_ENV = "CODEPULSE_OS_SANDBOX_NET"
+LINUX_RUNTIME_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib64")
 
 # JobObjectBasicUIRestrictions (class 4)
 _JOB_OBJECT_BASIC_UI_RESTRICTIONS = 4
@@ -326,7 +327,7 @@ def wrap_posix_command(
             wrapped.append("--unshare-net")
         wrapped.extend(["--unshare-ipc", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
         # Mount the runtime, not the host filesystem or the user's home.
-        for name in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache",
+        for name in (*LINUX_RUNTIME_DIRS, "/etc/ld.so.cache",
                      "/etc/alternatives", "/etc/passwd", "/etc/group", "/etc/localtime", "/etc/ssl/certs",
                      *map(str, runtime_roots)):
             if Path(name).exists():
