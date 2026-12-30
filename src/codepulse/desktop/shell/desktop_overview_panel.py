@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from codepulse.desktop.shell.desktop_background_tasks import CancelTaskDialog
+from codepulse.desktop.theme.desktop_scaling import hold_typography
 from codepulse.desktop.shell.desktop_overview_rows import (
     _INK_ALPHA_RE as _INK_ALPHA_RE,
     _OVERVIEW_FONT_CSS,
@@ -127,6 +128,7 @@ class OverviewPanelContent(QWidget):
         self._bg_expanded = False
         self._bg_user_toggled = False
         self._artifacts_expanded = False
+        self._artifacts_user_toggled = False
         self._plan_expanded = False
         self._plan_user_toggled = False
         self._tools_expanded = False
@@ -138,6 +140,7 @@ class OverviewPanelContent(QWidget):
         self._tool_rows: list[_ToolCallRow] = []
         self._tool_rows_generation = 0
         self._tool_rows_pending: tuple[ToolCallItem, ...] = ()
+        self._tool_rows_pending_start = 0
         self._tool_filter: str = "all"
         self._tool_row_hints: dict[str, str] = {}
         self._anim_started = time.monotonic()
@@ -688,14 +691,18 @@ class OverviewPanelContent(QWidget):
             self._sync_bg_rows(snap.background_tasks)
             self._bg_empty.setVisible(False)
 
-        # 3.5 产物区（仅在有条目且已启用时显示）
+        # 3.5 产物区（仅在有条目且已启用时显示；有产物且用户未手动折叠时自动展开，点开概览即可直达成品）
         art_count = len(snap.artifacts)
         show_art = art_count > 0 and self.is_section_enabled("artifacts")
         self.artifact_section.setVisible(show_art)
         if show_art:
             self.artifact_header.set_badge(str(art_count))
+            if not self._artifacts_user_toggled and not self._artifacts_expanded:
+                self._set_section_expanded("artifacts", True)
             self._sync_artifact_rows(snap.artifacts)
             self._artifact_empty.setVisible(False)
+        elif not self._artifacts_user_toggled and self._artifacts_expanded:
+            self._set_section_expanded("artifacts", False)
 
         # 4. 任务进度区（有结构化步骤且用户未手动切换过任务进度时自动展开；无步骤时保持单行状态胶囊）
         show_plan = self.is_section_enabled("plan")
@@ -1112,6 +1119,7 @@ class OverviewPanelContent(QWidget):
         self._tool_rows_generation += 1
         generation = self._tool_rows_generation
         self._tool_rows_pending = ()
+        self._tool_rows_pending_start = 0
         total = len(calls)
         immediate = total if total <= self._INITIAL_TOOL_ROW_BATCH else self._INITIAL_TOOL_ROW_BATCH
         now = time.monotonic()
@@ -1121,32 +1129,42 @@ class OverviewPanelContent(QWidget):
         if updates:
             self.tools_list_widget.setUpdatesEnabled(False)
         try:
-            while len(self._tool_rows) > total:
-                row = self._tool_rows.pop()
-                self.tools_list.removeWidget(row)
-                row.deleteLater()
-            for idx in range(immediate):
-                item = calls[idx]
-                if idx < len(self._tool_rows):
-                    row = self._tool_rows[idx]
-                else:
-                    row = _ToolCallRow(item, self.tools_list_widget)
-                    self._tool_rows.append(row)
-                    self.tools_list.addWidget(row)
-                row.update_item(
-                    item,
-                    has_prev=(idx > 0),
-                    has_next=(idx < total - 1),
-                    now=now,
-                    dup_hint=hints.get(item.tool_id, ""),
-                    phase=phase,
-                )
+            with hold_typography(self.tools_list_widget, fonts=False):
+                while len(self._tool_rows) > total:
+                    row = self._tool_rows.pop()
+                    self.tools_list.removeWidget(row)
+                    row.deleteLater()
+                for idx in range(immediate):
+                    item = calls[idx]
+                    if idx < len(self._tool_rows):
+                        row = self._tool_rows[idx]
+                    else:
+                        row = _ToolCallRow(item, self.tools_list_widget)
+                        self._tool_rows.append(row)
+                        self.tools_list.addWidget(row)
+                    row.update_item(
+                        item,
+                        has_prev=(idx > 0),
+                        has_next=(idx < total - 1),
+                        now=now,
+                        dup_hint=hints.get(item.tool_id, ""),
+                        phase=phase,
+                    )
         finally:
             if updates:
                 self.tools_list_widget.setUpdatesEnabled(True)
         if immediate < total:
             self._tool_rows_pending = calls
-            QTimer.singleShot(0, self, lambda g=generation, start=immediate: self._append_tool_row_slice(g, start))
+            self._tool_rows_pending_start = immediate
+            if self.isVisible():
+                QTimer.singleShot(0, self, lambda g=generation, start=immediate: self._append_tool_row_slice(g, start))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._tool_rows_pending and self._tool_rows_pending_start < len(self._tool_rows_pending):
+            generation = self._tool_rows_generation
+            start = self._tool_rows_pending_start
+            QTimer.singleShot(0, self, lambda g=generation, s=start: self._append_tool_row_slice(g, s))
 
     def _append_tool_row_slice(self, generation: int, start: int) -> None:
         if generation != self._tool_rows_generation or not isValid(self.tools_list_widget):
@@ -1155,6 +1173,10 @@ class OverviewPanelContent(QWidget):
         total = len(calls)
         if start >= total:
             self._tool_rows_pending = ()
+            self._tool_rows_pending_start = 0
+            return
+        if not self.isVisible():
+            self._tool_rows_pending_start = start
             return
         stop = min(total, start + self._TOOL_ROW_SLICE)
         now = time.monotonic()
@@ -1164,29 +1186,32 @@ class OverviewPanelContent(QWidget):
         if updates:
             self.tools_list_widget.setUpdatesEnabled(False)
         try:
-            for idx in range(start, stop):
-                item = calls[idx]
-                if idx < len(self._tool_rows):
-                    row = self._tool_rows[idx]
-                else:
-                    row = _ToolCallRow(item, self.tools_list_widget)
-                    self._tool_rows.append(row)
-                    self.tools_list.addWidget(row)
-                row.update_item(
-                    item,
-                    has_prev=(idx > 0),
-                    has_next=(idx < total - 1),
-                    now=now,
-                    dup_hint=hints.get(item.tool_id, ""),
-                    phase=phase,
-                )
+            with hold_typography(self.tools_list_widget, fonts=False):
+                for idx in range(start, stop):
+                    item = calls[idx]
+                    if idx < len(self._tool_rows):
+                        row = self._tool_rows[idx]
+                    else:
+                        row = _ToolCallRow(item, self.tools_list_widget)
+                        self._tool_rows.append(row)
+                        self.tools_list.addWidget(row)
+                    row.update_item(
+                        item,
+                        has_prev=(idx > 0),
+                        has_next=(idx < total - 1),
+                        now=now,
+                        dup_hint=hints.get(item.tool_id, ""),
+                        phase=phase,
+                    )
         finally:
             if updates:
                 self.tools_list_widget.setUpdatesEnabled(True)
         if stop < total:
+            self._tool_rows_pending_start = stop
             QTimer.singleShot(0, self, lambda g=generation, nxt=stop: self._append_tool_row_slice(g, nxt))
         else:
             self._tool_rows_pending = ()
+            self._tool_rows_pending_start = 0
             self.tools_scroll._sync_fade()
 
     # ── 分区独立折叠与快捷跳转 ──────────────────────────────────────
@@ -1280,6 +1305,7 @@ class OverviewPanelContent(QWidget):
         self._toggle_section("bg")
 
     def _toggle_artifacts(self) -> None:
+        self._artifacts_user_toggled = True
         self._toggle_section("artifacts")
 
     def _toggle_plan(self) -> None:
@@ -1404,6 +1430,7 @@ class OverviewPanelContent(QWidget):
                 self._set_section_expanded(key, False)
         self._save_hidden_sections()
         self._run_toggle_redraw(lambda: self.render(self.store.snapshot))
+        self.controller._sync_chrome()
 
     def _close_more_menu(self) -> None:
         if popup_open(self._customize_popup):

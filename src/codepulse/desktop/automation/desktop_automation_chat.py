@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QPoint, QTimer, Signal
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from codepulse.artifacts import artifact_snapshot, resolve_artifact_source
 from codepulse.desktop.automation.desktop_automation_ui import (
     TASK_CARD_ACTION_QSS, TaskIcon, button, format_next_time, format_recurrence, status_pill_qss,
 )
@@ -382,7 +384,10 @@ class TaskConversation(QWidget):
                 when = (run.get('started') or '')[:16].replace('T', ' ')
                 for item in run.get('artifacts') or []:
                     note = ' · '.join(part for part in (when, item.get('note') or '') if part)
-                    entries.append((item['path'], note))
+                    snap = artifact_snapshot(item)
+                    effective, _ = resolve_artifact_source(Path(item['path']), snap,
+                                                          workspace_root=Path(task['project']) if task.get('project') else None)
+                    entries.append((effective, note, snap, item.get('summary') or '', item.get('digest') or ''))
             with self.transcript.restore_batch(preserve_scroll=not changed):
                 self.user_message.reset_body()
                 self.user_message.append(spec['prompt'])

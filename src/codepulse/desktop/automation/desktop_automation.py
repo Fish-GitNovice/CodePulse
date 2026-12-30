@@ -51,7 +51,8 @@ def _load_saved_tasks_snapshot(project) -> dict | None:
         with sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True, timeout=0.05) as db:
             db.row_factory = sqlite3.Row
             task_rows = db.execute(
-                'SELECT * FROM tasks WHERE project=? ORDER BY created DESC LIMIT 200',
+                "SELECT * FROM tasks WHERE project=? ORDER BY state IN ('active','paused') DESC, "
+                "created DESC, id DESC LIMIT 200",
                 (resolved,),
             ).fetchall()
             tasks = Store._decode_rows(task_rows)
@@ -59,7 +60,7 @@ def _load_saved_tasks_snapshot(project) -> dict | None:
                 return None
             tasks = [task_preview(dict(task, next_run_time=None)) for task in tasks]
             run_rows = db.execute(
-                'SELECT * FROM runs WHERE project=? ORDER BY started DESC LIMIT 30',
+                'SELECT * FROM runs WHERE project=? ORDER BY started DESC, rowid DESC LIMIT 30',
                 (resolved,),
             ).fetchall()
             runs = [{**dict(row), 'artifacts': run_artifacts(row['artifacts'])} for row in run_rows]

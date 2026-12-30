@@ -1,6 +1,8 @@
 """WebEngine-hosted CodePulse preferences window backed by ``settings_panel.html``."""
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from functools import lru_cache
@@ -355,7 +357,10 @@ def sanitize_snapshot_dict(data: dict[str, Any]) -> dict[str, Any]:
     """Server-side redaction for exported settings snapshots (providers, MCP cmd/kv, ComfyUI, proxy)."""
     sanitized = deepcopy(data)
     if isinstance(sanitized.get("proxy"), str) and sanitized["proxy"]:
-        sanitized["proxy"] = _mask_secret_url(sanitized["proxy"])
+        masked_proxy = _mask_secret_url(sanitized["proxy"])
+        if masked_proxy != sanitized["proxy"]:
+            sanitized["proxyRedacted"] = True
+        sanitized["proxy"] = masked_proxy
     if isinstance(sanitized.get("providers"), list):
         for prov in sanitized["providers"]:
             if isinstance(prov, dict) and prov.get("apiKey"):
@@ -605,6 +610,8 @@ class SettingsWebBridge(
         self._provider_versions: dict[Path, str | None] = {}
         self._provider_latencies: dict[str, int] = {}
         self._state_lock = threading.Lock()
+        self._mcp_probes = ThreadPoolExecutor(max_workers=4, thread_name_prefix="settings-mcp-probe")
+        self._active_probes: set[asyncio.Task[Any]] = set()
         self._alive = True
         self._js_ready = False
         self._pending_category: str | None = None
@@ -643,6 +650,10 @@ class SettingsWebBridge(
     def shutdown(self) -> None:
         with self._state_lock:
             self._alive = False
+            # Each running probe owns its thread's event loop until it unregisters.
+            for task in self._active_probes:
+                task.get_loop().call_soon_threadsafe(task.cancel)
+        self._mcp_probes.shutdown(wait=False, cancel_futures=True)
         if isValid(self._window):
             reveal = getattr(self._window, "_theme_reveal", None)
             if reveal is not None and isValid(reveal) and hasattr(reveal, "begin_animation"):
@@ -1364,8 +1375,10 @@ class SettingsWebBridge(
         except Exception:
             return []
         result: list[dict[str, str]] = []
+        self._displayed_note_versions = {(item.scope, item.path.name): item.version for item in notes}
         for item in notes:
             result.append({
+                "version": item.version,
                 "scope": str(getattr(item, "scope", "project") or "project"),
                 "name": str(getattr(item, "name", "") or item.path.stem).strip(),
                 "description": str(getattr(item, "description", "") or "").strip(),
@@ -2010,18 +2023,24 @@ class SettingsWebBridge(
 
         QTimer.singleShot(0, self._window, lambda k=key: open_plugin_configuration(self._window, k))
 
-    @Slot(str, str, result=str)
-    def deleteMemoryNote(self, scope: str, filename: str) -> str:
+    @Slot(str, str, str, result=str)
+    def deleteMemoryNote(self, scope: str, filename: str, version: str | None = None) -> str:
         clean_scope = "user" if str(scope) == "user" else "project"
         clean_name = str(filename or "").strip()
         if not clean_name:
             return json.dumps({"ok": False, "error": "无效的记忆文件名"}, ensure_ascii=False)
         try:
-            self._memory_manager().apply([{
+            key = (clean_scope, clean_name)
+            if version is None:
+                version = getattr(self, "_displayed_note_versions", {}).get(key)
+            removed = self._memory_manager().apply([{
                 "action": "delete",
                 "level": clean_scope,
                 "filename": clean_name,
-            }])
+            }], versions={key: version})
+            if clean_name not in removed:
+                return json.dumps({"ok": False, "error": "记忆已变化或文件被占用，请核对后重试",
+                                   "memoryNotes": self._build_memory_notes()}, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"删除记忆失败：{exc}"}, ensure_ascii=False)
         return json.dumps({"ok": True, "memoryNotes": self._build_memory_notes()}, ensure_ascii=False)
@@ -2029,7 +2048,10 @@ class SettingsWebBridge(
     @Slot(result=str)
     def clearProjectMemory(self) -> str:
         try:
-            self._memory_manager().clear("project")
+            ok, detail = self._memory_manager().clear_result("project")
+            if not ok:
+                return json.dumps({"ok": False, "error": detail, "memoryNotes": self._build_memory_notes()},
+                                  ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"清空项目记忆失败：{exc}"}, ensure_ascii=False)
         return json.dumps({"ok": True, "memoryNotes": self._build_memory_notes()}, ensure_ascii=False)

@@ -528,7 +528,8 @@ def test_form_advanced_options_are_saved_with_selected_model(task_workspace):
     assert args['timezone'] == 'Asia/Shanghai'
     from codepulse.automation.triggers import normalize_spec
     spec = normalize_spec(args)
-    assert spec.get('notifications', 'all') == 'all' and spec['timeout_seconds'] == 300
+    assert spec.get('notifications', 'all') == 'all' and spec['timeout_seconds'] == 900
+    assert spec['max_iterations'] == 60 and spec['max_tokens'] == 500000
     assert args['_execution'] == {
         'permission_mode': 'acceptEdits',
         'allowed_tools': ['deliver', 'read', 'web_search'],

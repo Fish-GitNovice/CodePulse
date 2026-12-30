@@ -39,16 +39,16 @@ def window(qapp, monkeypatch, tmp_path):
     client = desktop_glass.SilverDesktopApp(tmp_path)
     # 指到一个不存在的路径：测试既不读也不写用户真实的 ~/.codepulse/config.yaml。
     client.user_config_path = tmp_path / "user-config.yaml"
-    # `AppearanceCoordinator` 挂着一支 1 秒轮询的看门狗（`_timer → refresh`），会
-    # 从 QSettings 读回"已提交的档位"并重贴整树。用例里大量直接调
-    # `window.apply_theme(...)` 验证渲染（不落盘），看门狗跑到第二秒就把档位翻回
-    # 磁盘上的旧值——于是同一个用例「有时过、有时在第三轮断言上挂」。它在产品里的
-    # 职责是"别的窗口/进程改了设置"的跨窗同步，与本文件的渲染断言无关；停掉它，
-    # 用例才是确定性的。跨窗同步请见 `tests/test_settings_theme_consistency.py`。
-    client._appearance_controller._timer.stop()
+    # Rendering tests use temporary, unsaved themes. Resolve pending startup
+    # preferences first so the file watcher cannot undo a theme mid-assertion.
+    coordinator = client._appearance_controller
+    coordinator._timer.stop()
     client.show()
     qapp.processEvents()
     QTest.qWait(80)
+    if coordinator._debounce.isActive():
+        coordinator._debounce.stop()
+        coordinator.refresh()
     yield client
     client.close()
     client.deleteLater()
@@ -914,10 +914,12 @@ def test_images_are_bounded_and_busy_paste_can_supplement_the_task(window):
     assert len(window._attached_images) == 2
     window.busy = False
     window._attached_images.clear()
-    for number in range(5):
+    from codepulse.desktop.chat.desktop_attachments import MAX_IMAGES
+    assert MAX_IMAGES == 8
+    for number in range(MAX_IMAGES + 1):
         image.fill(QColor(number, 80, 100))
         window._paste_image(image)
-    assert len(window._attached_images) == 4
+    assert len(window._attached_images) == MAX_IMAGES
     assert "最多" in window.status.text()
 
 
@@ -2786,12 +2788,16 @@ def test_medium_face_puts_more_ink_on_the_page_than_regular(qapp):
     """
     from PySide6.QtGui import QFont, QFontDatabase, QImage, QPainter
 
-    if not typography.load_user_fonts():
-        pytest.skip("用户字体目录为空，没法比真实字面")
-    if "PingFang SC Medium" not in QFontDatabase.families():
-        pytest.skip("没装载苹方 Medium 字面")
+    typography.load_user_fonts()
+    families = set(QFontDatabase.families())
+    # Prefer the original pair on hosts with PingFang. Otherwise compare
+    # real native weights of the application's default Chinese typeface.
+    pingfang = {"PingFang SC Medium", "PingFang SC"} <= families
+    default = typography.FONT_FAMILY
+    if not pingfang and not {"Regular", "Medium"} <= set(QFontDatabase.styles(default)):
+        pytest.skip("缺少可比较的中文 Regular 和 Medium 真实字面")
 
-    def coverage(family):
+    def coverage(family, weight):
         dpr, width, height = 1.5, 600, 40
         image = QImage(int(width * dpr), int(height * dpr), QImage.Format.Format_ARGB32_Premultiplied)
         image.setDevicePixelRatio(dpr)
@@ -2799,6 +2805,8 @@ def test_medium_face_puts_more_ink_on_the_page_than_regular(qapp):
         painter = QPainter(image)
         font = QFont(family)
         font.setFamilies([family, *typography.FONT_STACK])
+        if not pingfang:
+            typography.apply_font_weight(font, weight)
         font.setPixelSize(14)
         font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
         painter.setFont(font)
@@ -2814,8 +2822,8 @@ def test_medium_face_puts_more_ink_on_the_page_than_regular(qapp):
         total = sum(255 - value for y in range(h) for value in raw[y * stride: y * stride + w])
         return total / (255 * w * h)
 
-    heavy = coverage("PingFang SC Medium")
-    thin = coverage("PingFang SC")
+    heavy = coverage("PingFang SC Medium" if pingfang else default, 500)
+    thin = coverage("PingFang SC" if pingfang else default, 400)
     assert heavy > thin * 1.1, f"Medium 墨量 {heavy:.4f} 未明显高于 Regular {thin:.4f}"
 
 
@@ -3598,6 +3606,7 @@ def test_inline_waiting_time_freezes_after_reply(window, monkeypatch):
     reason="离屏平台下真实子进程 + 事件泵轮询会触发 Qt access violation（平台插件产物，非产品缺陷）",
 )
 def test_real_read_and_command_records_are_expandable_and_restore(window, monkeypatch):
+    from codepulse.desktop.chat.desktop_stream_widgets import span_text
     from codepulse.llm import TextDelta, ToolCallStart, ToolCallComplete, StreamEnd
     (window.project/"hello.txt").write_text("<script>literal text</script>\n工具检查内容", encoding="utf-8")
     class LocalProvider:
@@ -3640,7 +3649,9 @@ def test_real_read_and_command_records_are_expandable_and_restore(window, monkey
     assert shell.state == "end"
     assert "UI_TOOL_CHECK_OK" in shell.content.toPlainText()
     assert "退出码：0" in shell.content.toPlainText()
-    assert shell.toggle.text().startswith("已运行")
+    duration = getattr(shell, "_duration_ms", None)
+    expected = f"已在 {span_text(duration / 1000)} 内运行" if duration is not None and duration >= 1000 else "已运行"
+    assert shell.toggle.text().startswith(expected)
     assert "echo UI_TOOL_CHECK_OK" in shell.toggle.text()
     assert "我会读取文件" in activity.sealed_text()
     assert "文件读取和命令执行完成" in window.transcript.current.body.toPlainText()
@@ -4491,12 +4502,6 @@ def test_composer_and_controls_follow_the_theme(window):
 
     from codepulse.desktop.theme import desktop_theme as theme
 
-    # The fixture stops the slow poll. Drain the independent startup
-    # settings-file debounce too, before applying deliberately unsaved colors.
-    coordinator = window._appearance_controller
-    if coordinator._debounce.isActive():
-        coordinator._debounce.stop()
-        coordinator.refresh()
     for mode in (theme.DARK, theme.LIGHT, theme.DARK):
         window.apply_theme(mode)
         QApplication.processEvents()

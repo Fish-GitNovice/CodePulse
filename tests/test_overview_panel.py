@@ -2006,3 +2006,104 @@ def test_overview_card_has_no_spurious_scroll_slack_across_ui_scales(window):
         QApplication.processEvents()
 
 
+def test_topbar_artifact_badge_and_overview_artifact_auto_expand(window):
+    """顶栏概览按钮保持 28x28，收起态在右上角叠印产物轻角标；点开后自动展开产物区并收起角标。"""
+    from PySide6.QtGui import QColor, QImage
+    from codepulse.conversation import Message, ToolResultBlock, ToolUseBlock
+    from codepulse.desktop.theme import desktop_theme as theme
+    from codepulse.tool import Result
+
+    ctrl = window.overview_controller
+    store = window.overview_store
+    content = ctrl.content
+    btn = ctrl.topbar_button
+    orig_history = list(window.conversation.history)
+    orig_user_toggled = content._artifacts_user_toggled
+    orig_enabled = content.is_section_enabled("artifacts")
+    orig_theme = theme.current()
+
+    window.show()
+    window.resize(1180, 760)
+    window._set_chat_mode(True)
+    ctrl.close_panel()
+    QApplication.processEvents()
+
+    html_path = window.project / "pelican-lighthouse-ride.html"
+    html_path.write_text("<!doctype html><h1>Pelican</h1>", encoding="utf-8")
+
+    try:
+        # 1. 空会话：无角标
+        window.conversation.history = []
+        content._artifacts_user_toggled = False
+        content.set_section_enabled("artifacts", True)
+        store.refresh(force=True)
+        QApplication.processEvents()
+        assert btn.width() == 28 and btn.height() == 28
+        assert btn.artifact_badge_count == 0
+        assert btn.toolTip() == "任务概览"
+
+        # 2. 交付产物后：保持 28x28，角标显示 1，浅/深主题右上角均绘制强调色角标像素
+        window.conversation.history = [
+            Message("user", "画一个鹈鹕动画"),
+            Message("assistant", "", tool_uses=[ToolUseBlock("d1", "deliver", {"path": html_path.name})]),
+            Message("user", "", tool_results=[ToolResultBlock("d1", Result("ok").to_content())]),
+            Message("assistant", "已生成。"),
+        ]
+        store.refresh(force=True)
+        QApplication.processEvents()
+        assert btn.width() == 28 and btn.height() == 28
+        assert btn.artifact_badge_count == 1
+        assert btn.toolTip() == "任务概览 · 1 个产物"
+
+        for mode in ("light", "dark"):
+            theme.set_theme(mode)
+            btn.sync_theme()
+            QApplication.processEvents()
+            img = QImage(btn.size(), QImage.Format.Format_ARGB32)
+            img.fill(QColor(0, 0, 0, 0))
+            btn.render(img)
+            accent = theme.token_color("accent")
+            accent_hits = sum(
+                1
+                for y in range(16)
+                for x in range(12, 28)
+                if img.pixelColor(x, y) == accent
+            )
+            assert accent_hits >= 20, f"mode={mode}, accent_hits={accent_hits}"
+
+        # 3. 点击顶栏按钮展开概览：角标收起，产物区自动展开并显示文件行
+        btn.click()
+        QApplication.processEvents()
+        assert ctrl.is_open()
+        assert btn.artifact_badge_count == 0
+        assert content.artifact_section.isVisibleTo(content)
+        assert content._artifacts_expanded is True
+        assert content.artifact_header.badge.text() == "1"
+        assert str(html_path.resolve()) in content._artifact_rows
+
+        # 4. 收起概览后角标恢复；在显示项里关闭「产物」则角标同步隐藏
+        ctrl.close_panel()
+        QApplication.processEvents()
+        assert btn.artifact_badge_count == 1
+        content.set_section_enabled("artifacts", False)
+        QApplication.processEvents()
+        assert btn.artifact_badge_count == 0
+        content.set_section_enabled("artifacts", True)
+        QApplication.processEvents()
+        assert btn.artifact_badge_count == 1
+
+        # 5. 本地文件删除且无快照时：自动过滤无效产物，角标归零
+        html_path.unlink()
+        store.refresh(force=True)
+        QApplication.processEvents()
+        assert btn.artifact_badge_count == 0
+        assert content.artifact_section.isHidden()
+    finally:
+        theme.set_theme(orig_theme)
+        window.conversation.history = orig_history
+        content._artifacts_user_toggled = orig_user_toggled
+        content.set_section_enabled("artifacts", orig_enabled)
+        ctrl.close_panel()
+        store.refresh(force=True)
+        QApplication.processEvents()
+

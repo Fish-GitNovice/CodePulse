@@ -187,12 +187,13 @@ function handleAction(b) {
     const note = (S.memoryNotes || [])[idx];
     if (!note) return;
     if (IS_EMBEDDED) {
-      bridgeInvokeJson("deleteMemoryNote", [note.scope, note.filename], res => {
+      bridgeInvokeJson("deleteMemoryNote", [note.scope, note.filename, note.version || ""], res => {
         if (res && res.ok) {
           S.memoryNotes = Array.isArray(res.memoryNotes) ? res.memoryNotes : [];
           renderCategory("memory");
           showToast(`已删除记忆：${note.name || note.filename}`, "ok");
         } else {
+          if (Array.isArray(res?.memoryNotes)) { S.memoryNotes = res.memoryNotes; renderCategory("memory"); }
           showToast(res?.error || "删除记忆失败", "fail");
         }
       });
@@ -212,7 +213,8 @@ function handleAction(b) {
             renderCategory("memory");
             showToast("已清空当前项目记忆", "ok");
           } else {
-            showToast(res?.error || "清空项目记忆失败", "fail");
+            if (Array.isArray(res?.memoryNotes)) { S.memoryNotes = res.memoryNotes; renderCategory("memory"); }
+          showToast(res?.error || "清空项目记忆失败", "fail");
           }
         });
         return;
@@ -1108,6 +1110,7 @@ function handleAction(b) {
     const { providerCatalog: _pc, toolsCatalog: _tc, fontChoices: _fc, ...exportBase } = S;
     const sanitized = {
       ...exportBase,
+      proxyRedacted: Boolean(S.proxy && maskSecretUrl(S.proxy) !== S.proxy),
       proxy: S.proxy ? maskSecretUrl(S.proxy) : "",
       comfyui: {
         ...S.comfyui,

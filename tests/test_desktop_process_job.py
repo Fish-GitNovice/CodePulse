@@ -145,10 +145,6 @@ from codepulse.desktop.shell import desktop_process_job as job
 if not job.bind_process_job():
     print("BIND_FAILED", flush=True)
     sys.exit(2)
-if job.pre_bound():
-    # 宿主已经把进程放进 job：嵌套下 breakaway 不保证生效，无法在此验证。
-    print("PRE_BOUND", flush=True)
-    sys.exit(3)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.OpenProcess.restype = ctypes.c_void_p
 kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
@@ -162,15 +158,24 @@ def in_our_job(pid):
         return None
     try:
         flag = ctypes.c_int(0)
-        kernel32.IsProcessInJob(handle, job_handle, ctypes.byref(flag))
+        if not kernel32.IsProcessInJob(handle, job_handle, ctypes.byref(flag)):
+            raise ctypes.WinError(ctypes.get_last_error())
         return bool(flag.value)
     finally:
         kernel32.CloseHandle(handle)
 
 inside = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
                           creationflags=subprocess.CREATE_NO_WINDOW)
-outside = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
-                           **windows_hidden_process_kwargs(detached=True))
+try:
+    outside = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                               **windows_hidden_process_kwargs(detached=True))
+except PermissionError as exc:
+    # A nested job can still permit leaving our own job. Only skip if the
+    # enclosing job actually refuses the creation request.
+    if not job.pre_bound() or exc.winerror != 5:
+        raise
+    print("BREAKAWAY_DENIED", flush=True)
+    sys.exit(3)
 print(inside.pid, outside.pid, in_our_job(inside.pid), in_our_job(outside.pid), flush=True)
 os._exit(0)   # 模拟主进程被强杀
 """
@@ -190,8 +195,8 @@ def test_breakaway_child_is_not_in_the_job():
     )
     if "BIND_FAILED" in completed.stdout:
         pytest.skip("当前宿主已在别的 job 中，嵌套绑定不可用")
-    if "PRE_BOUND" in completed.stdout:
-        pytest.skip("宿主先把进程放进了 job：嵌套下 breakaway 语义不保证")
+    if "BREAKAWAY_DENIED" in completed.stdout:
+        pytest.skip("外层作业对象拒绝了创建独立子进程的请求")
     assert completed.returncode == 0, completed.stderr
     fields = completed.stdout.strip().splitlines()[-1].split()
     inside, outside = int(fields[0]), int(fields[1])

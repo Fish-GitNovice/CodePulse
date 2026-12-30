@@ -26,6 +26,8 @@ from codepulse.desktop.shell.desktop_overview_rows import (
     _SectionHeader,
     _SubagentRow,
     _ToolCallRow,
+    _ov_font,
+    _pill_ink_metrics,
     _svg_icon,
 )
 from codepulse.desktop.shell.desktop_overview_state import OverviewSnapshot, OverviewStore
@@ -780,12 +782,13 @@ class OverviewCapsule(QWidget):
 
 
 class OverviewTopbarButton(QPushButton):
-    """顶栏常驻「概览」按钮，空闲态亦可一键打开。"""
+    """顶栏常驻「概览」按钮，空闲态亦可一键打开；存在未展开产物时右上角叠印轻量计数角标。"""
 
     def __init__(self, store: OverviewStore, controller: "OverviewController", parent=None):
         super().__init__("", parent)
         self.store = store
         self.controller = controller
+        self._artifact_badge_count = 0
         self.setObjectName("overviewTopbarButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("任务概览")
@@ -800,11 +803,32 @@ class OverviewTopbarButton(QPushButton):
         self.clicked.connect(self.controller.toggle)
         self.sync_theme()
 
+    @property
+    def artifact_badge_count(self) -> int:
+        return self._artifact_badge_count
+
+    def _visible_artifact_count(self) -> int:
+        content = getattr(self.controller, "content", None)
+        if content is not None and not content.is_section_enabled("artifacts"):
+            return 0
+        return len(getattr(self.store.snapshot, "artifacts", ()) or ())
+
     def sync_theme(self) -> None:
         dpr = round(float(self.devicePixelRatioF() or 1.0), 3)
         opened = self.controller.is_open()
+        art_count = self._visible_artifact_count()
+        badge_count = art_count if (art_count > 0 and not opened) else 0
+        self._artifact_badge_count = badge_count
+
+        tip = f"任务概览 · {art_count} 个产物" if art_count > 0 else "任务概览"
+        acc = f"打开任务概览，{art_count} 个产物" if art_count > 0 else "打开任务概览"
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+        if self.accessibleName() != acc:
+            self.setAccessibleName(acc)
+
         color = theme.token("ink")
-        key = (color, dpr, opened)
+        key = (color, dpr, opened, badge_count, theme.is_dark(), theme.overlay_revision())
         if getattr(self, "_last_theme_key", None) != key:
             self._last_theme_key = key
             self.setIcon(_svg_icon("overview", color, dpr, 18, stroke=1.6))
@@ -813,6 +837,44 @@ class OverviewTopbarButton(QPushButton):
             self.style().unpolish(self)
             self.style().polish(self)
             self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        count = self._artifact_badge_count
+        if count <= 0:
+            return
+        label = "9+" if count > 9 else str(count)
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        dpr_key = round(dpr, 3)
+        badge_h = 13.0
+        badge_w = 13.0 if len(label) == 1 else 17.0
+        bx = max(1.0, float(self.width()) - badge_w - 1.5)
+        by = 1.5
+        rect = QRectF(bx, by, badge_w, badge_h)
+        radius = badge_h / 2.0
+
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            if not theme.animation_enabled():
+                halo_token = "selected" if self.isDown() else ("hover" if self.underMouse() else "topbar")
+                halo_rect = rect.adjusted(-1.0, -1.0, 1.0, 1.0)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(theme.token_color(halo_token))
+                p.drawRoundedRect(halo_rect, radius + 1.0, radius + 1.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.token_color("accent"))
+            p.drawRoundedRect(rect, radius, radius)
+
+            px_size = 9 if len(label) == 1 else 8
+            font = _ov_font(px_size, weight=700)
+            font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+            ink_cx, ink_cy, _ink_w = _pill_ink_metrics(px_size, 700, label, dpr_key)
+            tx = rect.center().x() - ink_cx
+            ty = rect.center().y() - ink_cy
+            p.setFont(font)
+            p.setPen(theme.token_color("accent_ink"))
+            p.drawText(QPointF(tx, ty), label)
 
     def changeEvent(self, event):
         super().changeEvent(event)

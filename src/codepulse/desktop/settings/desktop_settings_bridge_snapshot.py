@@ -200,6 +200,16 @@ class SnapshotAccountBridgeMixin:
     def _import_preferences(self, data, warnings):
         # Scalar & tool preferences (including noProxy) — block silent security downgrades
         pref_data = dict(data)
+        # The exported URL intentionally drops local credentials. Restore
+        # them only for an identical endpoint, never across endpoints.
+        if "proxy" in data:
+            current = self._preferences.proxy_url
+            incoming = str(data["proxy"])
+            if incoming and incoming == _dsw()._mask_secret_url(current):
+                pref_data["proxy"] = current
+            elif "••••" in incoming or (incoming and data.get("proxyRedacted")):
+                pref_data.pop("proxy", None)
+                warnings.append("代理地址已脱敏，请在本机重新填写，原设置已保留")
         if pref_data.get("perm") == "bypassPermissions" and self._preferences.permission_mode != "bypassPermissions":
             pref_data["perm"] = self._preferences.permission_mode
             warnings.append("安全保护：已忽略快照中的完全访问模式（bypassPermissions），请如需开启则在设置页手动切换")
@@ -209,6 +219,10 @@ class SnapshotAccountBridgeMixin:
         ok_prefs, err_prefs = self._apply_preferences_dict(pref_data)
         if not ok_prefs:
             raise ValueError(err_prefs)
+        if "quotaEnabled" in data and data["quotaEnabled"] != self._preferences.provider_quota_enabled:
+            from codepulse.desktop.plugins.builtin_quota import set_provider_quota_enabled
+            if not set_provider_quota_enabled(self._window, data["quotaEnabled"]):
+                warnings.append("额度功能开关未能恢复，请手动重试")
 
     def _import_shortcuts(self, data, warnings):
         w = self._window

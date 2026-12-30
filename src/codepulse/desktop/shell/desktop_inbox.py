@@ -83,7 +83,7 @@ class _MiniIconButton(QPushButton):
 @dataclass(frozen=True)
 class InboxItem:
     key: str
-    kind: str          # 'waiting' | 'error' | 'done' | 'schedule'
+    kind: str          # 'waiting' | 'error' | 'done' | 'schedule' | 'skipped'
     title: str
     subtitle: str
     space_name: str
@@ -132,7 +132,7 @@ def _unseen_rows(columns, *, project=None, suffix="", args=()):
     if not db_path.exists():
         return []
     sql = (f"SELECT {columns} FROM runs r JOIN tasks t ON t.id = r.task_id AND t.project = r.project "
-           "WHERE r.seen = 0 AND r.status != 'running' ")
+           "WHERE r.seen = 0 AND r.status NOT IN ('running','queued') ")
     try:
         if project is not None:
             sql += "AND r.project = ? "
@@ -198,7 +198,7 @@ def mark_automation_task_runs_seen(project: Path | str, task_id: str) -> int:
         with contextlib.closing(sqlite3.connect(str(db_path), timeout=1.0)) as db:
             with db:
                 cur = db.execute(
-                    "UPDATE runs SET seen = 1 WHERE seen = 0 AND status != 'running' AND project = ? AND task_id = ?",
+                    "UPDATE runs SET seen = 1 WHERE seen = 0 AND status NOT IN ('running','queued') AND project = ? AND task_id = ?",
                     (proj_str, tid),
                 )
                 return int(cur.rowcount or 0)
@@ -365,7 +365,7 @@ class _InboxRow(ActivityRow):
 
 
 class InboxPage(WhitePopup):
-    FILTERS = (("all", "全部"), ("waiting", "待处理"), ("done", "已完成"), ("error", "异常"))
+    FILTERS = (("all", "全部"), ("waiting", "待处理"), ("done", "已完成"), ("skipped", "已跳过"), ("error", "异常"))
     corner_radius = 14
 
     def __init__(self, window) -> None:
@@ -576,7 +576,7 @@ class InboxPage(WhitePopup):
         if not items:
             self._filter = "all"
         filtered_items = [it for it in items if self._filter == "all"
-                          or self._filter == ("done" if it.kind in {"schedule", "skipped"} else it.kind)]
+                          or self._filter == ("done" if it.kind == "schedule" else it.kind)]
         page = filtered_items[:self._visible_count]
         signature = (self._filter, self._visible_count, counts,
                      [(it.key, it.kind, it.title, it.subtitle, _format_relative(it.timestamp)) for it in page])

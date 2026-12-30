@@ -263,6 +263,8 @@ def test_overview_tool_rows_build_in_slices(monkeypatch):
             single_shot(delay, *args)
 
     monkeypatch.setattr(panel.QTimer, "singleShot", schedule)
+    # Hidden panels intentionally postpone the second batch until showEvent.
+    monkeypatch.setattr(host, "isVisible", lambda: True)
     calls = tuple(ToolCallItem(tool_id=f"t{i}", name="read", summary=f"f{i}.py", status="ok") for i in range(100))
     try:
         host._sync_tool_rows(calls)

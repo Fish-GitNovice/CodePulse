@@ -18,7 +18,7 @@ from codepulse.tool.generate_image import GenerateImage
 from codepulse.tool.generate_video import GenerateVideo
 from test_comfyui_image import mock_server
 from test_video_duration import timed_mp4
-from test_desktop_model_settings import qapp, window, open_models_page  # noqa: F401
+from test_desktop_model_settings import qapp, window  # noqa: F401
 
 
 @pytest.mark.parametrize("name", kit.IMAGE_PRESETS)

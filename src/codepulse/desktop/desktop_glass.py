@@ -495,7 +495,7 @@ class SilverDesktopApp(
         # 队员消息在 worker 线程上收，但"要不要开一轮"只有 GUI 线程说了算：
         # 忙的时候先攒在这里，等 finished 再一次性唤醒 Lead。
         self._pending_team_messages: list[str] = []
-        # 完整的待处理消息（文本、文件和图片），上限 19 条。
+        # 完整的待处理消息（文本、文件和图片），由 pending_queue 统一限制。
         # 本轮 Finished 后由 _flush_queued_prompts 逐条派发为新一轮，走完整
         # 提交链（Hook 门、prompt 历史、乐观用户行），与手输等价。
         self._pending_prompt_queue: deque = deque()
@@ -1021,7 +1021,7 @@ class SilverDesktopApp(
                 check_draft_budget(self, image=path.suffix.lower() in IMAGE_SUFFIXES)
                 if path.suffix.lower() in IMAGE_SUFFIXES:
                     if len(self._attached_images) >= MAX_IMAGES:
-                        raise ValueError("最多添加 4 张图片")
+                        raise ValueError(f"最多添加 {MAX_IMAGES} 张图片")
                     self._attached_images[key] = read_image_async(
                         path,
                         dpr=self.devicePixelRatioF(),
@@ -1141,7 +1141,7 @@ class SilverDesktopApp(
             return
         try:
             if len(self._attached_images) >= MAX_IMAGES:
-                raise ValueError("最多添加 4 张图片")
+                raise ValueError(f"最多添加 {MAX_IMAGES} 张图片")
             if isinstance(image, QPixmap):
                 image = image.toImage()
             if not isinstance(image, QImage):

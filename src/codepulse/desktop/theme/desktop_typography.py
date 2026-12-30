@@ -116,6 +116,8 @@ def set_ui_font_size(size):
 
 
 def remember_font(font, size):
+    if len(_font_bases) >= 256 and font.key() not in _font_bases:
+        _font_bases.pop(next(iter(_font_bases)), None)
     _font_bases[font.key()] = size
     return font
 

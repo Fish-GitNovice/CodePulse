@@ -9,7 +9,7 @@ SECTIONS = {
     "comfyui": "ComfyUI", "mcp": "MCP 服务", "trustDirs": "受信任目录", "policyRules": "权限规则",
 }
 _SWITCHES = {
-    "notify", "nosleep", "replyReview", "autoCheckpoints", "codeWordWrap", "wallpaperEffects",
+    "quotaEnabled", "notify", "nosleep", "replyReview", "autoCheckpoints", "codeWordWrap", "wallpaperEffects",
     "startupAnimation", "streamAnimation", "autoScroll", "smoothScroll", "usage", "thinking",
     "expand", "autoMemory", "autoCompact", "confirmFull", "sandbox",
 }

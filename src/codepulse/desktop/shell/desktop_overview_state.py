@@ -1232,11 +1232,15 @@ class OverviewStore(QObject):
                     records_cache.popitem(last=False)
             else:
                 records_cache.move_to_end(sig)
+            resolved_records = []
             stamps = []
             for rec in records:
+                path_obj = Path(rec.path)
+                effective, _is_snapshot = resolve_artifact_source(path_obj, rec.snapshot)
+                resolved_records.append((path_obj, effective))
                 try:
-                    st = rec.path.stat()
-                    stamps.append((st.st_mtime_ns, st.st_size))
+                    st = effective.stat()
+                    stamps.append((str(effective), st.st_mtime_ns, st.st_size))
                 except OSError:
                     stamps.append(None)
             full_sig = (sig, tuple(stamps))
@@ -1248,9 +1252,9 @@ class OverviewStore(QObject):
                 self._artifact_cache = self._artifact_lru[full_sig]
                 return self._artifact_cache
             items = []
-            for rec in records:
-                path_obj = Path(rec.path)
-                effective, _is_snapshot = resolve_artifact_source(path_obj, rec.snapshot)
+            for path_obj, effective in resolved_records:
+                if not effective.is_file():
+                    continue
                 try:
                     rel = path_obj.resolve().relative_to(root).as_posix()
                 except (OSError, ValueError):

@@ -319,6 +319,9 @@ def test_inbox_skipped_filter_and_pagination_reset_on_reopen(window, monkeypatch
     popup._visible_count = 90
     popup._set_filter("done")
     QApplication.processEvents()
+    assert not any(r.isVisible() for r in popup.findChildren(inbox._InboxRow))
+    popup._set_filter("skipped")
+    QApplication.processEvents()
     assert [r.item.key for r in popup.findChildren(inbox._InboxRow) if r.isVisible()] == ["auto:s1"]
     popup.hide()
     window._open_inbox()

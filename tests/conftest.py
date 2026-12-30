@@ -10,6 +10,12 @@ import sys
 
 import pytest
 
+# Windows 的 offscreen 插件默认找不到系统字体，中文会被渲染成窄方框。
+if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM", "offscreen") == "offscreen":
+    fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+    if fonts.is_dir():
+        os.environ.setdefault("QT_QPA_FONTDIR", str(fonts))
+
 # QtWebEngine 在拿不到 GPU 的会话里（offscreen、CI、沙箱终端）建不出 GLES3 共享
 # 上下文，页面加载直接以 `loadFinished(False)` 收场，浏览器用例全红。Chromium 的
 # 原始报错是：

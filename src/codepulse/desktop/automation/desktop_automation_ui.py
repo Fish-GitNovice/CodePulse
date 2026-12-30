@@ -556,6 +556,7 @@ class TaskCard(QFrame):
         status = latest.get('status', '')
         status_map = {
             'completed': ('已完成', 'positive'),
+            'queued': ('排队中', 'running'),
             'running': ('执行中', 'running'),
             'partial': ('部分完成', 'warning'),
             'needs_attention': ('需要处理', 'warning'),
@@ -1006,7 +1007,7 @@ class TaskHub(QWidget):
                 st = str(latest.get('status') or '')
                 if st in {'failed', 'timeout', 'missed'}:
                     self.kpi_recent.set_data('有异常', f'最近 {len(self._runs)} 条记录', tone='red')
-                elif st in {'running'}:
+                elif st in {'running', 'queued'}:
                     self.kpi_recent.set_data('执行中', f'共 {len(self._runs)} 条记录', tone='blue')
                 elif st in {'partial', 'needs_attention', 'interrupted'}:
                     self.kpi_recent.set_data('需关注', f'共 {len(self._runs)} 条记录', tone='amber')
@@ -1264,7 +1265,13 @@ class TaskForm(QWidget):
 
         # ── Section 3: 高级模型与推理 ─────────────────────────────
         self.advanced_button = AdvancedButton(self.toggle_advanced)
-        column.addWidget(self.advanced_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.limits_button = AdvancedButton(self.toggle_limits)
+        self.limits_button.setText('运行限制')
+        options = QHBoxLayout()
+        options.addWidget(self.advanced_button)
+        options.addWidget(self.limits_button)
+        options.addStretch()
+        column.addLayout(options)
         column.addSpacing(ui_px(8))
 
         self.advanced = QFrame(objectName='taskFormCard')
@@ -1280,6 +1287,28 @@ class TaskForm(QWidget):
         advanced_layout.addWidget(self.setting_row('推理强度', self.effort))
         column.addWidget(self.advanced)
         self.advanced.hide()
+        self.limits_panel = QFrame(objectName='taskFormCard')
+        limits_layout = QVBoxLayout(self.limits_panel)
+        limits_layout.setContentsMargins(0, 0, 0, 0)
+        limits_layout.setSpacing(0)
+        self.run_limits = {}
+        self._saved_limits = None
+        for key, title, low, high, initial, step in (
+            ('timeout_seconds', '运行时限（秒）', 30, 3600, 900, 60),
+            ('max_iterations', '工具循环轮数', 1, 200, 60, 5),
+            ('max_tokens', '累计 Token 上限', 10000, 5000000, 500000, 50000),
+        ):
+            spin = QSpinBox()
+            spin.setRange(low, high)
+            spin.setSingleStep(step)
+            spin.setValue(initial)
+            spin.setAccessibleName(title)
+            self.run_limits[key] = (spin, initial)
+            if limits_layout.count():
+                limits_layout.addWidget(self._divider())
+            limits_layout.addWidget(self.setting_row(title, spin))
+        column.addWidget(self.limits_panel)
+        self.limits_panel.hide()
 
         self.error = label('', 'taskError', font_size=13)
         self.error.setWordWrap(True)
@@ -1389,6 +1418,12 @@ class TaskForm(QWidget):
         super().resizeEvent(event)
         self.reflow()
 
+    def toggle_limits(self, checked):
+        from codepulse.desktop.theme import desktop_ui as ui
+        with ui.disclosure_batch(self):
+            self.limits_panel.setVisible(checked)
+            self.limits_button.update()
+
     def toggle_advanced(self, checked):
         from codepulse.desktop.theme import desktop_ui as ui
         with ui.disclosure_batch(self):
@@ -1428,6 +1463,9 @@ class TaskForm(QWidget):
     def sync_kind(self):
         agent = self.kind.currentData() == 'agent'
         self.permission.setEnabled(agent)
+        self.limits_button.setEnabled(agent)
+        for spin, _ in self.run_limits.values():
+            spin.setEnabled(agent)
         self.model.setEnabled(agent and bool(self.providers))
         self.effort.setEnabled(agent and self.effort.count() > 1)
 
@@ -1469,6 +1507,11 @@ class TaskForm(QWidget):
     def reset(self, template=None):
         self.task_timezone = None
         self._loaded_times.clear()
+        self._saved_limits = None
+        self.limits_button.setChecked(False)
+        self.toggle_limits(False)
+        for spin, initial in self.run_limits.values():
+            spin.setValue(initial)
         self.heading.setText('新建定时任务')
         self.save_button.setText('创建')
         self.name.clear()
@@ -1505,6 +1548,9 @@ class TaskForm(QWidget):
         self.save_button.setText('保存')
         spec = task['spec']
         self.task_timezone = spec['timezone']
+        self._saved_limits = set(spec)
+        for field, (spin, initial) in self.run_limits.items():
+            spin.setValue(int(spec.get(field, initial)))
         self.name.setText(spec['name'])
         self.prompt.setPlainText(spec['prompt'])
         self.kind.setCurrentIndex(self.kind.findData(spec['kind']))
@@ -1575,6 +1621,11 @@ class TaskForm(QWidget):
             values.update(trigger='date', run_at=self._timestamp('run_at', self.when))
         if key != 'date' and self.expiry.currentData() == 'until':
             values['end_at'] = self._timestamp('end_at', self.end_at)
+        if values['kind'] == 'agent':
+            # Renaming an old task must not rewrite unspecified policy defaults.
+            for field, (spin, initial) in self.run_limits.items():
+                if self._saved_limits is None or field in self._saved_limits or spin.value() != initial:
+                    values[field] = spin.value()
         validate('schedule', values)
         normalize_spec(values)
         return values

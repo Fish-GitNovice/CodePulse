@@ -480,10 +480,24 @@ class ComfyUIMcpPolicyBridgeMixin:
         disabled_tools = set(getattr(cfg, "disabled_tools", ()) or ())
         catalog_path = resolve_catalog_path(trust_path)
 
+        async def probe() -> tuple[bool, str, str]:
+            task = asyncio.current_task()
+            with self._state_lock:
+                if not self._alive:
+                    raise asyncio.CancelledError
+                self._active_probes.add(task)
+            try:
+                return await _dsw().probe_mcp_server(cfg, project_root, trust_path=trust_path)
+            finally:
+                with self._state_lock:
+                    self._active_probes.discard(task)
+
         def worker() -> None:
             started = time.perf_counter()
             try:
-                ok, badge_summary, detail = asyncio.run(_dsw().probe_mcp_server(cfg, project_root, trust_path=trust_path))
+                ok, badge_summary, detail = asyncio.run(probe())
+            except asyncio.CancelledError:
+                return
             except Exception as exc:
                 ok, badge_summary, detail = False, "连接失败", f"{type(exc).__name__}: {exc}"
             ms = max(1, int((time.perf_counter() - started) * 1000))
@@ -514,7 +528,9 @@ class ComfyUIMcpPolicyBridgeMixin:
                 except RuntimeError:
                     pass
 
-        threading.Thread(target=worker, daemon=True, name=f"settings-mcp-probe-{name}").start()
+        with self._state_lock:
+            if self._alive:
+                self._mcp_probes.submit(worker)
 
     # ── Permissions & Trust ─────────────────────────────────────────────
 

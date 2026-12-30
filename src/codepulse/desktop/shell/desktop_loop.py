@@ -76,6 +76,7 @@ def _desktop_tool_loading(registry: Any, provider: Any) -> str:
         registry.definitions(),
         window,
         os.getenv("CODEPULSE_TOOL_LOADING"),
+        cache_guided=getattr(provider, "cache_guided_instructions", False) is True,
     )
 
 

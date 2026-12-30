@@ -23,7 +23,6 @@ from codepulse.config import ConfigError, ProviderConfig
 from codepulse.conversation import Conversation
 from codepulse.desktop.chat.desktop_clarification import ClarificationCard
 from codepulse.desktop.chat.desktop_image_strip import ImageThumb, ImageViewSource
-from codepulse.desktop.settings.desktop_mcp_settings import McpToolsSection
 from codepulse.desktop.settings.desktop_model_catalog_picker import ModelPickerDialog
 from codepulse.desktop.settings.desktop_provider_editor import ProviderEditor
 from codepulse.desktop.settings.desktop_settings_style import (
@@ -33,7 +32,6 @@ from codepulse.desktop.settings.desktop_settings_style import (
     stylesheet,
 )
 from codepulse.desktop.settings.desktop_settings_widgets import SettingsSwitch
-from codepulse.desktop.settings.desktop_wallpaper_picker import build_wallpaper_section
 from codepulse.desktop.shell.desktop_navigation_resize import NavigationResizeHandle
 from codepulse.desktop.shell.desktop_shortcuts import ShortcutsDialog
 from codepulse.desktop.theme import desktop_typography as typography
@@ -84,73 +82,52 @@ def test_settings_switch_dark_theme_uses_theme_text_knob(qapp, monkeypatch):
 
 
 def test_wallpaper_apply_failure_rolls_back_all_transform_fields(qapp, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QVBoxLayout
-
-    from codepulse.desktop.settings import desktop_wallpaper_picker as wp
+    from PySide6.QtWidgets import QDialog, QFileDialog
+    from codepulse.desktop.settings.desktop_settings_web import SettingsWebBridge
+    from codepulse.desktop.shell import desktop_panels
 
     picture = QPixmap(32, 32)
     picture.fill(QColor("#224466"))
     chosen = tmp_path / "picked.png"
     assert picture.save(str(chosen), "PNG")
-    monkeypatch.setattr(wp.QFileDialog, "getOpenFileName", lambda *_a, **_k: (str(chosen), ""))
-
-    host = QWidget()
-    layout = QVBoxLayout(host)
-
-    def option(_parent, _title, widget, *_a, **_k):
-        if isinstance(widget, QWidget):
-            layout.addWidget(widget)
-        return widget
-
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a, **_k: (str(chosen), ""))
+    editor = SimpleNamespace(exec=lambda: QDialog.DialogCode.Accepted, result_transform=lambda: (2, .1, .9))
+    monkeypatch.setattr(desktop_panels, "WallpaperEditor", lambda *_args: editor)
     builder = SimpleNamespace(
-        _background_selection="old.png",
-        _background_fit="tile",
-        _background_position="top-left",
-        _background_zoom=1.75,
-        _background_focus_x=0.25,
-        _background_focus_y=0.75,
-        _background_ready=lambda: False,
+        _background_selection="old.png", _background_fit="tile", _background_position="top-left",
+        _background_zoom=1.75, _background_focus_x=0.25, _background_focus_y=0.75,
     )
-    window = SimpleNamespace(background_image_path="old.png", _refresh_appearance_panel=lambda: None)
-    build_wallpaper_section(
-        layout,
-        option=option,
-        window=window,
-        builder=builder,
-        commit=lambda: False,
+    bridge = SimpleNamespace(
+        _builder=builder, _dialog=None, _window=SimpleNamespace(_background_pixmap=picture),
+        _preferences=None, _commit_preferences=lambda *_args, **_kwargs: False,
     )
-    pick_btn = host.findChild(QWidget, "settingsWallpaperPick")
-    assert pick_btn is not None
-    pick_btn.click()
-    assert builder._background_selection == "old.png"
-    assert builder._background_fit == "tile"
-    assert builder._background_position == "top-left"
-    assert builder._background_zoom == 1.75
-    assert (builder._background_focus_x, builder._background_focus_y) == (0.25, 0.75)
-    host.close()
+    before = vars(builder).copy()
+    for action in (SettingsWebBridge.pickWallpaper, SettingsWebBridge.adjustWallpaper, SettingsWebBridge.clearWallpaper):
+        assert json.loads(action(bridge))["ok"] is False
+        assert vars(builder) == before
 
 
-def test_mcp_set_enabled_notifies_with_save_success_prefix(qapp, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QVBoxLayout
+def test_mcp_set_enabled_reports_saved_state(qapp, tmp_path, monkeypatch):
+    from codepulse.desktop.settings.desktop_settings_web import SettingsWebBridge
+    from codepulse.preferences import Preferences
 
-    notices = []
-    monkeypatch.setattr("codepulse.desktop.settings.desktop_mcp_settings.set_mcp_server_enabled", lambda *_a, **_k: True)
+    config = tmp_path / ".codepulse.yaml"
+    config.write_text("mcp_servers:\n  echo:\n    type: stdio\n    command: echo\n    enabled: false\n", encoding="utf-8")
     host = QWidget()
-    layout = QVBoxLayout(host)
-    section = McpToolsSection(
-        app_window=SimpleNamespace(project=str(tmp_path), user_config_path=tmp_path / "u.yaml",
-                                   mcp_trust_path=tmp_path / "t.yaml"),
-        page_layout=layout,
-        make_section=lambda *_a, **_k: QWidget(),
-        register_row=lambda *_a, **_k: None,
-        rows_list=[],
-        sections_list=[],
-        notify=notices.append,
-    )
-    monkeypatch.setattr(section, "refresh", lambda: None)
-    section.set_enabled({"name": "echo", "origin": "project"}, True)
-    assert notices and notices[0].startswith("保存成功")
-    host.close()
+    host.preferences = Preferences()
+    host.project = str(tmp_path)
+    host.user_config_path = tmp_path / "u.yaml"
+    host.mcp_trust_path = tmp_path / "t.yaml"
+    bridge = SettingsWebBridge(SimpleNamespace(app_window=host), host, None)
+    monkeypatch.setattr(bridge, "_confirm_mcp_access", lambda *_args: True)
+    try:
+        result = json.loads(bridge.toggleMcp("echo", "project", True))
+        assert result["ok"] is True
+        assert next(item for item in result["mcp"] if item["name"] == "echo")["enabled"]
+        assert "enabled: false" not in config.read_text(encoding="utf-8")
+    finally:
+        bridge.shutdown()
+        host.close()
 
 
 def test_model_picker_syncs_count_and_respects_filter_scope(qapp):
@@ -464,7 +441,8 @@ def test_tightened_comfyui_defaults_and_limits():
     assert DEFAULT_SERVER == "http://127.0.0.1:8188"
     assert MAX_STEPS == 200
     assert profile_settings("video")["timeout"] == 2400
-    assert MAX_TIMEOUT == 2700
+    from codepulse.runtime_policy import TURN_HARD_DEADLINE
+    assert MAX_TIMEOUT == TURN_HARD_DEADLINE == 3600
 
     with pytest.raises(ConfigError):
         generation_parameters({"profile": "comfy_best", "preset": "best"}, "image", steps=201)
@@ -473,7 +451,7 @@ def test_tightened_comfyui_defaults_and_limits():
         validate_settings(
             {
                 "base_url": "http://127.0.0.1:8188",
-                "timeout": 3600,
+                "timeout": TURN_HARD_DEADLINE + 1,
                 "workflow": {"9": {"class_type": "SaveVideo", "inputs": {}}},
                 "bindings": {"prompt": "9.text"},
                 "output_node": "9",

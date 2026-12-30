@@ -5,7 +5,7 @@ import re
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QFont, QPalette, QPainter
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFrame, QLabel,
-                               QLineEdit, QPlainTextEdit, QPushButton, QWidget)
+                               QLineEdit, QPushButton, QWidget)
 from shiboken6 import isValid
 
 from codepulse.desktop.theme import desktop_theme as theme
@@ -438,42 +438,6 @@ def stylesheet(p):
     /* 抽屉里的下拉与输入组同一高度，并排时底边才对得上。 */
     QWidget#mediaEngineDrawer QComboBox { min-height:34px; padding:0 12px; }
     QCheckBox#mediaEngineSync { color:@sub; font-size:13px; spacing:7px; }
-    /* ── MCP 服务详情、筛选胶囊、协议徽标与添加表单 ── */
-    QWidget#mcpFilterTabs { background:transparent; border:1px solid transparent; border-radius:10px; }
-    QPushButton#mcpFilterTab {
-        background:transparent; border:1px solid transparent; border-radius:8px;
-        color:@muted; padding:4px 12px 6px 12px; font-size:12px;
-    }
-    QPushButton#mcpFilterTab:checked { color:@text; }
-    QPushButton#mcpFilterTab:hover:!checked { color:@text; }
-    QLabel#mcpProtoBadge {
-        background:transparent; color:@muted; border:1px solid transparent; border-radius:6px;
-        padding:0px 6px 1px 6px; font-size:11px;
-    }
-    QPushButton#mcpExpandMore {
-        background:transparent; border:none; color:@muted; padding:5px 0 7px 0;
-        font-size:12px; text-align:center;
-    }
-    QPushButton#mcpExpandMore:hover { color:@text; }
-    QFrame[mcpDetailCard="true"], QFrame#mcpAddForm {
-        background:transparent; border:1px solid transparent; border-radius:10px;
-    }
-    QFrame[mcpDetailDivider="true"] { background:@line; border:none; }
-    QLabel[mcpMetaKey="true"] { color:@muted; font-size:12px; }
-    QLabel[mcpMetaValue="true"] { color:@sub; font-size:12px; }
-    QLabel[mcpFieldLabel="true"] { color:@sub; font-size:13px; }
-    QFrame#mcpAddForm QLineEdit, QFrame#mcpAddForm QComboBox, QFrame#mcpAddForm QPlainTextEdit {
-        background:transparent; color:@text; border:1px solid transparent;
-        border-radius:9px; padding:7px 11px; font-size:13px;
-    }
-    QLabel#mcpAddError {
-        background:@danger_bg; color:@danger; border-radius:8px;
-        padding:6px 10px; font-size:12px;
-    }
-    QPushButton#mcpAddSave {
-        background:transparent; color:@shell; border:1px solid transparent;
-        border-radius:9px; padding:7px 16px; font-size:13px;
-    }
     """
     from codepulse.font_catalog import UI_FONT_STACK_CSS
     from codepulse.desktop import ASSETS
@@ -634,7 +598,6 @@ _TRACKED_ANCESTORS = (
     "mediaEngineEndpoint",
     "providerModelRow",
     "providerEditor",
-    "mcpAddForm",
     "settingsContentColumn",
 )
 
@@ -696,15 +659,13 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             fill = p["wash"] if widget.property("inherited") else p["panel"]
             border = p["focus"] if widget.property("focused") else p["line"]
             return 10, fill, border
-        if widget.property("mcpDetailCard") or name == "mcpAddForm" or name == "settingsDoctorReport":
+        if name == "settingsDoctorReport":
             return 10, p["preview"], p["line"]
         return None
 
     if isinstance(widget, QLabel):
         if name == "mediaEngineBadge":
             return 7, p["wash"], p["line"]
-        if name == "mcpProtoBadge":
-            return 6, p["wash"], p["line"]
         if name == "providerCatalogEmpty":
             return 10, None, p["preview_border"]
         return None
@@ -742,32 +703,15 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
         if name in {
                 "providerAction", "providerRevealKey", "settingsOpenThemeConfig",
                 "settingsProjectPermissionPolicy", "settingsProjectConfigTrust",
-                "settingsProjectMcpTrust", "mcpTestAll",
+                "settingsProjectMcpTrust",
                 "settingsOpenShortcuts", "settingsToolsResetDefaults",
                 "settingsProjectRulesSave", "settingsPermRuleAdd", "settingsTrustedDirAdd"} or name.startswith("settingsOpenPluginConfig_"):
             if disabled:
                 return 10, p["wash"], p["line"]
             return 10, p["hover"] if hovered else p["panel"], p["border_strong"]
-        if name == "mcpFilterTab":
-            if checked:
-                return 8, p["panel"], p["border_strong"]
-            if hovered:
-                return 8, p["hover"], None
-            return None
-        if name == "settingsSegmentOption":
-            if checked:
-                active_fill = p["selected"] if theme.is_dark() else p["panel"]
-                active_border = p["border_strong"] if theme.is_dark() else p["line_strong"]
-                return 7, active_fill, active_border
-            if hovered:
-                return 7, p["hover"], None
-            return None
         if name == "providerPrimary":
             color = p["disabled"] if disabled else (p["muted"] if pressed else (p["sub"] if hovered else p["text"]))
             return 10, color, color
-        if name == "mcpAddSave":
-            color = p["disabled"] if disabled else (p["muted"] if pressed else (p["sub"] if hovered else p["text"]))
-            return 9, color, color
         if name in {"providerDisclosure", "providerSectionToggle", "providerLink"}:
             border = p["border"] if disabled else p["border_strong"]
             return 8, p["hover"] if (not disabled and hovered) else p["panel"], border
@@ -791,7 +735,7 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             return 8, p["hover"] if hovered else p["panel"], p["faint"] if hovered else p["border_strong"]
         return None
 
-    if name in {"providerModeTabs", "mcpFilterTabs"}:
+    if name == "providerModeTabs":
         return 10, p["selected"], p["line"]
 
     if isinstance(widget, QLineEdit):
@@ -803,26 +747,16 @@ def _crisp_surface_spec(widget: QWidget, p: dict[str, str]):
             return 8, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
         if _has_ancestor(widget, "providerEditor"):
             return 10, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
-        if _has_ancestor(widget, "mcpAddForm"):
-            return 9, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
         return None
 
     if isinstance(widget, QComboBox):
-        if type(widget).__name__ in {
-            "UnitChoice", "FontSizeChoice", "GlassOpacityChoice",
-            "ScrollbarWidthChoice", "CodeFontSizeChoice", "TerminalScrollbackChoice",
-        }:
+        if type(widget).__name__ in {"UnitChoice", "FontSizeChoice"}:
             return None
         if _has_ancestor(widget, "providerEditor"):
             return 10, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
-        if _has_ancestor(widget, "mcpAddForm"):
-            return 9, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
         if _has_ancestor(widget, "settingsContentColumn"):
             return 10, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
         return None
-
-    if isinstance(widget, QPlainTextEdit) and _has_ancestor(widget, "mcpAddForm"):
-        return 9, p["panel"], p["focus"] if focused else (p["line_strong"] if hovered else p["line"])
 
     return None
 
@@ -859,7 +793,7 @@ def bind_crisp_surfaces(root: QWidget) -> None:
     for widget in (root, *root.findChildren(QWidget)):
         if _is_chat_preview(widget) or widget.property("_crispSurfaceBound"):
             continue
-        if _crisp_surface_spec(widget, p) is not None or widget.objectName() in {"providerEditor", "providerMode", "mcpFilterTab"}:
+        if _crisp_surface_spec(widget, p) is not None or widget.objectName() in {"providerEditor", "providerMode"}:
             _cached_ancestors(widget)
             widget.setProperty("_crispSurfaceBound", True)
             widget.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
