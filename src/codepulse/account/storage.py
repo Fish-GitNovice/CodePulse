@@ -146,7 +146,10 @@ class FileSessionStorage:
     def load_accounts(self) -> list[AuthSession]:
         """Return every remembered account in the order they were saved."""
         with self._lock, file_lock(self.session_path):
-            rows = self._read_accounts_locked()
+            try:
+                rows = self._read_accounts_locked()
+            except OSError:
+                return []
             sessions: list[AuthSession] = []
             for row in rows:
                 try:
@@ -197,16 +200,15 @@ class FileSessionStorage:
 
     def _read_accounts_locked(self) -> list[Any]:
         path = self.accounts_path
-        if not path.is_file():
-            return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             return []
-        if not isinstance(raw, dict):
-            return []
-        rows = raw.get("accounts")
-        return list(rows) if isinstance(rows, list) else []
+        except ValueError as exc:
+            raise OSError("账号列表无法解析，已保留原文件") from exc
+        if not isinstance(raw, dict) or not isinstance(raw.get("accounts"), list):
+            raise OSError("账号列表格式无效，已保留原文件")
+        return list(raw["accounts"])
 
     def _write_accounts_locked(self, rows: list[Any]) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)

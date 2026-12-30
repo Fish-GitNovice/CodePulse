@@ -11,8 +11,11 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from codepulse.desktop import desktop_glass
-from codepulse.desktop.settings.desktop_mcp import mcp_server_rows
-from codepulse.desktop.settings.desktop_mcp_settings import _definition_from_form, _parse_kv
+from codepulse.desktop.settings.desktop_mcp import (
+    mcp_definition_from_form as _definition_from_form,
+    mcp_server_rows,
+    parse_kv_lines as _parse_kv,
+)
 
 
 def write_project_servers(project, servers):

@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import sys
 
+import pytest
+
 from codepulse.python_runtime import command_environment, command_python
 from codepulse.tool import new_default_registry
 
@@ -23,10 +25,14 @@ def test_project_venv_precedes_runtime_and_preserves_unrelated_environment(tmp_p
 
 def test_run_uses_same_python_as_environment_without_global_activation(tmp_path):
     registry = new_default_registry(tmp_path)
-    result = asyncio.run(registry.execute('run', {'command': 'python -c "import sys; print(sys.executable)"'}))
+    expected = command_python(tmp_path)
+    assert expected is not None
+    # Some Linux installations provide only the versioned python3 command.
+    binary = 'python' if os.name == 'nt' else expected.name
+    result = asyncio.run(registry.execute('run', {'command': f'{binary} -c "import sys; print(sys.executable)"'}))
     assert not result.is_error
     observed = Path(json.loads(result.content)['stdout'].strip()).absolute()
-    assert observed == command_python(tmp_path)
+    assert observed == expected
 
 
 def test_unrelated_cwd_prefers_system_python_over_app_venv(tmp_path, monkeypatch):
@@ -61,7 +67,6 @@ def test_unrelated_cwd_prefers_system_python_over_app_venv(tmp_path, monkeypatch
 
 
 def test_project_python_symlink_is_not_resolved_out_of_venv(tmp_path):
-    import pytest
     executable = tmp_path / '.venv/bin/python'
     executable.parent.mkdir(parents=True)
     try:
@@ -69,3 +74,40 @@ def test_project_python_symlink_is_not_resolved_out_of_venv(tmp_path):
     except OSError:
         pytest.skip('Creating symlinks is unavailable on this system')
     assert command_python(tmp_path) == executable.absolute()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Requires a POSIX symlink-based virtualenv')
+def test_unrelated_posix_venv_and_system_interpreter_can_share_a_binary(tmp_path, monkeypatch):
+    base = tmp_path / 'system/bin/python3'
+    base.parent.mkdir(parents=True)
+    base.touch(mode=0o755)
+    app = tmp_path / 'app/.venv/bin/python3'
+    app.parent.mkdir(parents=True)
+    (app.parent.parent / 'pyvenv.cfg').touch()
+    app.symlink_to(base)
+    monkeypatch.setattr(sys, 'executable', str(app))
+    monkeypatch.setenv('PATH', os.pathsep.join([str(app.parent), str(base.parent)]))
+    assert command_python(tmp_path / 'other') == base
+    assert command_python(tmp_path / 'app/src') == app
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='Linux command sandbox mounts')
+def test_sandbox_visible_python3_precedes_host_only_python_alias(tmp_path, monkeypatch):
+    from codepulse.permission import os_sandbox
+
+    base = tmp_path / 'usr/bin/python3'
+    base.parent.mkdir(parents=True)
+    base.touch(mode=0o755)
+    app = tmp_path / 'app/.venv/bin/python3'
+    alias = tmp_path / 'home/bin/python'
+    for entry in (app, alias):
+        entry.parent.mkdir(parents=True)
+        entry.symlink_to(base)
+    (app.parent.parent / 'pyvenv.cfg').touch()
+    monkeypatch.setattr(sys, 'executable', str(app))
+    monkeypatch.setenv('PATH', os.pathsep.join([str(alias.parent), str(app.parent), str(base.parent)]))
+    monkeypatch.setattr(os_sandbox, 'LINUX_RUNTIME_DIRS', (str(tmp_path / 'usr'),))
+    monkeypatch.setenv(os_sandbox.OS_SANDBOX_ENV, '1')
+    assert command_python(tmp_path / 'other') == base
+    monkeypatch.setenv(os_sandbox.OS_SANDBOX_ENV, '0')
+    assert command_python(tmp_path / 'other') == alias

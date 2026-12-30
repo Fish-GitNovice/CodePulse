@@ -55,6 +55,8 @@ def _read_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             cooldowns = raw.get("cooldowns")
             e_map = dict(entries) if isinstance(entries, dict) else {}
             c_map = dict(cooldowns) if isinstance(cooldowns, dict) else {}
+            if len(_DOC_CACHE) >= 32 and cache_key not in _DOC_CACHE:
+                _DOC_CACHE.pop(next(iter(_DOC_CACHE)), None)
             _DOC_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, e_map, c_map)
             return dict(e_map), dict(c_map)
     except (OSError, ValueError, TypeError, RecursionError):

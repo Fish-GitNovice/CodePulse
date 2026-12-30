@@ -21,7 +21,6 @@ def _is_unrelated_app_venv(runtime: Path, cwd: str | Path) -> bool:
 
 def _find_system_python(runtime: Path) -> Path | None:
     excluded_dir = os.path.normcase(str(runtime.parent.resolve(strict=False)))
-    runtime_resolved = os.path.normcase(str(runtime.resolve(strict=False)))
     search_dirs: list[str] = []
     for entry in os.environ.get('PATH', '').split(os.pathsep):
         if not entry or not os.path.isabs(entry):
@@ -33,9 +32,24 @@ def _find_system_python(runtime: Path) -> Path | None:
         if entry_resolved == excluded_dir:
             continue
         search_dirs.append(entry)
-    search_path = os.pathsep.join(search_dirs)
+    if sys.platform.startswith('linux'):
+        from .permission.os_sandbox import LINUX_RUNTIME_DIRS, sandbox_enabled
+
+        if sandbox_enabled():
+            # A host-only PATH alias (e.g. ~/.local/bin/python) must not
+            # outrank a python3 that the command can actually execute.
+            visible = [p for p in search_dirs if any(Path(p).is_relative_to(root) for root in LINUX_RUNTIME_DIRS)]
+            if visible != search_dirs:
+                selected = _python_on_path(runtime, os.pathsep.join(visible))
+                if selected is not None:
+                    return selected
+    return _python_on_path(runtime, os.pathsep.join(search_dirs))
+
+
+def _python_on_path(runtime: Path, search_path: str) -> Path | None:
     if not search_path:
         return None
+    runtime_resolved = os.path.normcase(str(runtime.resolve(strict=False)))
     for name in ('python', 'python3'):
         found = shutil.which(name, path=search_path)
         if not found:
@@ -44,7 +58,10 @@ def _find_system_python(runtime: Path) -> Path | None:
         if 'windowsapps' in str(candidate.parent).lower():
             continue
         try:
-            if os.path.normcase(str(candidate.resolve(strict=False))) == runtime_resolved:
+            # A POSIX venv normally links to the system binary. Invoking the
+            # latter directly does not activate the unrelated application's venv.
+            if (os.path.normcase(str(candidate.resolve(strict=False))) == runtime_resolved
+                    and not (os.name == 'posix' and runtime.is_symlink())):
                 continue
         except OSError:
             continue

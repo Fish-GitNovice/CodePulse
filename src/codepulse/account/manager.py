@@ -156,8 +156,18 @@ class AuthManager:
                 avatar_url=avatar_url,
             )
             current = refreshed
-        self._commit_session(current.with_account(updated), expected=current)
-        return updated
+        # A concurrent token rotation is independent of a profile edit. Rebase
+        # only if identity and profile still match the original request.
+        for _ in range(3):
+            stored = self._commit_session(current.with_account(updated), expected=current)
+            if stored is None or stored.server_url != current.server_url or stored.account.uid != current.account.uid:
+                raise UnauthorizedError("账号已切换，请重新查看当前资料")
+            if stored.account == updated:
+                return updated
+            if stored.account != current.account or stored == current:
+                break
+            current = stored
+        raise RuntimeError("账号资料已变化，请刷新后确认更新结果")
 
     def sync_profile(self) -> AuthAccount | None:
         current = self.session()

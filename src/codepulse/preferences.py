@@ -437,7 +437,13 @@ def preferences_from_mapping(
 
 
 def save_preferences(path: str | Path, preferences: Preferences, *,
-                     include_permission_mode: bool = True) -> None:
+                     include_permission_mode: bool = True, changed_fields: set[str] | None = None) -> None:
+    from .mutations import file_lock
+    with file_lock(Path(path)):
+        _write_preferences(path, preferences, include_permission_mode, changed_fields)
+
+
+def _write_preferences(path, preferences, include_permission_mode, changed_fields):
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -495,6 +501,16 @@ def save_preferences(path: str | Path, preferences: Preferences, *,
     }
     if include_permission_mode:
         payload["permission_mode"] = preferences.permission_mode
+    if changed_fields is not None and target.exists():
+        from . import bounded_yaml
+        try:
+            existing = bounded_yaml.load(target)
+        except (yaml.YAMLError, UnicodeError) as exc:
+            raise OSError("偏好配置无法读取，已保留原文件") from exc
+        if not isinstance(existing, dict):
+            raise OSError("偏好格式无效，已保留原文件")
+        existing.update({k: v for k, v in payload.items() if k in changed_fields})
+        payload = existing
     try:
         with temporary.open("w", encoding="utf-8") as handle:
             handle.write(yaml.safe_dump(payload, sort_keys=False))

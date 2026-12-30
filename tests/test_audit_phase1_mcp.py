@@ -336,52 +336,49 @@ def test_refresh_window_mcp_evicts_pool() -> None:
     asyncio.run(_run())
 
 
-def test_mcp_probe_all_bounded_and_cancel() -> None:
-    from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
-    from codepulse.desktop.settings import desktop_mcp_settings
+def test_mcp_probe_all_bounded_and_cancel(tmp_path, monkeypatch) -> None:
+    from PySide6.QtWidgets import QApplication, QWidget
+    from codepulse.desktop.settings import desktop_settings_bridge_comfyui_mcp as mcp_bridge
+    from codepulse.desktop.settings import desktop_settings_web as web
+    from codepulse.preferences import Preferences
 
     _app = QApplication.instance() or QApplication([])
     parent = QWidget()
-    layout = QVBoxLayout(parent)
-    section = desktop_mcp_settings.McpToolsSection(
-        app_window=SimpleNamespace(project=".", user_config_path=None, mcp_trust_path=None, mcp_summary=[]),
-        page_layout=layout,
-        make_section=lambda *a, **k: layout,
-        register_row=lambda *a, **k: None,
-        rows_list=[],
-        sections_list=[],
-        notify=lambda *_a: None,
-    )
+    parent.preferences = Preferences()
+    parent.project = str(tmp_path)
+    bridge = web.SettingsWebBridge(SimpleNamespace(app_window=parent), parent, None)
+    rows = [
+        {"name": f"s{i}", "config": MCPServerConfig(name=f"s{i}", type="stdio", command="x", args=[]),
+         "fingerprint": str(i)}
+        for i in range(10)
+    ]
+    monkeypatch.setattr(mcp_bridge, "mcp_server_rows", lambda *_a, **_k: rows)
+    started, cancelled = [], []
+    full, stopped = threading.Event(), threading.Event()
     lock = threading.Lock()
-    active = 0
-    max_active = 0
-    started = 0
-    gate = threading.Event()
 
     async def fake_probe(config, project, trust_path=None):
-        nonlocal active, max_active, started
         with lock:
-            active += 1
-            started += 1
-            max_active = max(max_active, active)
+            started.append(config.name)
+            if len(started) == 4:
+                full.set()
         try:
-            while not gate.is_set():
-                await asyncio.sleep(0.02)
-            return True, "ok", "ok"
-        finally:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
             with lock:
-                active -= 1
+                cancelled.append(config.name)
+                if len(cancelled) == 4:
+                    stopped.set()
+            raise
 
-    with patch.object(desktop_mcp_settings, "probe_mcp_server", side_effect=fake_probe):
-        for i in range(10):
-            cfg = MCPServerConfig(name=f"s{i}", type="stdio", command="x", args=[])
-            section.test_connection({"name": f"s{i}", "origin": "user", "trusted": True, "enabled": True, "config": cfg})
-        time.sleep(0.25)
-        with lock:
-            assert max_active <= 4
-            assert started <= 4
-        section._shutdown_probes()
-        gate.set()
-        time.sleep(0.2)
-    parent.deleteLater()
-    assert section._probe_cancel.is_set()
+    monkeypatch.setattr(web, "probe_mcp_server", fake_probe)
+    try:
+        for row in rows:
+            bridge.probeMcp(row["name"])
+        assert full.wait(3)
+        assert len(started) == 4
+    finally:
+        bridge.shutdown()
+        parent.deleteLater()
+    assert stopped.wait(3)
+    assert sorted(cancelled) == sorted(started) == ["s0", "s1", "s2", "s3"]
